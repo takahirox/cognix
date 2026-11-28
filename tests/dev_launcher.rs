@@ -413,25 +413,94 @@ fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
 }
 
 #[test]
-fn missing_scheme_qualified_model_is_not_offered_for_download() {
+fn missing_https_qualified_model_offers_the_verified_tag() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
     let model = "https://registry.ollama.ai/library/fixture:tag";
-    let server = Server::new(|path, body| match path {
-        "/api/show" => missing("fixture:tag"),
-        _ => ready(path, body),
-    });
-    let f = Fixture::new();
-    let mut command = f.direct();
-    command.args(["--ollama-url", &server.url, "--model", model]);
-    let mut terminal = terminal_input(&mut command);
-    let child = command.spawn().unwrap();
-    terminal.write_all(b"y\n").unwrap();
-    let out = finished(child);
-    status(&out, 1);
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("Download"));
-    let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["path"], "/api/show");
-    assert_eq!(requests[1]["body"]["model"], model);
+    let tag = "fixture:tag";
+    for reported in [tag, model] {
+        let installed = AtomicBool::new(false);
+        let server = Server::new(move |path, body| match path {
+            "/api/show" if !installed.load(Relaxed) => missing(reported),
+            "/api/pull" => {
+                installed.store(true, Relaxed);
+                Reply {
+                    status: 200,
+                    body: "{\"status\":\"success\"}\n".into(),
+                    delay: Duration::ZERO,
+                }
+            }
+            _ => ready(path, body),
+        });
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args(["--ollama-url", &server.url, "--model", model]);
+        let mut terminal = terminal_input(&mut command);
+        let child = command.spawn().unwrap();
+        terminal.write_all(b"y\n/exit\n").unwrap();
+        let out = finished(child);
+        status(&out, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Download {tag}?")));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("{tag} is missing at {}", server.url))
+        );
+        let requests = server.requests.lock().unwrap();
+        let calls: Vec<_> = requests[1..]
+            .iter()
+            .map(|r| {
+                (
+                    r["path"].as_str().unwrap(),
+                    r["body"]["model"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("/api/show", model),
+                ("/api/pull", tag),
+                ("/api/show", model),
+                ("/api/chat", model),
+            ]
+        );
+    }
+}
+
+#[test]
+fn digest_references_are_passed_through_for_lookup_but_never_offered_for_download() {
+    let digest = "0123456789abcdef".repeat(4);
+    for (model, installed) in [
+        (format!("mlx:sha256:{digest}"), true),
+        (format!("mlx:sha256:{digest}:local"), false),
+        (format!("ggml:sha256-{digest}"), false),
+    ] {
+        let server = Server::new(move |path, body| match path {
+            "/api/show" if !installed => missing(body["model"].as_str().unwrap()),
+            _ => ready(path, body),
+        });
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args(["--ollama-url", &server.url, "--model", &model]);
+        let mut terminal = terminal_input(&mut command);
+        let child = command.spawn().unwrap();
+        let input = if installed { "/exit\n" } else { "y\n" };
+        terminal.write_all(input.as_bytes()).unwrap();
+        let out = finished(child);
+        status(&out, i32::from(!installed));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("Download "), "{stdout}");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), if installed { 3 } else { 2 });
+        assert_eq!(requests[1]["path"], "/api/show");
+        assert_eq!(requests[1]["body"]["model"], model);
+        if installed {
+            assert_eq!(requests[2]["path"], "/api/chat");
+            assert_eq!(requests[2]["body"]["model"], model);
+        } else {
+            assert!(stdout.contains("404"), "{stdout}");
+        }
+    }
 }
 
 #[test]
