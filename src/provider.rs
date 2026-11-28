@@ -1,4 +1,5 @@
 use crate::{Cancellation, Error};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 
@@ -66,14 +67,72 @@ pub fn normalize_ollama_url(url: &str) -> Result<String, &'static str> {
     Ok(parsed.origin().ascii_serialization())
 }
 
-pub fn validate_model(model: &str) -> Result<(), &'static str> {
-    if model.is_empty()
-        || model.chars().any(char::is_whitespace)
-        || model.to_lowercase().contains("cloud")
-    {
-        return Err("Select a nonempty local model tag without whitespace or cloud backing");
+// A local Ollama name, optionally qualified and tagged. Reject malformed
+// names, URLs, and cloud tags before contacting Ollama.
+fn model_key(model: &str) -> Option<String> {
+    fn part(value: &str, limit: usize, extra: &[u8]) -> bool {
+        !value.is_empty()
+            && value.len() <= limit
+            && value
+                .as_bytes()
+                .first()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            && value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c) || extra.contains(&c))
     }
-    Ok(())
+    if model.to_ascii_lowercase().contains("cloud") {
+        return None;
+    }
+    let components: Vec<_> = model.split('/').collect();
+    let (host, namespace, name) = match components.as_slice() {
+        [name] => ("registry.ollama.ai", "library", *name),
+        [namespace, name] => ("registry.ollama.ai", *namespace, *name),
+        [host, namespace, name] => (*host, *namespace, *name),
+        _ => return None,
+    };
+    let (name, tag) = name.split_once(':').unwrap_or((name, "latest"));
+    (part(name, 80, b".")
+        && part(tag, 80, b".")
+        && part(namespace, 80, b"")
+        && part(host, 350, b".:"))
+    .then(|| format!("{host}/{namespace}/{name}:{tag}").to_ascii_lowercase())
+}
+
+pub fn validate_model(model: &str) -> Result<(), &'static str> {
+    model_key(model).map(|_| ()).ok_or(
+        "Select a nonempty local model tag using a valid Ollama name. Cloud-backed tags are unsupported.",
+    )
+}
+
+fn same_model(left: &str, right: &str) -> bool {
+    model_key(left).is_some_and(|key| Some(key) == model_key(right))
+}
+
+fn reported_missing_model(status: StatusCode, info: &Value) -> Option<&str> {
+    // An unrelated 404, including a missing API route, cannot authorize provisioning.
+    if status != StatusCode::NOT_FOUND || info.as_object()?.len() != 1 {
+        return None;
+    }
+    info["error"]
+        .as_str()?
+        .strip_prefix("model '")?
+        .strip_suffix("' not found")
+}
+
+fn checked_response(status: StatusCode, value: Value) -> Result<Value, Error> {
+    if !status.is_success() || value.get("error").is_some() {
+        let detail = format!("Ollama HTTP {status}: {}", value["error"])
+            .chars()
+            .take(500)
+            .collect::<String>();
+        return Err(if detail.to_lowercase().contains("context") {
+            Error::Context(detail)
+        } else {
+            Error::Provider(detail)
+        });
+    }
+    Ok(value)
 }
 
 impl Ollama {
@@ -99,12 +158,26 @@ impl Ollama {
         &self.url
     }
 
+    pub fn matches_model(&self, name: &str) -> bool {
+        same_model(&self.model, name)
+    }
+
     pub async fn request(
         &self,
         path: &str,
         data: Option<Value>,
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
+        let (status, value) = self.request_json(path, data, cancel).await?;
+        checked_response(status, value)
+    }
+
+    async fn request_json(
+        &self,
+        path: &str,
+        data: Option<Value>,
+        cancel: &Cancellation,
+    ) -> Result<(StatusCode, Value), Error> {
         if cancel.is_canceled() {
             return Err(Error::Canceled);
         }
@@ -138,18 +211,7 @@ impl Ollama {
                     "Ollama returned a non-object response".into(),
                 ));
             }
-            if !status.is_success() || value.get("error").is_some() {
-                let detail = format!("Ollama HTTP {status}: {}", value["error"])
-                    .chars()
-                    .take(500)
-                    .collect::<String>();
-                return Err(if detail.to_lowercase().contains("context") {
-                    Error::Context(detail)
-                } else {
-                    Error::Provider(detail)
-                });
-            }
-            Ok(value)
+            Ok((status, value))
         };
         tokio::select! { biased;
             _=cancel.wait()=>Err(Error::Canceled),
@@ -166,6 +228,10 @@ impl Ollama {
 
     pub async fn validate_model_and_tools(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         self.validate_local_model(true, cancel).await?;
+        self.probe_tool_calls(cancel).await
+    }
+
+    pub async fn probe_tool_calls(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         let tools = json!([{"type":"function","function":{"name":"cognix_probe","description":"Compatibility probe; call with value='ok'.","parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}}]);
         let message=self.chat(&[json!({"role":"user","content":"Call cognix_probe with value ok now. Do not answer with prose."})],&tools,cancel).await?;
         if message["tool_calls"]
@@ -186,9 +252,45 @@ impl Ollama {
         tools: bool,
         cancel: &Cancellation,
     ) -> Result<(), Error> {
-        let info = self
-            .request("/api/show", Some(json!({"model":self.model})), cancel)
-            .await.map_err(|e| match e { Error::Provider(detail)=>Error::Provider(format!("Cannot load local model {:?}. Install a suitable local tag explicitly with 'ollama pull'. {detail}",self.model)),other=>other })?;
+        if self.check_local_model(tools, cancel).await? {
+            return Ok(());
+        }
+        Err(Error::Provider(format!(
+            "Cannot load local model {:?} at {}. Install a suitable local tag with 'ollama pull'",
+            self.model, self.url
+        )))
+    }
+
+    /// Validate available metadata. False means Ollama explicitly reported this tag missing.
+    pub async fn check_local_model(
+        &mut self,
+        tools: bool,
+        cancel: &Cancellation,
+    ) -> Result<bool, Error> {
+        let (status, info) = self.show_model(&self.model, cancel).await?;
+        if let Some(missing) = reported_missing_model(status, &info) {
+            let matches_selected = self.matches_model(missing);
+            if let Some((base, _)) = self.model.rsplit_once(':').filter(|(base, tag)| {
+                tag.eq_ignore_ascii_case("local") && (matches_selected || same_model(base, missing))
+            }) {
+                // Ollama's :local selector can report a cloud-backed alias as
+                // missing. Require an explicit miss without the selector too.
+                let (status, info) = self.show_model(base, cancel).await?;
+                if reported_missing_model(status, &info).is_some_and(|name| same_model(base, name))
+                {
+                    return Ok(false);
+                }
+                checked_response(status, info)?;
+                return Err(Error::Provider(format!(
+                    "Cannot confirm a missing local model for {:?}. Select an explicit local tag.",
+                    self.model
+                )));
+            }
+            if matches_selected {
+                return Ok(false);
+            }
+        }
+        let info = checked_response(status, info)?;
         if info
             .get("remote_host")
             .is_some_and(|v| !v.is_null() && v != "")
@@ -232,7 +334,16 @@ impl Ollama {
             }
             self.num_ctx = capacity as usize;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    async fn show_model(
+        &self,
+        model: &str,
+        cancel: &Cancellation,
+    ) -> Result<(StatusCode, Value), Error> {
+        self.request_json("/api/show", Some(json!({"model":model})), cancel)
+            .await
     }
 }
 impl Provider for Ollama {

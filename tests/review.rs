@@ -318,7 +318,7 @@ fn cli_uses_effective_model_and_falls_back_when_reviewer_is_missing() {
                 );
             }
             if path == "/api/show" && request["model"] == "review:absent" {
-                let mut reply = Reply::json(json!({"error":"model not found"}));
+                let mut reply = Reply::json(json!({"error":"model 'review:absent' not found"}));
                 reply.status = 404;
                 return reply;
             }

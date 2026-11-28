@@ -22,17 +22,14 @@ Install Cognix from this checkout. Make sure Cargo's bin directory
 cargo install --locked --path . --bin cognix
 ```
 
-Put `ollama` on your `PATH`. Open the Ollama app or run `ollama serve` in
-a separate terminal before installing the default model.
+Put `ollama` on your `PATH`, then run Cognix from your project.
 
 ```sh
-ollama pull qwen3-coder:30b
 cd /path/to/project
 cognix
 ```
 
-After installing the model, you can run `cognix` with Ollama stopped. Cognix
-reuses a compatible running server. If the default endpoint
+Cognix reuses a compatible running server. If the default endpoint
 (`http://127.0.0.1:11434`) refuses the connection, Cognix starts `ollama serve`
 on that address and waits up to 30 seconds for a valid version response.
 Cognix stops the server it started when it exits, including after cancellation
@@ -42,19 +39,43 @@ listener produces an error.
 
 When Cognix starts Ollama, it prints the path to a temporary `ollama.log`.
 Inspect that file if startup fails, then delete its temporary directory when
-you no longer need the log. Install missing models explicitly when running
-`cognix` directly. The [development launcher](#development-launcher) offers
-to download a missing model with explicit confirmation.
+you no longer need the log.
 
 Cargo downloads build dependencies on the first build; the committed lockfile
 pins their versions. The application needs no Python runtime. The repository's
 small Python fixture and macOS security tests use Homebrew Python separately as
 the approved verification program, not as the Cognix application runtime.
 
-Startup checks `/api/version`, `/api/show`, and an actual tool-call probe. A missing model,
-unsupported tools, failed probe, unavailable server, or cloud-backed tag stops
-startup with an error. No hosted API is required. Only loopback HTTP Ollama
-origins are accepted (`--ollama-url` or `COGNIX_OLLAMA_URL`).
+Only loopback HTTP Ollama origins are accepted (`--ollama-url` or
+`COGNIX_OLLAMA_URL`). After the server passes `/api/version`, Cognix checks the
+selected model through `/api/show` and runs a tool-call probe before starting the
+session. Help, version and invalid CLI options work without contacting Ollama.
+
+### Missing models
+
+The installed CLI and the [development launcher](#development-launcher) use
+the same startup checks. Installed models start without prompts or downloads.
+When Ollama explicitly reports a missing local tag, Cognix shows the tag,
+endpoint and a warning about potential network and disk usage of many GB.
+Type `y` or `yes` and press Enter at `Download <tag>? [y/N]` to approve.
+Every download requires terminal confirmation in all approval modes. Blank or
+unrecognized responses, refusal, EOF and piped input all leave the download
+unstarted. If the working model is unavailable, retry from a terminal, select
+an installed tag, or start the chosen Ollama server and pull the tag with
+`OLLAMA_HOST` set to that server.
+
+```sh
+OLLAMA_HOST='http://127.0.0.1:11434' ollama pull qwen3-coder:30b
+```
+
+An approved download streams status and byte progress from `/api/pull` on the
+same endpoint. `COGNIX_DEV_PULL_TIMEOUT` sets the total download deadline
+(1–86400 seconds, default 3600). Ctrl-C cancels startup. After a failed or
+timed-out download, check the error, network and available disk space before
+retrying. Ollama may retain partial data for that retry. Cognix verifies
+availability, capabilities and tool calling before using the working model.
+Invalid names, cloud-backed models and other lookup errors cannot trigger a
+download. Normal inference stays local.
 
 ### User configuration
 
@@ -81,8 +102,10 @@ Configuration errors identify the file and the problem.
 
 To enable automatic review, add these settings. `review_model` is optional.
 When omitted it inherits the effective working model, including a `--model`
-override. A separate reviewer needs local completion support. The launcher
-continues to provision only the working model, with its existing consent flow.
+override. Auto mode checks a distinct reviewer separately for local completion
+support and asks separately if its tag is missing. If the reviewer remains
+unavailable, actions requiring approval ask for manual confirmation. Manual
+and full-access modes skip reviewer setup.
 
 ```toml
 model = "qwen3.8:27b"
@@ -100,8 +123,7 @@ from the protocol default.
 **Qwen3.8 27B is an evaluated target, not a dependency.** Both `qwen3.8:27b`
 and `qwen3-coder:30b` passed the tool-call probe and three fixture trials each on
 Ollama 0.34.4 using the earlier tool interface. The target tag was explicitly
-downloaded for evaluation. The direct `cognix` binary never downloads models.
-The launcher asks before any download.
+downloaded for evaluation.
 See the validation record for exact model digests, observed results and platform
 limitations.
 
@@ -122,42 +144,13 @@ The script is committed executable. If a copy lost that permission, run
 repository's Cargo manifest and `target` directory, then forwards the CLI
 arguments unchanged.
 
-The launcher uses Cognix's server startup and cleanup. Set
+The launcher uses Cognix's server startup, model provisioning and cleanup. Set
 `COGNIX_DEV_STARTUP_TIMEOUT` to adjust the default 30-second readiness deadline
 (1–300 seconds). Ctrl-C, termination and hangup exit with 130, 143 and 129
 respectively.
 
-Cognix resolves the settings once, then checks the selected model through
-`/api/show` on the configured endpoint. Installed models start without
-prompts, updates or downloads. Help, version and invalid CLI options do not
-contact Ollama.
-
-Only Ollama's explicit missing-model response offers a download. The launcher
-shows the tag, endpoint and warning about potentially many GB of network/disk
-usage, then asks `Download <tag>? [y/N]`. Type `y` or `yes` to approve. Blank input,
-No, EOF or non-terminal stdin exits 1 without fetching or starting Cognix. Piping
-`yes` does not approve a download. The error includes a manual alternative:
-
-```sh
-# Start the chosen local server first, then target that same instance:
-OLLAMA_HOST='http://127.0.0.1:11434' ollama pull qwen3.8:27b
-```
-
-Approved downloads use streaming `/api/pull` on that same loopback endpoint,
-with bounded status/byte progress and a local availability check afterward.
-`COGNIX_DEV_PULL_TIMEOUT` sets the separate total download deadline (1–86400
-seconds; default 3600). Ctrl-C cancels provisioning. Failure, timeout or
-cancellation stops startup; inspect the reported error and check network access
-and free disk space before retrying. Ollama may retain partial data for a retry;
-the launcher never deletes model caches or user data. Invalid names, cloud-backed
-tags/metadata, authentication failures, incompatible responses and other server
-errors do not trigger downloads. No hosted inference fallback is selected.
-Network access to model registries is needed only for an approved download;
-normal local inference requires no hosted AI API.
-
-Cognix still checks local model capabilities and runs a tool-call probe after
-provisioning. See the [launcher validation record](docs/dev-launcher-validation.md)
-for focused checks.
+See the [launcher validation record](docs/dev-launcher-validation.md) for
+focused checks.
 
 ## Run
 
