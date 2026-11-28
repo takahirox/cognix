@@ -32,7 +32,7 @@ fn serve_fixture() {
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         std::process::exit(9);
     }
-    let _server = if matches!(mode.as_str(), "ready" | "slow") {
+    let _server = if matches!(mode.as_str(), "ready" | "slow" | "model-error") {
         if mode == "ready" {
             // Leave the port refused until a readiness retry is necessary.
             std::thread::sleep(Duration::from_millis(120));
@@ -44,7 +44,14 @@ fn serve_fixture() {
             std::thread::sleep(PROBE_TIMEOUT + Duration::from_millis(200));
             drop(connection);
         }
-        Some(Server::listen(listener, ready))
+        Some(Server::listen(listener, move |path, body| {
+            if mode == "model-error" && path == "/api/show" {
+                let mut reply = Reply::json(serde_json::json!({"error":"storage unavailable"}));
+                reply.status = 503;
+                return reply;
+            }
+            ready(path, body)
+        }))
     } else {
         None
     };
@@ -136,6 +143,36 @@ async fn starts_on_refusal_waits_for_readiness_and_stops_only_owned_group() {
     fixture.assert_stopped();
     assert!(matches!(
         probe(&client, &endpoint, PROBE_TIMEOUT).await,
+        Probe::Refused
+    ));
+}
+
+#[tokio::test]
+async fn model_preparation_failure_releases_owned_server_group() {
+    let fixture = Fixture::new();
+    let endpoint = unused_endpoint();
+    let cancel = Cancellation::default();
+    let result = async {
+        let (_, _owner) = ensure_ready_with(
+            &endpoint,
+            &endpoint,
+            PROBE_TIMEOUT,
+            Duration::from_secs(3),
+            &cancel,
+            fixture.command("model-error"),
+        )
+        .await
+        .unwrap();
+        let mut provider =
+            cognix::provider::Ollama::new("fixture", &endpoint, PROBE_TIMEOUT, 8192).unwrap();
+        crate::model_provisioning::prepare(&mut provider, true, &cancel).await
+    }
+    .await;
+    let error = result.unwrap_err();
+    assert!(error.contains("storage unavailable"), "{error}");
+    fixture.assert_stopped();
+    assert!(matches!(
+        probe(&Client::new(), &endpoint, PROBE_TIMEOUT).await,
         Probe::Refused
     ));
 }

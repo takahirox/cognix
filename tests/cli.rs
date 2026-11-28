@@ -962,6 +962,7 @@ fn invalid_user_configuration_names_the_file_and_setting() {
         ("model = [", "TOML parse error"),
         ("modle = 'typo'", "unknown field"),
         ("model = ''", "nonempty local model tag"),
+        ("model = '../model'", "valid Ollama name"),
         ("ollama_url = 'https://example.com'", "local HTTP origin"),
         ("approval_mode = 'unsafe'", "approval_mode"),
         ("sandbox_mode = 'arbitrary'", "sandbox_mode"),

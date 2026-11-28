@@ -1,4 +1,4 @@
-mod dev_model;
+mod model_provisioning;
 mod ollama_server;
 
 use cognix::cli::Args;
@@ -108,7 +108,7 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
     runtime.timeout = Duration::from_secs(args.command_timeout as u64);
     runtime.output_limit = args.output_limit;
     let model_timeout = Duration::from_secs(args.model_timeout as u64);
-    let initial_version_timeout = if args.dev_provision_model {
+    let initial_version_timeout = if args.dev_launcher {
         Duration::from_secs(1)
     } else {
         model_timeout
@@ -118,63 +118,57 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
     let (version, owned_server) = ollama_server::ensure_ready(
         provider.endpoint(),
         initial_version_timeout,
-        startup_timeout(args.dev_provision_model)?,
+        startup_timeout(args.dev_launcher)?,
         cancel,
     )
     .await
     .map_err(|e| e.to_string())?;
     provider.version = version;
-    if args.dev_provision_model {
-        if owned_server.is_none() {
-            dev_model::report(&format!("Reusing Ollama at {}", provider.endpoint()));
-        }
-        let result = tokio::select! { biased;
-            _ = cancel.wait() => Err("Model provisioning canceled. Ollama-managed partial data was left intact".into()),
-            result = dev_model::provision(&args, provider.endpoint(), cancel) => result,
-        };
-        if let Err(error) = result {
-            dev_model::report(&error);
-            return Ok(1);
-        }
+    if args.dev_launcher && owned_server.is_none() {
+        show(&format!("Reusing Ollama at {}", provider.endpoint()));
     }
     show(&format!(
         "Project: {}\nChecking local model {} and tool calling...",
         runtime.root.display(),
         args.model
     ));
+    model_provisioning::prepare(&mut provider, true, cancel).await?;
     provider
-        .validate_model_and_tools(cancel)
+        .probe_tool_calls(cancel)
         .await
         .map_err(|e| e.to_string())?;
-    show(&format!(
-        "Ollama {}; model {}. Ctrl-C cancels. /exit quits.",
-        provider.version, args.model
-    ));
     if args.approval_mode == ApprovalMode::Auto {
         let model = args.reviewer_model();
-        let review_provider = Ollama::new(
-            model,
-            &args.ollama_url,
-            model_timeout,
-            args.num_ctx.min(32768),
-        );
-        let review_provider = match review_provider {
-            Ok(mut provider) => match provider.validate_local_model(false, cancel).await {
-                Ok(()) => Ok(provider),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
+        let review_provider = async {
+            let mut reviewer = Ollama::new(
+                model,
+                provider.endpoint(),
+                model_timeout,
+                args.num_ctx.min(32768),
+            )
+            .map_err(|e| e.to_string())?;
+            // The working model already satisfies the reviewer's requirements.
+            if !provider.matches_model(model) {
+                model_provisioning::prepare(&mut reviewer, false, cancel).await?;
+            }
+            Ok::<_, String>(reviewer)
+        }
+        .await;
         match review_provider {
             Ok(provider) => {
                 show(&format!("Automatic review model: {model}"));
                 runtime.reviewer = Some(Reviewer::new(provider));
             }
+            Err(error) if cancel.is_canceled() => return Err(error),
             Err(error) => show(&format!(
                 "Automatic reviewer {model:?} unavailable. Actions requiring approval will ask for confirmation. {error}"
             )),
         }
     }
+    show(&format!(
+        "Ollama {}; model {}. Ctrl-C cancels. /exit quits.",
+        provider.version, args.model
+    ));
     let mut agent = Agent::new(provider, runtime);
     agent.max_steps = args.max_steps;
     agent.context_budget = args.num_ctx;

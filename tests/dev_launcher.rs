@@ -95,6 +95,7 @@ exit "${COGNIX_EXIT:-0}"
             .env("HOME", self.path("home"))
             .env("TMPDIR", self.path("logs"))
             .env("COGNIX_DEV_STARTUP_TIMEOUT", "2")
+            .env_remove("COGNIX_DEV_PULL_TIMEOUT")
             .env_remove("COGNIX_OLLAMA_URL")
             .env_remove("COGNIX_MODEL")
             .env_remove("BASH_ENV")
@@ -189,7 +190,7 @@ fn build_preserves_arguments_stdin_working_directory_and_exit_status() {
     status(&out, 23);
     assert_eq!(
         f.argv("argv"),
-        [vec!["--dev-provision-model"], args.to_vec()].concat()
+        [vec!["--dev-launcher"], args.to_vec()].concat()
     );
     assert_eq!(fs::read_to_string(f.path("model")).unwrap(), "env:local");
     assert_eq!(
@@ -282,53 +283,30 @@ fn existing_real_http_server_and_native_cli_work_from_both_directories() {
 }
 
 #[test]
-fn native_model_errors_pass_through_without_pulls_or_fallbacks() {
-    for missing in [true, false] {
-        let server = Server::new(move |path, body| {
-            if path != "/api/show" {
-                return ready(path, body);
-            }
-            if missing {
-                Reply {
-                    status: 404,
-                    body: json!({"error":"model 'fixture:local' not found"}).to_string(),
-                    delay: Duration::ZERO,
-                }
-            } else {
-                Reply::json(json!({"capabilities":["completion"],"model_info":{}}))
-            }
-        });
-        let f = Fixture::new();
-        let out = finished(
-            f.direct()
-                .args(["--ollama-url", &server.url, "--model", "fixture:local"])
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        status(&out, 1);
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            text.contains(if missing {
-                "Install a suitable local tag explicitly"
-            } else {
-                "completion and tools"
-            }),
-            "{text}"
-        );
-        assert!(
-            server
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .all(|r| matches!(r["path"].as_str(), Some("/api/version" | "/api/show")))
-        );
-    }
+fn installed_models_without_tool_support_stop_without_pulling() {
+    let server = Server::new(|path, body| match path {
+        "/api/show" => Reply::json(json!({"capabilities":["completion"],"model_info":{}})),
+        _ => ready(path, body),
+    });
+    let f = Fixture::new();
+    let out = finished(
+        f.direct()
+            .args(["--ollama-url", &server.url, "--model", "fixture:local"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    status(&out, 1);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("completion and tools"));
+    assert!(out.stderr.is_empty());
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r["path"].as_str(), Some("/api/version" | "/api/show")))
+    );
 }
 
 // A disposable terminal exercises the real isatty/consent path. Pipes must never
@@ -402,11 +380,9 @@ fn effective_models_are_checked_exactly_without_prompt() {
         status(&out, 0);
         assert!(!String::from_utf8_lossy(&out.stdout).contains("Download"));
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4); // version, provisioning, capabilities, tool probe
-        for show in &requests[1..3] {
-            assert_eq!(show["path"], "/api/show");
-            assert_eq!(show["body"]["model"], expected);
-        }
+        assert_eq!(requests.len(), 3); // version, model capabilities, tool probe
+        assert_eq!(requests[1]["path"], "/api/show");
+        assert_eq!(requests[1]["body"]["model"], expected);
     }
 }
 
@@ -426,7 +402,7 @@ fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
     let out = finished(f.command().stdin(Stdio::null()).spawn().unwrap());
     status(&out, 0);
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["path"], "/api/version");
     assert_eq!(requests[1]["body"]["model"], "saved:local");
 }
@@ -446,11 +422,11 @@ fn launcher_applies_one_settings_snapshot_through_probe_and_provisioning() {
         let server = Server::new(move |path, body| {
             if path == edit_at {
                 let edited = if path == "/api/version" {
-                    format!("model = 'original:local'\nollama_url = '{other_url}'\n")
+                    format!("model = 'original:test'\nollama_url = '{other_url}'\n")
                 } else {
                     fs::read_to_string(&edited_config)
                         .unwrap()
-                        .replace("original:local", "edited:local")
+                        .replace("original:test", "edited:test")
                 };
                 fs::write(&edited_config, edited).unwrap();
             }
@@ -469,7 +445,7 @@ fn launcher_applies_one_settings_snapshot_through_probe_and_provisioning() {
         });
         fs::write(
             &config,
-            format!("model = 'original:local'\nollama_url = '{}'\n", server.url),
+            format!("model = 'original:test'\nollama_url = '{}'\n", server.url),
         )
         .unwrap();
         let mut command = f.command();
@@ -490,14 +466,13 @@ fn launcher_applies_one_settings_snapshot_through_probe_and_provisioning() {
                 "/api/show",
                 "/api/pull",
                 "/api/show",
-                "/api/show",
                 "/api/chat"
             ]
         );
         assert!(
             requests[1..]
                 .iter()
-                .all(|r| r["body"]["model"] == "original:local")
+                .all(|r| r["body"]["model"] == "original:test")
         );
     }
     assert!(other_server.requests.lock().unwrap().is_empty());
@@ -508,6 +483,7 @@ fn decline_default_eof_and_noninteractive_never_download() {
     for answer in [
         Some("n\n"),
         Some("\n"),
+        Some("yes, please\n"),
         Some("\x04"),
         // Canonical terminals flush buffered text on the first Ctrl-D and
         // report EOF on the second. Neither is a newline-submitted approval.
@@ -522,9 +498,14 @@ fn decline_default_eof_and_noninteractive_never_download() {
                 ready(path, body)
             }
         });
-        let f = provisioning_fixture();
-        let mut command = f.command();
-        command.args(["--ollama-url", &server.url, "--model=fixture:missing"]);
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args([
+            "--ollama-url",
+            &server.url,
+            "--model=fixture:missing",
+            "--approval-mode=full-access",
+        ]);
         let mut terminal = answer.map(|_| terminal_input(&mut command));
         if answer.is_none() {
             command.stdin(Stdio::piped());
@@ -543,12 +524,13 @@ fn decline_default_eof_and_noninteractive_never_download() {
             err.contains("many GB") && err.contains("disk space"),
             "{err}"
         );
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            err.contains(&format!(
+            stdout.contains(&format!(
                 "OLLAMA_HOST='{}' ollama pull 'fixture:missing'",
                 server.url
             )),
-            "{err}"
+            "{stdout}"
         );
         assert!(
             server
@@ -583,9 +565,9 @@ fn approved_download_targets_selected_server_verifies_and_reuses_model() {
         }
         _ => ready(path, body),
     });
-    let f = provisioning_fixture();
+    let f = Fixture::new();
     let args = ["--ollama-url", &server.url, "--model", "fixture:chosen"];
-    let mut command = f.command();
+    let mut command = f.direct();
     command
         .args(args)
         .env("COGNIX_OLLAMA_URL", "http://127.0.0.1:1");
@@ -598,16 +580,17 @@ fn approved_download_targets_selected_server_verifies_and_reuses_model() {
     status(&out, 0);
     assert!(String::from_utf8_lossy(&out.stdout).contains("\n> "));
     let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&format!("fixture:chosen is missing at {}", server.url)));
     assert!(
         err.contains("5/10 bytes") && err.contains("success"),
         "{err}"
     );
     assert!(err.len() < 3000, "raw progress was not bounded");
     // Cached rerun is non-interactive and neither prompts nor updates the tag.
-    status(
-        &finished(f.command().args(args).stdin(Stdio::null()).spawn().unwrap()),
-        0,
-    );
+    let cached = finished(f.direct().args(args).stdin(Stdio::null()).spawn().unwrap());
+    status(&cached, 0);
+    assert!(!String::from_utf8_lossy(&cached.stdout).contains("Download"));
+    assert!(cached.stderr.is_empty());
     let requests = server.requests.lock().unwrap();
     let pulls: Vec<_> = requests
         .iter()
@@ -627,6 +610,101 @@ fn approved_download_targets_selected_server_verifies_and_reuses_model() {
 }
 
 #[test]
+fn reviewer_download_requires_separate_consent_and_falls_back_on_failure() {
+    for (mode, reviewer, answer, reviewer_pull, reviewer_ready) in [
+        ("auto", "review:missing", "yes\n", true, true),
+        ("auto", "review:missing", "n\n", false, false),
+        ("auto", "review:failure", "yes\n", true, false),
+        (
+            "auto",
+            "registry.ollama.ai/library/WORKING:latest",
+            "",
+            false,
+            true,
+        ),
+        ("manual", "review:missing", "", false, false),
+    ] {
+        let installed = std::sync::Mutex::new(Vec::new());
+        let server = Server::new(move |path, body| {
+            let model = body["model"].as_str().unwrap_or_default();
+            match path {
+                "/api/show" if !installed.lock().unwrap().iter().any(|name| name == model) => {
+                    missing(model)
+                }
+                "/api/show" if model == reviewer => {
+                    Reply::json(json!({"capabilities":["completion"],"model_info":{}}))
+                }
+                "/api/pull" if model == "review:failure" => Reply {
+                    status: 200,
+                    body: "{\"error\":\"fixture download failure\"}\n".into(),
+                    delay: Duration::ZERO,
+                },
+                "/api/pull" => {
+                    installed.lock().unwrap().push(model.to_owned());
+                    Reply {
+                        status: 200,
+                        body: "{\"status\":\"success\"}\n".into(),
+                        delay: Duration::ZERO,
+                    }
+                }
+                _ => ready(path, body),
+            }
+        });
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args([
+            "--ollama-url",
+            &server.url,
+            "--model=working",
+            "--approval-mode",
+            mode,
+            "--review-model",
+            reviewer,
+        ]);
+        let mut terminal = terminal_input(&mut command);
+        let child = command.spawn().unwrap();
+        write!(terminal, "y\n{answer}/exit\n").unwrap();
+        let out = finished(child);
+        status(&out, 0);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Download working?"), "{stdout}");
+        let distinct_reviewer = !answer.is_empty();
+        assert_eq!(
+            stdout.contains(&format!("Download {reviewer}?")),
+            distinct_reviewer,
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains(&format!("Automatic review model: {reviewer}")),
+            reviewer_ready,
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("Actions requiring approval will ask for confirmation"),
+            mode == "auto" && !reviewer_ready,
+            "{stdout}"
+        );
+        let requests = server.requests.lock().unwrap();
+        let pulls: Vec<_> = requests
+            .iter()
+            .filter(|r| r["path"] == "/api/pull")
+            .map(|r| r["body"]["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            pulls,
+            if reviewer_pull {
+                vec!["working", reviewer]
+            } else {
+                vec!["working"]
+            }
+        );
+        if !distinct_reviewer {
+            assert!(requests.iter().all(|r| r["body"]["model"] != reviewer));
+        }
+    }
+}
+
+#[test]
 fn invalid_models_and_cli_are_rejected_before_model_requests() {
     let server = Server::new(ready);
     for model in [
@@ -642,9 +720,9 @@ fn invalid_models_and_cli_are_rejected_before_model_requests() {
         "-bad",
         "x:one:two",
     ] {
-        let f = provisioning_fixture();
+        let f = Fixture::new();
         let out = finished(
-            f.command()
+            f.direct()
                 .args(["--ollama-url", &server.url, "--model", model])
                 .spawn()
                 .unwrap(),
@@ -703,8 +781,8 @@ fn lookup_errors_and_cloud_metadata_are_never_treated_as_missing() {
                 ready(path, data)
             }
         });
-        let f = provisioning_fixture();
-        let mut command = f.command();
+        let f = Fixture::new();
+        let mut command = f.direct();
         command.args(["--ollama-url", &server.url, "--model=fixture:local"]);
         let mut terminal = terminal_input(&mut command);
         let child = command.spawn().unwrap();
@@ -719,6 +797,32 @@ fn lookup_errors_and_cloud_metadata_are_never_treated_as_missing() {
                 .all(|r| matches!(r["path"].as_str(), Some("/api/version" | "/api/show")))
         );
     }
+}
+
+#[test]
+fn local_selector_does_not_offer_a_download_for_a_cloud_backed_alias() {
+    let server = Server::new(|path, body| match path {
+        "/api/show" if body["model"] == "alias:local" => missing("alias:local"),
+        "/api/show" => Reply::json(json!({"model_info":{},"remote_model":"remote"})),
+        _ => ready(path, body),
+    });
+    let f = Fixture::new();
+    let mut command = f.direct();
+    command.args(["--ollama-url", &server.url, "--model=alias:local"]);
+    let mut terminal = terminal_input(&mut command);
+    let child = command.spawn().unwrap();
+    terminal.write_all(b"y\n").unwrap();
+    let out = finished(child);
+    status(&out, 1);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Download "));
+    assert!(
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r["path"].as_str(), Some("/api/version" | "/api/show")))
+    );
 }
 
 #[test]
@@ -762,8 +866,8 @@ fn failed_incomplete_and_unverified_downloads_stop_startup() {
             },
             _ => ready(path, data),
         });
-        let f = provisioning_fixture();
-        let mut command = f.command();
+        let f = Fixture::new();
+        let mut command = f.direct();
         command
             .args(["--ollama-url", &server.url, "--model=fixture:local"])
             .env("COGNIX_DEV_PULL_TIMEOUT", "1");
@@ -773,9 +877,9 @@ fn failed_incomplete_and_unverified_downloads_stop_startup() {
         let out = finished(child);
         status(&out, 1);
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains(message),
+            String::from_utf8_lossy(&out.stdout).contains(message),
             "{}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&out.stdout)
         );
         assert!(
             server
@@ -789,8 +893,12 @@ fn failed_incomplete_and_unverified_downloads_stop_startup() {
 }
 
 #[test]
-fn real_pull_cancellation_preserves_status_and_reused_server() {
-    for signal in [libc::SIGINT, libc::SIGTERM] {
+fn canceling_consent_or_pull_preserves_status_and_reused_server() {
+    for (signal, during_pull) in [
+        (libc::SIGINT, false),
+        (libc::SIGINT, true),
+        (libc::SIGTERM, true),
+    ] {
         let server = Server::new(|path, data| match path {
             "/api/show" => missing(data["model"].as_str().unwrap()),
             "/api/pull" => Reply {
@@ -800,25 +908,51 @@ fn real_pull_cancellation_preserves_status_and_reused_server() {
             },
             _ => ready(path, data),
         });
-        let f = provisioning_fixture();
-        let mut command = f.command();
+        let f = Fixture::new();
+        let mut command = f.direct();
         command.args(["--ollama-url", &server.url, "--model=fixture:local"]);
         let mut terminal = terminal_input(&mut command);
         let child = command.spawn().unwrap();
-        terminal.write_all(b"y\n").unwrap();
+        let pending_path = if during_pull {
+            terminal.write_all(b"y\n").unwrap();
+            "/api/pull"
+        } else {
+            "/api/show"
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !server
             .requests
             .lock()
             .unwrap()
             .iter()
-            .any(|r| r["path"] == "/api/pull")
+            .any(|r| r["path"] == pending_path)
         {
-            assert!(Instant::now() < deadline, "pull did not start");
+            assert!(Instant::now() < deadline, "{pending_path} did not start");
             std::thread::sleep(Duration::from_millis(10));
         }
         unsafe { libc::kill(child.id() as i32, signal) };
         status(&finished(child), 128 + signal);
+        assert_eq!(
+            server
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == "/api/pull"),
+            during_pull
+        );
+        let version = Command::new("/usr/bin/curl")
+            .args([
+                "--noproxy",
+                "*",
+                "-fsS",
+                "--max-time",
+                "4",
+                &format!("{}/api/version", server.url),
+            ])
+            .output()
+            .unwrap();
+        assert!(version.status.success());
     }
 }
 
@@ -880,8 +1014,8 @@ fn downloaded_models_still_undergo_native_capability_and_tool_call_checks() {
 fn canonical_missing_model_responses_support_implicit_tags_and_registry_names() {
     for (selected, reported) in [
         ("fixture", "fixture:latest"),
-        ("registry.ollama.ai/library/fixture:local", "fixture:local"),
-        ("namespace/Fixture:local", "Namespace/fixture:local"),
+        ("registry.ollama.ai/library/fixture:test", "fixture:test"),
+        ("namespace/Fixture:test", "Namespace/fixture:test"),
     ] {
         let server = Server::new(move |path, body| {
             if path == "/api/show" {
@@ -900,7 +1034,8 @@ fn canonical_missing_model_responses_support_implicit_tags_and_registry_names() 
         );
         status(&out, 1);
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("Non-interactive input; no download")
+            String::from_utf8_lossy(&out.stdout)
+                .contains("Download requires interactive confirmation")
         );
         assert!(
             server
