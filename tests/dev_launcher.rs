@@ -413,14 +413,21 @@ fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
 }
 
 #[test]
-fn missing_model_offers_the_verified_tag_for_qualified_and_digest_shaped_names() {
+fn missing_model_offers_the_verified_tag_for_implicit_qualified_and_digest_shaped_names() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     let qualified = "https://registry.ollama.ai/library/fixture:tag";
-    for (model, reported, tag) in [
-        (qualified, "fixture:tag", "fixture:tag"),
-        (qualified, qualified, "fixture:tag"),
-        ("abcdefabcdef", "abcdefabcdef:latest", "abcdefabcdef:latest"),
+    for (model, reported, tag, pull_target) in [
+        ("fixture", "fixture:latest", "fixture:latest", "fixture"),
+        ("fixture", "fixture", "fixture:latest", "fixture"),
+        (qualified, "fixture:tag", "fixture:tag", "fixture:tag"),
+        (qualified, qualified, "fixture:tag", "fixture:tag"),
+        (
+            "abcdefabcdef",
+            "abcdefabcdef:latest",
+            "abcdefabcdef:latest",
+            "abcdefabcdef:latest",
+        ),
     ] {
         let installed = AtomicBool::new(false);
         let server = Server::new(move |path, body| match path {
@@ -443,7 +450,8 @@ fn missing_model_offers_the_verified_tag_for_qualified_and_digest_shaped_names()
         terminal.write_all(b"y\n/exit\n").unwrap();
         let out = finished(child);
         status(&out, 0);
-        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Download {tag}?")));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(&format!("Download {tag}?")), "{stdout}");
         assert!(
             String::from_utf8_lossy(&out.stderr)
                 .contains(&format!("{tag} is missing at {}", server.url))
@@ -462,7 +470,7 @@ fn missing_model_offers_the_verified_tag_for_qualified_and_digest_shaped_names()
             calls,
             [
                 ("/api/show", model),
-                ("/api/pull", tag),
+                ("/api/pull", pull_target),
                 ("/api/show", model),
                 ("/api/chat", model),
             ]
@@ -591,19 +599,16 @@ fn decline_default_eof_and_noninteractive_never_download() {
         Some("yes\x04\x04"),
         None,
     ] {
-        let server = Server::new(|path, body| {
-            if path == "/api/show" {
-                missing(body["model"].as_str().unwrap())
-            } else {
-                ready(path, body)
-            }
+        let server = Server::new(|path, body| match path {
+            "/api/show" => missing("fixture:missing"),
+            _ => ready(path, body),
         });
         let f = Fixture::new();
         let mut command = f.direct();
         command.args([
             "--ollama-url",
             &server.url,
-            "--model=fixture:missing",
+            "--model=fixture:missing:local",
             "--approval-mode=full-access",
         ]);
         let mut terminal = answer.map(|_| terminal_input(&mut command));
@@ -627,7 +632,7 @@ fn decline_default_eof_and_noninteractive_never_download() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains(&format!(
-                "OLLAMA_HOST='{}' ollama pull 'fixture:missing'",
+                "OLLAMA_HOST='{}' ollama pull 'fixture:missing:local'",
                 server.url
             )),
             "{stdout}"
@@ -679,10 +684,10 @@ fn approved_download_targets_selected_server_verifies_and_reuses_model() {
     let out = finished(child);
     status(&out, 0);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&format!("Download {model}?")));
+    assert!(stdout.contains(&format!("Download {base}?")), "{stdout}");
     assert!(stdout.contains("\n> "));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains(&format!("{model} is missing at {}", server.url)));
+    assert!(err.contains(&format!("{base} is missing at {}", server.url)));
     assert!(
         err.contains("5/10 bytes") && err.contains("success"),
         "{err}"
@@ -778,13 +783,17 @@ fn reviewer_download_requires_separate_consent_and_falls_back_on_failure() {
         let out = finished(child);
         status(&out, 0);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("Download working?"), "{stdout}");
+        assert!(stdout.contains("Download working:latest?"), "{stdout}");
         let distinct_reviewer = !answer.is_empty();
         assert_eq!(
-            stdout.contains(&format!("Download {reviewer}?")),
-            distinct_reviewer,
+            stdout.matches("? [y/N] ").count(),
+            1 + usize::from(distinct_reviewer),
             "{stdout}"
         );
+        if distinct_reviewer {
+            let tag = reviewer.strip_suffix(":local").unwrap_or(reviewer);
+            assert!(stdout.contains(&format!("Download {tag}?")), "{stdout}");
+        }
         assert_eq!(
             stdout.contains(&format!("Automatic review model: {reviewer}")),
             reviewer_ready,
