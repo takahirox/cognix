@@ -51,6 +51,28 @@ pub struct Ollama {
     client: reqwest::Client,
     timeout: Duration,
 }
+
+/// A verified local tag and the model reference to send to `/api/pull`.
+pub struct MissingLocalModel {
+    pub tag: String,
+    pub pull_target: String,
+}
+
+impl MissingLocalModel {
+    fn new(reported: &str, pull_target: &str) -> Self {
+        let name = reported.rsplit_once('/').map_or(reported, |(_, name)| name);
+        let tag = if name.contains(':') {
+            reported.to_owned()
+        } else {
+            format!("{reported}:latest")
+        };
+        Self {
+            tag,
+            pull_target: pull_target.to_owned(),
+        }
+    }
+}
+
 /// Validate an Ollama endpoint and return its canonical loopback HTTP origin.
 pub fn normalize_ollama_url(url: &str) -> Result<String, &'static str> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Ollama URL")?;
@@ -318,21 +340,21 @@ impl Ollama {
             return Ok(());
         };
         Err(Error::Provider(format!(
-            "Cannot load local model {model:?} at {}. Install a suitable local tag with 'ollama pull'",
-            self.url
+            "Cannot load local model {:?} at {}. Install a suitable local tag with 'ollama pull'",
+            model.tag, self.url
         )))
     }
 
-    /// Validate available metadata, or return the confirmed missing tag to offer for download.
+    /// Validate available metadata, or return the confirmed missing tag and its pull target.
     pub async fn check_local_model(
         &mut self,
         tools: bool,
         cancel: &Cancellation,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<MissingLocalModel>, Error> {
         let (status, info) = self.show_model(&self.model, cancel).await?;
         if let Some(missing) = reported_missing_model(status, &info) {
-            if let Some(target) = self.missing_model_pull_target(missing, cancel).await? {
-                return Ok(Some(target.to_owned()));
+            if let Some(model) = self.confirmed_missing_model(missing, cancel).await? {
+                return Ok(Some(model));
             }
         }
         let info = checked_response(status, info)?;
@@ -376,11 +398,11 @@ impl Ollama {
         Ok(None)
     }
 
-    async fn missing_model_pull_target<'a>(
-        &'a self,
-        missing: &'a str,
+    async fn confirmed_missing_model(
+        &self,
+        missing: &str,
         cancel: &Cancellation,
-    ) -> Result<Option<&'a str>, Error> {
+    ) -> Result<Option<MissingLocalModel>, Error> {
         let (Some(target), Some(reported)) = (pull_reference(&self.model), pull_reference(missing))
         else {
             return Ok(None);
@@ -389,7 +411,7 @@ impl Ollama {
         let lookup = selector_base.unwrap_or(&self.model);
         let pull_name = strip_local_selector(target).unwrap_or(target);
         let default_tag;
-        let (lookup_tag, download) = if is_digest_reference(pull_name) {
+        let (lookup_tag, pull_target) = if is_digest_reference(pull_name) {
             // A digest-shaped name can be a literal model. Require Ollama to
             // report its explicit default tag before treating it as one.
             if pull_name.contains(':')
@@ -407,28 +429,36 @@ impl Ollama {
         } else {
             (lookup, target)
         };
+        let lookup_miss = same_model(lookup_tag, missing);
         let Some(base) = selector_base else {
-            return Ok(same_model(lookup_tag, missing).then_some(download));
+            return Ok(lookup_miss.then(|| MissingLocalModel::new(reported, pull_target)));
         };
         let literal_miss = same_model(&self.model, missing);
         if strip_local_selector(base).is_some()
-            || (!literal_miss && !same_model(lookup_tag, missing) && target != reported)
+            || (!literal_miss && !lookup_miss && target != reported)
         {
             return Ok(None);
         }
         // A source-aware server can report a cloud-backed alias as missing
         // for :local. Confirm the lookup without the selector as well.
         let (status, info) = self.show_model(base, cancel).await?;
-        if reported_missing_model(status, &info)
-            .is_some_and(|name| pull_reference(name).is_some() && same_model(lookup_tag, name))
+        if let Some(base_tag) = reported_missing_model(status, &info)
+            .filter(|name| same_model(lookup_tag, name))
+            .and_then(pull_reference)
         {
-            return Ok(Some(download));
+            // Keep a verified primary report, including a legacy literal :local tag.
+            let tag = if literal_miss || lookup_miss {
+                reported
+            } else {
+                base_tag
+            };
+            return Ok(Some(MissingLocalModel::new(tag, pull_target)));
         }
         let info = checked_response(status, info)?;
         // If the base is present locally and the missing name matches the
         // literal tag, Ollama is treating :local as a tag of its own.
         if literal_miss && info["model_info"].is_object() && !is_cloud_model(&info) {
-            return Ok(Some(target));
+            return Ok(Some(MissingLocalModel::new(reported, target)));
         }
         Err(Error::Provider(format!(
             "Cannot confirm a missing local model for {:?}. Select an explicit local tag.",

@@ -1,5 +1,9 @@
 //! Human-confirmed model provisioning for CLI startup.
-use cognix::{Cancellation, provider::Ollama, terminal};
+use cognix::{
+    Cancellation,
+    provider::{MissingLocalModel, Ollama},
+    terminal,
+};
 use reqwest::{Client, Response, StatusCode};
 use serde_json::{Value, json};
 use std::{
@@ -100,7 +104,7 @@ pub(super) async fn prepare(
     require_tools: bool,
     cancel: &Cancellation,
 ) -> Result<(), String> {
-    let Some(model) = provider
+    let Some(MissingLocalModel { tag, pull_target }) = provider
         .check_local_model(require_tools, cancel)
         .await
         .map_err(|e| e.to_string())?
@@ -114,10 +118,10 @@ pub(super) async fn prepare(
         "Reviewer model"
     };
     report(&format!(
-        "{role} {model} is missing at {endpoint}. Downloading may transfer many GB and use substantial network bandwidth and disk space."
+        "{role} {tag} is missing at {endpoint}. Downloading may transfer many GB and use substantial network bandwidth and disk space."
     ));
     let recovery = format!(
-        "Retry in a terminal, choose an installed model, or start Ollama and run OLLAMA_HOST='{endpoint}' ollama pull '{model}'."
+        "Retry in a terminal, choose an installed model, or start Ollama and run OLLAMA_HOST='{endpoint}' ollama pull '{pull_target}'."
     );
     if !std::io::stdin().is_terminal() {
         return Err(format!(
@@ -130,7 +134,7 @@ pub(super) async fn prepare(
         .ok()
         .filter(|s| (1..=86400).contains(s))
         .ok_or("COGNIX_DEV_PULL_TIMEOUT must be 1–86400 seconds")?;
-    let answer = terminal::submitted_input(&format!("Download {model}? [y/N] "), cancel);
+    let answer = terminal::submitted_input(&format!("Download {tag}? [y/N] "), cancel);
     let canceled =
         "Model provisioning canceled. You can retry when ready. Ollama may retain partial data.";
     if cancel.is_canceled() {
@@ -150,11 +154,11 @@ pub(super) async fn prepare(
         .build()
         .map_err(|e| format!("Cannot prepare model download: {e}. {recovery}"))?;
     report(&format!(
-        "Pulling {model} at {endpoint} (timeout {seconds}s, Ctrl-C cancels)..."
+        "Pulling {tag} at {endpoint} (timeout {seconds}s, Ctrl-C cancels)..."
     ));
     let result = tokio::select! { biased;
         _ = cancel.wait() => return Err(canceled.into()),
-        result = tokio::time::timeout(Duration::from_secs(seconds), pull(&client, endpoint, &model)) => result,
+        result = tokio::time::timeout(Duration::from_secs(seconds), pull(&client, endpoint, &pull_target)) => result,
     };
     result
         .map_err(|_| format!("Download timed out after {seconds}s. Increase COGNIX_DEV_PULL_TIMEOUT if needed. {recovery}"))?
@@ -166,8 +170,7 @@ pub(super) async fn prepare(
         .is_some()
     {
         return Err(format!(
-            "Download reported success but {} is still missing. {recovery}",
-            provider.model
+            "Download reported success but {tag} is still missing. {recovery}"
         ));
     }
     Ok(())
