@@ -390,11 +390,12 @@ fn effective_models_are_checked_exactly_without_prompt() {
 fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
     let server = Server::new(ready);
     let f = provisioning_fixture();
+    let model = "https://registry.ollama.ai/library/qwen3-coder:30b";
     fs::create_dir(f.path("home/.cognix")).unwrap();
     fs::write(
         f.path("home/.cognix/config.toml"),
         format!(
-            "model = 'saved:local'\nollama_url = '{} '\n",
+            "model = '{model}'\nollama_url = '{} '\n",
             server.url.replace("127.0.0.1", "LOCALHOST")
         ),
     )
@@ -404,7 +405,33 @@ fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["path"], "/api/version");
-    assert_eq!(requests[1]["body"]["model"], "saved:local");
+    assert_eq!(requests[1]["path"], "/api/show");
+    assert_eq!(requests[2]["path"], "/api/chat");
+    assert_eq!(requests[1]["body"]["model"], model);
+    assert_eq!(requests[2]["body"]["model"], model);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Download"));
+}
+
+#[test]
+fn missing_scheme_qualified_model_is_not_offered_for_download() {
+    let model = "https://registry.ollama.ai/library/fixture:tag";
+    let server = Server::new(|path, body| match path {
+        "/api/show" => missing("fixture:tag"),
+        _ => ready(path, body),
+    });
+    let f = Fixture::new();
+    let mut command = f.direct();
+    command.args(["--ollama-url", &server.url, "--model", model]);
+    let mut terminal = terminal_input(&mut command);
+    let child = command.spawn().unwrap();
+    terminal.write_all(b"y\n").unwrap();
+    let out = finished(child);
+    status(&out, 1);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Download"));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["path"], "/api/show");
+    assert_eq!(requests[1]["body"]["model"], model);
 }
 
 #[test]
@@ -632,9 +659,15 @@ fn reviewer_download_requires_separate_consent_and_falls_back_on_failure() {
         let installed = std::sync::Mutex::new(Vec::new());
         let server = Server::new(move |path, body| {
             let model = body["model"].as_str().unwrap_or_default();
+            let tag = match model {
+                "registry.ollama.ai/library/WORKING:latest:local" | "working" => "working:latest",
+                "review:missing:local" => "review:missing",
+                _ => model,
+            };
             match path {
-                "/api/show" if !installed.lock().unwrap().iter().any(|name| name == model) => {
-                    missing(model)
+                "/api/version" => Reply::json(json!({"version":"0.34.4"})),
+                "/api/show" if !installed.lock().unwrap().iter().any(|name| name == tag) => {
+                    missing(tag)
                 }
                 "/api/show" if model == reviewer => {
                     Reply::json(json!({"capabilities":["completion"],"model_info":{}}))
@@ -645,7 +678,7 @@ fn reviewer_download_requires_separate_consent_and_falls_back_on_failure() {
                     delay: Duration::ZERO,
                 },
                 "/api/pull" => {
-                    installed.lock().unwrap().push(model.to_owned());
+                    installed.lock().unwrap().push(tag.to_owned());
                     Reply {
                         status: 200,
                         body: "{\"status\":\"success\"}\n".into(),
@@ -703,8 +736,71 @@ fn reviewer_download_requires_separate_consent_and_falls_back_on_failure() {
                 vec!["working"]
             }
         );
-        if !distinct_reviewer {
-            assert!(requests.iter().all(|r| r["body"]["model"] != reviewer));
+        assert_eq!(
+            requests
+                .iter()
+                .any(|r| r["path"] == "/api/show" && r["body"]["model"] == reviewer),
+            mode == "auto"
+        );
+    }
+}
+
+#[test]
+fn legacy_local_tag_reviewer_is_provisioned_separately_from_latest() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    for approved in [false, true] {
+        let installed = AtomicBool::new(false);
+        let server = Server::new(move |path, body| match path {
+            "/api/version" => Reply::json(json!({"version":"0.11.0"})),
+            "/api/show" if body["model"] == "working:local" && !installed.load(Relaxed) => {
+                missing("working:local")
+            }
+            "/api/pull" => {
+                installed.store(true, Relaxed);
+                Reply {
+                    status: 200,
+                    body: "{\"status\":\"success\"}\n".into(),
+                    delay: Duration::ZERO,
+                }
+            }
+            _ => ready(path, body),
+        });
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args([
+            "--ollama-url",
+            &server.url,
+            "--model=working:latest",
+            "--approval-mode=auto",
+            "--review-model=working:local",
+        ]);
+        let mut terminal = terminal_input(&mut command);
+        let child = command.spawn().unwrap();
+        let answer = if approved { "y" } else { "n" };
+        write!(terminal, "{answer}\n/exit\n").unwrap();
+        let out = finished(child);
+        status(&out, 0);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Download working:local?"), "{stdout}");
+        assert_eq!(
+            stdout.contains("Automatic review model: working:local"),
+            approved,
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.contains("Actions requiring approval will ask for confirmation"),
+            !approved,
+            "{stdout}"
+        );
+        let requests = server.requests.lock().unwrap();
+        let pulls: Vec<_> = requests
+            .iter()
+            .filter(|r| r["path"] == "/api/pull")
+            .collect();
+        assert_eq!(pulls.len(), usize::from(approved));
+        if let Some(pull) = pulls.first() {
+            assert_eq!(pull["body"]["model"], "working:local");
         }
     }
 }
@@ -809,26 +905,29 @@ fn lookup_errors_and_cloud_metadata_are_never_treated_as_missing() {
 
 #[test]
 fn local_selector_does_not_offer_a_download_for_a_cloud_backed_alias() {
-    let server = Server::new(|path, body| match path {
-        "/api/show" if body["model"] == "alias:tag:local" => missing("alias:tag:local"),
-        "/api/show" => Reply::json(json!({"model_info":{},"remote_model":"remote"})),
-        _ => ready(path, body),
-    });
-    let f = Fixture::new();
-    let mut command = f.direct();
-    command.args(["--ollama-url", &server.url, "--model=alias:tag:local"]);
-    let mut terminal = terminal_input(&mut command);
-    let child = command.spawn().unwrap();
-    terminal.write_all(b"y\n").unwrap();
-    let out = finished(child);
-    status(&out, 1);
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("Download "));
-    let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1]["path"], "/api/show");
-    assert_eq!(requests[1]["body"]["model"], "alias:tag:local");
-    assert_eq!(requests[2]["path"], "/api/show");
-    assert_eq!(requests[2]["body"]["model"], "alias:tag");
+    for (selector, base) in [("alias:tag:local", "alias:tag"), ("alias:local", "alias")] {
+        let server = Server::new(move |path, body| match path {
+            "/api/version" => Reply::json(json!({"version":"0.34.4"})),
+            "/api/show" if body["model"] == selector => missing(selector),
+            "/api/show" => Reply::json(json!({"model_info":{},"remote_model":"remote"})),
+            _ => ready(path, body),
+        });
+        let f = Fixture::new();
+        let mut command = f.direct();
+        command.args(["--ollama-url", &server.url, "--model", selector]);
+        let mut terminal = terminal_input(&mut command);
+        let child = command.spawn().unwrap();
+        terminal.write_all(b"y\n").unwrap();
+        let out = finished(child);
+        status(&out, 1);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("Download "));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1]["path"], "/api/show");
+        assert_eq!(requests[1]["body"]["model"], selector);
+        assert_eq!(requests[2]["path"], "/api/show");
+        assert_eq!(requests[2]["body"]["model"], base);
+    }
 }
 
 #[test]
