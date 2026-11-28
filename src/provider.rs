@@ -67,7 +67,12 @@ pub fn normalize_ollama_url(url: &str) -> Result<String, &'static str> {
     Ok(parsed.origin().ascii_serialization())
 }
 
-// A local Ollama name, optionally qualified and tagged. Reject malformed
+fn strip_local_selector(model: &str) -> Option<&str> {
+    let (base, source) = model.rsplit_once(':')?;
+    source.eq_ignore_ascii_case("local").then_some(base)
+}
+
+// Canonical local Ollama name, ignoring the source selector. Reject malformed
 // names, URLs, and cloud tags before contacting Ollama.
 fn model_key(model: &str) -> Option<String> {
     fn part(value: &str, limit: usize, extra: &[u8]) -> bool {
@@ -81,7 +86,8 @@ fn model_key(model: &str) -> Option<String> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c) || extra.contains(&c))
     }
-    if model.to_ascii_lowercase().contains("cloud") {
+    let model = strip_local_selector(model).unwrap_or(model);
+    if model.to_ascii_lowercase().contains("cloud") || strip_local_selector(model).is_some() {
         return None;
     }
     let components: Vec<_> = model.split('/').collect();
@@ -268,16 +274,16 @@ impl Ollama {
         cancel: &Cancellation,
     ) -> Result<bool, Error> {
         let (status, info) = self.show_model(&self.model, cancel).await?;
-        if let Some(missing) = reported_missing_model(status, &info) {
-            let matches_selected = self.matches_model(missing);
-            if let Some((base, _)) = self.model.rsplit_once(':').filter(|(base, tag)| {
-                tag.eq_ignore_ascii_case("local") && (matches_selected || same_model(base, missing))
-            }) {
+        if let Some(missing) =
+            reported_missing_model(status, &info).filter(|name| self.matches_model(name))
+        {
+            if let Some(base) = strip_local_selector(&self.model) {
                 // Ollama's :local selector can report a cloud-backed alias as
                 // missing. Require an explicit miss without the selector too.
                 let (status, info) = self.show_model(base, cancel).await?;
-                if reported_missing_model(status, &info).is_some_and(|name| same_model(base, name))
-                {
+                if reported_missing_model(status, &info).is_some_and(|name| {
+                    strip_local_selector(name).is_none() && same_model(base, name)
+                }) {
                     return Ok(false);
                 }
                 checked_response(status, info)?;
@@ -286,7 +292,7 @@ impl Ollama {
                     self.model
                 )));
             }
-            if matches_selected {
+            if strip_local_selector(missing).is_none() {
                 return Ok(false);
             }
         }
