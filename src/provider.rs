@@ -376,24 +376,43 @@ impl Ollama {
         Ok(None)
     }
 
-    async fn missing_model_pull_target(
-        &self,
-        missing: &str,
+    async fn missing_model_pull_target<'a>(
+        &'a self,
+        missing: &'a str,
         cancel: &Cancellation,
-    ) -> Result<Option<&str>, Error> {
+    ) -> Result<Option<&'a str>, Error> {
         let (Some(target), Some(reported)) = (pull_reference(&self.model), pull_reference(missing))
         else {
             return Ok(None);
         };
-        if is_digest_reference(strip_local_selector(target).unwrap_or(target)) {
-            return Ok(None);
-        }
-        let literal_miss = same_model(&self.model, missing);
-        let Some(base) = strip_local_selector(&self.model) else {
-            return Ok(literal_miss.then_some(target));
+        let selector_base = strip_local_selector(&self.model);
+        let lookup = selector_base.unwrap_or(&self.model);
+        let pull_name = strip_local_selector(target).unwrap_or(target);
+        let default_tag;
+        let (lookup_tag, download) = if is_digest_reference(pull_name) {
+            // A digest-shaped name can be a literal model. Require Ollama to
+            // report its explicit default tag before treating it as one.
+            if pull_name.contains(':')
+                || !missing
+                    .rsplit_once(':')
+                    .is_some_and(|(_, tag)| tag.eq_ignore_ascii_case("latest"))
+            {
+                return Ok(None);
+            }
+            default_tag = format!("{lookup}:latest");
+            if !same_model(&default_tag, missing) {
+                return Ok(None);
+            }
+            (default_tag.as_str(), reported)
+        } else {
+            (lookup, target)
         };
+        let Some(base) = selector_base else {
+            return Ok(same_model(lookup_tag, missing).then_some(download));
+        };
+        let literal_miss = same_model(&self.model, missing);
         if strip_local_selector(base).is_some()
-            || (!literal_miss && !same_model(base, missing) && target != reported)
+            || (!literal_miss && !same_model(lookup_tag, missing) && target != reported)
         {
             return Ok(None);
         }
@@ -401,9 +420,9 @@ impl Ollama {
         // for :local. Confirm the lookup without the selector as well.
         let (status, info) = self.show_model(base, cancel).await?;
         if reported_missing_model(status, &info)
-            .is_some_and(|name| pull_reference(name).is_some() && same_model(base, name))
+            .is_some_and(|name| pull_reference(name).is_some() && same_model(lookup_tag, name))
         {
-            return Ok(Some(target));
+            return Ok(Some(download));
         }
         let info = checked_response(status, info)?;
         // If the base is present locally and the missing name matches the

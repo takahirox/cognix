@@ -413,12 +413,15 @@ fn launcher_reuses_the_normalized_endpoint_and_model_from_user_configuration() {
 }
 
 #[test]
-fn missing_https_qualified_model_offers_the_verified_tag() {
+fn missing_model_offers_the_verified_tag_for_qualified_and_digest_shaped_names() {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-    let model = "https://registry.ollama.ai/library/fixture:tag";
-    let tag = "fixture:tag";
-    for reported in [tag, model] {
+    let qualified = "https://registry.ollama.ai/library/fixture:tag";
+    for (model, reported, tag) in [
+        (qualified, "fixture:tag", "fixture:tag"),
+        (qualified, qualified, "fixture:tag"),
+        ("abcdefabcdef", "abcdefabcdef:latest", "abcdefabcdef:latest"),
+    ] {
         let installed = AtomicBool::new(false);
         let server = Server::new(move |path, body| match path {
             "/api/show" if !installed.load(Relaxed) => missing(reported),
@@ -471,6 +474,7 @@ fn missing_https_qualified_model_offers_the_verified_tag() {
 fn digest_references_are_passed_through_for_lookup_but_never_offered_for_download() {
     let digest = "0123456789abcdef".repeat(4);
     for (model, installed) in [
+        ("abcdefabcdef".into(), false),
         (format!("mlx:sha256:{digest}"), true),
         (format!("mlx:sha256:{digest}:local"), false),
         (format!("ggml:sha256-{digest}"), false),
@@ -1188,6 +1192,7 @@ fn downloaded_models_still_undergo_native_capability_and_tool_call_checks() {
 fn canonical_missing_model_responses_support_implicit_tags_and_registry_names() {
     for (selected, reported) in [
         ("fixture", "fixture:latest"),
+        ("abcdefabcdef:local", "abcdefabcdef:latest"),
         ("registry.ollama.ai/library/fixture:test", "fixture:test"),
         ("namespace/Fixture:test", "Namespace/fixture:test"),
     ] {
