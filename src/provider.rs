@@ -72,6 +72,22 @@ fn strip_local_selector(model: &str) -> Option<&str> {
     source.eq_ignore_ascii_case("local").then_some(base)
 }
 
+fn is_digest_reference(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    let digest = match model.split_once(':') {
+        Some((
+            "mlx" | "mlxrunner" | "ggml" | "llamacpp" | "llama.cpp" | "llama-cpp" | "llama_cpp",
+            digest,
+        )) => digest,
+        _ => &model,
+    };
+    let hex = digest
+        .strip_prefix("sha256:")
+        .or_else(|| digest.strip_prefix("sha256-"))
+        .unwrap_or(digest);
+    (12..=64).contains(&hex.len()) && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 // Canonical literal Ollama name. A registry scheme is valid for lookup.
 fn model_key(model: &str) -> Option<String> {
     fn part(value: &str, limit: usize, extra: &[u8]) -> bool {
@@ -85,7 +101,7 @@ fn model_key(model: &str) -> Option<String> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c) || extra.contains(&c))
     }
-    if model.to_ascii_lowercase().contains("cloud") {
+    if model.to_ascii_lowercase().contains("cloud") || is_digest_reference(model) {
         return None;
     }
     let (qualified, model) = match model.split_once("://") {
@@ -116,7 +132,9 @@ fn model_key(model: &str) -> Option<String> {
 
 pub fn validate_model(model: &str) -> Result<(), &'static str> {
     let name = strip_local_selector(model).unwrap_or(model);
-    if model_key(name).is_none() || strip_local_selector(name).is_some() {
+    if strip_local_selector(name).is_some()
+        || (model_key(name).is_none() && !is_digest_reference(name))
+    {
         return Err(
             "Select a nonempty local model tag using a valid Ollama name. Cloud-backed tags are unsupported.",
         );
@@ -126,6 +144,22 @@ pub fn validate_model(model: &str) -> Result<(), &'static str> {
 
 fn same_model(left: &str, right: &str) -> bool {
     model_key(left).is_some_and(|key| Some(key) == model_key(right))
+}
+
+fn pull_reference(model: &str) -> Option<&str> {
+    let Some((scheme, name)) = model.split_once("://") else {
+        return Some(model);
+    };
+    // Ollama pulls by tag over HTTPS by default. An explicit HTTP registry
+    // reference stays lookup-only, since dropping its scheme changes intent.
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    Some(
+        name.strip_prefix("registry.ollama.ai/library/")
+            .or_else(|| name.strip_prefix("registry.ollama.ai/"))
+            .unwrap_or(name),
+    )
 }
 
 fn reported_missing_model(status: StatusCode, info: &Value) -> Option<&str> {
@@ -280,25 +314,25 @@ impl Ollama {
         tools: bool,
         cancel: &Cancellation,
     ) -> Result<(), Error> {
-        if self.check_local_model(tools, cancel).await? {
+        let Some(model) = self.check_local_model(tools, cancel).await? else {
             return Ok(());
-        }
+        };
         Err(Error::Provider(format!(
-            "Cannot load local model {:?} at {}. Install a suitable local tag with 'ollama pull'",
-            self.model, self.url
+            "Cannot load local model {model:?} at {}. Install a suitable local tag with 'ollama pull'",
+            self.url
         )))
     }
 
-    /// Validate available metadata. False means Ollama confirmed a downloadable tag is missing.
+    /// Validate available metadata, or return the confirmed missing tag to offer for download.
     pub async fn check_local_model(
         &mut self,
         tools: bool,
         cancel: &Cancellation,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<String>, Error> {
         let (status, info) = self.show_model(&self.model, cancel).await?;
         if let Some(missing) = reported_missing_model(status, &info) {
-            if self.can_pull_missing_model(missing, cancel).await? {
-                return Ok(false);
+            if let Some(target) = self.missing_model_pull_target(missing, cancel).await? {
+                return Ok(Some(target.to_owned()));
             }
         }
         let info = checked_response(status, info)?;
@@ -339,40 +373,43 @@ impl Ollama {
             }
             self.num_ctx = capacity as usize;
         }
-        Ok(true)
+        Ok(None)
     }
 
-    async fn can_pull_missing_model(
+    async fn missing_model_pull_target(
         &self,
         missing: &str,
         cancel: &Cancellation,
-    ) -> Result<bool, Error> {
-        // Accept scheme-qualified names for lookup only.
-        if self.model.contains("://") || missing.contains("://") {
-            return Ok(false);
+    ) -> Result<Option<&str>, Error> {
+        let (Some(target), Some(reported)) = (pull_reference(&self.model), pull_reference(missing))
+        else {
+            return Ok(None);
+        };
+        if is_digest_reference(strip_local_selector(target).unwrap_or(target)) {
+            return Ok(None);
         }
         let literal_miss = same_model(&self.model, missing);
         let Some(base) = strip_local_selector(&self.model) else {
-            return Ok(literal_miss);
+            return Ok(literal_miss.then_some(target));
         };
         if strip_local_selector(base).is_some()
-            || (!literal_miss && !same_model(base, missing) && self.model != missing)
+            || (!literal_miss && !same_model(base, missing) && target != reported)
         {
-            return Ok(false);
+            return Ok(None);
         }
         // A source-aware server can report a cloud-backed alias as missing
         // for :local. Confirm the lookup without the selector as well.
         let (status, info) = self.show_model(base, cancel).await?;
         if reported_missing_model(status, &info)
-            .is_some_and(|name| !name.contains("://") && same_model(base, name))
+            .is_some_and(|name| pull_reference(name).is_some() && same_model(base, name))
         {
-            return Ok(true);
+            return Ok(Some(target));
         }
         let info = checked_response(status, info)?;
         // If the base is present locally and the missing name matches the
         // literal tag, Ollama is treating :local as a tag of its own.
         if literal_miss && info["model_info"].is_object() && !is_cloud_model(&info) {
-            return Ok(true);
+            return Ok(Some(target));
         }
         Err(Error::Provider(format!(
             "Cannot confirm a missing local model for {:?}. Select an explicit local tag.",

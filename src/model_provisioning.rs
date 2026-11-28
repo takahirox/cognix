@@ -100,14 +100,13 @@ pub(super) async fn prepare(
     require_tools: bool,
     cancel: &Cancellation,
 ) -> Result<(), String> {
-    if provider
+    let Some(model) = provider
         .check_local_model(require_tools, cancel)
         .await
         .map_err(|e| e.to_string())?
-    {
+    else {
         return Ok(());
-    }
-    let model = &provider.model;
+    };
     let endpoint = provider.endpoint();
     let role = if require_tools {
         "Working model"
@@ -155,15 +154,16 @@ pub(super) async fn prepare(
     ));
     let result = tokio::select! { biased;
         _ = cancel.wait() => return Err(canceled.into()),
-        result = tokio::time::timeout(Duration::from_secs(seconds), pull(&client, endpoint, model)) => result,
+        result = tokio::time::timeout(Duration::from_secs(seconds), pull(&client, endpoint, &model)) => result,
     };
     result
         .map_err(|_| format!("Download timed out after {seconds}s. Increase COGNIX_DEV_PULL_TIMEOUT if needed. {recovery}"))?
         .map_err(|e| format!("Download failed: {e}. Check network access and free disk space. {recovery}"))?;
-    if !provider
+    if provider
         .check_local_model(require_tools, cancel)
         .await
         .map_err(|e| e.to_string())?
+        .is_some()
     {
         return Err(format!(
             "Download reported success but {} is still missing. {recovery}",
