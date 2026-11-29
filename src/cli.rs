@@ -139,8 +139,8 @@ pub struct Args {
     pub deny_network: Vec<String>,
     #[arg(long, env = "COGNIX_OLLAMA_URL", default_value = DEFAULT_OLLAMA_URL)]
     pub ollama_url: String,
-    #[arg(long, hide = true)]
-    pub dev_provision_model: bool,
+    #[arg(long, hide = true, alias = "dev-provision-model")]
+    pub dev_launcher: bool,
     #[arg(long)]
     pub task: Option<String>,
     /// Restrict command proposals to these exact argv arrays in manual or auto mode.

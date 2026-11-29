@@ -43,4 +43,4 @@ status=$?
 ((status == 0)) || exit "$status"
 build_pid=
 
-exec "$repo/target/debug/cognix" --dev-provision-model "$@"
+exec "$repo/target/debug/cognix" --dev-launcher "$@"
