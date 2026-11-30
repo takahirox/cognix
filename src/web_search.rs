@@ -5,6 +5,8 @@ use std::collections::HashSet;
 
 const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
+// Leave room in the default session context for the selected page and a reply.
+const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
 
 pub(crate) fn result(reply: BrokerResponse) -> Value {
     parse(&reply).unwrap_or_else(
@@ -24,7 +26,7 @@ fn parse(reply: &BrokerResponse) -> Result<Value, &'static str> {
         .as_array()
         .ok_or("SearXNG response is missing its results array")?;
     let mut seen = HashSet::new();
-    let results: Vec<_> = items
+    let entries = items
         .iter()
         .filter_map(|item| {
             let url = item["url"].as_str()?;
@@ -40,8 +42,18 @@ fn parse(reply: &BrokerResponse) -> Result<Value, &'static str> {
             let snippet = excerpt(item["content"].as_str().unwrap_or_default(), 320);
             Some(json!({"title":title,"url":fetch.url(),"snippet":snippet}))
         })
-        .take(MAX_RESULTS)
-        .collect();
+        .take(MAX_RESULTS);
+    let mut results = Vec::new();
+    let mut serialized_bytes = 2; // Array brackets.
+    for entry in entries {
+        // Tool results are serialized as JSON strings within the message history.
+        let encoded = serde_json::to_string(&entry.to_string()).unwrap();
+        serialized_bytes += encoded.len() - 2 + usize::from(!results.is_empty());
+        if serialized_bytes > MAX_SERIALIZED_RESULTS_BYTES {
+            break;
+        }
+        results.push(entry);
+    }
     let engines_unavailable = payload["unresponsive_engines"]
         .as_array()
         .is_some_and(|engines| !engines.is_empty());

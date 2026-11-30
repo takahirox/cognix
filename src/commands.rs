@@ -611,7 +611,7 @@ pub(crate) fn run_command(
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
-        let mut decoded = String::from_utf8_lossy(&output).into_owned();
+        let mut decoded = String::from_utf8_lossy(&output[..output.len().min(limit)]).into_owned();
         if decoded.len() > limit {
             let mut end = limit;
             while !decoded.is_char_boundary(end) {
@@ -834,9 +834,12 @@ fn capture(
                 let remaining = capture_limit.saturating_sub(output.len());
                 let received = output.len().saturating_add(n);
                 output.extend_from_slice(&buf[..n.min(remaining)]);
+                let mut header_end = 0;
                 if get_html.is_none() {
                     let prefix = &output[..output.len().min(MAX_BROKER_HEADERS)];
-                    get_html = response_head(prefix)
+                    let head = response_head(prefix);
+                    header_end = head.as_ref().map_or(0, |head| head.body_start);
+                    get_html = head
                         .map(|head| head.is_html())
                         .or_else(|| (prefix.len() == MAX_BROKER_HEADERS).then_some(false));
                     match get_html {
@@ -851,7 +854,9 @@ fn capture(
                     }
                 }
                 if received > capture_limit {
-                    output.truncate(capture_limit);
+                    // Keep a complete, bounded header for status and redirect
+                    // validation. The raw display still uses the caller's cap.
+                    output.truncate(capture_limit.max(header_end));
                     state = Some("limit_reached");
                     break;
                 }
