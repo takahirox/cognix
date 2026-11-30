@@ -160,6 +160,92 @@ async fn web_search_and_readable_get_are_reviewed_separately() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn search_and_documentation_reach_the_final_turn_with_the_default_context() {
+    struct ReadReference;
+
+    impl Provider for ReadReference {
+        async fn chat(
+            &mut self,
+            messages: &[Value],
+            _: &Value,
+            _: &Cancellation,
+        ) -> Result<Value, Error> {
+            let last = messages.last().unwrap();
+            if last["role"] == "user" {
+                return Ok(propose(vec![call(
+                    "web_search",
+                    json!({"query":"Widget API reference and examples"}),
+                )]));
+            }
+            assert_eq!(last["role"], "tool");
+            let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            match last["tool_name"].as_str().unwrap() {
+                "web_search" => {
+                    let results = result["results"].as_array().unwrap();
+                    assert!(results.len() >= 2);
+                    assert_eq!(results[0]["snippet"], "Read the official reference");
+                    Ok(propose(vec![call(
+                        "run_command",
+                        json!({"argv":["curl",results[0]["url"].as_str().unwrap()]}),
+                    )]))
+                }
+                "run_command" => {
+                    assert_eq!(result["status"], "passed");
+                    assert_eq!(result["content_format"], "readable_html");
+                    assert_eq!(result["truncated"], true);
+                    assert!(
+                        result["output"].as_str().unwrap().starts_with(
+                            "# Widget API\n\n```\nopen(widget)\n    widget.read()\n```"
+                        )
+                    );
+                    Ok(json!({"role":"assistant","content":"Use widget.read() after opening it."}))
+                }
+                other => panic!("Unexpected tool result: {other}"),
+            }
+        }
+    }
+
+    let html = format!(
+        "<main><h1>Widget API</h1><pre>open(widget)\n    widget.read()</pre><pre>{}</pre></main>",
+        "    call(&quot;value&quot;, &quot;path\\to\\doc&quot;)\n".repeat(200)
+    );
+    let (addr, page) = raw_get(
+        "/docs",
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        ),
+    );
+    let search = Server::new(move |_, _| {
+        let mut results = vec![json!({
+            "url":format!("http://{addr}/docs"),
+            "title":"Widget API",
+            "content":"Read the official reference"
+        })];
+        results.extend((1..5).map(|n| {
+            json!({
+                "url":format!("https://docs.test/{n}/{}", "x".repeat(900)),
+                "title":r#""Widget" "#.repeat(20),
+                "content":r#"Read "open()" and "read()" at \docs\widget. "#.repeat(10)
+            })
+        }));
+        Reply::json(json!({"results":results}))
+    });
+    let root = tempfile::tempdir().unwrap();
+    let mut runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    runtime.searxng_url = Some(format!("{}/search", search.url));
+    let mut agent = Agent::new(ReadReference, runtime);
+    let report = agent
+        .run("Find the official Widget API and read its example")
+        .await;
+    page.join().unwrap();
+    assert_eq!(report["status"], "final_answer", "{report}");
+    assert_eq!(report["steps"], 3);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn search_denials_block_outbound_requests_and_same_url_retries() {
     let root = tempfile::tempdir().unwrap();
     let search = Server::new(|_, _| Reply::json(json!({"results":[]})));
@@ -814,6 +900,30 @@ async fn destination_approvals_are_scoped_in_manual_and_auto_modes() {
         assert!(blocked.requests.lock().unwrap().is_empty());
         assert!(other.requests.lock().unwrap().is_empty());
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
+    let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
+    let target_url = format!("{}/target", target.url);
+    let redirect = format!(
+        "HTTP/1.1 302 Found\r\nX-Padding: {}\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "x".repeat(5000)
+    );
+    let (addr, worker) = raw_get("/docs", redirect);
+    let url = format!("http://{addr}/docs");
+    let root = tempfile::tempdir().unwrap();
+    let mut runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    runtime.output_limit = 128;
+    let outcome = runtime.execute("run_command", json!({"argv":["curl", url]}));
+    worker.join().unwrap();
+    assert_eq!(outcome["status"], "limit_reached", "{outcome}");
+    assert_eq!(outcome["http_status"], 302);
+    assert_eq!(outcome["redirect_location"], target_url);
+    assert_eq!(outcome["output"].as_str().unwrap().len(), 128);
+    assert!(target.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]

@@ -277,7 +277,8 @@ COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
 ```
 
 The agent sends a single `query` of up to 256 characters and receives up to
-five results with titles, URLs, and short snippets. A selected result is
+five results with titles, URLs, and short snippets. Long results can reduce
+the number returned to leave room for the page excerpt. A selected result is
 opened with `run_command` using `["curl", URL]`. In manual and auto modes,
 Cognix reviews the actual search query and destination, then reviews each
 proposed page URL separately. An explicit `deny_network` origin blocks
@@ -286,11 +287,12 @@ In full-access mode, explicit origin denials still apply to `web_search`,
 and ordinary commands use full-access permissions.
 
 For a successful sandboxed GET with an HTML content type, Cognix returns the
-source URL and up to 4 KiB of readable text, further limited by
-`--output-limit`. The extractor favors main content and preserves headings
-and preformatted examples. It reads static HTML as UTF-8 and can miss
-content rendered by JavaScript, content behind logins, or sections beyond
-the excerpt. The private script broker continues to return raw response bodies.
+source URL and up to 3 KiB of readable text, with JSON escaping counted toward
+the excerpt limit. `--output-limit` also caps the excerpt. The extractor favors
+visible main content and preserves headings and preformatted examples.
+It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
+content behind logins, or sections beyond the excerpt. The private script
+broker continues to return raw response bodies.
 
 The configured SearXNG instance and its upstream engines receive the query.
 The selected site receives the requested URL. Use HTTPS for remote instances
