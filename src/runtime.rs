@@ -4,7 +4,8 @@ use crate::{
     commands::{self, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
-    schema, web_search,
+    schema,
+    web_search::{Engine, SEARXNG_UNCONFIGURED},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,6 +45,9 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
+    search_engine: Engine,
+    #[cfg(test)]
+    search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
     denied_gets: BTreeSet<String>,
     auto_denied: bool,
@@ -108,13 +112,13 @@ struct PreparedPatch {
 enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
-    Search(PreparedCommand),
+    Search(PreparedCommand, Engine),
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search(command) => command.fetch.as_ref(),
+            Self::Command(command) | Self::Search(command, _) => command.fetch.as_ref(),
             Self::Patch(_) => None,
         }
     }
@@ -254,6 +258,9 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             searxng_url: None,
+            search_engine: Engine::default(),
+            #[cfg(test)]
+            search_fixture_endpoint: None,
             human_decisions: vec![],
             denied_gets: BTreeSet::new(),
             auto_denied: false,
@@ -274,6 +281,27 @@ impl Runtime {
     pub fn with_cancellable_approval(mut self, approve: CancellableApproval) -> Self {
         self.cancellable_approval = Some(approve);
         self
+    }
+
+    pub fn set_search_engine(&mut self, engine: &str) -> Result<(), &'static str> {
+        self.search_engine = engine.parse()?;
+        Ok(())
+    }
+
+    pub fn search_unavailability(&self) -> Option<&'static str> {
+        self.search_endpoint().err()
+    }
+
+    fn search_endpoint(&self) -> Result<&str, &'static str> {
+        if let Some(reason) = self.search_engine.direct_restriction() {
+            // Exercise the normal reviewed GET path against local fixtures in tests.
+            #[cfg(test)]
+            if let Some(endpoint) = &self.search_fixture_endpoint {
+                return Ok(endpoint);
+            }
+            return Err(reason);
+        }
+        self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -610,13 +638,9 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let endpoint = self.searxng_url.as_deref().ok_or(
-                "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint",
-            )?;
+            let endpoint = self.search_endpoint()?;
             let query = args["query"].as_str().unwrap();
-            let fetch = Fetch::parse(endpoint)
-                .map_err(|error| format!("Invalid COGNIX_SEARXNG_URL: {error}"))?
-                .with_search_query(query)?;
+            let fetch = self.search_engine.request(Some(endpoint), query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
                 &self.root,
@@ -625,10 +649,13 @@ impl Runtime {
             )?;
             let mut plan = prepared.plan();
             plan.kind = "web search";
-            plan.preview = format!("Search query = {query:?}\n{}", plan.preview);
+            plan.preview = format!(
+                "Search query (public information only) = {query:?}\n{}",
+                plan.preview
+            );
             plan.evidence["effective_argv"] = json!(fetch.broker_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared), plan));
+            return Ok((PreparedAction::Search(prepared, self.search_engine), plan));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
@@ -813,7 +840,7 @@ impl Runtime {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
             }
-            PreparedAction::Search(command) => {
+            PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
                 let (mut outcome, reply) =
                     commands::capture_get(command, &self.cancel, self.timeout)?;
@@ -822,11 +849,16 @@ impl Runtime {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    return Ok(web_search::result(reply));
+                    let result = engine.result(reply);
+                    if self.cancel.is_canceled() {
+                        outcome["status"] = json!("canceled");
+                        return Ok(outcome);
+                    }
+                    return Ok(result);
                 }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(
-                        "Could not complete SearXNG GET. Check the endpoint and action limits."
+                        "Could not complete search GET. Check the endpoint and action limits."
                     );
                 }
                 Ok(outcome)

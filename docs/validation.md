@@ -430,3 +430,33 @@ cancellation, malformed responses, untrusted page text, and non-HTML GETs.
 The default Cargo suite passed 147 tests. The existing opt-in local reviewer
 evaluation was not run. Formatting, Clippy with warnings denied, the
 documentation checker, and the staged whitespace check passed.
+
+## Issue #38 direct search evaluation
+
+On December 1, 2026 (JST), none of the three providers had a confirmed route
+for Cognix to retrieve and reuse organic search results without an account,
+API key, or separate service. SearXNG remains the optional live route.
+
+| Engine | Provider evidence | Live documentation search |
+| --- | --- | --- |
+| Google | Google Search requires express permission for automated queries. Its terms require compliance with machine-readable restrictions, and `www.google.com` disallows `/search` for general crawlers. Custom Search JSON API requires a configured search engine and a key, is closed to new customers, and is scheduled to end January 1, 2027. [Search policy](https://developers.google.com/search/docs/essentials/spam-policies#machine-generated-traffic) · [Terms](https://policies.google.com/terms?hl=en) · [Robots](https://www.google.com/robots.txt) · [Custom Search JSON API](https://developers.google.com/custom-search/v1/overview) | Not run. Express permission and a qualifying API were unavailable. |
+| Bing | `www.bing.com` disallows crawling `/search`. Microsoft's terms limit Bing materials to personal, noncommercial use and restrict other uses. The Bing Search APIs retired August 11, 2025. Grounding with Bing Search requires an Azure subscription and does not expose raw results to developers. [Terms](https://www.microsoft.com/en-us/servicesagreement) · [Robots](https://www.bing.com/robots.txt) · [Retirement](https://learn.microsoft.com/en-us/lifecycle/announcements/bing-search-api-retirement) · [Grounding](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/bing-tools) | Not run. The results page disallows crawling and the programmatic route does not qualify. |
+| DuckDuckGo | DuckDuckGo documents HTML and Lite for browsers without JavaScript. Their subdomain robots files allow crawling to honor noindex directives. Cognix could not confirm permission to extract and reuse results from that allowance, the terms, or the acceptable use policy. The integration guidance directs app developers to its partnerships team. Instant Answers are distinct from the organic links needed here. [HTML and Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) · [HTML robots](https://html.duckduckgo.com/robots.txt) · [Lite robots](https://lite.duckduckgo.com/robots.txt) · [Terms](https://duckduckgo.com/terms) · [Acceptable use](https://duckduckgo.com/acceptable-use) · [Integrations](https://duckduckgo.com/duckduckgo-help-pages/company/partnerships) · [Results sources](https://duckduckgo.com/duckduckgo-help-pages/results/sources) | Not run. Permission to extract and reuse organic results from the HTML route was unconfirmed. |
+
+The Rust adapters use the existing GET transport and HTML parser. SearXNG's
+engine modules were architectural references. The HTML fixtures are original
+synthetic markup for representative result layouts and contain no captured
+provider content. [Google reference](https://github.com/searxng/searxng/blob/master/searx/engines/google.py) · [Bing reference](https://github.com/searxng/searxng/blob/master/searx/engines/bing.py) · [DuckDuckGo reference](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py)
+
+On Apple Silicon macOS 27.2.1 with Homebrew Cargo 1.94.0, loopback fixtures
+exercised all three adapters through `web_search`. A scripted model selected
+the official fixture URL from each result and read an example from it through
+the existing GET path. Tests verified separate review of the search and page
+requests, hard origin denials, query encoding, result bounds, deduplication,
+malformed and blocked pages, provider failures, and untrusted text. The
+regression suite also exercised SearXNG's existing cancellation and timeout
+paths and CLI tool availability.
+
+The all-target Cargo suite passed 162 tests. The opt-in local reviewer
+evaluation was skipped. Formatting, Clippy with warnings denied, the
+documentation checker, the release build, and the staged whitespace check passed.

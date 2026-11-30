@@ -101,6 +101,16 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
     runtime.searxng_url = std::env::var("COGNIX_SEARXNG_URL")
         .ok()
         .filter(|url| !url.is_empty());
+    if let Some(engine) = std::env::var_os("COGNIX_SEARCH_ENGINE") {
+        runtime.set_search_engine(
+            engine
+                .to_str()
+                .ok_or("COGNIX_SEARCH_ENGINE must be UTF-8")?,
+        )?;
+        if let Some(reason) = runtime.search_unavailability() {
+            show(reason);
+        }
+    }
     runtime.sandbox_mode = args.sandbox_mode;
     runtime.denied_network_origins = args.deny_network.clone();
     if args.approval_mode == ApprovalMode::FullAccess {
