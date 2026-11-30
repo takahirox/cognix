@@ -4,7 +4,7 @@ use crate::{
     commands::{self, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
-    schema,
+    schema, web_search,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -43,6 +43,7 @@ pub struct Runtime {
     pub sandbox_mode: SandboxMode,
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
+    pub searxng_url: Option<String>,
     human_decisions: Vec<Value>,
     denied_gets: BTreeSet<String>,
     auto_denied: bool,
@@ -107,12 +108,13 @@ struct PreparedPatch {
 enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
+    Search(PreparedCommand),
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) => command.fetch.as_ref(),
+            Self::Command(command) | Self::Search(command) => command.fetch.as_ref(),
             Self::Patch(_) => None,
         }
     }
@@ -251,6 +253,7 @@ impl Runtime {
             sandbox_mode: SandboxMode::default(),
             reviewer: None,
             denied_network_origins: vec![],
+            searxng_url: None,
             human_decisions: vec![],
             denied_gets: BTreeSet::new(),
             auto_denied: false,
@@ -606,6 +609,27 @@ impl Runtime {
         if name == "apply_patch" {
             return self.prepare_patch(args);
         }
+        if name == "web_search" {
+            let endpoint = self.searxng_url.as_deref().ok_or(
+                "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint",
+            )?;
+            let query = args["query"].as_str().unwrap();
+            let fetch = Fetch::parse(endpoint)
+                .map_err(|error| format!("Invalid COGNIX_SEARXNG_URL: {error}"))?
+                .with_search_query(query)?;
+            self.check_network_request(&fetch)?;
+            let prepared = PreparedCommand::new(
+                &self.root,
+                vec!["curl".into(), fetch.url().into()],
+                ExecutionPolicy::Sandbox(self.sandbox_mode),
+            )?;
+            let mut plan = prepared.plan();
+            plan.kind = "web search";
+            plan.preview = format!("Search query = {query:?}\n{}", plan.preview);
+            plan.evidence["effective_argv"] = json!(fetch.broker_args());
+            plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
+            return Ok((PreparedAction::Search(prepared), plan));
+        }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
             ExecutionPolicy::FullAccess
@@ -788,6 +812,24 @@ impl Runtime {
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
+            }
+            PreparedAction::Search(command) => {
+                self.check_command_root()?;
+                let (mut outcome, reply) =
+                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                if let Some(reply) = reply {
+                    if self.cancel.is_canceled() {
+                        outcome["status"] = json!("canceled");
+                        return Ok(outcome);
+                    }
+                    return Ok(web_search::result(reply));
+                }
+                if outcome["error"].is_null() && outcome["status"] != "canceled" {
+                    outcome["error"] = json!(
+                        "Could not complete SearXNG GET. Check the endpoint and action limits."
+                    );
+                }
+                Ok(outcome)
             }
         }
     }

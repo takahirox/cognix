@@ -3,12 +3,14 @@ mod action;
 pub mod agent;
 pub mod cli;
 pub mod commands;
+mod documentation;
 mod network;
 pub mod provider;
 pub mod review;
 pub mod runtime;
 pub mod schema;
 pub mod terminal;
+mod web_search;
 
 use std::sync::{
     Arc,

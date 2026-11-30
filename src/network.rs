@@ -10,7 +10,7 @@ use std::{
 
 pub(crate) const CURL: &str = "/usr/bin/curl";
 pub(crate) const MAX_BROKER_BODY: usize = 4 * 1024 * 1024;
-const MAX_BROKER_HEADERS: usize = 64 * 1024;
+pub(crate) const MAX_BROKER_HEADERS: usize = 64 * 1024;
 // Curl appends a newline and the decimal body length.
 pub(crate) const MAX_BROKER_OUTPUT: usize = MAX_BROKER_BODY + MAX_BROKER_HEADERS + 24;
 
@@ -20,6 +20,68 @@ pub(crate) struct BrokerResponse {
     pub status: u16,
     pub body: Vec<u8>,
     pub location: Option<Fetch>,
+}
+
+pub(crate) struct ResponseHead<'a> {
+    pub status: u16,
+    pub body_start: usize,
+    fields: &'a [u8],
+}
+
+impl ResponseHead<'_> {
+    fn lines(&self) -> impl Iterator<Item = &[u8]> {
+        self.fields.split(|&byte| byte == b'\n')
+    }
+
+    pub(crate) fn is_html(&self) -> bool {
+        (200..300).contains(&self.status)
+            && self.lines().any(|line| {
+                let mut parts = line.splitn(2, |&byte| byte == b':');
+                let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+                    return false;
+                };
+                name.eq_ignore_ascii_case(b"content-type")
+                    && std::str::from_utf8(value).ok().is_some_and(|value| {
+                        let mime = value.split(';').next().unwrap().trim();
+                        mime.eq_ignore_ascii_case("text/html")
+                            || mime.eq_ignore_ascii_case("application/xhtml+xml")
+                    })
+            })
+    }
+}
+
+/// Curl writes interim response blocks before the final response and body.
+pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
+    let mut body_start = 0;
+    loop {
+        let head = &bytes[body_start..];
+        let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
+        let first_line_end = head[..end].iter().position(|&byte| byte == b'\n');
+        let (status_line, fields) = match first_line_end {
+            Some(index) => (&head[..index], &head[index + 1..end]),
+            None => (&head[..end], &[][..]),
+        };
+        let code = status_line
+            .strip_prefix(b"HTTP/")?
+            .split(|&byte| byte == b' ')
+            .nth(1)?;
+        let status = std::str::from_utf8(code)
+            .ok()?
+            .trim_end_matches('\r')
+            .parse()
+            .ok()?;
+        if !(100..600).contains(&status) {
+            return None;
+        }
+        body_start += end + 4;
+        if status >= 200 {
+            return Some(ResponseHead {
+                status,
+                body_start,
+                fields,
+            });
+        }
+    }
 }
 
 fn valid_url_characters(url: &str) -> bool {
@@ -39,7 +101,7 @@ impl Fetch {
         }
     }
 
-    fn parse(url: &str) -> Result<Self, String> {
+    pub(crate) fn parse(url: &str) -> Result<Self, String> {
         if !valid_url_characters(url) {
             return Err("Network URL contains whitespace, controls or backslashes".into());
         }
@@ -66,6 +128,19 @@ impl Fetch {
             );
         }
         Ok(Self(url))
+    }
+
+    pub(crate) fn with_search_query(mut self, query: &str) -> Result<Self, String> {
+        if self.0.query().is_some() {
+            return Err(
+                "COGNIX_SEARXNG_URL must be a search endpoint without query parameters".into(),
+            );
+        }
+        self.0
+            .query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("format", "json");
+        Ok(self)
     }
 
     pub(crate) fn origin(&self) -> String {
@@ -128,38 +203,24 @@ impl Fetch {
         if extra > MAX_BROKER_HEADERS {
             return Err("Upstream response exceeded its header limit".into());
         }
-        let mut headers = &bytes[..extra];
-        let (status, location) = loop {
-            let end = headers
-                .windows(4)
-                .position(|part| part == b"\r\n\r\n")
-                .ok_or(malformed)?;
-            let mut lines = headers[..end].split(|&b| b == b'\n');
-            let status = lines
-                .next()
-                .and_then(|line| line.strip_prefix(b"HTTP/"))
-                .and_then(|line| line.split(|&b| b == b' ').nth(1))
-                .and_then(|code| std::str::from_utf8(code).ok())
-                .and_then(|code| code.trim_end_matches('\r').parse::<u16>().ok())
-                .filter(|code| (100..600).contains(code))
-                .ok_or(malformed)?;
-            headers = &headers[end + 4..];
-            if status >= 200 {
-                let location = if matches!(status, 300 | 301 | 302 | 303 | 307 | 308) {
-                    self.redirect_location(lines)
-                } else {
-                    None
-                };
-                break (status, location);
-            }
-        };
-        let body_start = extra - headers.len();
+        let head = response_head(&bytes[..extra]).ok_or(malformed)?;
+        let status = head.status;
+        let location = self.redirect(&head);
+        let body_start = head.body_start;
         bytes.truncate(body_start + body_size);
         Ok(BrokerResponse {
             status,
             body: bytes.split_off(body_start),
             location,
         })
+    }
+
+    pub(crate) fn redirect(&self, head: &ResponseHead<'_>) -> Option<Self> {
+        if matches!(head.status, 300 | 301 | 302 | 303 | 307 | 308) {
+            self.redirect_location(head.lines())
+        } else {
+            None
+        }
     }
 
     fn redirect_location<'a>(&self, lines: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
