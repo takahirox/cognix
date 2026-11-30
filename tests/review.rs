@@ -943,7 +943,7 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
         "HTTP/1.1 302 Found\r\nX-Padding: {}\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "x".repeat(5000)
     );
-    let (addr, worker) = raw_get("/docs", redirect);
+    let (addr, worker) = raw_get("/docs", redirect.clone());
     let url = format!("http://{addr}/docs");
     let root = tempfile::tempdir().unwrap();
     let mut runtime =
@@ -954,7 +954,7 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
     assert_eq!(outcome["status"], "limit_reached", "{outcome}");
     assert_eq!(outcome["http_status"], 302);
     assert_eq!(outcome["redirect_location"], target_url);
-    assert!(outcome.get("output").is_none());
+    assert_eq!(outcome["output"], &redirect[..128]);
     assert!(target.requests.lock().unwrap().is_empty());
 }
 
@@ -962,16 +962,14 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
 #[tokio::test]
 async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
     let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
-    for (query_bytes, fits) in [(210, true), (3500, false), (65_536, false)] {
+    for (query_bytes, output_limit) in [(8, 1024), (300, 1024), (3500, 1024), (65_536, 16_384)] {
         let destination = format!("{}/target?asset={}", target.url, "x".repeat(query_bytes));
-        let body = if fits { destination.as_str() } else { "" };
-        let (addr, worker) = raw_get(
-            "/start",
-            format!(
-                "HTTP/1.1 302 Found\r\nlOcAtIoN: {destination}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ),
+        let body = r#"{"message":"Resource moved"}"#;
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nlOcAtIoN: {destination}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
+        let (addr, worker) = raw_get("/start", response.clone());
         let root = tempfile::tempdir().unwrap();
         let source = format!("http://{addr}/start");
         let mut agent = task(
@@ -982,6 +980,7 @@ async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
             )])],
         );
         agent.runtime.approve = Box::new(|_, _| true);
+        agent.runtime.output_limit = output_limit;
         let report = agent.run("Get the redirect destination").await;
         worker.join().unwrap();
         assert_eq!(
@@ -992,18 +991,20 @@ async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
         let result = &report["checks"][0]["result"];
         assert_eq!(result["source_url"], source);
         assert_eq!(result["untrusted"], true);
-        assert!(result.get("output").is_none());
-        let content = agent.messages[3]["content"].as_str().unwrap();
-        if fits {
+        if response.len() <= output_limit {
             assert_eq!(result["status"], "passed");
             assert_eq!(result["http_status"], 302);
             assert_eq!(result["redirect_location"], destination);
-            assert_eq!(content.matches(&destination).count(), 1);
+            assert_eq!(result["output"], response);
         } else {
             assert_eq!(result["status"], "limit_reached");
             assert!(result["error"].as_str().unwrap().contains("limit"));
             assert!(result.get("redirect_location").is_none());
-            assert!(!content.contains("asset="));
+            if query_bytes == 3500 {
+                assert_eq!(result["output"], &response[..output_limit]);
+            } else {
+                assert!(result.get("output").is_none());
+            }
         }
     }
     assert!(target.requests.lock().unwrap().is_empty());
