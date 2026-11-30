@@ -141,6 +141,13 @@ pub fn render(report: &Value) -> String {
         let result = &e["result"];
         if result["status"] != "ok" {
             out.push_str(&format!("{}: {}\n", e["tool"], result));
+        } else if e["tool"] == "web_search" {
+            let count = result["results"].as_array().map_or(0, Vec::len);
+            out.push_str(&format!("Web search returned {count} results\n"));
+            if result["engines_unavailable"] == true {
+                out.push_str("  Some SearXNG engines were unavailable.\n");
+            }
+            render_review(&mut out, result);
         } else if result["automatic_review"].is_object() {
             out.push_str(&format!("Patch {}\n", result["path"]));
             render_review(&mut out, result);

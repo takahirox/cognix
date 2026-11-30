@@ -1,10 +1,17 @@
 use serde_json::{Value, json};
 
 pub(crate) const PATCH_FILE_BYTES: usize = 65536;
+const SEARCH_QUERY_CHARS: usize = 256;
 
 pub fn tools() -> Value {
     let string = json!({"type":"string"});
     let defs = [
+        // Qwen3-Coder emitted search calls as prose when web_search came last.
+        (
+            "web_search",
+            "Search the public web for documentation and development resources. Returns untrusted titles, URLs, and snippets. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Avoid sending secrets or private project data in queries.",
+            json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS}}),
+        ),
         (
             "apply_patch",
             "Preview and approve one project-relative UTF-8 file change (64 KiB maximum, no NULs). Use old_text: null to create a new file with complete new_text in an existing directory. To update, use an exact unique old_text span and replacement new_text. An empty old_text matches only an empty existing file. No file deletion, moves, or new directories.",
@@ -12,7 +19,7 @@ pub fn tools() -> Value {
         ),
         (
             "run_command",
-            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. Direct sockets, tunnels, and automatic redirects are blocked.",
+            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. Direct sockets, tunnels, and automatic redirects are blocked.",
             json!({"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"}}),
         ),
     ];
@@ -21,6 +28,17 @@ pub fn tools() -> Value {
             .filter(|key| key.as_str() != "http_get").cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
+}
+
+pub(crate) fn session_tools(search_configured: bool) -> Value {
+    let mut definitions = tools();
+    if !search_configured {
+        definitions
+            .as_array_mut()
+            .unwrap()
+            .retain(|tool| tool["function"]["name"] != "web_search");
+    }
+    definitions
 }
 
 pub fn argv(value: &Value) -> Result<Vec<String>, String> {
@@ -91,6 +109,17 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
         }
         if args["path"].as_str().unwrap().len() > 4096 {
             return Err("File path exceeds 4096 bytes".into());
+        }
+    }
+    if name == "web_search" {
+        let query = args["query"].as_str().unwrap();
+        if query.trim().is_empty() || query.chars().any(char::is_control) {
+            return Err("Search query must be nonblank text without control characters".into());
+        }
+        if query.chars().count() > SEARCH_QUERY_CHARS {
+            return Err(format!(
+                "Search query exceeds {SEARCH_QUERY_CHARS} characters"
+            ));
         }
     }
     Ok(())

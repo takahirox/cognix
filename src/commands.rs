@@ -2,7 +2,8 @@
 use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_OUTPUT},
+    documentation,
+    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
     schema,
 };
 use serde_json::{Value, json};
@@ -588,6 +589,27 @@ pub(crate) fn run_command(
     }
     let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
     if result["executed"] == true {
+        if let Some(fetch) = &prepared.fetch {
+            result["source_url"] = json!(fetch.url());
+            result["untrusted"] = json!(true);
+            if let Some(head) = response_head(&output[..output.len().min(MAX_BROKER_HEADERS)]) {
+                result["http_status"] = json!(head.status);
+                if let Some(location) = fetch.redirect(&head) {
+                    result["redirect_location"] = json!(location.url());
+                }
+                if head.is_html() {
+                    if cancel.is_canceled() {
+                        return Ok(result);
+                    }
+                    let (text, truncated) =
+                        documentation::extract(&output[head.body_start..], limit);
+                    result["output"] = json!(text);
+                    result["content_format"] = json!("readable_html");
+                    result["truncated"] = json!(truncated || result["status"] != "passed");
+                    return Ok(result);
+                }
+            }
+        }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
         let mut decoded = String::from_utf8_lossy(&output).into_owned();
         if decoded.len() > limit {
@@ -607,12 +629,28 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
+    let (_, reply) = capture_get(prepared, cancel, timeout)?;
+    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+}
+
+pub(crate) fn capture_get(
+    prepared: PreparedCommand,
+    cancel: &Cancellation,
+    timeout: Duration,
+) -> Result<(Value, Option<BrokerResponse>), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
     if result["status"] != "passed" {
-        return Err("Upstream GET failed or exceeded its action limits".into());
+        return Ok((result, None));
     }
-    fetch.broker_response(bytes)
+    match fetch.broker_response(bytes) {
+        Ok(reply) => Ok((result, Some(reply))),
+        Err(error) => {
+            result["status"] = json!("failed");
+            result["error"] = json!(error);
+            Ok((result, None))
+        }
+    }
 }
 
 fn capture(
@@ -760,6 +798,18 @@ fn capture(
     // SAFETY: fd belongs to reader and remains open throughout the loop.
     let nonblocking = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
     let mut output = Vec::new();
+    // Only a direct, model-facing HTML GET uses the larger transport budget.
+    // Keep the normal raw output cap for every other command and media type.
+    let mut get_html = if prepared.fetch.is_some() && !broker_reply {
+        None
+    } else {
+        Some(false)
+    };
+    let mut capture_limit = if get_html.is_none() {
+        limit.max(MAX_BROKER_HEADERS)
+    } else {
+        limit
+    };
     let mut state = None;
     let mut io_error = None;
     let mut eof = false;
@@ -781,9 +831,27 @@ fn capture(
         match reader.read(&mut buf) {
             Ok(0) => eof = true,
             Ok(n) => {
-                let remaining = limit.saturating_sub(output.len());
+                let remaining = capture_limit.saturating_sub(output.len());
+                let received = output.len().saturating_add(n);
                 output.extend_from_slice(&buf[..n.min(remaining)]);
-                if n > remaining {
+                if get_html.is_none() {
+                    let prefix = &output[..output.len().min(MAX_BROKER_HEADERS)];
+                    get_html = response_head(prefix)
+                        .map(|head| head.is_html())
+                        .or_else(|| (prefix.len() == MAX_BROKER_HEADERS).then_some(false));
+                    match get_html {
+                        Some(true) => {
+                            capture_limit = MAX_BROKER_OUTPUT;
+                            if n > remaining {
+                                output.extend_from_slice(&buf[remaining..n]);
+                            }
+                        }
+                        Some(false) => capture_limit = limit,
+                        None => {}
+                    }
+                }
+                if received > capture_limit {
+                    output.truncate(capture_limit);
                     state = Some("limit_reached");
                     break;
                 }
@@ -882,6 +950,12 @@ fn capture(
     boundary("reaped");
     if cancel.is_canceled() {
         state = Some("canceled");
+    }
+    if get_html.is_none() && output.len() > limit {
+        output.truncate(limit);
+        if state.is_none() {
+            state = Some("limit_reached");
+        }
     }
     if let Some(error) = cleanup_error {
         state = Some("cleanup_failed");

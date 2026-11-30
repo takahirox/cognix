@@ -398,3 +398,35 @@ relative, unsupported, and ambiguous locations.
 `cargo test --locked --offline --all-targets` passed 127 tests. The separately
 invoked real Ollama trial was not rerun in this revision. Formatting, Clippy
 with warnings denied, the documentation checker, and `git diff --check` passed.
+
+## Issue #36 web search trial
+
+On November 30, 2026, the native CLI used local Ollama 0.34.4 with the
+installed `qwen3-coder:30b` tag (`06c1097efce0`) on Apple Silicon macOS
+27.2.1. The search endpoint was a loopback SearXNG development instance at
+revision `254cb81` with JSON enabled. It queried real upstream engines.
+Public instance probes returned HTTP 429, challenge pages, or timed out.
+
+The task asked for the official Python `pathlib` documentation and a short
+example of joining paths with `/`. It supplied no URL. The CLI ran in
+manual mode with the default context size of 16,384 and exited 0 in 5.1
+seconds. The trial driver approved the search request and the selected
+documentation URL separately from their displayed scopes.
+
+| Action | Observed result |
+| --- | --- |
+| `web_search` for `Python pathlib official documentation` | Returned five titles, URLs, and snippets. SearXNG reported some unavailable engines and still returned the official page. |
+| `run_command` with `["curl", "https://docs.python.org/3/library/pathlib.html"]` | The approved GET returned formatted headings, API prose, and preformatted examples. The model used the excerpt to explain `p / 'init.d' / 'reboot'` and its resulting path. |
+
+During development, Qwen3-Coder sometimes printed its search call as text or
+went directly to the known URL with the search schema listed last. The
+successful trial used the search schema first among the configured tools.
+An earlier 6,000-byte excerpt exhausted the default context after retrieval.
+The successful trial used the 4 KiB excerpt limit.
+The live run exercised manual approval. Deterministic fixtures exercised
+automatic review, hard and scoped denials, redirect isolation, timeout,
+cancellation, malformed responses, untrusted page text, and non-HTML GETs.
+
+The default Cargo suite passed 147 tests. The existing opt-in local reviewer
+evaluation was not run. Formatting, Clippy with warnings denied, the
+documentation checker, and the staged whitespace check passed.
