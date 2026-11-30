@@ -133,17 +133,12 @@ impl Fetch {
         Ok(Self(url))
     }
 
-    pub(crate) fn with_search_query(mut self, query: &str) -> Result<Self, String> {
+    pub(crate) fn with_query_pairs(mut self, pairs: &[(&str, &str)]) -> Option<Self> {
         if self.0.query().is_some() {
-            return Err(
-                "COGNIX_SEARXNG_URL must be a search endpoint without query parameters".into(),
-            );
+            return None;
         }
-        self.0
-            .query_pairs_mut()
-            .append_pair("q", query)
-            .append_pair("format", "json");
-        Ok(self)
+        self.0.query_pairs_mut().extend_pairs(pairs.iter().copied());
+        Some(self)
     }
 
     pub(crate) fn origin(&self) -> String {

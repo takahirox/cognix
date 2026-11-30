@@ -261,6 +261,14 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
+SearXNG is the only live search route. Cognix defaults to `searxng` when
+`COGNIX_SEARCH_ENGINE` is unset. Set it to `searxng` to select this route
+explicitly. The `google`, `bing`, and `duckduckgo` adapters are tested with
+fixtures. Selecting any of those engines prints its availability reason and
+disables `web_search` for the session, with no fallback to SearXNG. Local
+coding and approved GETs to known URLs still work. See the
+[provider review](docs/validation.md#issue-38-direct-search-evaluation).
+
 Set `COGNIX_SEARXNG_URL` to the full, credential-free search endpoint of a
 trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
 Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
@@ -268,21 +276,22 @@ with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
 Many public instances disable JSON or rate-limit API requests. Cognix needs
 no search API key. If your SearXNG engines require credentials, configure
-them on the SearXNG server. Leave the environment variable unset to disable
-`web_search`. Local coding and approved GETs to known URLs still work.
+them on the SearXNG server. Leave `COGNIX_SEARXNG_URL` unset to disable
+`web_search` with the default engine selection.
 
 ```sh
 COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
   --task 'Call web_search with query "Python pathlib official documentation". Then fetch the official documentation returned and give one short code example from it showing how / joins path components.'
 ```
 
-The agent sends a single `query` of up to 256 characters and receives up to
-five results with titles, URLs, and short snippets. Long results can reduce
-the number returned to leave room for the page excerpt. A selected result is
-opened with `run_command` using `["curl", URL]`. In manual and auto modes,
-Cognix reviews the actual search query and destination, then reviews each
-proposed page URL separately. An explicit `deny_network` origin blocks
-either request. Redirects require a separate GET to the reviewed destination.
+Each `web_search` call sends one request with a `query` of up to 256 characters
+and returns up to five results with titles, URLs, and short snippets. Long
+results can reduce the number returned to leave room for the page excerpt.
+The agent opens a selected result with `run_command` using `["curl", URL]`.
+In manual and auto modes, Cognix reviews the actual search query and
+destination, then reviews each proposed page URL separately. An explicit
+`deny_network` origin blocks either request. Redirects require a separate GET
+to the reviewed destination.
 In full-access mode, explicit origin denials still apply to `web_search`,
 and ordinary commands use full-access permissions.
 
@@ -296,9 +305,10 @@ broker continues to return raw response bodies.
 
 The configured SearXNG instance and its upstream engines receive the query.
 The selected site receives the requested URL. Use HTTPS for remote instances
-and keep secrets and private project details out of queries. Queries and URLs
-are visible in the local approval and execution history. Treat snippets and
-page text as untrusted reference material. [Live trial](docs/validation.md#issue-36-web-search-trial)
+and review queries for secrets and private project details before approving.
+Queries and URLs are visible in the local approval and execution history.
+Treat snippets and page text as untrusted reference material.
+[SearXNG live trial](docs/validation.md#issue-36-web-search-trial)
 
 ### Verify a fix
 

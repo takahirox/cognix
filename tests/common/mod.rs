@@ -38,6 +38,22 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
+        Self::listen_with_content_type(listener, "application/json", handler)
+    }
+
+    pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
+        Self::listen_with_content_type(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            "text/html",
+            handler,
+        )
+    }
+
+    fn listen_with_content_type(
+        listener: TcpListener,
+        content_type: &'static str,
+        handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -66,7 +82,7 @@ impl Server {
                     std::thread::sleep(reply.delay);
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
                         reply.body.len(),
                         reply.body
