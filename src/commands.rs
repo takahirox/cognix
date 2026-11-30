@@ -25,10 +25,6 @@ use std::{
 #[cfg(target_os = "macos")]
 mod workspace;
 
-// The destination appears in this result, the follow-up argv, and the page's
-// source_url. Budget all three copies alongside the search and HTML excerpts.
-const MAX_SERIALIZED_REDIRECT_BYTES: usize = 256;
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static INTERRUPT_AT: std::cell::RefCell<Option<(&'static str,Cancellation)>> = const { std::cell::RefCell::new(None) };
@@ -597,19 +593,23 @@ pub(crate) fn run_command(
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
-            let mut limit_error = None;
             if let Some(head) = response_head(header) {
                 result["http_status"] = json!(head.status);
                 if let Some(location) = fetch.redirect(&head) {
-                    // Tool results are JSON strings inside the message history.
-                    let destination = json!(location.url());
-                    let serialized_bytes = json!(destination.to_string()).to_string().len();
-                    if serialized_bytes <= limit.min(MAX_SERIALIZED_REDIRECT_BYTES) {
-                        result["redirect_location"] = destination;
-                        // Both the headers and the body can repeat the destination.
-                        return Ok(result);
+                    if location.url().len() <= limit {
+                        result["redirect_location"] = json!(location.url());
+                        // Keep complete header-only redirects compact for follow-up GETs.
+                        if output.len() == head.body_start && result["status"] == "passed" {
+                            return Ok(result);
+                        }
+                    } else {
+                        if result["status"] == "passed" {
+                            result["status"] = json!("limit_reached");
+                            result["limit"] = json!("output");
+                        }
+                        result["error"] =
+                            json!("Redirect destination exceeds the tool result size limit");
                     }
-                    limit_error = Some("Redirect destination exceeds the tool result size limit");
                 } else if head.is_html() {
                     if cancel.is_canceled() {
                         return Ok(result);
@@ -622,14 +622,7 @@ pub(crate) fn run_command(
                     return Ok(result);
                 }
             } else if header.len() == MAX_BROKER_HEADERS {
-                limit_error = Some("HTTP response exceeded the header size limit");
-            }
-            if let Some(error) = limit_error {
-                if result["status"] == "passed" {
-                    result["status"] = json!("limit_reached");
-                    result["limit"] = json!("output");
-                }
-                result["error"] = json!(error);
+                result["error"] = json!("HTTP response exceeded the header size limit");
                 return Ok(result);
             }
         }
