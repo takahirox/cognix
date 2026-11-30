@@ -146,7 +146,6 @@ fn normalize(
             let snippet = excerpt(snippet.as_ref(), 320);
             Some(json!({"title":title,"url":fetch.url(),"snippet":snippet}))
         })
-        .take(MAX_RESULTS)
         .peekable();
     entries.peek()?;
     let mut results = Vec::new();
@@ -154,11 +153,15 @@ fn normalize(
     for entry in entries {
         // Tool results are serialized as JSON strings within the message history.
         let encoded = serde_json::to_string(&entry.to_string()).unwrap();
-        serialized_bytes += encoded.len() - 2 + usize::from(!results.is_empty());
-        if serialized_bytes > MAX_SERIALIZED_RESULTS_BYTES {
+        let entry_bytes = encoded.len() - 2 + usize::from(!results.is_empty());
+        if serialized_bytes + entry_bytes > MAX_SERIALIZED_RESULTS_BYTES {
+            continue;
+        }
+        serialized_bytes += entry_bytes;
+        results.push(entry);
+        if results.len() == MAX_RESULTS {
             break;
         }
-        results.push(entry);
     }
     Some(results)
 }
@@ -328,6 +331,24 @@ mod tests {
                 .len()
                 - 2
                 <= MAX_SERIALIZED_RESULTS_BYTES
+        );
+    }
+
+    #[test]
+    fn bing_search_keeps_later_results_after_oversized_entries() {
+        let mut body = String::from("<ol id='b_results'>");
+        let long_path = "x".repeat(MAX_URL_BYTES - "https://docs.example.invalid/0".len());
+        let title = "&quot;".repeat(160);
+        let snippet = "\\".repeat(320);
+        for n in 0..MAX_RESULTS {
+            body.push_str(&format!("<li class='b_algo'><h2><a href='https://docs.example.invalid/{n}{long_path}'>{title}</a></h2><p class='b_lineclamp2'>{snippet}</p></li>"));
+        }
+        body.push_str("<li class='b_algo'><h2><a href='https://docs.example.invalid/guide'>Widget guide</a></h2></li></ol>");
+
+        let result = response(Engine::Bing, 200, &body);
+        assert_eq!(
+            result["results"],
+            json!([{"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""}])
         );
     }
 
