@@ -25,6 +25,9 @@ use std::{
 #[cfg(target_os = "macos")]
 mod workspace;
 
+// Leave room in the default session context for the next model turn.
+const MAX_SERIALIZED_REDIRECT_BYTES: usize = 8 * 1024;
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static INTERRUPT_AT: std::cell::RefCell<Option<(&'static str,Cancellation)>> = const { std::cell::RefCell::new(None) };
@@ -592,12 +595,21 @@ pub(crate) fn run_command(
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
-            if let Some(head) = response_head(&output[..output.len().min(MAX_BROKER_HEADERS)]) {
+            let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
+            let mut limit_error = None;
+            if let Some(head) = response_head(header) {
                 result["http_status"] = json!(head.status);
                 if let Some(location) = fetch.redirect(&head) {
-                    result["redirect_location"] = json!(location.url());
-                }
-                if head.is_html() {
+                    // Tool results are JSON strings inside the message history.
+                    let destination = json!(location.url());
+                    let serialized_bytes = json!(destination.to_string()).to_string().len();
+                    if serialized_bytes <= limit.min(MAX_SERIALIZED_REDIRECT_BYTES) {
+                        result["redirect_location"] = destination;
+                        // Both the headers and the body can repeat the destination.
+                        return Ok(result);
+                    }
+                    limit_error = Some("Redirect destination exceeds the tool result size limit");
+                } else if head.is_html() {
                     if cancel.is_canceled() {
                         return Ok(result);
                     }
@@ -608,6 +620,16 @@ pub(crate) fn run_command(
                     result["truncated"] = json!(truncated || result["status"] != "passed");
                     return Ok(result);
                 }
+            } else if header.len() == MAX_BROKER_HEADERS {
+                limit_error = Some("HTTP response exceeded the header size limit");
+            }
+            if let Some(error) = limit_error {
+                if result["status"] == "passed" {
+                    result["status"] = json!("limit_reached");
+                    result["limit"] = json!("output");
+                }
+                result["error"] = json!(error);
+                return Ok(result);
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
@@ -838,10 +860,14 @@ fn capture(
                 if get_html.is_none() {
                     let prefix = &output[..output.len().min(MAX_BROKER_HEADERS)];
                     let head = response_head(prefix);
+                    if head.is_none() && prefix.len() == MAX_BROKER_HEADERS {
+                        output.truncate(MAX_BROKER_HEADERS);
+                        get_html = Some(false);
+                        state = Some("limit_reached");
+                        break;
+                    }
                     header_end = head.as_ref().map_or(0, |head| head.body_start);
-                    get_html = head
-                        .map(|head| head.is_html())
-                        .or_else(|| (prefix.len() == MAX_BROKER_HEADERS).then_some(false));
+                    get_html = head.map(|head| head.is_html());
                     match get_html {
                         Some(true) => {
                             capture_limit = MAX_BROKER_OUTPUT;
