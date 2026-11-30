@@ -160,7 +160,7 @@ async fn web_search_and_readable_get_are_reviewed_separately() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn search_and_documentation_reach_the_final_turn_with_the_default_context() {
+async fn search_and_redirected_documentation_reach_the_final_turn_with_the_default_context() {
     struct ReadReference;
 
     impl Provider for ReadReference {
@@ -182,7 +182,7 @@ async fn search_and_documentation_reach_the_final_turn_with_the_default_context(
             match last["tool_name"].as_str().unwrap() {
                 "web_search" => {
                     let results = result["results"].as_array().unwrap();
-                    assert!(results.len() >= 2);
+                    assert!(results.len() >= 3);
                     assert_eq!(results[0]["snippet"], "Read the official reference");
                     Ok(propose(vec![call(
                         "run_command",
@@ -191,6 +191,13 @@ async fn search_and_documentation_reach_the_final_turn_with_the_default_context(
                 }
                 "run_command" => {
                     assert_eq!(result["status"], "passed");
+                    if result["http_status"] == 302 {
+                        assert!(result.get("output").is_none());
+                        return Ok(propose(vec![call(
+                            "run_command",
+                            json!({"argv":["curl",result["redirect_location"].as_str().unwrap()]}),
+                        )]));
+                    }
                     assert_eq!(result["content_format"], "readable_html");
                     assert_eq!(result["truncated"], true);
                     assert!(
@@ -209,22 +216,33 @@ async fn search_and_documentation_reach_the_final_turn_with_the_default_context(
         "<main><h1>Widget API</h1><pre>open(widget)\n    widget.read()</pre><pre>{}</pre></main>",
         "    call(&quot;value&quot;, &quot;path\\to\\doc&quot;)\n".repeat(200)
     );
+    let page_path = format!("/reference?asset={}", "x".repeat(210));
     let (addr, page) = raw_get(
-        "/docs",
+        &page_path,
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
             html.len()
         ),
     );
+    let page_url = format!("http://{addr}{page_path}");
+    let start_path = "/docs";
+    let (addr, redirect) = raw_get(
+        start_path,
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {page_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    let start_url = format!("http://{addr}{start_path}");
+    let search_result = start_url.clone();
     let search = Server::new(move |_, _| {
         let mut results = vec![json!({
-            "url":format!("http://{addr}/docs"),
+            "url":search_result,
             "title":"Widget API",
             "content":"Read the official reference"
         })];
         results.extend((1..5).map(|n| {
             json!({
-                "url":format!("https://docs.test/{n}/{}", "x".repeat(900)),
+                "url":format!("https://docs.test/{n}/{}", "x".repeat(20)),
                 "title":r#""Widget" "#.repeat(20),
                 "content":r#"Read "open()" and "read()" at \docs\widget. "#.repeat(10)
             })
@@ -232,16 +250,31 @@ async fn search_and_documentation_reach_the_final_turn_with_the_default_context(
         Reply::json(json!({"results":results}))
     });
     let root = tempfile::tempdir().unwrap();
-    let mut runtime =
-        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let search_url = format!(
+        "{}/search?q=Widget+API+reference+and+examples&format=json",
+        search.url
+    );
+    let mut approvals = [search_url, start_url, page_url.clone()].into_iter();
+    let mut runtime = Runtime::new(
+        root.path(),
+        Box::new(move |_, preview| {
+            assert!(preview.contains(&approvals.next().expect("unexpected approval")));
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
     runtime.searxng_url = Some(format!("{}/search", search.url));
     let mut agent = Agent::new(ReadReference, runtime);
     let report = agent
         .run("Find the official Widget API and read its example")
         .await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["checks"][1]["result"]["source_url"], page_url);
+    assert_eq!(report["model_reply"], "Use widget.read() after opening it.");
+    redirect.join().unwrap();
     page.join().unwrap();
-    assert_eq!(report["status"], "final_answer", "{report}");
-    assert_eq!(report["steps"], 3);
 }
 
 #[cfg(target_os = "macos")]
@@ -768,16 +801,14 @@ fn cli_uses_effective_model_and_falls_back_when_reviewer_is_missing() {
 }
 
 #[cfg(target_os = "macos")]
-fn raw_get(
-    path: &'static str,
-    response: String,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+fn raw_get(path: &str, response: String) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let request_line = format!("GET {path} HTTP/1.1\r\n");
     let worker = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
@@ -799,7 +830,7 @@ fn raw_get(
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+        assert_eq!(line, request_line);
         loop {
             line.clear();
             reader.read_line(&mut line).unwrap();
@@ -888,6 +919,8 @@ async fn destination_approvals_are_scoped_in_manual_and_auto_modes() {
             report["checks"][1]["result"]["redirect_location"],
             redirect_target
         );
+        let rendered = cognix::terminal::render(&report);
+        assert!(rendered.contains(&format!("HTTP 302 redirect to {redirect_target:?}")));
         assert_eq!(
             report["checks"][2]["result"]["status"], "failed",
             "{report}"
@@ -929,7 +962,7 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
 #[tokio::test]
 async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
     let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
-    for (query_bytes, fits) in [(6000, true), (9000, false), (65_536, false)] {
+    for (query_bytes, fits) in [(210, true), (3500, false), (65_536, false)] {
         let destination = format!("{}/target?asset={}", target.url, "x".repeat(query_bytes));
         let body = if fits { destination.as_str() } else { "" };
         let (addr, worker) = raw_get(
