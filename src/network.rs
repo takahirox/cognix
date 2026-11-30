@@ -33,20 +33,23 @@ impl ResponseHead<'_> {
         self.fields.split(|&byte| byte == b'\n')
     }
 
-    pub(crate) fn is_html(&self) -> bool {
-        (200..300).contains(&self.status)
-            && self.lines().any(|line| {
-                let mut parts = line.splitn(2, |&byte| byte == b':');
-                let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
-                    return false;
-                };
-                name.eq_ignore_ascii_case(b"content-type")
-                    && std::str::from_utf8(value).ok().is_some_and(|value| {
-                        let mime = value.split(';').next().unwrap().trim();
-                        mime.eq_ignore_ascii_case("text/html")
-                            || mime.eq_ignore_ascii_case("application/xhtml+xml")
-                    })
-            })
+    pub(crate) fn is_successful_html(&self) -> bool {
+        (200..300).contains(&self.status) && self.has_html_content_type()
+    }
+
+    pub(crate) fn has_html_content_type(&self) -> bool {
+        self.lines().any(|line| {
+            let mut parts = line.splitn(2, |&byte| byte == b':');
+            let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+                return false;
+            };
+            name.eq_ignore_ascii_case(b"content-type")
+                && std::str::from_utf8(value).ok().is_some_and(|value| {
+                    let mime = value.split(';').next().unwrap().trim();
+                    mime.eq_ignore_ascii_case("text/html")
+                        || mime.eq_ignore_ascii_case("application/xhtml+xml")
+                })
+        })
     }
 }
 

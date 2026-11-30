@@ -610,7 +610,11 @@ pub(crate) fn run_command(
                         result["error"] =
                             json!("Redirect destination exceeds the tool result size limit");
                     }
-                } else if head.is_html() {
+                    // Redirect HTML can crowd out the next model turn.
+                    if head.has_html_content_type() {
+                        return Ok(result);
+                    }
+                } else if head.is_successful_html() {
                     if cancel.is_canceled() {
                         return Ok(result);
                     }
@@ -861,7 +865,7 @@ fn capture(
                         break;
                     }
                     header_end = head.as_ref().map_or(0, |head| head.body_start);
-                    get_html = head.map(|head| head.is_html());
+                    get_html = head.map(|head| head.is_successful_html());
                     match get_html {
                         Some(true) => {
                             capture_limit = MAX_BROKER_OUTPUT;
