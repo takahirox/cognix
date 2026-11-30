@@ -883,11 +883,10 @@ async fn destination_approvals_are_scoped_in_manual_and_auto_modes() {
             report["checks"][1]["result"]["status"], "passed",
             "{report}"
         );
-        assert!(
-            report["checks"][1]["result"]["output"]
-                .as_str()
-                .unwrap()
-                .contains("302 Found")
+        assert_eq!(report["checks"][1]["result"]["http_status"], 302);
+        assert_eq!(
+            report["checks"][1]["result"]["redirect_location"],
+            redirect_target
         );
         assert_eq!(
             report["checks"][2]["result"]["status"], "failed",
@@ -922,7 +921,58 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
     assert_eq!(outcome["status"], "limit_reached", "{outcome}");
     assert_eq!(outcome["http_status"], 302);
     assert_eq!(outcome["redirect_location"], target_url);
-    assert_eq!(outcome["output"].as_str().unwrap().len(), 128);
+    assert!(outcome.get("output").is_none());
+    assert!(target.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
+    let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
+    for (query_bytes, fits) in [(6000, true), (9000, false), (65_536, false)] {
+        let destination = format!("{}/target?asset={}", target.url, "x".repeat(query_bytes));
+        let body = if fits { destination.as_str() } else { "" };
+        let (addr, worker) = raw_get(
+            "/start",
+            format!(
+                "HTTP/1.1 302 Found\r\nlOcAtIoN: {destination}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let source = format!("http://{addr}/start");
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![call(
+                "run_command",
+                json!({"argv":["curl", source]}),
+            )])],
+        );
+        agent.runtime.approve = Box::new(|_, _| true);
+        let report = agent.run("Get the redirect destination").await;
+        worker.join().unwrap();
+        assert_eq!(
+            report["status"], "final_answer",
+            "{query_bytes} query bytes"
+        );
+        assert_eq!(report["steps"], 2);
+        let result = &report["checks"][0]["result"];
+        assert_eq!(result["source_url"], source);
+        assert_eq!(result["untrusted"], true);
+        assert!(result.get("output").is_none());
+        let content = agent.messages[3]["content"].as_str().unwrap();
+        if fits {
+            assert_eq!(result["status"], "passed");
+            assert_eq!(result["http_status"], 302);
+            assert_eq!(result["redirect_location"], destination);
+            assert_eq!(content.matches(&destination).count(), 1);
+        } else {
+            assert_eq!(result["status"], "limit_reached");
+            assert!(result["error"].as_str().unwrap().contains("limit"));
+            assert!(result.get("redirect_location").is_none());
+            assert!(!content.contains("asset="));
+        }
+    }
     assert!(target.requests.lock().unwrap().is_empty());
 }
 
