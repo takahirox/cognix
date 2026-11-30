@@ -25,8 +25,9 @@ use std::{
 #[cfg(target_os = "macos")]
 mod workspace;
 
-// Leave room in the default session context for the next model turn.
-const MAX_SERIALIZED_REDIRECT_BYTES: usize = 8 * 1024;
+// The destination appears in this result, the follow-up argv, and the page's
+// source_url. Budget all three copies alongside the search and HTML excerpts.
+const MAX_SERIALIZED_REDIRECT_BYTES: usize = 256;
 
 #[cfg(test)]
 thread_local! {
