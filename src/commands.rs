@@ -595,6 +595,11 @@ pub(crate) fn run_command(
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = response_head(header) {
                 result["http_status"] = json!(head.status);
+                let html_redirect =
+                    (300..400).contains(&head.status) && head.has_html_content_type();
+                if html_redirect {
+                    result["content_format"] = json!("html_redirect");
+                }
                 if let Some(location) = fetch.redirect(&head) {
                     if location.url().len() <= limit {
                         result["redirect_location"] = json!(location.url());
@@ -610,9 +615,9 @@ pub(crate) fn run_command(
                         result["error"] =
                             json!("Redirect destination exceeds the tool result size limit");
                     }
-                    // Redirect HTML can crowd out the next model turn.
-                    if head.has_html_content_type() {
-                        return Ok(result);
+                } else if html_redirect {
+                    if result["error"].is_null() {
+                        result["error"] = json!("HTML redirect has no valid Location");
                     }
                 } else if head.is_successful_html() {
                     if cancel.is_canceled() {
@@ -623,6 +628,10 @@ pub(crate) fn run_command(
                     result["output"] = json!(text);
                     result["content_format"] = json!("readable_html");
                     result["truncated"] = json!(truncated || result["status"] != "passed");
+                    return Ok(result);
+                }
+                // Location validation and body suppression are independent.
+                if html_redirect {
                     return Ok(result);
                 }
             } else if header.len() == MAX_BROKER_HEADERS {

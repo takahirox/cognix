@@ -963,6 +963,97 @@ fn direct_get_keeps_redirect_metadata_when_headers_exceed_the_output_limit() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn direct_get_omits_html_redirect_bodies_without_a_valid_location() {
+    let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
+    let body = format!("<p>{}</p>", "Read the reference. ".repeat(700));
+    for location in [
+        String::new(),
+        format!("Location: {}/docs#invalid\r\n", target.url),
+    ] {
+        let (addr, worker) = raw_get(
+            "/start",
+            format!(
+                "HTTP/1.1 302 Found\r\n{location}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let source = format!("http://{addr}/start");
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![call(
+                "run_command",
+                json!({"argv":["curl", source]}),
+            )])],
+        );
+        agent.runtime.approve = Box::new(|_, _| true);
+        let report = agent.run("Get the documentation").await;
+        worker.join().unwrap();
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        assert_eq!(report["steps"], 2);
+        let result = &report["checks"][0]["result"];
+        assert_eq!(result["source_url"], source);
+        assert_eq!(result["http_status"], 302);
+        assert_eq!(result["error"], "HTML redirect has no valid Location");
+        assert!(result.get("redirect_location").is_none());
+        assert!(result.get("output").is_none());
+    }
+    assert!(target.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn direct_get_budgets_the_serialized_html_redirect_for_the_next_turn() {
+    let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
+    let destination = format!("{}/docs?asset={}", target.url, "x".repeat(6500));
+    for has_later_output in [false, true] {
+        let body = "<p>Read the reference.</p>";
+        let (addr, worker) = raw_get(
+            "/start",
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {destination}\r\nContent-Type: application/xhtml+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let root = tempfile::tempdir().unwrap();
+        let source = format!("http://{addr}/start");
+        let mut calls = vec![call("run_command", json!({"argv":["curl", source]}))];
+        if has_later_output {
+            calls.push(call(
+                "run_command",
+                json!({"argv":["/usr/bin/printf", "%5000s", "x"]}),
+            ));
+        }
+        let mut agent = task(root.path(), vec![propose(calls)]);
+        agent.runtime.approve = Box::new(|_, _| true);
+        let report = agent.run("Get the documentation").await;
+        worker.join().unwrap();
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        assert_eq!(report["steps"], 2);
+        let result = &report["checks"][0]["result"];
+        assert_eq!(result["http_status"], 302);
+        assert!(result.get("output").is_none());
+        if !has_later_output {
+            assert_eq!(result["status"], "passed");
+            assert_eq!(result["source_url"], source);
+            assert_eq!(result["redirect_location"], destination);
+        } else {
+            assert_eq!(result["status"], "limit_reached");
+            assert_eq!(result["limit"], "context");
+            assert_eq!(
+                result["error"],
+                "Redirect destination exceeds the remaining model context"
+            );
+            assert!(result.get("redirect_location").is_none());
+            let later = &report["checks"][1]["result"]["output"];
+            assert_eq!(later.as_str().unwrap().len(), 5000);
+        }
+    }
+    assert!(target.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn direct_get_redirect_reaches_the_next_turn_with_the_default_context() {
     let target = Server::new(|_, _| Reply::json(json!("no implicit redirect approval")));
     for (query_bytes, output_limit) in [(8, 1024), (300, 1024), (3500, 1024), (65_536, 16_384)] {
