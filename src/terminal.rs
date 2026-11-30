@@ -108,6 +108,16 @@ pub fn render(report: &Value) -> String {
             "Command argv: {}\n  {}; executed={}; exit={}\n",
             event["arguments"]["argv"], r["status"], r["executed"], r["exit_code"]
         ));
+        if let Some(code) = r["http_status"].as_u64() {
+            out.push_str(&format!("  HTTP {code}"));
+            let destination = &r["redirect_location"];
+            if destination.is_string() {
+                out.push_str(&format!(
+                    " redirect to {destination} (separate GET required)"
+                ));
+            }
+            out.push('\n');
+        }
         render_review(&mut out, r);
         if let Some(requests) = r["network_requests"].as_array() {
             for request in requests {
@@ -141,6 +151,13 @@ pub fn render(report: &Value) -> String {
         let result = &e["result"];
         if result["status"] != "ok" {
             out.push_str(&format!("{}: {}\n", e["tool"], result));
+        } else if e["tool"] == "web_search" {
+            let count = result["results"].as_array().map_or(0, Vec::len);
+            out.push_str(&format!("Web search returned {count} results\n"));
+            if result["engines_unavailable"] == true {
+                out.push_str("  Some SearXNG engines were unavailable.\n");
+            }
+            render_review(&mut out, result);
         } else if result["automatic_review"].is_object() {
             out.push_str(&format!("Patch {}\n", result["path"]));
             render_review(&mut out, result);

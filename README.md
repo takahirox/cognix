@@ -156,7 +156,7 @@ focused checks.
 
 Start `cognix` in a project directory or select it with `cognix --root /path/to/project`.
 
-Cognix uses two tools. `run_command` lists files, reads source, searches text,
+`run_command` lists files, reads source, searches text,
 and runs checks from the project root. For example, it can submit
 `["ls", "-1"]`, `["cat", "src/main.rs"]`, or `["grep", "-n", "fn main", "src/main.rs"]`.
 Use `rg` if installed in an eligible runtime directory. Bare command names are
@@ -258,6 +258,47 @@ denied action makes the exit code 1, even if a later action succeeds. This
 includes brokered GET failures and denials, even when the parent command
 handles them and exits with code 0. HTTP 4xx and 5xx responses are reported as
 failed GETs with their HTTP status.
+
+### Search the web and read documentation
+
+Set `COGNIX_SEARXNG_URL` to the full, credential-free search endpoint of a
+trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
+Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
+with `q` and `format=json`. For a self-hosted instance, enable `json` in
+`search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
+Many public instances disable JSON or rate-limit API requests. Cognix needs
+no search API key. If your SearXNG engines require credentials, configure
+them on the SearXNG server. Leave the environment variable unset to disable
+`web_search`. Local coding and approved GETs to known URLs still work.
+
+```sh
+COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
+  --task 'Call web_search with query "Python pathlib official documentation". Then fetch the official documentation returned and give one short code example from it showing how / joins path components.'
+```
+
+The agent sends a single `query` of up to 256 characters and receives up to
+five results with titles, URLs, and short snippets. Long results can reduce
+the number returned to leave room for the page excerpt. A selected result is
+opened with `run_command` using `["curl", URL]`. In manual and auto modes,
+Cognix reviews the actual search query and destination, then reviews each
+proposed page URL separately. An explicit `deny_network` origin blocks
+either request. Redirects require a separate GET to the reviewed destination.
+In full-access mode, explicit origin denials still apply to `web_search`,
+and ordinary commands use full-access permissions.
+
+For a successful sandboxed GET with an HTML content type, Cognix returns the
+source URL and up to 3 KiB of readable text, with JSON escaping counted toward
+the excerpt limit. `--output-limit` also caps the excerpt. The extractor favors
+visible main content and preserves headings and preformatted examples.
+It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
+content behind logins, or sections beyond the excerpt. The private script
+broker continues to return raw response bodies.
+
+The configured SearXNG instance and its upstream engines receive the query.
+The selected site receives the requested URL. Use HTTPS for remote instances
+and keep secrets and private project details out of queries. Queries and URLs
+are visible in the local approval and execution history. Treat snippets and
+page text as untrusted reference material. [Live trial](docs/validation.md#issue-36-web-search-trial)
 
 ### Verify a fix
 

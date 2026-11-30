@@ -45,7 +45,28 @@ async fn readiness_and_native_roundtrip() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["apply_patch", "run_command"]);
+    assert_eq!(names, ["web_search", "apply_patch", "run_command"]);
+    assert_eq!(
+        body["tools"][0]["function"]["parameters"],
+        json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256}},
+               "required":["query"],"additionalProperties":false})
+    );
+}
+
+#[test]
+fn web_search_rejects_invalid_arguments() {
+    use cognix::schema::validate;
+    assert!(validate("web_search", &json!({"query":"Rust docs & examples"})).is_ok());
+    for args in [
+        json!({}),
+        json!({"query":9}),
+        json!({"query":"  "}),
+        json!({"query":"docs\nnew line"}),
+        json!({"query":"é".repeat(257)}),
+        json!({"query":"Rust docs","url":"https://example.test"}),
+    ] {
+        assert!(validate("web_search", &args).is_err(), "{args}");
+    }
 }
 #[tokio::test]
 async fn unsupported_cloud_missing_and_behavior_failures() {

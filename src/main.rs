@@ -98,6 +98,9 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }));
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
+    runtime.searxng_url = std::env::var("COGNIX_SEARXNG_URL")
+        .ok()
+        .filter(|url| !url.is_empty());
     runtime.sandbox_mode = args.sandbox_mode;
     runtime.denied_network_origins = args.deny_network.clone();
     if args.approval_mode == ApprovalMode::FullAccess {
