@@ -130,7 +130,6 @@ fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), &'static str> {
 fn normalize(
     items: impl Iterator<Item = (impl AsRef<str>, impl AsRef<str>, impl AsRef<str>)>,
 ) -> Option<Vec<Value>> {
-    let mut seen = HashSet::new();
     let mut entries = items
         .filter_map(|(title, url, snippet)| {
             let url = url.as_ref();
@@ -139,18 +138,24 @@ fn normalize(
             }
             // Fragments are local to browsers and the GET broker rejects them.
             let fetch = Fetch::parse(url.split('#').next()?).ok()?;
-            if fetch.url().len() > MAX_URL_BYTES || !seen.insert(fetch.url().to_owned()) {
+            if fetch.url().len() > MAX_URL_BYTES {
                 return None;
             }
-            let title = excerpt(title.as_ref(), 160);
-            let snippet = excerpt(snippet.as_ref(), 320);
-            Some(json!({"title":title,"url":fetch.url(),"snippet":snippet}))
+            Some((title, fetch, snippet))
         })
         .peekable();
     entries.peek()?;
+    let mut seen = HashSet::new();
     let mut results = Vec::new();
     let mut serialized_bytes = 2; // Array brackets.
-    for entry in entries {
+    for (title, fetch, snippet) in entries {
+        let url = fetch.url();
+        if seen.contains(url) {
+            continue;
+        }
+        let title = excerpt(title.as_ref(), 160);
+        let snippet = excerpt(snippet.as_ref(), 320);
+        let entry = json!({"title":title,"url":url,"snippet":snippet});
         // Tool results are serialized as JSON strings within the message history.
         let encoded = serde_json::to_string(&entry.to_string()).unwrap();
         let entry_bytes = encoded.len() - 2 + usize::from(!results.is_empty());
@@ -158,6 +163,7 @@ fn normalize(
             continue;
         }
         serialized_bytes += entry_bytes;
+        seen.insert(url.to_owned());
         results.push(entry);
         if results.len() == MAX_RESULTS {
             break;
@@ -349,6 +355,29 @@ mod tests {
         assert_eq!(
             result["results"],
             json!([{"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""}])
+        );
+    }
+
+    #[test]
+    fn bing_search_keeps_a_shorter_result_for_the_same_url() {
+        let url_prefix = "https://docs.example.invalid/";
+        let fragment = "#guide";
+        let path = "x".repeat(MAX_URL_BYTES - url_prefix.len() - fragment.len());
+        let url = format!("{url_prefix}{path}");
+        let title = "&quot;".repeat(160);
+        let snippet = "\\".repeat(320);
+        let body = format!(
+            "<ol id='b_results'>
+                <li class='b_algo'><h2><a href='{url}'>{title}</a></h2>
+                    <p class='b_lineclamp2'>{snippet}</p></li>
+                <li class='b_algo'><h2><a href='{url}{fragment}'>Widget guide</a></h2></li>
+            </ol>"
+        );
+
+        let result = response(Engine::Bing, 200, &body);
+        assert_eq!(
+            result["results"],
+            json!([{"title":"Widget guide","url":url,"snippet":""}])
         );
     }
 
