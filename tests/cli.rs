@@ -14,7 +14,9 @@ fn cli(home: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_cognix"));
     c.env("HOME", home)
         .env_remove("COGNIX_MODEL")
-        .env_remove("COGNIX_OLLAMA_URL");
+        .env_remove("COGNIX_OLLAMA_URL")
+        .env_remove("COGNIX_SEARCH_ENGINE")
+        .env_remove("COGNIX_SEARXNG_URL");
     c
 }
 fn command(root: &Path, url: &str) -> Command {
@@ -76,6 +78,58 @@ fn final_answer() -> Reply {
     Reply::json(
         json!({"done":true,"message":{"role":"assistant","content":"All tests passed!\u{1b}[31m"}}),
     )
+}
+
+#[test]
+fn search_engine_selection_controls_cli_tool_availability() {
+    let project = tempfile::tempdir().unwrap();
+    let ollama = Server::new(|path, request| {
+        if path == "/api/chat" && request["messages"].as_array().unwrap().len() > 1 {
+            return final_answer();
+        }
+        ready(path, request)
+    });
+    let search = Server::new(|_, _| panic!("Unexpected search request"));
+    for (engine, has_endpoint, expected_search) in [
+        (None, false, false),
+        (None, true, true),
+        (Some("google"), true, false),
+    ] {
+        let mut cli = command(project.path(), &ollama.url);
+        cli.args(["--task", "Describe Widget API"]);
+        if has_endpoint {
+            cli.env("COGNIX_SEARXNG_URL", format!("{}/search", search.url));
+        }
+        if let Some(engine) = engine {
+            cli.env("COGNIX_SEARCH_ENGINE", engine);
+        }
+        let output = run(&mut cli, "");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        if engine.is_some() {
+            assert!(
+                stdout.contains("Direct Google search is disabled"),
+                "{stdout}"
+            );
+        }
+        let requests = ollama.requests.lock().unwrap();
+        let tools = requests.last().unwrap()["body"]["tools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "web_search"),
+            expected_search
+        );
+    }
+    let output = run(
+        command(project.path(), &ollama.url).env("COGNIX_SEARCH_ENGINE", "other"),
+        "",
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("COGNIX_SEARCH_ENGINE must be"));
+    assert!(search.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]

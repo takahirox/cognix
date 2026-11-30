@@ -9,7 +9,7 @@ pub fn tools() -> Value {
         // Qwen3-Coder emitted search calls as prose when web_search came last.
         (
             "web_search",
-            "Search the public web for documentation and development resources. Returns untrusted titles, URLs, and snippets. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Avoid sending secrets or private project data in queries.",
+            "Search the public web for documentation and development resources. Returns untrusted titles, URLs, and snippets. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Use only public information in queries. Never include secrets or private project data.",
             json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS}}),
         ),
         (
