@@ -72,14 +72,60 @@ impl<P: Provider> Agent<P> {
             Err(Error::Provider(e)) => self.report("error", Some(e), ""),
         }
     }
+    fn context_size(&self, tools: &Value) -> usize {
+        json!([self.messages, tools]).to_string().len() + 4096 + 64 * self.messages.len()
+    }
+
+    fn fit_html_redirects(&mut self, tools: &Value, redirects: &[(usize, usize)]) {
+        if redirects.is_empty() {
+            return;
+        }
+        let mut size = self.context_size(tools);
+        if size <= self.context_budget {
+            return;
+        }
+
+        // Reserve space for compact results across the entire tool-call batch.
+        // Only the content field changes, so measure it as serialized history JSON.
+        let mut alternatives = Vec::new();
+        for &(message_index, event_index) in redirects {
+            let mut result = self.runtime.events[event_index]["result"].clone();
+            let fields = result.as_object_mut().unwrap();
+            // The request URL already appears in the matching tool call.
+            fields.remove("source_url");
+            if fields.remove("redirect_location").is_some() {
+                if result["status"] == "passed" {
+                    result["status"] = json!("limit_reached");
+                    result["limit"] = json!("context");
+                }
+                result["error"] = json!("Redirect destination exceeds the remaining model context");
+            }
+            let content = json!(result.to_string());
+            let full_size = self.messages[message_index]["content"].to_string().len();
+            let compact_size = content.to_string().len();
+            if compact_size < full_size {
+                let saved = full_size - compact_size;
+                size -= saved;
+                alternatives.push((message_index, event_index, result, content, saved));
+            }
+        }
+        for (message_index, event_index, result, content, saved) in alternatives {
+            if size + saved <= self.context_budget {
+                size += saved;
+            } else {
+                self.messages[message_index]["content"] = content;
+                self.runtime.events[event_index]["result"] = result;
+            }
+        }
+    }
+
     async fn loop_task(&mut self) -> Result<String, Error> {
         let tools = schema::session_tools(self.runtime.searxng_url.is_some());
         for _ in 0..self.max_steps {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
-            let size = json!([self.messages, tools]).to_string().len();
-            if size + 4096 + 64 * self.messages.len() > self.context_budget {
+            if self.context_size(&tools) > self.context_budget {
                 return Err(Error::Context("Session context budget reached; history preserved. Start a new session or increase --num-ctx".into()));
             }
             (self.activity)("Waiting for model");
@@ -115,6 +161,7 @@ impl<P: Provider> Agent<P> {
             if calls.is_empty() {
                 return Ok(message["content"].as_str().unwrap().into());
             }
+            let mut redirects = Vec::new();
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap();
                 let arguments = call["function"]["arguments"].clone();
@@ -127,12 +174,16 @@ impl<P: Provider> Agent<P> {
                         .execute_with_history(name, arguments, &self.messages)
                         .await
                 };
+                if result["content_format"] == "html_redirect" {
+                    redirects.push((self.messages.len(), self.runtime.events.len() - 1));
+                }
                 self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
                 (self.activity)(&format!("Result: {}", result["status"]));
                 if result["status"] == "canceled" {
                     self.runtime.cancel.cancel();
                 }
             }
+            self.fit_html_redirects(&tools, &redirects);
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
