@@ -226,10 +226,12 @@ async fn search_and_redirected_documentation_reach_the_final_turn_with_the_defau
     );
     let page_url = format!("http://{addr}{page_path}");
     let start_path = "/docs";
+    let redirect_html = format!("<p>{}</p>", "Redirecting to the reference. ".repeat(500));
     let (addr, redirect) = raw_get(
         start_path,
         format!(
-            "HTTP/1.1 302 Found\r\nLocation: {page_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 302 Found\r\nLocation: {page_url}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{redirect_html}",
+            redirect_html.len()
         ),
     );
     let start_url = format!("http://{addr}{start_path}");
@@ -271,6 +273,7 @@ async fn search_and_redirected_documentation_reach_the_final_turn_with_the_defau
         .await;
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
     assert_eq!(report["steps"], 4);
+    assert_eq!(report["checks"][0]["result"]["redirect_location"], page_url);
     assert_eq!(report["checks"][1]["result"]["source_url"], page_url);
     assert_eq!(report["model_reply"], "Use widget.read() after opening it.");
     redirect.join().unwrap();
