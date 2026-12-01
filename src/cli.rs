@@ -139,6 +139,9 @@ pub struct Args {
     pub deny_network: Vec<String>,
     #[arg(long, env = "COGNIX_OLLAMA_URL", default_value = DEFAULT_OLLAMA_URL)]
     pub ollama_url: String,
+    /// Select a web search engine. Live routes are wiby and searxng.
+    #[arg(long, env = "COGNIX_SEARCH_ENGINE", value_name = "ENGINE")]
+    pub search_engine: Option<String>,
     #[arg(long, hide = true, alias = "dev-provision-model")]
     pub dev_launcher: bool,
     #[arg(long)]

@@ -292,16 +292,23 @@ impl Runtime {
         self.search_endpoint().err()
     }
 
-    fn search_endpoint(&self) -> Result<&str, &'static str> {
+    fn search_endpoint(&self) -> Result<Option<&str>, &'static str> {
+        // Exercise the normal reviewed GET path against local fixtures in tests.
+        #[cfg(test)]
+        if let Some(endpoint) = &self.search_fixture_endpoint {
+            return Ok(Some(endpoint));
+        }
         if let Some(reason) = self.search_engine.direct_restriction() {
-            // Exercise the normal reviewed GET path against local fixtures in tests.
-            #[cfg(test)]
-            if let Some(endpoint) = &self.search_fixture_endpoint {
-                return Ok(endpoint);
-            }
             return Err(reason);
         }
-        self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)
+        if self.search_engine == Engine::Searxng {
+            return self
+                .searxng_url
+                .as_deref()
+                .map(Some)
+                .ok_or(SEARXNG_UNCONFIGURED);
+        }
+        Ok(None)
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -640,7 +647,7 @@ impl Runtime {
         if name == "web_search" {
             let endpoint = self.search_endpoint()?;
             let query = args["query"].as_str().unwrap();
-            let fetch = self.search_engine.request(Some(endpoint), query)?;
+            let fetch = self.search_engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
                 &self.root,

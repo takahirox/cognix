@@ -29,6 +29,8 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
     }
     runtime.set_search_engine("searxng").unwrap();
     assert!(runtime.search_unavailability().is_none());
+    runtime.set_search_engine("wiby").unwrap();
+    assert_eq!(runtime.search_endpoint(), Ok(None));
 }
 
 #[cfg(target_os = "macos")]
@@ -96,7 +98,17 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
         }
     }
 
-    for (engine, name, fixture) in crate::web_search::DIRECT_FIXTURES {
+    let wiby = json!([
+        {"URL":"file:///etc/hosts","Title":"Invalid URL"},
+        {"URL":"https://docs.example.invalid/reference#example","Title":"Widget API & examples","Snippet":INJECTION},
+        {"URL":"https://docs.example.invalid/reference","Title":"Duplicate"},
+        {"URL":"https://docs.example.invalid/guide","Title":"Widget guide","Snippet":"","Description":"The guide"},
+    ]).to_string();
+    for (engine, name, fixture) in crate::web_search::DIRECT_FIXTURES.into_iter().chain([(
+        Engine::Wiby,
+        "wiby",
+        wiby.as_str(),
+    )]) {
         let project = tempfile::tempdir().unwrap();
         let page = Server::html(|path, _| {
             assert_eq!(path, "/reference");
@@ -107,12 +119,12 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             }
         });
         let page_url = format!("{}/reference", page.url);
-        let html = fixture
+        let body = fixture
             .replace("https://docs.example.invalid/reference", &page_url)
             .replace("Read the <b>public</b> reference.", INJECTION);
         let search = Server::html(move |_, _| Reply {
             status: 200,
-            body: html.clone(),
+            body: body.clone(),
             delay: Duration::ZERO,
         });
         let endpoint = format!("{}/search", search.url);
@@ -184,6 +196,12 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             .run("Find and read the public Widget API reference")
             .await;
         assert_eq!(report["model_reply"], "Use widget.open().", "{report}");
+        if engine == Engine::Wiby {
+            let result = &report["events"][0]["result"];
+            assert_eq!(result["attribution_url"], "https://wiby.me/");
+            assert_eq!(result["results"][1]["snippet"], "The guide");
+            assert!(crate::terminal::render(&report).contains("Search source: https://wiby.me/"));
+        }
         let sent = search.requests.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(

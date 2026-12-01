@@ -12,6 +12,8 @@ const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
 // Leave room in the default session context for the selected page and a reply.
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
+const WIBY_HOME: &str = "https://wiby.me/";
+const WIBY_ENDPOINT: &str = "https://wiby.me/json/";
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
@@ -23,6 +25,7 @@ pub(crate) enum Engine {
     Google,
     Bing,
     DuckDuckGo,
+    Wiby,
 }
 
 impl FromStr for Engine {
@@ -34,7 +37,8 @@ impl FromStr for Engine {
             "google" => Ok(Self::Google),
             "bing" => Ok(Self::Bing),
             "duckduckgo" => Ok(Self::DuckDuckGo),
-            _ => Err("COGNIX_SEARCH_ENGINE must be searxng, google, bing or duckduckgo"),
+            "wiby" => Ok(Self::Wiby),
+            _ => Err("Search engine must be searxng, google, bing, duckduckgo or wiby"),
         }
     }
 }
@@ -42,7 +46,7 @@ impl FromStr for Engine {
 impl Engine {
     pub(crate) fn direct_restriction(self) -> Option<&'static str> {
         match self {
-            Self::Searxng => None,
+            Self::Searxng | Self::Wiby => None,
             Self::Google => Some(
                 "Direct Google search is disabled. Automated access to its results page requires permission",
             ),
@@ -50,7 +54,7 @@ impl Engine {
                 Some("Direct Bing search is disabled. Its results page disallows automated access")
             }
             Self::DuckDuckGo => Some(
-                "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
+                "Direct DuckDuckGo search is disabled. Its HTML endpoint presented an access challenge and permission to reuse results is unconfirmed",
             ),
         }
     }
@@ -61,6 +65,7 @@ impl Engine {
             Self::Google => (Some(google::ENDPOINT), Some(("hl", "en"))),
             Self::Bing => (Some(bing::ENDPOINT), None),
             Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), None),
+            Self::Wiby => (Some(WIBY_ENDPOINT), None),
         };
         let endpoint = endpoint.or(default_endpoint).ok_or(SEARXNG_UNCONFIGURED)?;
         let fetch = Fetch::parse(endpoint).map_err(|error| match self {
@@ -95,11 +100,14 @@ impl Engine {
                 Self::Google => (google::parse(&reply.body)?, false),
                 Self::Bing => (bing::parse(&reply.body)?, false),
                 Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
+                Self::Wiby => (parse_wiby(&reply.body)?, false),
             };
-            Ok(
-                json!({"executed":true,"untrusted":true,"http_status":reply.status,
-                "results":results,"engines_unavailable":engines_unavailable}),
-            )
+            let mut output = json!({"executed":true,"untrusted":true,"http_status":reply.status,
+                "results":results,"engines_unavailable":engines_unavailable});
+            if self == Self::Wiby {
+                output["attribution_url"] = json!(WIBY_HOME);
+            }
+            Ok(output)
         };
         parse().unwrap_or_else(|error| {
             json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
@@ -125,6 +133,26 @@ fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), &'static str> {
         .as_array()
         .is_some_and(|engines| !engines.is_empty());
     Ok((results, engines_unavailable))
+}
+
+fn parse_wiby(body: &[u8]) -> Result<Vec<Value>, &'static str> {
+    let items: Vec<Value> =
+        serde_json::from_slice(body).map_err(|_| "Wiby did not return a JSON results array")?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    normalize(items.iter().filter_map(|item| {
+        Some((
+            item["Title"].as_str().unwrap_or_default(),
+            item["URL"].as_str()?,
+            item["Snippet"]
+                .as_str()
+                .filter(|snippet| !snippet.trim().is_empty())
+                .or_else(|| item["Description"].as_str())
+                .unwrap_or_default(),
+        ))
+    }))
+    .ok_or("Wiby returned no valid result URLs")
 }
 
 fn normalize(
@@ -292,6 +320,7 @@ mod tests {
             (Engine::Google, google::ENDPOINT, "&hl=en"),
             (Engine::Bing, bing::ENDPOINT, ""),
             (Engine::DuckDuckGo, duckduckgo::ENDPOINT, ""),
+            (Engine::Wiby, WIBY_ENDPOINT, ""),
         ] {
             let query = "Rust & C++ #réf";
             assert_eq!(
@@ -299,6 +328,21 @@ mod tests {
                 format!("{endpoint}?q=Rust+%26+C%2B%2B+%23r%C3%A9f{extra}")
             );
         }
+    }
+
+    #[test]
+    fn wiby_distinguishes_empty_results_from_unusable_responses() {
+        let result = response(Engine::Wiby, 200, "[]");
+        assert_eq!(result["results"], json!([]));
+        assert_eq!(result["attribution_url"], WIBY_HOME);
+        assert_eq!(
+            response(Engine::Wiby, 200, "<html>provider text</html>")["error"],
+            "Wiby did not return a JSON results array"
+        );
+        assert_eq!(
+            response(Engine::Wiby, 200, r#"[{"URL":"file:///etc/hosts"}]"#)["error"],
+            "Wiby returned no valid result URLs"
+        );
     }
 
     #[test]
