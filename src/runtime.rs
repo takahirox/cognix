@@ -46,6 +46,7 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Engine,
+    search_backoff: HashMap<String, (Instant, Duration)>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -259,6 +260,7 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: Engine::default(),
+            search_backoff: HashMap::new(),
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -649,6 +651,17 @@ impl Runtime {
             let query = args["query"].as_str().unwrap();
             let fetch = self.search_engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
+            if let Some(&(started, delay)) = self.search_backoff.get(&fetch.origin()) {
+                let remaining = delay.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    let seconds = remaining
+                        .as_secs()
+                        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                    return Err(format!(
+                        "Search provider rate limit is active. Retry in {seconds} seconds"
+                    ));
+                }
+            }
             let prepared = PreparedCommand::new(
                 &self.root,
                 vec!["curl".into(), fetch.url().into()],
@@ -849,8 +862,19 @@ impl Runtime {
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
-                let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                let origin = command
+                    .fetch
+                    .as_ref()
+                    .ok_or("Missing approved GET")?
+                    .origin();
+                let commands::CapturedGet {
+                    mut outcome,
+                    reply,
+                    rate_limit_delay,
+                } = commands::capture_get(command, &self.cancel, self.timeout)?;
+                if let Some(delay) = rate_limit_delay {
+                    self.search_backoff.insert(origin, (Instant::now(), delay));
+                }
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");

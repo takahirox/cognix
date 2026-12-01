@@ -38,20 +38,34 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen_with_content_type(listener, "application/json", handler)
+        Self::listen_with_headers(listener, "application/json", "", handler)
     }
 
     pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
-        Self::listen_with_content_type(
+        Self::listen_with_headers(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             "text/html",
+            "",
             handler,
         )
     }
 
-    fn listen_with_content_type(
+    pub fn with_headers(
+        headers: &'static str,
+        handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
+    ) -> Self {
+        Self::listen_with_headers(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            "application/json",
+            headers,
+            handler,
+        )
+    }
+
+    fn listen_with_headers(
         listener: TcpListener,
         content_type: &'static str,
+        headers: &'static str,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
         listener.set_nonblocking(true).unwrap();
@@ -82,7 +96,7 @@ impl Server {
                     std::thread::sleep(reply.delay);
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
                         reply.body.len(),
                         reply.body
