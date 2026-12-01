@@ -4,8 +4,8 @@ use crate::{
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
     network::{
-        BrokerResponse, CURL, Fetch, GetStatus, MAX_BROKER_BODY, MAX_BROKER_HEADERS,
-        MAX_BROKER_OUTPUT, response_head,
+        BrokerResponse, CURL, Fetch, GetStatus, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
+        downloaded_response, response_head,
     },
     schema,
     web_search::SearxngResponse,
@@ -574,7 +574,7 @@ pub fn run(
 
 pub(crate) struct GetEvidence {
     pub status: GetStatus,
-    pub upstream_restriction: Option<&'static str>,
+    pub follow_up_block: Option<&'static str>,
 }
 
 pub(crate) fn run_command(
@@ -589,12 +589,29 @@ pub(crate) fn run_command(
         return Err("Command broker does not match the prepared permissions".into());
     }
     // The restriction can appear after the model-facing output limit.
-    let capture_limit = if inspect_searxng {
-        limit.max(MAX_BROKER_OUTPUT)
+    let (capture_limit, get_capture) = if inspect_searxng {
+        (limit.max(MAX_BROKER_OUTPUT), GetCapture::InspectSearxng)
     } else {
-        limit
+        (limit, GetCapture::Direct)
     };
-    let (mut result, output) = capture(prepared, cancel, timeout, capture_limit, broker, false)?;
+    let (mut result, output) = capture(
+        prepared,
+        cancel,
+        timeout,
+        capture_limit,
+        broker,
+        get_capture,
+    )?;
+    let downloaded =
+        if inspect_searxng && matches!(result["status"].as_str(), Some("passed" | "failed")) {
+            downloaded_response(&output).ok()
+        } else {
+            None
+        };
+    // Do not expose curl's internal footer or HTTP trailers as response body.
+    let output = &output[..downloaded
+        .as_ref()
+        .map_or(output.len(), |(_, body)| body.end)];
     let mut evidence = None;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
@@ -602,21 +619,16 @@ pub(crate) fn run_command(
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = response_head(header) {
-                let body = &output[head.body_start..];
-                let upstream_restriction = if inspect_searxng
-                    && (200..300).contains(&head.status)
-                    && result["status"] == "passed"
-                    && body.len() <= MAX_BROKER_BODY
-                {
-                    SearxngResponse::parse(body)
-                        .ok()
-                        .and_then(|res| res.restriction)
+                let follow_up_block = if result["status"] == "passed" {
+                    downloaded.and_then(|(_, body)| {
+                        SearxngResponse::get_follow_up_block(head.status, &output[body])
+                    })
                 } else {
                     None
                 };
                 evidence = Some(GetEvidence {
                     status: head.get_status(),
-                    upstream_restriction,
+                    follow_up_block,
                 });
                 if inspect_searxng
                     && !head.is_successful_html()
@@ -703,7 +715,14 @@ pub(crate) fn capture_get(
     timeout: Duration,
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut outcome, bytes) = capture(prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut outcome, bytes) = capture(
+        prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        GetCapture::Broker,
+    )?;
     // Keep the status and cooldown even if the response body is incomplete or too large.
     let status =
         response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]).map(|head| head.get_status());
@@ -726,13 +745,20 @@ pub(crate) fn capture_get(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GetCapture {
+    Direct,
+    InspectSearxng,
+    Broker,
+}
+
 fn capture(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-    broker_reply: bool,
+    get_capture: GetCapture,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -763,10 +789,10 @@ fn capture(
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
             // this boundary. The reviewed URL is the only outbound request.
-            command.current_dir(&scratch).args(if broker_reply {
-                fetch.broker_args()
-            } else {
-                fetch.args()
+            command.current_dir(&scratch).args(match get_capture {
+                GetCapture::Direct => fetch.args(),
+                GetCapture::InspectSearxng => fetch.args_with_body_size(),
+                GetCapture::Broker => fetch.broker_args(),
             });
         } else {
             #[cfg(target_os = "macos")]
@@ -873,7 +899,7 @@ fn capture(
     let mut output = Vec::new();
     // Only a direct, model-facing HTML GET uses the larger transport budget.
     // Keep the normal raw output cap for every other command and media type.
-    let mut get_html = if prepared.fetch.is_some() && !broker_reply {
+    let mut get_html = if prepared.fetch.is_some() && get_capture != GetCapture::Broker {
         None
     } else {
         Some(false)

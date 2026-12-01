@@ -684,10 +684,16 @@ impl Runtime {
         if args["http_get"] == true {
             prepared.enable_broker()?;
         }
+        let mut plan = prepared.plan();
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
+            if self
+                .search_fetch_for_get(Some(fetch))
+                .is_some_and(|(_, engine)| engine == Engine::Searxng)
+            {
+                plan.evidence["effective_argv"] = json!(fetch.args_with_body_size());
+            }
         }
-        let plan = prepared.plan();
         Ok((PreparedAction::Command(prepared), plan))
     }
 
@@ -721,20 +727,26 @@ impl Runtime {
         Ok(())
     }
 
-    fn selected_search_fetch<'a>(&self, fetch: Option<&'a Fetch>) -> Option<&'a Fetch> {
+    fn search_fetch_for_get<'a>(&self, fetch: Option<&'a Fetch>) -> Option<(&'a Fetch, Engine)> {
         let fetch = fetch?;
+        if Engine::Searxng
+            .endpoint(self.searxng_url.as_deref())
+            .is_ok_and(|configured| fetch.endpoint() == configured.endpoint())
+        {
+            return Some((fetch, Engine::Searxng));
+        }
         let selected = self
             .search_engine
             .endpoint(self.search_endpoint().ok()?)
             .ok()?;
-        (fetch.endpoint() == selected.url()).then_some(fetch)
+        (fetch.endpoint() == selected.endpoint()).then_some((fetch, self.search_engine))
     }
 
     fn record_search_response(
         &mut self,
         fetch: Option<&Fetch>,
         status: Option<GetStatus>,
-        upstream_restriction: Option<&'static str>,
+        follow_up_block: Option<&'static str>,
     ) {
         let (Some(fetch), Some(status)) = (fetch, status) else {
             return;
@@ -745,7 +757,7 @@ impl Runtime {
         } else if let Some(delay) = status.rate_limit_delay {
             self.search_backoff
                 .insert(fetch.endpoint().into(), (Instant::now(), delay));
-        } else if let Some(reason) = upstream_restriction {
+        } else if let Some(reason) = follow_up_block {
             // SearXNG's JSON provides no upstream retry delay.
             self.blocked_search_endpoints
                 .insert(fetch.endpoint().into(), reason);
@@ -848,18 +860,16 @@ impl Runtime {
                 job.deadline.saturating_duration_since(Instant::now()),
             )
             .and_then(|get| {
-                let search_fetch = self.selected_search_fetch(fetch.fetch.as_ref());
-                let restriction = get.reply.as_ref().and_then(|reply| {
-                    if search_fetch.is_some()
-                        && self.search_engine == Engine::Searxng
-                        && (200..300).contains(&reply.status)
-                    {
-                        SearxngResponse::parse(&reply.body).ok()?.restriction
+                if let Some((fetch, engine)) = self.search_fetch_for_get(fetch.fetch.as_ref()) {
+                    let follow_up_block = if engine == Engine::Searxng {
+                        get.reply.as_ref().and_then(|reply| {
+                            SearxngResponse::get_follow_up_block(reply.status, &reply.body)
+                        })
                     } else {
                         None
-                    }
-                });
-                self.record_search_response(search_fetch, get.status, restriction);
+                    };
+                    self.record_search_response(Some(fetch), get.status, follow_up_block);
+                }
                 if let Some(status) = get.status {
                     event["http_status"] = json!(status.code);
                 }
@@ -919,20 +929,20 @@ impl Runtime {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                let search_fetch = self.selected_search_fetch(command.fetch.as_ref());
+                let search_fetch = self.search_fetch_for_get(command.fetch.as_ref());
                 let (result, evidence) = commands::run_command(
                     &command,
                     &self.cancel,
                     self.timeout,
                     self.output_limit,
                     None,
-                    search_fetch.is_some() && self.search_engine == Engine::Searxng,
+                    search_fetch.is_some_and(|(_, engine)| engine == Engine::Searxng),
                 )?;
                 if let Some(evidence) = evidence {
                     self.record_search_response(
-                        search_fetch,
+                        search_fetch.map(|(fetch, _)| fetch),
                         Some(evidence.status),
-                        evidence.upstream_restriction,
+                        evidence.follow_up_block,
                     );
                 }
                 Ok(result)
@@ -944,7 +954,7 @@ impl Runtime {
                     reply,
                     status,
                 } = commands::capture_get(&command, &self.cancel, self.timeout)?;
-                let search_fetch = self.selected_search_fetch(command.fetch.as_ref());
+                let search_fetch = command.fetch.as_ref();
                 self.record_search_response(search_fetch, status, None);
                 if let Some(status) = status {
                     outcome["http_status"] = json!(status.code);
