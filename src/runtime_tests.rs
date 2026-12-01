@@ -35,6 +35,96 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn rate_limited_search_keeps_queued_queries_local() {
+    use crate::{Error, agent::Agent, provider::Provider};
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
+
+    struct SearchBatch;
+    impl Provider for SearchBatch {
+        async fn chat(
+            &mut self,
+            history: &[Value],
+            _: &Value,
+            _: &Cancellation,
+        ) -> Result<Value, Error> {
+            if history.last().unwrap()["role"] == "user" {
+                let calls = ["first query", "queued query"].map(
+                    |query| json!({"function":{"name":"web_search","arguments":{"query":query}}}),
+                );
+                Ok(json!({"role":"assistant","content":"","tool_calls":calls}))
+            } else {
+                Ok(json!({"role":"assistant","content":"Finished"}))
+            }
+        }
+    }
+
+    for engine in [Engine::Searxng, Engine::Wiby] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let search = Server::with_headers("Retry-After: 300\r\n", move |path, _| {
+            if path.starts_with("/search?q=first+query") {
+                Reply {
+                    status: 429,
+                    body: "untrusted error body".into(),
+                    delay: Duration::ZERO,
+                }
+            } else if engine == Engine::Searxng {
+                Reply::json(json!({"results":[]}))
+            } else {
+                Reply::json(json!([]))
+            }
+        });
+        let endpoint = format!("{}/search", search.url);
+        runtime.search_engine = engine;
+        if engine == Engine::Searxng {
+            runtime.searxng_url = Some(endpoint);
+        } else {
+            runtime.search_fixture_endpoint = Some(endpoint);
+        }
+        let mut agent = Agent::new(SearchBatch, runtime);
+        let report = agent.run("Look up the documentation").await;
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{engine:?}: {report}");
+        assert_eq!(events[0]["result"]["http_status"], 429);
+        assert_eq!(events[0]["result"]["executed"], true);
+        assert!(
+            !events[0]["result"]
+                .to_string()
+                .contains("untrusted error body")
+        );
+        assert_eq!(
+            events[1]["result"]["executed"], false,
+            "{engine:?}: {report}"
+        );
+        assert_eq!(approvals.get(), 1);
+        assert_eq!(search.requests.lock().unwrap().len(), 1);
+
+        let (started, delay) = agent.runtime.search_backoff.get_mut(&search.url).unwrap();
+        assert_eq!(*delay, Duration::from_secs(300));
+        // Expire the cooldown without sleeping for the provider's requested delay.
+        *delay = started.elapsed();
+        let retry = agent
+            .runtime
+            .execute("web_search", json!({"query":"queued query"}));
+        assert_eq!(retry["status"], "ok", "{retry}");
+        assert_eq!(approvals.get(), 2);
+        assert_eq!(search.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation() {
     use crate::{
         Error,

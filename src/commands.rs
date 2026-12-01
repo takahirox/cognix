@@ -19,7 +19,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[cfg(target_os = "macos")]
@@ -658,28 +658,44 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+    capture_get(prepared, cancel, timeout)?
+        .reply
+        .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+}
+
+pub(crate) struct CapturedGet {
+    pub outcome: Value,
+    pub reply: Option<BrokerResponse>,
+    pub rate_limit_delay: Option<Duration>,
 }
 
 pub(crate) fn capture_get(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<(Value, Option<BrokerResponse>), String> {
+) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    let (mut outcome, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    // Respect a known rate limit even if the error body fails to finish or exceeds the cap.
+    let rate_limit_delay = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)])
+        .and_then(|head| head.rate_limit_delay(SystemTime::now()));
+    let reply = if outcome["status"] == "passed" {
+        match fetch.broker_response(bytes) {
+            Ok(reply) => Some(reply),
+            Err(error) => {
+                outcome["status"] = json!("failed");
+                outcome["error"] = json!(error);
+                None
+            }
         }
-    }
+    } else {
+        None
+    };
+    Ok(CapturedGet {
+        outcome,
+        reply,
+        rate_limit_delay,
+    })
 }
 
 fn capture(

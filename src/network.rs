@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(crate) const CURL: &str = "/usr/bin/curl";
@@ -31,6 +31,41 @@ pub(crate) struct ResponseHead<'a> {
 impl ResponseHead<'_> {
     fn lines(&self) -> impl Iterator<Item = &[u8]> {
         self.fields.split(|&byte| byte == b'\n')
+    }
+
+    fn single_field(&self, field: &[u8]) -> Option<&str> {
+        let mut value = None;
+        let mut previous_matched = false;
+        for line in self.lines() {
+            if previous_matched && matches!(line.first(), Some(b' ' | b'\t')) {
+                return None;
+            }
+            let mut parts = line.splitn(2, |&b| b == b':');
+            previous_matched = parts.next()?.eq_ignore_ascii_case(field);
+            if previous_matched {
+                if value.is_some() {
+                    return None;
+                }
+                let raw = parts.next()?;
+                value = Some(std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw)).ok()?);
+            }
+        }
+        Some(value?.trim_matches([' ', '\t']))
+    }
+
+    pub(crate) fn rate_limit_delay(&self, now: SystemTime) -> Option<Duration> {
+        const DEFAULT_DELAY: Duration = Duration::from_secs(60);
+        (self.status == 429).then(|| self.retry_after(now).unwrap_or(DEFAULT_DELAY))
+    }
+
+    fn retry_after(&self, now: SystemTime) -> Option<Duration> {
+        let value = self.single_field(b"retry-after")?;
+        if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+            // A delay too large to represent must never turn into a short retry.
+            return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+        }
+        let date = httpdate::parse_http_date(value).ok()?;
+        Some(date.duration_since(now).unwrap_or_default())
     }
 
     pub(crate) fn is_successful_html(&self) -> bool {
@@ -214,32 +249,10 @@ impl Fetch {
     }
 
     pub(crate) fn redirect(&self, head: &ResponseHead<'_>) -> Option<Self> {
-        if matches!(head.status, 300 | 301 | 302 | 303 | 307 | 308) {
-            self.redirect_location(head.lines())
-        } else {
-            None
+        if !matches!(head.status, 300 | 301 | 302 | 303 | 307 | 308) {
+            return None;
         }
-    }
-
-    fn redirect_location<'a>(&self, lines: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
-        let mut location = None;
-        let mut previous_was_location = false;
-        for line in lines {
-            if previous_was_location && matches!(line.first(), Some(b' ' | b'\t')) {
-                return None;
-            }
-            let mut parts = line.splitn(2, |&b| b == b':');
-            previous_was_location = parts.next()?.eq_ignore_ascii_case(b"location");
-            if previous_was_location {
-                if location.is_some() {
-                    return None;
-                }
-                let value = parts.next()?;
-                location =
-                    Some(std::str::from_utf8(value.strip_suffix(b"\r").unwrap_or(value)).ok()?);
-            }
-        }
-        let location = location?.trim_matches([' ', '\t']);
+        let location = head.single_field(b"location")?;
         if location.is_empty() || !valid_url_characters(location) {
             return None;
         }
@@ -378,6 +391,33 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_delay_uses_the_final_response_retry_after() {
+        let now = httpdate::parse_http_date("Sat, 31 Oct 2026 12:00:00 GMT").unwrap();
+        for (headers, seconds) in [
+            ("rEtrY-AfTer:\t300", 300),
+            ("Retry-After: Sat, 31 Oct 2026 12:10:00 GMT", 600),
+            ("Retry-After: Sat, 31 Oct 2026 11:59:00 GMT", 0),
+            ("Retry-After: 0", 0),
+            ("Retry-After: 999999999999999999999", u64::MAX),
+            ("Retry-After: -5", 60),
+            ("Retry-After: 0\r\nRetry-After: 300", 60),
+            ("Content-Length: 0", 60),
+        ] {
+            let response = format!(
+                "HTTP/1.1 103 Early Hints\r\nRetry-After: 0\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n{headers}\r\n\r\n"
+            );
+            let head = response_head(response.as_bytes()).unwrap();
+            assert_eq!(
+                head.rate_limit_delay(now),
+                Some(Duration::from_secs(seconds)),
+                "{headers}"
+            );
+        }
+        let ok = response_head(b"HTTP/1.1 200 OK\r\nRetry-After: 300\r\n\r\n").unwrap();
+        assert_eq!(ok.rate_limit_delay(now), None);
+    }
 
     #[test]
     fn broker_only_exposes_a_single_valid_redirect_location() {
