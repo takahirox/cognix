@@ -46,6 +46,7 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Engine,
+    search_limited_engine: Option<Engine>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -259,6 +260,7 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: Engine::default(),
+            search_limited_engine: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -289,19 +291,19 @@ impl Runtime {
     }
 
     pub fn search_unavailability(&self) -> Option<&'static str> {
-        self.search_endpoint().err()
+        (self.search_engine == Engine::Searxng && self.searxng_url.is_none())
+            .then_some(SEARXNG_UNCONFIGURED)
     }
 
-    fn search_endpoint(&self) -> Result<&str, &'static str> {
-        if let Some(reason) = self.search_engine.direct_restriction() {
-            // Exercise the normal reviewed GET path against local fixtures in tests.
-            #[cfg(test)]
-            if let Some(endpoint) = &self.search_fixture_endpoint {
-                return Ok(endpoint);
-            }
-            return Err(reason);
+    fn search_endpoint_override(&self) -> Option<&str> {
+        if self.search_engine == Engine::Searxng {
+            return self.searxng_url.as_deref();
         }
-        self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)
+        // Exercise the reviewed GET path against a loopback provider in tests.
+        #[cfg(test)]
+        return self.search_fixture_endpoint.as_deref();
+        #[cfg(not(test))]
+        None
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -638,9 +640,15 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let endpoint = self.search_endpoint()?;
+            if self.search_limited_engine == Some(self.search_engine) {
+                return Err(
+                    "Search stopped for this task because the provider restricted access".into(),
+                );
+            }
             let query = args["query"].as_str().unwrap();
-            let fetch = self.search_engine.request(Some(endpoint), query)?;
+            let fetch = self
+                .search_engine
+                .request(self.search_endpoint_override(), query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
                 &self.root,
@@ -853,6 +861,9 @@ impl Runtime {
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
+                    }
+                    if engine.access_limited(&result) {
+                        self.search_limited_engine = Some(engine);
                     }
                     return Ok(result);
                 }
@@ -1084,6 +1095,7 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
+        self.search_limited_engine = None;
     }
 
     pub(crate) async fn execute_with_history(

@@ -460,3 +460,53 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #40 direct search validation
+
+The [maintainer clarification](https://github.com/takahirox/cognix/issues/40#issuecomment-7302531183)
+authorizes implementing the three explicitly selected HTML routes. Permission
+for a particular use depends on the provider's access conditions listed in the
+[README](../README.md#search-the-web-and-read-documentation). SearXNG's engine
+sources were technical references. Google and Bing use search-page GETs and
+parse result cards. SearXNG's DuckDuckGo module uses a form POST to its non-JavaScript
+HTML search page. Cognix uses the existing first-page GET to that page and its
+original Rust parsers and synthetic fixtures. [Google reference](https://github.com/searxng/searxng/blob/master/searx/engines/google.py) · [Bing reference](https://github.com/searxng/searxng/blob/master/searx/engines/bing.py) · [DuckDuckGo reference](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py)
+
+The CLI tests use a loopback model to check tool availability with each
+direct engine selected and no SearXNG configuration. They then check each
+engine's fixed HTTPS GET scope, query encoding and refusal at the approval
+prompt with a SearXNG endpoint also configured. The loopback adapter tests
+exercise the approved search, HTML parsing and separate documentation GET
+in manual and automatic review modes, as well as hard origin denials and
+untrusted results. A direct-route regression test confirms that an HTTP 403,
+HTTP 429 or recognized challenge stops further searches for the task before
+another approval or provider request.
+
+| Direct route | Live search evidence |
+| --- | --- |
+| Google | Untested. The trial lacked the express permission Google requires for automated Search queries. Google's robots file disallows ordinary `/search` crawling. |
+| Bing | Untested. Bing's robots file disallows `/search` crawling, and no authorization covering the automated integration was available for the trial. |
+| DuckDuckGo | The maintainer reported a verification challenge on an earlier attempt. The current run made no live search request because access and organic-result reuse for this integration were unconfirmed. [Maintainer note](https://github.com/takahirox/cognix/issues/40#issuecomment-7302464583) |
+
+On December 1, 2026 (JST), a release CLI installed into a temporary Cargo root
+ran with local Ollama 0.34.4 and the existing `qwen3-coder:30b` model on Apple
+Silicon macOS 27.2.1. In manual mode with `COGNIX_SEARCH_ENGINE=duckduckgo`,
+Ollama proposed `web_search` for `Python pathlib official documentation`.
+The trial driver declined the displayed provider request. Cognix recorded
+`executed=false` and exited 1, without any provider response or discovered URL.
+
+In a separate retrieval-only task with search configuration unset, the prompt
+supplied `https://docs.python.org/3/library/pathlib.html`. The first proposal
+added `http_get=true` and was rejected before execution. With `http_get=false`
+explicit in the retry prompt, the driver approved the displayed exact GET.
+Cognix recorded HTTP 200, exit 0, and a readable excerpt with headings and
+code examples. Ollama used the excerpt to explain pure and concrete paths.
+
+`cargo test --locked --offline --all-targets` passed 165 tests, with one opt-in
+local reviewer evaluation skipped. Formatting, Clippy with warnings denied,
+the documentation checker, the release installation, and `git diff --check`
+passed.
+
+Issue #40 remains open. The no-configuration live direct search and the
+Ollama discovery-to-retrieval trial still require a direct route that permits
+the intended automated use and returns organic results.

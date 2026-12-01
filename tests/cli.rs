@@ -93,7 +93,10 @@ fn search_engine_selection_controls_cli_tool_availability() {
     for (engine, has_endpoint, expected_search) in [
         (None, false, false),
         (None, true, true),
-        (Some("google"), true, false),
+        (Some("searxng"), false, false),
+        (Some("google"), false, true),
+        (Some("bing"), false, true),
+        (Some("duckduckgo"), false, true),
     ] {
         let mut cli = command(project.path(), &ollama.url);
         cli.args(["--task", "Describe Widget API"]);
@@ -106,12 +109,6 @@ fn search_engine_selection_controls_cli_tool_availability() {
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
-        if engine.is_some() {
-            assert!(
-                stdout.contains("Direct Google search is disabled"),
-                "{stdout}"
-            );
-        }
         let requests = ollama.requests.lock().unwrap();
         let tools = requests.last().unwrap()["body"]["tools"]
             .as_array()
@@ -130,6 +127,72 @@ fn search_engine_selection_controls_cli_tool_availability() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("COGNIX_SEARCH_ENGINE must be"));
     assert!(search.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn selected_direct_search_requests_cli_approval_for_its_own_destination() {
+    let project = tempfile::tempdir().unwrap();
+    let searxng = Server::new(|_, _| panic!("Direct search must not use SearXNG"));
+    let ollama = Server::new(|path, request| {
+        let last = request["messages"].as_array().and_then(|m| m.last());
+        match (path, last.and_then(|message| message["role"].as_str())) {
+            ("/api/chat", Some("user"))
+                if !request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "cognix_probe") =>
+            {
+                tool("web_search", json!({"query":"Widget API & examples"}))
+            }
+            ("/api/chat", Some("tool")) => {
+                let result: Value =
+                    serde_json::from_str(last.unwrap()["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["status"], "denied");
+                assert_eq!(result["executed"], false);
+                final_answer()
+            }
+            _ => ready(path, request),
+        }
+    });
+    for (engine, expected_url) in [
+        (
+            "google",
+            "https://www.google.com/search?q=Widget+API+%26+examples&hl=en",
+        ),
+        (
+            "bing",
+            "https://www.bing.com/search?q=Widget+API+%26+examples",
+        ),
+        (
+            "duckduckgo",
+            "https://html.duckduckgo.com/html/?q=Widget+API+%26+examples",
+        ),
+    ] {
+        let out = run(
+            command(project.path(), &ollama.url)
+                .env("COGNIX_SEARCH_ENGINE", engine)
+                .env("COGNIX_SEARXNG_URL", format!("{}/search", searxng.url))
+                .args(["--task", "Find documentation for Widget API"]),
+            "n\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{stdout}");
+        assert_eq!(
+            stdout.matches("Approve this action?").count(),
+            1,
+            "{stdout}"
+        );
+        assert!(stdout.contains("Proposed web search:"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("\"url\":\"{expected_url}\"")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("\"method\":\"GET\""), "{stdout}");
+        assert!(stdout.contains("\"redirects\":false"), "{stdout}");
+        assert!(stdout.contains("\"executed\":false"), "{stdout}");
+    }
+    assert!(searxng.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]

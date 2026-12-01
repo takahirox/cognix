@@ -12,6 +12,7 @@ const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
 // Leave room in the default session context for the selected page and a reply.
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
+const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
@@ -40,21 +41,6 @@ impl FromStr for Engine {
 }
 
 impl Engine {
-    pub(crate) fn direct_restriction(self) -> Option<&'static str> {
-        match self {
-            Self::Searxng => None,
-            Self::Google => Some(
-                "Direct Google search is disabled. Automated access to its results page requires permission",
-            ),
-            Self::Bing => {
-                Some("Direct Bing search is disabled. Its results page disallows automated access")
-            }
-            Self::DuckDuckGo => Some(
-                "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
-            ),
-        }
-    }
-
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
         let (default_endpoint, extra_params) = match self {
             Self::Searxng => (None, Some(("format", "json"))),
@@ -104,6 +90,12 @@ impl Engine {
         parse().unwrap_or_else(|error| {
             json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
         })
+    }
+
+    pub(crate) fn access_limited(self, result: &Value) -> bool {
+        self != Self::Searxng
+            && (matches!(result["http_status"].as_u64(), Some(401 | 403 | 429 | 451))
+                || result["error"].as_str() == Some(ACCESS_CHALLENGE))
     }
 }
 
@@ -192,7 +184,7 @@ impl Markup {
         let page = Html::parse_document(std::str::from_utf8(body).map_err(|_| malformed)?);
         let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
         if page.select(&selector(self.challenge)).next().is_some() {
-            return Err("Search provider returned an access challenge");
+            return Err(ACCESS_CHALLENGE);
         }
         let cards = selector(self.cards);
         let link = selector(self.link);

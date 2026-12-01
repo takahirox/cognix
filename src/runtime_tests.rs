@@ -4,33 +4,6 @@ use super::*;
 #[path = "../tests/common/mod.rs"]
 mod http_fixture;
 
-#[test]
-fn disabled_direct_search_engines_never_fall_back_to_searxng() {
-    let project = tempfile::tempdir().unwrap();
-    let mut runtime = Runtime::new(
-        project.path(),
-        Box::new(|_, _| panic!("Disabled search must not ask for approval")),
-        Cancellation::default(),
-    )
-    .unwrap();
-    assert!(runtime.search_unavailability().is_some());
-    runtime.searxng_url = Some("https://search.example.invalid/search".into());
-    assert!(runtime.search_unavailability().is_none());
-    assert!(runtime.set_search_engine("unknown").is_err());
-    assert!(runtime.search_unavailability().is_none());
-
-    for (_, name, _) in crate::web_search::DIRECT_FIXTURES {
-        runtime.set_search_engine(name).unwrap();
-        let reason = runtime.search_unavailability().unwrap();
-        assert!(reason.contains("disabled"));
-        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
-        assert_eq!(result["error"], reason);
-        assert_eq!(result["executed"], false);
-    }
-    runtime.set_search_engine("searxng").unwrap();
-    assert!(runtime.search_unavailability().is_none());
-}
-
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation() {
@@ -200,6 +173,52 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             assert!(approvals[0].contains(QUERY) && approvals[0].contains(&search_url));
             assert!(approvals[1].contains(&page_url));
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn direct_search_stops_for_the_task_after_provider_access_limits() {
+    use http_fixture::{Reply, Server};
+
+    for (name, status, body, reason) in [
+        ("google", 403, "", "denied access"),
+        ("bing", 429, "", "rate limit"),
+        (
+            "duckduckgo",
+            200,
+            "<form id='challenge-form'></form>",
+            "access challenge",
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let search = Server::html(move |_, _| Reply {
+            status,
+            body: body.into(),
+            delay: Duration::ZERO,
+        });
+        let mut approved = false;
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                assert!(!approved, "A blocked retry reached approval");
+                approved = true;
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.set_search_engine(name).unwrap();
+        runtime.search_fixture_endpoint = Some(format!("{}/search", search.url));
+
+        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
+        assert_eq!(result["status"], "failed", "{name}: {result}");
+        assert_eq!(result["http_status"], status);
+        assert!(result["error"].as_str().unwrap().contains(reason));
+        let retry = runtime.execute("web_search", json!({"query":"Widget docs"}));
+        assert_eq!(retry["executed"], false);
+        assert!(retry["error"].as_str().unwrap().contains("this task"));
+        assert_eq!(search.requests.lock().unwrap().len(), 1);
     }
 }
 
