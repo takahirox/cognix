@@ -4,10 +4,11 @@ use crate::{
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
     network::{
-        BrokerResponse, CURL, Fetch, GetStatus, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
-        response_head,
+        BrokerResponse, CURL, Fetch, GetStatus, MAX_BROKER_BODY, MAX_BROKER_HEADERS,
+        MAX_BROKER_OUTPUT, response_head,
     },
     schema,
+    web_search::SearxngResponse,
 };
 use serde_json::{Value, json};
 use std::{
@@ -568,7 +569,12 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_command(&prepared, cancel, timeout, limit, None).map(|(result, _)| result)
+    run_command(&prepared, cancel, timeout, limit, None, false).map(|(result, _)| result)
+}
+
+pub(crate) struct GetEvidence {
+    pub status: GetStatus,
+    pub upstream_restriction: Option<&'static str>,
 }
 
 pub(crate) fn run_command(
@@ -577,19 +583,49 @@ pub(crate) fn run_command(
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-) -> Result<(Value, Option<GetStatus>), String> {
+    inspect_searxng: bool,
+) -> Result<(Value, Option<GetEvidence>), String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(prepared, cancel, timeout, limit, broker, false)?;
-    let mut status = None;
+    // The restriction can appear after the model-facing output limit.
+    let capture_limit = if inspect_searxng {
+        limit.max(MAX_BROKER_OUTPUT)
+    } else {
+        limit
+    };
+    let (mut result, output) = capture(prepared, cancel, timeout, capture_limit, broker, false)?;
+    let mut evidence = None;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = response_head(header) {
-                status = Some(head.get_status());
+                let body = &output[head.body_start..];
+                let upstream_restriction = if inspect_searxng
+                    && (200..300).contains(&head.status)
+                    && result["status"] == "passed"
+                    && body.len() <= MAX_BROKER_BODY
+                {
+                    SearxngResponse::parse(body)
+                        .ok()
+                        .and_then(|res| res.restriction)
+                } else {
+                    None
+                };
+                evidence = Some(GetEvidence {
+                    status: head.get_status(),
+                    upstream_restriction,
+                });
+                if inspect_searxng
+                    && !head.is_successful_html()
+                    && output.len() > limit
+                    && result["status"] == "passed"
+                {
+                    result["status"] = json!("limit_reached");
+                    result["limit"] = json!("time or output");
+                }
                 result["http_status"] = json!(head.status);
                 if head.status >= 400 && result["status"] == "failed" && result["error"].is_null() {
                     result["error"] = json!(format!("GET returned HTTP {}", head.status));
@@ -604,7 +640,7 @@ pub(crate) fn run_command(
                         result["redirect_location"] = json!(location.url());
                         // Keep complete header-only redirects compact for follow-up GETs.
                         if output.len() == head.body_start && result["status"] == "passed" {
-                            return Ok((result, status));
+                            return Ok((result, evidence));
                         }
                     } else {
                         if result["status"] == "passed" {
@@ -620,22 +656,22 @@ pub(crate) fn run_command(
                     }
                 } else if head.is_successful_html() {
                     if cancel.is_canceled() {
-                        return Ok((result, status));
+                        return Ok((result, evidence));
                     }
                     let (text, truncated) =
                         documentation::extract(&output[head.body_start..], limit);
                     result["output"] = json!(text);
                     result["content_format"] = json!("readable_html");
                     result["truncated"] = json!(truncated || result["status"] != "passed");
-                    return Ok((result, status));
+                    return Ok((result, evidence));
                 }
                 // Location validation and body suppression are independent.
                 if html_redirect {
-                    return Ok((result, status));
+                    return Ok((result, evidence));
                 }
             } else if header.len() == MAX_BROKER_HEADERS {
                 result["error"] = json!("HTTP response exceeded the header size limit");
-                return Ok((result, status));
+                return Ok((result, evidence));
             }
             if result["status"] == "failed" && result["error"].is_null() {
                 result["error"] = json!("Could not complete the HTTP(S) GET");
@@ -652,7 +688,7 @@ pub(crate) fn run_command(
         }
         result["output"] = json!(decoded);
     }
-    Ok((result, status))
+    Ok((result, evidence))
 }
 
 pub(crate) struct CapturedGet {

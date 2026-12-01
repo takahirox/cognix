@@ -102,45 +102,82 @@ async fn access_denied_search_keeps_queued_queries_local() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn searxng_upstream_rate_limit_keeps_queued_queries_local() {
+async fn searxng_upstream_restrictions_keep_queued_queries_local() {
     use crate::agent::Agent;
     use http_fixture::{Reply, Server};
     use std::{cell::Cell, rc::Rc};
 
-    let project = tempfile::tempdir().unwrap();
-    let approvals = Rc::new(Cell::new(0));
-    let calls = approvals.clone();
-    let mut runtime = Runtime::new(
-        project.path(),
-        Box::new(move |_, _| {
-            calls.set(calls.get() + 1);
-            true
-        }),
-        Cancellation::default(),
-    )
-    .unwrap();
-    let search = Server::new(|_, _| {
-        Reply::json(json!({
-            "results": [],
-            "unresponsive_engines": [["upstream", "Suspended: too many requests"]]
-        }))
-    });
-    runtime.searxng_url = Some(format!("{}/search", search.url));
+    for (reason, expected_error, mixed) in [
+        (Some("Suspended: too many requests"), "rate limit", true),
+        (Some("Suspended: CAPTCHA"), "access challenge", true),
+        (Some("Suspendu : trop de requêtes"), "rate limit", false),
+        (Some("accès refusé"), "denied access", false),
+        (Some("Suspendu: CAPTCHA"), "access challenge", false),
+        (None, "", false),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let search = Server::new(move |_, _| {
+            let results = if mixed {
+                json!([{"url":"https://docs.test/", "title":"Widget API"}])
+            } else {
+                json!([])
+            };
+            let unavailable: Vec<_> = reason
+                .map(|reason| ["upstream", reason])
+                .into_iter()
+                .collect();
+            Reply::json(json!({"results":results, "unresponsive_engines":unavailable}))
+        });
+        runtime.searxng_url = Some(format!("{}/search", search.url));
 
-    let mut agent = Agent::new(SearchBatch, runtime);
-    let report = agent.run("Look up the documentation").await;
-    let events = report["events"].as_array().unwrap();
-    assert_eq!(events.len(), 2, "{report}");
-    assert_eq!(search.requests.lock().unwrap().len(), 1, "{report}");
-    assert_eq!(approvals.get(), 1);
-    let first = &events[0]["result"];
-    assert_eq!(first["status"], "failed", "{report}");
-    assert_eq!(first["executed"], true);
-    assert_eq!(first["http_status"], 200);
-    assert!(first["error"].as_str().unwrap().contains("rate limit"));
-    let queued = &events[1]["result"];
-    assert_eq!(queued["executed"], false, "{report}");
-    assert!(queued["error"].as_str().unwrap().contains("rate limit"));
+        let mut agent = Agent::new(SearchBatch, runtime);
+        let report = agent.run("Look up the documentation").await;
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{report}");
+        let first = &events[0]["result"];
+        assert_eq!(first["executed"], true);
+        assert_eq!(first["http_status"], 200);
+        let queued = &events[1]["result"];
+        if reason.is_some() {
+            assert_eq!(search.requests.lock().unwrap().len(), 1, "{report}");
+            assert_eq!(approvals.get(), 1);
+            assert_eq!(queued["executed"], false, "{report}");
+            assert!(
+                queued["error"].as_str().unwrap().contains(expected_error),
+                "{report}"
+            );
+            if mixed {
+                assert_eq!(first["status"], "ok", "{report}");
+                assert_eq!(first["results"][0]["url"], "https://docs.test/");
+                assert_eq!(first["engines_unavailable"], true);
+            } else {
+                assert_eq!(first["status"], "failed", "{report}");
+                assert!(
+                    first["error"].as_str().unwrap().contains(expected_error),
+                    "{report}"
+                );
+            }
+        } else {
+            assert_eq!(first["status"], "ok", "{report}");
+            assert_eq!(first["results"], json!([]));
+            assert_eq!(first["engines_unavailable"], false);
+            assert_eq!(queued["status"], "ok", "{report}");
+            assert_eq!(queued["results"], json!([]));
+            assert_eq!(approvals.get(), 2);
+            assert_eq!(search.requests.lock().unwrap().len(), 2, "{report}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -317,6 +354,94 @@ fn approved_gets_apply_search_endpoint_restrictions() {
         let requests = search.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["path"], "/search?q=initial");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_record_searxng_json_restrictions_only_at_the_search_endpoint() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
+
+    for brokered in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let output_limit = runtime.output_limit;
+        let search = Server::new(move |path, _| {
+            // Model-facing output omits the metadata at the end of this search response.
+            let content = if path == "/docs" {
+                "Widget API documentation".into()
+            } else {
+                "x".repeat(output_limit)
+            };
+            Reply::json(json!({
+                "results": [{"url":"https://docs.test/", "content":content}],
+                "unresponsive_engines": [["upstream", "Suspendu: accès refusé"]]
+            }))
+        });
+        let endpoint = format!("{}/search", search.url);
+        runtime.searxng_url = Some(endpoint.clone());
+        let initial = format!("{endpoint}?q=initial&format=json");
+        let docs = format!("{}/docs", search.url);
+        let before = runtime.execute("run_command", json!({"argv":["curl",&docs]}));
+        assert_eq!(before["status"], "passed", "{before}");
+
+        if brokered {
+            let script = r#"
+                get() { /usr/bin/curl --disable --silent --fail --output /dev/null --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/; }
+                get "$1" && get "$2"
+            "#;
+            let result = runtime.execute(
+                "run_command",
+                json!({"argv":["/bin/bash","-c",script,"get",&initial,&docs],"http_get":true}),
+            );
+            assert_eq!(result["status"], "passed", "{result}");
+            let gets = result["network_requests"].as_array().unwrap();
+            assert_eq!(gets.len(), 2, "{result}");
+            for get in gets {
+                assert_eq!(get["status"], "completed", "{result}");
+                assert_eq!(get["http_status"], 200, "{result}");
+            }
+        } else {
+            let result = runtime.execute("run_command", json!({"argv":["curl",&initial]}));
+            assert_eq!(result["http_status"], 200, "{result}");
+            assert_eq!(result["status"], "limit_reached", "{result}");
+            let output = result["output"].as_str().unwrap();
+            assert_eq!(output.len(), output_limit);
+            assert!(!output.contains("unresponsive_engines"));
+            let result = runtime.execute("run_command", json!({"argv":["curl",&docs]}));
+            assert_eq!(result["status"], "passed", "{result}");
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Widget API documentation")
+            );
+        }
+
+        let queued = runtime.execute("web_search", json!({"query":"queued query"}));
+        assert_eq!(queued["executed"], false, "{queued}");
+        assert!(
+            queued["error"].as_str().unwrap().contains("denied access"),
+            "{queued}"
+        );
+        assert_eq!(approvals.get(), if brokered { 4 } else { 3 });
+        let requests = search.requests.lock().unwrap();
+        let paths: Vec<_> = requests
+            .iter()
+            .map(|request| request["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["/docs", "/search?q=initial&format=json", "/docs"]);
     }
 }
 

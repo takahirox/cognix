@@ -24,17 +24,6 @@ pub(crate) fn is_access_denial(status: u16) -> bool {
     matches!(status, 401 | 403 | 451)
 }
 
-enum SearchError {
-    Failed(&'static str),
-    Restricted(&'static str),
-}
-
-impl From<&'static str> for SearchError {
-    fn from(message: &'static str) -> Self {
-        Self::Failed(message)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
     #[default]
@@ -110,20 +99,25 @@ impl Engine {
     }
 
     pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
-        let parse = || -> Result<Value, SearchError> {
+        let mut restriction = None;
+        let mut parse = || -> Result<Value, &'static str> {
             match reply.status {
                 200..=299 => (),
-                status if is_access_denial(status) => return Err(ACCESS_DENIED.into()),
-                429 => return Err(RATE_LIMITED.into()),
-                300..=399 => return Err("Search provider returned an unexpected redirect".into()),
+                status if is_access_denial(status) => return Err(ACCESS_DENIED),
+                429 => return Err(RATE_LIMITED),
+                300..=399 => return Err("Search provider returned an unexpected redirect"),
                 _ => {
                     return Err(
-                        "Search provider did not return results. Check endpoint and service availability".into(),
+                        "Search provider did not return results. Check endpoint and service availability",
                     );
                 }
             }
             let (results, engines_unavailable) = match self {
-                Self::Searxng => parse_searxng(&reply.body)?,
+                Self::Searxng => {
+                    let response = SearxngResponse::parse(&reply.body)?;
+                    restriction = response.restriction;
+                    response.normalize()?
+                }
                 Self::Google => (google::parse(&reply.body)?, false),
                 Self::Bing => (bing::parse(&reply.body)?, false),
                 Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
@@ -136,57 +130,73 @@ impl Engine {
             }
             Ok(output)
         };
-        match parse() {
-            Ok(output) => (output, None),
-            Err(error) => {
-                let (message, block) = match error {
-                    SearchError::Failed(message) => (message, None),
-                    SearchError::Restricted(message) => (message, Some(message)),
-                };
-                (
-                    json!({"status":"failed","executed":true,"http_status":reply.status,"error":message}),
-                    block,
-                )
-            }
-        }
+        let output = parse().unwrap_or_else(|message| {
+            json!({"status":"failed","executed":true,"http_status":reply.status,"error":message})
+        });
+        (output, restriction)
     }
 }
 
-fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), SearchError> {
-    let payload: Value = serde_json::from_slice(body)
-        .map_err(|_| "SearXNG did not return valid JSON. Check that JSON search is enabled")?;
-    let items = payload["results"]
-        .as_array()
-        .ok_or("SearXNG response is missing its results array")?;
-    let results = normalize(items.iter().filter_map(|item| {
-        Some((
-            item["title"].as_str().unwrap_or_default(),
-            item["url"].as_str()?,
-            item["content"].as_str().unwrap_or_default(),
-        ))
-    }))
-    .unwrap_or_default();
-    let unavailable = payload["unresponsive_engines"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    if results.is_empty() && !unavailable.is_empty() {
-        for engine in unavailable {
-            let Some(reason) = engine[1].as_str() else {
-                continue;
+pub(crate) struct SearxngResponse {
+    items: Vec<Value>,
+    engines_unavailable: bool,
+    pub restriction: Option<&'static str>,
+}
+
+impl SearxngResponse {
+    pub(crate) fn parse(body: &[u8]) -> Result<Self, &'static str> {
+        let mut payload: Value = serde_json::from_slice(body)
+            .map_err(|_| "SearXNG did not return valid JSON. Check that JSON search is enabled")?;
+        let Some(Value::Array(items)) = payload.get_mut("results").map(Value::take) else {
+            return Err("SearXNG response is missing its results array");
+        };
+        let unavailable = payload["unresponsive_engines"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let restriction = unavailable.iter().find_map(|engine| {
+            let reason = engine[1].as_str()?.trim();
+            // SearXNG's JSON exposes localized pairs. A locked UI locale can
+            // override the English locale requested by Cognix.
+            let reason = match reason.split_once(':') {
+                Some((prefix, detail)) if matches!(prefix.trim(), "Suspended" | "Suspendu") => {
+                    detail.trim()
+                }
+                _ => reason,
             };
-            let message = match reason.strip_prefix("Suspended: ").unwrap_or(reason) {
-                "too many requests" => "SearXNG upstream search engine rate limit reached",
-                "access denied" => "SearXNG upstream search engine denied access",
-                "CAPTCHA" => "SearXNG upstream search engine returned an access challenge",
-                _ => continue,
-            };
-            return Err(SearchError::Restricted(message));
-        }
-        return Err(
-            "SearXNG returned no results and some upstream engines were unavailable".into(),
-        );
+            match reason {
+                "too many requests" | "trop de requêtes" => {
+                    Some("SearXNG upstream search engine rate limit reached")
+                }
+                "access denied" | "accès refusé" => {
+                    Some("SearXNG upstream search engine denied access")
+                }
+                "CAPTCHA" => Some("SearXNG upstream search engine returned an access challenge"),
+                _ => None,
+            }
+        });
+        Ok(Self {
+            items,
+            engines_unavailable: !unavailable.is_empty(),
+            restriction,
+        })
     }
-    Ok((results, !unavailable.is_empty()))
+
+    fn normalize(self) -> Result<(Vec<Value>, bool), &'static str> {
+        let results = normalize(self.items.iter().filter_map(|item| {
+            Some((
+                item["title"].as_str().unwrap_or_default(),
+                item["url"].as_str()?,
+                item["content"].as_str().unwrap_or_default(),
+            ))
+        }))
+        .unwrap_or_default();
+        if results.is_empty() && self.engines_unavailable {
+            return Err(self.restriction.unwrap_or(
+                "SearXNG returned no results and some upstream engines were unavailable",
+            ));
+        }
+        Ok((results, self.engines_unavailable))
+    }
 }
 
 fn parse_wiby(body: &[u8]) -> Result<Vec<Value>, &'static str> {
@@ -599,13 +609,17 @@ mod tests {
         assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 318);
         assert_eq!(res["untrusted"], true);
         assert_eq!(res["engines_unavailable"], true);
-        assert!(block.is_none());
+        assert_eq!(
+            block,
+            Some("SearXNG upstream search engine rate limit reached")
+        );
     }
 
     #[test]
     fn errors_never_echo_the_provider_body_or_redirect() {
         for (status, body) in [
             (200, b"<html>secret</html>".as_slice()),
+            (200, br#"["secret"]"#),
             (200, br#"{"result":"secret"}"#),
             (403, b"secret"),
             (302, b"secret"),
