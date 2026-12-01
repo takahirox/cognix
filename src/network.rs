@@ -3,6 +3,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
+    ops::Range,
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -135,6 +136,27 @@ pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
     }
 }
 
+pub(crate) fn downloaded_response(
+    bytes: &[u8],
+) -> Result<(ResponseHead<'_>, Range<usize>), &'static str> {
+    let malformed = "Invalid upstream response";
+    let footer = bytes.iter().rposition(|&b| b == b'\n').ok_or(malformed)?;
+    let body_size = std::str::from_utf8(&bytes[footer + 1..])
+        .ok()
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|&size| size <= MAX_BROKER_BODY && size <= footer)
+        .ok_or(malformed)?;
+    // With --include, curl can write interim headers before the final headers
+    // and chunked trailers after the body. Both count toward the header limit.
+    let extra = footer - body_size;
+    if extra > MAX_BROKER_HEADERS {
+        return Err("Upstream response exceeded its header limit");
+    }
+    let head = response_head(&bytes[..extra]).ok_or(malformed)?;
+    let body = head.body_start..head.body_start + body_size;
+    Ok((head, body))
+}
+
 fn valid_url_characters(url: &str) -> bool {
     !url.chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
@@ -233,36 +255,26 @@ impl Fetch {
         .collect()
     }
 
-    pub(crate) fn broker_args(&self) -> Vec<String> {
+    pub(crate) fn args_with_body_size(&self) -> Vec<String> {
         let mut args = self.args();
-        args.retain(|arg| arg != "--fail");
         args.extend(["--write-out".into(), "\\n%{size_download}".into()]);
         args
     }
 
+    pub(crate) fn broker_args(&self) -> Vec<String> {
+        let mut args = self.args_with_body_size();
+        args.retain(|arg| arg != "--fail");
+        args
+    }
+
     pub(crate) fn broker_response(&self, mut bytes: Vec<u8>) -> Result<BrokerResponse, String> {
-        let malformed = "Invalid upstream response";
-        let footer = bytes.iter().rposition(|&b| b == b'\n').ok_or(malformed)?;
-        let body_size = std::str::from_utf8(&bytes[footer + 1..])
-            .ok()
-            .and_then(|text| text.parse::<usize>().ok())
-            .filter(|&size| size <= MAX_BROKER_BODY && size <= footer)
-            .ok_or(malformed)?;
-        // With --include, curl can write informational headers before the final
-        // headers and chunked trailers after the body. Only relay the body bytes
-        // and consult the final response block for Location.
-        let extra = footer - body_size;
-        if extra > MAX_BROKER_HEADERS {
-            return Err("Upstream response exceeded its header limit".into());
-        }
-        let head = response_head(&bytes[..extra]).ok_or(malformed)?;
+        let (head, body) = downloaded_response(&bytes)?;
         let status = head.status;
         let location = self.redirect(&head);
-        let body_start = head.body_start;
-        bytes.truncate(body_start + body_size);
+        bytes.truncate(body.end);
         Ok(BrokerResponse {
             status,
-            body: bytes.split_off(body_start),
+            body: bytes.split_off(body.start),
             location,
         })
     }

@@ -19,6 +19,9 @@ pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 pub(crate) const ACCESS_DENIED: &str = "Search provider denied access";
 pub(crate) const RATE_LIMITED: &str = "Search provider rate limit reached";
+const UPSTREAM_UNAVAILABLE: &str =
+    "SearXNG returned no results and some upstream engines were unavailable";
+const AMBIGUOUS_UPSTREAM_FAILURE: &str = "Some SearXNG upstream engines were unavailable";
 
 pub(crate) fn is_access_denial(status: u16) -> bool {
     matches!(status, 401 | 403 | 451)
@@ -115,7 +118,7 @@ impl Engine {
             let (results, engines_unavailable) = match self {
                 Self::Searxng => {
                     let response = SearxngResponse::parse(&reply.body)?;
-                    restriction = response.restriction;
+                    restriction = response.follow_up_block;
                     response.normalize()?
                 }
                 Self::Google => (google::parse(&reply.body)?, false),
@@ -140,11 +143,19 @@ impl Engine {
 pub(crate) struct SearxngResponse {
     items: Vec<Value>,
     engines_unavailable: bool,
-    pub restriction: Option<&'static str>,
+    follow_up_block: Option<&'static str>,
 }
 
 impl SearxngResponse {
-    pub(crate) fn parse(body: &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn get_follow_up_block(status: u16, body: &[u8]) -> Option<&'static str> {
+        if (200..300).contains(&status) {
+            Self::parse(body).ok()?.follow_up_block
+        } else {
+            None
+        }
+    }
+
+    fn parse(body: &[u8]) -> Result<Self, &'static str> {
         let mut payload: Value = serde_json::from_slice(body)
             .map_err(|_| "SearXNG did not return valid JSON. Check that JSON search is enabled")?;
         let Some(Value::Array(items)) = payload.get_mut("results").map(Value::take) else {
@@ -153,10 +164,18 @@ impl SearxngResponse {
         let unavailable = payload["unresponsive_engines"]
             .as_array()
             .map_or(&[][..], Vec::as_slice);
-        let restriction = unavailable.iter().find_map(|engine| {
-            let reason = engine[1].as_str()?.trim();
-            // SearXNG's JSON exposes localized pairs. A locked UI locale can
-            // override the English locale requested by Cognix.
+        let mut ambiguous = false;
+        let restriction = unavailable.iter().find_map(|pair| {
+            let [engine, reason] = pair.as_array()?.as_slice() else {
+                return None;
+            };
+            engine.as_str()?;
+            let reason = reason.as_str()?.trim();
+            // SearXNG's webutils.py localizes the reason and suspension prefix
+            // before serializing the pair. The pair itself signals unavailability.
+            if reason == "timeout" {
+                return None;
+            }
             let reason = match reason.split_once(':') {
                 Some((prefix, detail)) if matches!(prefix.trim(), "Suspended" | "Suspendu") => {
                     detail.trim()
@@ -171,13 +190,16 @@ impl SearxngResponse {
                     Some("SearXNG upstream search engine denied access")
                 }
                 "CAPTCHA" => Some("SearXNG upstream search engine returned an access challenge"),
-                _ => None,
+                _ => {
+                    ambiguous = true;
+                    None
+                }
             }
         });
         Ok(Self {
             items,
             engines_unavailable: !unavailable.is_empty(),
-            restriction,
+            follow_up_block: restriction.or(ambiguous.then_some(AMBIGUOUS_UPSTREAM_FAILURE)),
         })
     }
 
@@ -191,9 +213,10 @@ impl SearxngResponse {
         }))
         .unwrap_or_default();
         if results.is_empty() && self.engines_unavailable {
-            return Err(self.restriction.unwrap_or(
-                "SearXNG returned no results and some upstream engines were unavailable",
-            ));
+            return Err(match self.follow_up_block {
+                None | Some(AMBIGUOUS_UPSTREAM_FAILURE) => UPSTREAM_UNAVAILABLE,
+                Some(restriction) => restriction,
+            });
         }
         Ok((results, self.engines_unavailable))
     }
@@ -560,7 +583,7 @@ mod tests {
             ("access denied", "denied access", true),
             ("Suspended: CAPTCHA", "access challenge", true),
             ("timeout", "were unavailable", false),
-            ("untrusted error text", "were unavailable", false),
+            ("untrusted error text", "were unavailable", true),
         ] {
             let body =
                 json!({"results":[],"unresponsive_engines":[["untrusted engine name",reason]]});
@@ -593,7 +616,10 @@ mod tests {
             json!({"url":format!("https://docs.test/page/{n}"),
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
-        let body = json!({"results":items,"unresponsive_engines":[["one","Suspended: too many requests"]]}).to_string();
+        let body = json!({"results":items,"unresponsive_engines":[
+            ["one","unknown localized failure"], ["two","Suspended: too many requests"]
+        ]})
+        .to_string();
         let (res, block) = Engine::Searxng.result(BrokerResponse {
             status: 200,
             body: body.into_bytes(),

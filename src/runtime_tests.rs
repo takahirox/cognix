@@ -113,6 +113,16 @@ async fn searxng_upstream_restrictions_keep_queued_queries_local() {
         (Some("Suspendu : trop de requêtes"), "rate limit", false),
         (Some("accès refusé"), "denied access", false),
         (Some("Suspendu: CAPTCHA"), "access challenge", false),
+        (
+            Some("Suspendido: demasiadas peticiones"),
+            "were unavailable",
+            true,
+        ),
+        (
+            Some("アクセスが制限されています"),
+            "were unavailable",
+            false,
+        ),
         (None, "", false),
     ] {
         let project = tempfile::tempdir().unwrap();
@@ -442,6 +452,135 @@ fn approved_gets_record_searxng_json_restrictions_only_at_the_search_endpoint() 
             .map(|request| request["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["/docs", "/search?q=initial&format=json", "/docs"]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_observe_chunked_searxng_responses_with_wiby_selected() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
+
+    for (brokered, reason, expected_block) in [
+        (
+            false,
+            Some("Suspended: too many requests"),
+            Some("rate limit"),
+        ),
+        (
+            false,
+            Some("Suspendido: demasiadas peticiones"),
+            Some("were unavailable"),
+        ),
+        (
+            true,
+            Some("Suspendido: demasiadas peticiones"),
+            Some("were unavailable"),
+        ),
+        (false, None, None),
+        (true, None, None),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let payload = if let Some(reason) = reason {
+            json!({
+                "results": [{"url":"https://docs.test/"}],
+                "unresponsive_engines": [["upstream", reason]]
+            })
+        } else {
+            json!({"results": [], "unresponsive_engines": []})
+        };
+        let reply = payload.clone();
+        let search = Server::chunked_json(move |path, _| {
+            if path == "/docs" {
+                Reply::json(json!("Widget API documentation"))
+            } else {
+                Reply::json(reply.clone())
+            }
+        });
+        let endpoint = format!("{}/search", search.url);
+        runtime.searxng_url = Some(endpoint.clone());
+        runtime.set_search_engine("wiby").unwrap();
+        let initial = format!("{endpoint}?q=initial&format=json");
+        let retry = format!("{endpoint}?q=retry&format=json");
+        let docs = format!("{}/docs", search.url);
+        let (body, follow_up) = if brokered {
+            let script = r#"
+                get() { /usr/bin/curl --disable --silent --fail --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/; }
+                get "$1" || exit 1
+                get "$2" >/dev/null
+                get "$3" >/dev/null
+            "#;
+            let result = runtime.execute(
+                "run_command",
+                json!({"argv":["/bin/bash","-c",script,"get",&initial,&retry,&docs],"http_get":true}),
+            );
+            assert_eq!(result["status"], "passed", "{result}");
+            let gets = result["network_requests"].as_array().unwrap();
+            assert_eq!(gets.len(), 3, "{result}");
+            assert_eq!(gets[0]["status"], "completed", "{result}");
+            assert_eq!(gets[0]["http_status"], 200, "{result}");
+            assert_eq!(gets[2]["status"], "completed", "{result}");
+            assert_eq!(gets[2]["http_status"], 200, "{result}");
+            (
+                result["output"].as_str().unwrap().to_owned(),
+                gets[1].clone(),
+            )
+        } else {
+            let first = runtime.execute("run_command", json!({"argv":["curl",&initial]}));
+            assert_eq!(first["status"], "passed", "{first}");
+            assert_eq!(first["http_status"], 200, "{first}");
+            let follow_up = runtime.execute("run_command", json!({"argv":["curl",&retry]}));
+            let page = runtime.execute("run_command", json!({"argv":["curl",&docs]}));
+            assert_eq!(page["status"], "passed", "{page}");
+            assert!(
+                page["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Widget API documentation")
+            );
+            let (_, body) = first["output"]
+                .as_str()
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap();
+            (body.to_owned(), follow_up)
+        };
+        assert_eq!(body, payload.to_string());
+        let mut paths = vec!["/search?q=initial&format=json"];
+        if let Some(expected) = expected_block {
+            assert_eq!(follow_up["status"], "not_run", "{follow_up}");
+            assert!(
+                follow_up["error"].as_str().unwrap().contains(expected),
+                "{follow_up}"
+            );
+        } else {
+            assert_eq!(
+                follow_up["status"],
+                if brokered { "completed" } else { "passed" },
+                "{follow_up}"
+            );
+            assert_eq!(follow_up["http_status"], 200, "{follow_up}");
+            paths.push("/search?q=retry&format=json");
+        }
+        paths.push("/docs");
+        assert_eq!(approvals.get(), paths.len() + usize::from(brokered));
+        let requests = search.requests.lock().unwrap();
+        let actual_paths: Vec<_> = requests
+            .iter()
+            .map(|request| request["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual_paths, paths);
     }
 }
 

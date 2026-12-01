@@ -38,7 +38,7 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen_with_headers(listener, "application/json", "", handler)
+        Self::listen_with_headers(listener, "application/json", "", false, handler)
     }
 
     pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
@@ -46,6 +46,7 @@ impl Server {
             TcpListener::bind("127.0.0.1:0").unwrap(),
             "text/html",
             "",
+            false,
             handler,
         )
     }
@@ -58,6 +59,17 @@ impl Server {
             TcpListener::bind("127.0.0.1:0").unwrap(),
             "application/json",
             headers,
+            false,
+            handler,
+        )
+    }
+
+    pub fn chunked_json(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
+        Self::listen_with_headers(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            "application/json",
+            "",
+            true,
             handler,
         )
     }
@@ -66,6 +78,7 @@ impl Server {
         listener: TcpListener,
         content_type: &'static str,
         headers: &'static str,
+        chunked: bool,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
         listener.set_nonblocking(true).unwrap();
@@ -94,13 +107,23 @@ impl Server {
                         .push(json!({"path":path,"body":body}));
                     let reply = handler(&path, &body);
                     std::thread::sleep(reply.delay);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        reply.status,
-                        reply.body.len(),
-                        reply.body
-                    );
+                    if chunked {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\n{headers}Transfer-Encoding: chunked\r\nTrailer: X-Fixture\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\nX-Fixture: end of response\r\n\r\n",
+                            reply.status,
+                            reply.body.len(),
+                            reply.body
+                        );
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reply.status,
+                            reply.body.len(),
+                            reply.body
+                        );
+                    }
                 }
             }
         });
