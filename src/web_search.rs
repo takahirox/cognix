@@ -18,6 +18,7 @@ const WIBY_ENDPOINT: &str = "https://wiby.me/json/";
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 pub(crate) const ACCESS_DENIED: &str = "Search provider denied access";
+pub(crate) const RATE_LIMITED: &str = "Search provider rate limit reached";
 
 pub(crate) fn is_access_denial(status: u16) -> bool {
     matches!(status, 401 | 403 | 451)
@@ -64,19 +65,28 @@ impl Engine {
         }
     }
 
-    pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-        let (default_endpoint, extra_params) = match self {
-            Self::Searxng => (None, Some(("format", "json"))),
-            Self::Google => (Some(google::ENDPOINT), Some(("hl", "en"))),
-            Self::Bing => (Some(bing::ENDPOINT), None),
-            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), None),
-            Self::Wiby => (Some(WIBY_ENDPOINT), None),
+    pub(crate) fn endpoint(self, endpoint: Option<&str>) -> Result<Fetch, String> {
+        let default = match self {
+            Self::Searxng => None,
+            Self::Google => Some(google::ENDPOINT),
+            Self::Bing => Some(bing::ENDPOINT),
+            Self::DuckDuckGo => Some(duckduckgo::ENDPOINT),
+            Self::Wiby => Some(WIBY_ENDPOINT),
         };
-        let endpoint = endpoint.or(default_endpoint).ok_or(SEARXNG_UNCONFIGURED)?;
-        let fetch = Fetch::parse(endpoint).map_err(|error| match self {
+        let endpoint = endpoint.or(default).ok_or(SEARXNG_UNCONFIGURED)?;
+        Fetch::parse(endpoint).map_err(|error| match self {
             Self::Searxng => format!("Invalid COGNIX_SEARXNG_URL: {error}"),
             _ => error,
-        })?;
+        })
+    }
+
+    pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
+        let fetch = self.endpoint(endpoint)?;
+        let extra_params = match self {
+            Self::Searxng => Some(("format", "json")),
+            Self::Google => Some(("hl", "en")),
+            _ => None,
+        };
         let mut pairs = vec![("q", query)];
         pairs.extend(extra_params);
         fetch.with_query_pairs(&pairs).ok_or_else(|| match self {
@@ -92,7 +102,7 @@ impl Engine {
             match reply.status {
                 200..=299 => (),
                 status if is_access_denial(status) => return Err(ACCESS_DENIED),
-                429 => return Err("Search provider rate limit reached"),
+                429 => return Err(RATE_LIMITED),
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
                 _ => {
                     return Err(

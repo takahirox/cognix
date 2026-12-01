@@ -214,6 +214,110 @@ async fn rate_limited_search_blocks_approved_gets_to_the_search_endpoint() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_apply_search_endpoint_restrictions() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
+
+    for (brokered, status, reason) in [(false, 429, "rate limit"), (true, 403, "denied access")] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let search = Server::with_headers("Retry-After: 300\r\n", move |_, _| Reply {
+            status,
+            body: "untrusted error body".into(),
+            delay: Duration::ZERO,
+        });
+        let endpoint = format!("{}/search", search.url);
+        runtime.searxng_url = Some(endpoint.clone());
+        let initial = format!("{endpoint}?q=initial");
+        let retry = format!("{endpoint}?q=retry");
+        if brokered {
+            let script = r#"
+                get() { /usr/bin/curl --disable --silent --output /dev/null --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/; }
+                get "$1"
+                get "$2"
+            "#;
+            let result = runtime.execute(
+                "run_command",
+                json!({"argv":["/bin/bash","-c",script,"get",&initial,&retry],"http_get":true}),
+            );
+            let requests = result["network_requests"].as_array().unwrap();
+            assert_eq!(requests.len(), 2, "{result}");
+            assert_eq!(requests[0]["http_status"], status, "{result}");
+            assert_eq!(requests[1]["status"], "not_run", "{result}");
+            assert!(requests[1]["error"].as_str().unwrap().contains(reason));
+        } else {
+            let result = runtime.execute("run_command", json!({"argv":["curl",&initial]}));
+            assert_eq!(result["http_status"], status, "{result}");
+            assert_eq!(
+                runtime.search_backoff[&endpoint].1,
+                Duration::from_secs(300)
+            );
+        }
+        let result = runtime.execute("web_search", json!({"query":"another search"}));
+        assert_eq!(result["executed"], false, "{result}");
+        assert!(
+            result["error"].as_str().unwrap().contains(reason),
+            "{result}"
+        );
+        assert_eq!(approvals.get(), if brokered { 2 } else { 1 });
+        let requests = search.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["path"], "/search?q=initial");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn oversized_rate_limited_search_preserves_status_and_cooldown() {
+    use http_fixture::{Reply, Server};
+
+    let project = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let search = Server::with_headers("Retry-After: 300\r\n", |_, _| Reply {
+        status: 429,
+        body: "x".repeat(crate::network::MAX_BROKER_OUTPUT + 1),
+        delay: Duration::ZERO,
+    });
+    let endpoint = format!("{}/search", search.url);
+    runtime.searxng_url = Some(endpoint.clone());
+
+    let result = runtime.execute("web_search", json!({"query":"first query"}));
+    assert_eq!(result["executed"], true, "{result}");
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["http_status"], 429, "{result}");
+    assert_eq!(
+        result["error"], "Search provider rate limit reached",
+        "{result}"
+    );
+    assert!(result["output"].is_null(), "{result}");
+    assert_eq!(
+        runtime.search_backoff[&endpoint].1,
+        Duration::from_secs(300)
+    );
+
+    let retry = runtime.execute("web_search", json!({"query":"retry"}));
+    assert_eq!(retry["executed"], false, "{retry}");
+    assert!(retry["error"].as_str().unwrap().contains("rate limit"));
+    assert_eq!(search.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation() {
     use crate::{

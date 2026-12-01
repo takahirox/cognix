@@ -22,6 +22,12 @@ pub(crate) struct BrokerResponse {
     pub location: Option<Fetch>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct GetStatus {
+    pub code: u16,
+    pub rate_limit_delay: Option<Duration>,
+}
+
 pub(crate) struct ResponseHead<'a> {
     pub status: u16,
     pub body_start: usize,
@@ -29,6 +35,13 @@ pub(crate) struct ResponseHead<'a> {
 }
 
 impl ResponseHead<'_> {
+    pub(crate) fn get_status(&self) -> GetStatus {
+        GetStatus {
+            code: self.status,
+            rate_limit_delay: self.rate_limit_delay(SystemTime::now()),
+        }
+    }
+
     fn lines(&self) -> impl Iterator<Item = &[u8]> {
         self.fields.split(|&byte| byte == b'\n')
     }
@@ -198,6 +211,7 @@ impl Fetch {
     pub(crate) fn args(&self) -> Vec<String> {
         // Use only Cognix-owned flags. --disable must come first. libcurl is
         // prohibited from using proxies, expanding URLs, or following redirects.
+        // Keep curl diagnostics out of the shared pipe used to parse HTTP headers.
         let protocol = format!("={}", self.0.scheme());
         [
             "--disable",
@@ -209,7 +223,6 @@ impl Fetch {
             "--max-redirs",
             "0",
             "--silent",
-            "--show-error",
             "--include",
             "--fail",
             "--url",
