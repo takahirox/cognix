@@ -460,3 +460,46 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #40 direct search trial
+
+Provider access was checked on December 1, 2026 (JST). The three target
+engines remain open scope for [Issue #40](https://github.com/takahirox/cognix/issues/40).
+
+| Engine | Access and observed result |
+| --- | --- |
+| Google | The general robots rules disallow `/search` and Google Search requires express permission for automated traffic. No organic results request was sent. The existing adapter remains disabled pending a permitted route. [Robots](https://www.google.com/robots.txt) · [Search policy](https://developers.google.com/search/docs/essentials/spam-policies#machine-generated-traffic) |
+| Bing | The general robots rules disallow `/search`. Microsoft also restricts reuse of Bing materials in products, and the Bing Search APIs retired in 2025. No organic results request was sent. The existing adapter remains disabled pending a permitted route. [Robots](https://www.bing.com/robots.txt) · [Microsoft terms](https://www.microsoft.com/en-us/servicesagreement) · [API retirement](https://learn.microsoft.com/en-us/lifecycle/announcements/bing-search-api-retirement) |
+| DuckDuckGo | One GET to the documented HTML site for `Lua reference manual` returned a human-verification form instead of organic results. The probe stopped at the challenge. The HTML host's robots file allows crawling to honor noindex directives. A supported route for integrating organic results remains unconfirmed. [HTML site documentation](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) · [Robots](https://html.duckduckgo.com/robots.txt) · [Acceptable use](https://duckduckgo.com/acceptable-use) |
+| Marginalia | One request for `Lua reference manual` using the documented shared trial key returned HTTP 429 with `QPM Limit Exceeded`. The trial stopped at that response. Any future integration needs to account for the shared limit and applicable result licensing. [API and licensing](https://about.marginalia-search.com/article/api/) |
+| Wiby | The public JSON API returned HTTP 200 for `Lua reference manual` with the official Lua 5.3 manual first. A probe for `Python pathlib documentation` yielded two Pelican links and missed the official Python docs. A query with no matches returned an empty JSON array. Wiby's terms require a link to its home page with results. [API terms](https://wiby.me/json/) · [Index design](https://www.wiby.me/about/guide.html) |
+
+The release executable was installed with Cargo from the locked dependencies
+into a temporary install root. The live session ran on Apple Silicon macOS
+27.2.1 with local Ollama 0.34.4 and `qwen3-coder:30b` (`06c1097efce0`).
+It used `--search-engine wiby` with both search environment variables unset,
+and the task supplied no documentation URL. The operator approved the search
+and page retrieval separately.
+
+| Action | Installed CLI evidence |
+| --- | --- |
+| `web_search` for `Lua reference manual` | One GET to `https://wiby.me/json/?q=Lua+reference+manual` returned five bounded results. The terminal displayed the Wiby attribution link. |
+| `run_command` with `["curl", "https://www.lua.org/manual/5.3/"]` | The approved GET returned HTTP 200 and a readable excerpt with the Lua 5.3 Reference Manual heading, introduction, and table of contents. The model reported the version and URL. |
+
+The model first proposed the correct URL with the `http_get` flag, which is
+reserved for ordinary sandboxed commands using the private broker. Cognix
+rejected that proposal before transmission. The corrected GET succeeded.
+The CLI returned exit 1 because `--task` uses a nonzero exit for any rejected
+tool action. A separate trial confirmed that manual approval blocked
+a model-proposed URL that differed from the official result.
+
+The all-target Cargo suite passed 165 tests with one opt-in reviewer test
+ignored. Formatting, Clippy with warnings denied, the documentation checker,
+the release install and the whitespace check passed. The loopback fixtures
+covered result limits and URL validation, hard origin denials, separate search
+and page review, and untrusted content.
+
+Wiby is available as an explicit selection for the maintainer to evaluate.
+The default for an unconfigured session and the three target routes await a
+maintainer decision. The same upstream access conditions apply when selecting
+engines on a SearXNG instance.

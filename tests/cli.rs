@@ -90,23 +90,29 @@ fn search_engine_selection_controls_cli_tool_availability() {
         ready(path, request)
     });
     let search = Server::new(|_, _| panic!("Unexpected search request"));
-    for (engine, has_endpoint, expected_search) in [
-        (None, false, false),
-        (None, true, true),
-        (Some("google"), true, false),
+    for (engine_env, engine_arg, has_endpoint, expected_search) in [
+        (None, None, false, false),
+        (None, None, true, true),
+        (Some("wiby"), None, false, true),
+        (None, Some("wiby"), false, true),
+        (Some("google"), Some("wiby"), true, true),
+        (Some("google"), None, true, false),
     ] {
         let mut cli = command(project.path(), &ollama.url);
         cli.args(["--task", "Describe Widget API"]);
         if has_endpoint {
             cli.env("COGNIX_SEARXNG_URL", format!("{}/search", search.url));
         }
-        if let Some(engine) = engine {
+        if let Some(engine) = engine_env {
             cli.env("COGNIX_SEARCH_ENGINE", engine);
+        }
+        if let Some(engine) = engine_arg {
+            cli.args(["--search-engine", engine]);
         }
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
-        if engine.is_some() {
+        if engine_env == Some("google") && engine_arg.is_none() {
             assert!(
                 stdout.contains("Direct Google search is disabled"),
                 "{stdout}"
@@ -128,7 +134,7 @@ fn search_engine_selection_controls_cli_tool_availability() {
         "",
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("COGNIX_SEARCH_ENGINE must be"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Search engine must be"));
     assert!(search.requests.lock().unwrap().is_empty());
 }
 
