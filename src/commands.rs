@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, GetStatus, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -19,7 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "macos")]
@@ -565,36 +568,32 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_prepared(prepared, cancel, timeout, limit)
-}
-
-pub(crate) fn run_prepared(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-    limit: usize,
-) -> Result<Value, String> {
-    run_command(prepared, cancel, timeout, limit, None)
+    run_command(&prepared, cancel, timeout, limit, None).map(|(result, _)| result)
 }
 
 pub(crate) fn run_command(
-    prepared: PreparedCommand,
+    prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<GetStatus>), String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
+    let (mut result, output) = capture(prepared, cancel, timeout, limit, broker, false)?;
+    let mut status = None;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = response_head(header) {
+                status = Some(head.get_status());
                 result["http_status"] = json!(head.status);
+                if head.status >= 400 && result["status"] == "failed" && result["error"].is_null() {
+                    result["error"] = json!(format!("GET returned HTTP {}", head.status));
+                }
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
                 if html_redirect {
@@ -605,7 +604,7 @@ pub(crate) fn run_command(
                         result["redirect_location"] = json!(location.url());
                         // Keep complete header-only redirects compact for follow-up GETs.
                         if output.len() == head.body_start && result["status"] == "passed" {
-                            return Ok(result);
+                            return Ok((result, status));
                         }
                     } else {
                         if result["status"] == "passed" {
@@ -621,22 +620,25 @@ pub(crate) fn run_command(
                     }
                 } else if head.is_successful_html() {
                     if cancel.is_canceled() {
-                        return Ok(result);
+                        return Ok((result, status));
                     }
                     let (text, truncated) =
                         documentation::extract(&output[head.body_start..], limit);
                     result["output"] = json!(text);
                     result["content_format"] = json!("readable_html");
                     result["truncated"] = json!(truncated || result["status"] != "passed");
-                    return Ok(result);
+                    return Ok((result, status));
                 }
                 // Location validation and body suppression are independent.
                 if html_redirect {
-                    return Ok(result);
+                    return Ok((result, status));
                 }
             } else if header.len() == MAX_BROKER_HEADERS {
                 result["error"] = json!("HTTP response exceeded the header size limit");
-                return Ok(result);
+                return Ok((result, status));
+            }
+            if result["status"] == "failed" && result["error"].is_null() {
+                result["error"] = json!("Could not complete the HTTP(S) GET");
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
@@ -650,37 +652,25 @@ pub(crate) fn run_command(
         }
         result["output"] = json!(decoded);
     }
-    Ok(result)
-}
-
-pub(crate) fn broker_get(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-) -> Result<BrokerResponse, String> {
-    capture_get(prepared, cancel, timeout)?
-        .reply
-        .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+    Ok((result, status))
 }
 
 pub(crate) struct CapturedGet {
     pub outcome: Value,
     pub reply: Option<BrokerResponse>,
-    pub http_status: Option<u16>,
-    pub rate_limit_delay: Option<Duration>,
+    pub status: Option<GetStatus>,
 }
 
 pub(crate) fn capture_get(
-    prepared: PreparedCommand,
+    prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut outcome, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut outcome, bytes) = capture(prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
     // Keep the status and cooldown even if the response body is incomplete or too large.
-    let head = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]);
-    let http_status = head.as_ref().map(|head| head.status);
-    let rate_limit_delay = head.and_then(|head| head.rate_limit_delay(SystemTime::now()));
+    let status =
+        response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]).map(|head| head.get_status());
     let reply = if outcome["status"] == "passed" {
         match fetch.broker_response(bytes) {
             Ok(reply) => Some(reply),
@@ -696,8 +686,7 @@ pub(crate) fn capture_get(
     Ok(CapturedGet {
         outcome,
         reply,
-        http_status,
-        rate_limit_delay,
+        status,
     })
 }
 

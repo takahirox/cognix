@@ -2,10 +2,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, finish_result, unexecuted},
     commands::{self, ExecutionPolicy, PreparedCommand},
-    network::{Broker, Fetch, MAX_BROKER_BODY, Request},
+    network::{Broker, Fetch, GetStatus, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{ACCESS_DENIED, Engine, SEARXNG_UNCONFIGURED, is_access_denial},
+    web_search::{ACCESS_DENIED, Engine, RATE_LIMITED, SEARXNG_UNCONFIGURED, is_access_denial},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -718,6 +718,31 @@ impl Runtime {
         Ok(())
     }
 
+    fn record_search_response(&mut self, fetch: Option<&Fetch>, status: Option<GetStatus>) {
+        let (Some(fetch), Some(status)) = (fetch, status) else {
+            return;
+        };
+        let denied = is_access_denial(status.code);
+        if !denied && status.rate_limit_delay.is_none() {
+            return;
+        }
+        let Ok(endpoint) = self.search_endpoint() else {
+            return;
+        };
+        let Ok(selected) = self.search_engine.endpoint(endpoint) else {
+            return;
+        };
+        if fetch.endpoint() != selected.url() {
+            return;
+        }
+        if denied {
+            self.denied_search_endpoints.insert(fetch.endpoint().into());
+        } else if let Some(delay) = status.rate_limit_delay {
+            self.search_backoff
+                .insert(fetch.endpoint().into(), (Instant::now(), delay));
+        }
+    }
+
     fn check_command_root(&self) -> Result<(), String> {
         if !identity(
             &self.root.symlink_metadata().map_err(err)?,
@@ -747,12 +772,13 @@ impl Runtime {
         let worker = thread::Builder::new()
             .spawn(move || {
                 let result = commands::run_command(
-                    command,
+                    &command,
                     &process_cancel,
                     deadline.saturating_duration_since(Instant::now()),
                     limit,
                     Some((&socket, &requests)),
-                );
+                )
+                .map(|(result, _)| result);
                 requests.cancel();
                 result
             })
@@ -791,6 +817,7 @@ impl Runtime {
     }
 
     fn serve_broker_get(
+        &mut self,
         job: &mut BrokerJob,
         request: Request,
         fetch: PreparedCommand,
@@ -805,11 +832,19 @@ impl Runtime {
                 None,
             );
         } else {
-            let outcome = commands::broker_get(
-                fetch,
+            let outcome = commands::capture_get(
+                &fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
-            );
+            )
+            .and_then(|get| {
+                self.record_search_response(fetch.fetch.as_ref(), get.status);
+                if let Some(status) = get.status {
+                    event["http_status"] = json!(status.code);
+                }
+                get.reply
+                    .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+            });
             match outcome {
                 Ok(reply) => {
                     event["status"] = json!(if reply.status >= 400 {
@@ -817,7 +852,6 @@ impl Runtime {
                     } else {
                         "completed"
                     });
-                    event["http_status"] = json!(reply.status);
                     if let Some(location) = &reply.location {
                         event["redirect_location"] = json!(location.url());
                     }
@@ -864,31 +898,26 @@ impl Runtime {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
+                let (result, status) = commands::run_command(
+                    &command,
+                    &self.cancel,
+                    self.timeout,
+                    self.output_limit,
+                    None,
+                )?;
+                self.record_search_response(command.fetch.as_ref(), status);
+                Ok(result)
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
-                let endpoint = command
-                    .fetch
-                    .as_ref()
-                    .ok_or("Missing approved GET")?
-                    .endpoint()
-                    .to_owned();
                 let commands::CapturedGet {
                     mut outcome,
                     reply,
-                    http_status,
-                    rate_limit_delay,
-                } = commands::capture_get(command, &self.cancel, self.timeout)?;
-                if let Some(status) = http_status.filter(|&status| is_access_denial(status)) {
-                    self.denied_search_endpoints.insert(endpoint);
-                    outcome["http_status"] = json!(status);
-                    if outcome["status"] != "canceled" {
-                        outcome["error"] = json!(ACCESS_DENIED);
-                    }
-                } else if let Some(delay) = rate_limit_delay {
-                    self.search_backoff
-                        .insert(endpoint, (Instant::now(), delay));
+                    status,
+                } = commands::capture_get(&command, &self.cancel, self.timeout)?;
+                self.record_search_response(command.fetch.as_ref(), status);
+                if let Some(status) = status {
+                    outcome["http_status"] = json!(status.code);
                 }
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
@@ -902,10 +931,19 @@ impl Runtime {
                     }
                     return Ok(result);
                 }
-                if outcome["error"].is_null() && outcome["status"] != "canceled" {
-                    outcome["error"] = json!(
-                        "Could not complete search GET. Check the endpoint and action limits."
-                    );
+                if outcome["status"] != "canceled" {
+                    match status.map(|status| status.code) {
+                        Some(429) => outcome["error"] = json!(RATE_LIMITED),
+                        Some(code) if is_access_denial(code) => {
+                            outcome["error"] = json!(ACCESS_DENIED);
+                        }
+                        _ if outcome["error"].is_null() => {
+                            outcome["error"] = json!(
+                                "Could not complete search GET. Check the endpoint and action limits."
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(outcome)
             }
@@ -1091,7 +1129,7 @@ impl Runtime {
                     .await;
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                self.serve_broker_get(&mut job, request, fetch, event, allowed);
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1120,7 +1158,7 @@ impl Runtime {
                     &job.network_lifetime,
                 );
                 let event = json!({"scope":plan.evidence["requested_network"]});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                self.serve_broker_get(&mut job, request, fetch, event, allowed);
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
