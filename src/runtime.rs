@@ -2,10 +2,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, finish_result, unexecuted},
     commands::{self, ExecutionPolicy, PreparedCommand},
-    network::{Broker, Fetch, MAX_BROKER_BODY, Request},
+    network::{Broker, Fetch, MAX_BROKER_BODY, Request, ResponseMetadata},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED, is_direct_endpoint},
+    web_search::{AccessRestriction, Engine, SEARXNG_UNCONFIGURED},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -48,7 +48,7 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Engine,
-    stopped_search_endpoints: BTreeSet<String>,
+    stopped_network_endpoints: BTreeSet<String>,
     search_requests: usize,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
@@ -263,7 +263,7 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: Engine::default(),
-            stopped_search_endpoints: BTreeSet::new(),
+            stopped_network_endpoints: BTreeSet::new(),
             search_requests: 0,
             #[cfg(test)]
             search_fixture_endpoint: None,
@@ -697,12 +697,14 @@ impl Runtime {
             return Err("This HTTP(S) GET was previously refused in this session".into());
         }
         let endpoint = fetch.endpoint();
-        if self.stopped_search_endpoints.contains(endpoint) {
+        if self.stopped_network_endpoints.contains(endpoint) {
             return Err(
                 "Search stopped for this task because the provider restricted access".into(),
             );
         }
-        if self.search_requests >= SEARCH_REQUESTS_PER_TASK && self.is_search_endpoint(endpoint) {
+        if self.search_requests >= SEARCH_REQUESTS_PER_TASK
+            && self.search_endpoint(endpoint).is_some()
+        {
             return Err(format!(
                 "Search request limit reached for this task ({SEARCH_REQUESTS_PER_TASK} requests)"
             ));
@@ -710,33 +712,46 @@ impl Runtime {
         Ok(())
     }
 
-    fn is_search_endpoint(&self, endpoint: &str) -> bool {
+    fn search_endpoint(&self, endpoint: &str) -> Option<Engine> {
         let configured = |url: Option<&str>| {
             url.and_then(|url| Fetch::parse(url).ok())
                 .is_some_and(|fetch| fetch.url() == endpoint)
         };
         #[cfg(test)]
         if configured(self.search_fixture_endpoint.as_deref()) {
-            return true;
+            return Some(self.search_engine);
         }
-        is_direct_endpoint(endpoint) || configured(self.searxng_url.as_deref())
+        Engine::for_direct_endpoint(endpoint)
+            .or_else(|| configured(self.searxng_url.as_deref()).then_some(Engine::Searxng))
     }
 
-    fn charge_search_request(&mut self, fetch: Option<&Fetch>) -> Option<String> {
-        let endpoint = fetch?.endpoint();
-        if self.is_search_endpoint(endpoint) {
+    fn charge_search_request(&mut self, fetch: Option<&Fetch>) {
+        if fetch.is_some_and(|fetch| self.search_endpoint(fetch.endpoint()).is_some()) {
             // Tool calls and private broker requests run serially. Only an
             // approved attempt takes a slot, even if the transport fails.
             self.search_requests += 1;
-            return Some(endpoint.to_owned());
         }
-        None
     }
 
-    fn stop_search(&mut self, endpoint: Option<String>, restricted: bool) {
-        if let Some(endpoint) = endpoint.filter(|_| restricted) {
-            self.stopped_search_endpoints.insert(endpoint);
+    fn stop_search_on_response(
+        &mut self,
+        fetch: Option<&Fetch>,
+        response: Option<&ResponseMetadata>,
+    ) -> Option<AccessRestriction> {
+        let fetch = fetch?;
+        let response = response?;
+        let endpoint = fetch.endpoint();
+        let restriction = self
+            .search_endpoint(endpoint)?
+            .response_restriction(fetch, response)?;
+        self.stopped_network_endpoints.insert(endpoint.to_owned());
+        if restriction == AccessRestriction::Challenge
+            && let Some(location) = &response.location
+        {
+            self.stopped_network_endpoints
+                .insert(location.endpoint().to_owned());
         }
+        Some(restriction)
     }
 
     fn check_command_root(&self) -> Result<(), String> {
@@ -768,12 +783,13 @@ impl Runtime {
         let worker = thread::Builder::new()
             .spawn(move || {
                 let result = commands::run_command(
-                    command,
+                    &command,
                     &process_cancel,
                     deadline.saturating_duration_since(Instant::now()),
                     limit,
                     Some((&socket, &requests)),
-                );
+                )
+                .map(|(result, _)| result);
                 requests.cancel();
                 result
             })
@@ -827,35 +843,42 @@ impl Runtime {
                 None,
             );
         } else {
-            let endpoint = self.charge_search_request(fetch.fetch.as_ref());
+            self.charge_search_request(fetch.fetch.as_ref());
             let outcome = commands::capture_get(
                 &fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
             );
             match outcome {
-                Ok((_, Some(reply))) => {
-                    self.stop_search(endpoint, reply.status == 429);
-                    event["status"] = json!(if reply.status >= 400 {
-                        "failed"
+                Ok(outcome) => {
+                    let response = outcome.response.as_ref();
+                    let restriction = self.stop_search_on_response(fetch.fetch.as_ref(), response);
+                    if let Some(response) = response {
+                        event["http_status"] = json!(response.status);
+                    }
+                    if let (Some(AccessRestriction::Challenge), Some(response)) =
+                        (restriction, response)
+                    {
+                        let error = AccessRestriction::Challenge.message();
+                        event["status"] = json!("failed");
+                        event["error"] = json!(error);
+                        request.respond(response.status, error.as_bytes(), None);
+                    } else if let (Some(response), Some(body)) = (response, outcome.body) {
+                        event["status"] = json!(if response.status >= 400 {
+                            "failed"
+                        } else {
+                            "completed"
+                        });
+                        if let Some(location) = &response.location {
+                            event["redirect_location"] = json!(location.url());
+                        }
+                        request.respond(response.status, &body, response.location.as_ref());
                     } else {
-                        "completed"
-                    });
-                    event["http_status"] = json!(reply.status);
-                    if let Some(location) = &reply.location {
-                        event["redirect_location"] = json!(location.url());
+                        event["status"] = json!("failed");
+                        let error = "Upstream GET failed or exceeded its action limits";
+                        event["error"] = json!(error);
+                        request.respond(502, error.as_bytes(), None);
                     }
-                    request.respond(reply.status, &reply.body, reply.location.as_ref());
-                }
-                Ok((result, None)) => {
-                    self.stop_search(endpoint, result["http_status"] == 429);
-                    event["status"] = json!("failed");
-                    if let Some(status) = result.get("http_status") {
-                        event["http_status"] = status.clone();
-                    }
-                    let error = "Upstream GET failed or exceeded its action limits";
-                    event["error"] = json!(error);
-                    request.respond(502, error.as_bytes(), None);
                 }
                 Err(error) => {
                     event["status"] = json!("failed");
@@ -898,38 +921,61 @@ impl Runtime {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                let endpoint = self.charge_search_request(command.fetch.as_ref());
-                let result =
-                    commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)?;
-                self.stop_search(endpoint, result["http_status"] == 429);
+                let fetch = command.fetch.as_ref();
+                self.charge_search_request(fetch);
+                let (mut result, response) = commands::run_command(
+                    &command,
+                    &self.cancel,
+                    self.timeout,
+                    self.output_limit,
+                    None,
+                )?;
+                if self.stop_search_on_response(fetch, response.as_ref())
+                    == Some(AccessRestriction::Challenge)
+                {
+                    let fields = result.as_object_mut().unwrap();
+                    fields.remove("redirect_location");
+                    fields.remove("output");
+                    fields.remove("content_format");
+                    if result["status"] == "passed" {
+                        result["status"] = json!("failed");
+                    }
+                    result["error"] = json!(AccessRestriction::Challenge.message());
+                }
                 Ok(result)
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
-                let endpoint = self.charge_search_request(command.fetch.as_ref());
-                let (mut outcome, reply) =
-                    commands::capture_get(&command, &self.cancel, self.timeout)?;
-                if let Some(reply) = reply {
+                let fetch = command.fetch.as_ref().unwrap();
+                self.charge_search_request(Some(fetch));
+                let commands::CapturedGet {
+                    mut result,
+                    response,
+                    body,
+                } = commands::capture_get(&command, &self.cancel, self.timeout)?;
+                self.stop_search_on_response(Some(fetch), response.as_ref());
+                if let (Some(response), Some(body)) = (response, body) {
                     if self.cancel.is_canceled() {
-                        self.stop_search(endpoint, reply.status == 429);
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
+                        result["status"] = json!("canceled");
+                        return Ok(result);
                     }
-                    let result = engine.result(command.fetch.as_ref().unwrap(), reply);
-                    self.stop_search(endpoint, engine.access_limited(&result));
+                    let search = engine.result(fetch, &response, &body);
+                    if Engine::body_challenged(&search) {
+                        self.stopped_network_endpoints
+                            .insert(fetch.endpoint().to_owned());
+                    }
                     if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
+                        result["status"] = json!("canceled");
+                        return Ok(result);
                     }
-                    return Ok(result);
+                    return Ok(search);
                 }
-                self.stop_search(endpoint, outcome["http_status"] == 429);
-                if outcome["error"].is_null() && outcome["status"] != "canceled" {
-                    outcome["error"] = json!(
+                if result["error"].is_null() && result["status"] != "canceled" {
+                    result["error"] = json!(
                         "Could not complete search GET. Check the endpoint and action limits."
                     );
                 }
-                Ok(outcome)
+                Ok(result)
             }
         }
     }
@@ -1152,7 +1198,7 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
-        self.stopped_search_endpoints.clear();
+        self.stopped_network_endpoints.clear();
         self.search_requests = 0;
     }
 

@@ -234,6 +234,141 @@ fn direct_search_stops_for_the_task_after_provider_access_limits() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_stop_search_on_access_denial_or_challenge_redirect() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::RefCell, rc::Rc};
+
+    let broker_gets = |urls: &[&str]| {
+        let script = r#"
+            for url in "$@"; do
+                /usr/bin/curl --disable --silent --include --location --max-redirs 1 \
+                    --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$url" http://localhost/
+            done
+        "#;
+        let mut argv = vec!["/bin/bash", "-c", script, "get"];
+        argv.extend_from_slice(urls);
+        json!({"argv":argv,"http_get":true})
+    };
+    let literal_get = |url: &str| json!({"argv":["curl",url]});
+    for first_brokered in [false, true] {
+        for status in [403, 302] {
+            let project = tempfile::tempdir().unwrap();
+            let search = if status == 302 {
+                Server::redirect(&format!("/sorry/?continue={}", "x".repeat(256)))
+            } else {
+                Server::new(|_, _| Reply {
+                    status: 403,
+                    ..Reply::json(json!("access denied"))
+                })
+            };
+            let docs = Server::html(|_, _| Reply {
+                status: 200,
+                body: "<main><h1>Widget API reference</h1></main>".into(),
+                delay: Duration::ZERO,
+            });
+            let endpoint = format!("{}/search", search.url);
+            let first = format!("{endpoint}?q=first");
+            let broker_retry = format!("{endpoint}?q=broker-retry");
+            let reference = format!("{}/reference", docs.url);
+            let approved_urls = Rc::new(RefCell::new(Vec::new()));
+            let approvals = approved_urls.clone();
+            let mut runtime = Runtime::new(
+                project.path(),
+                Box::new(move |_, preview| {
+                    if let Some(scope) = preview
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Requested network destination = "))
+                    {
+                        let scope: Value = serde_json::from_str(scope).unwrap();
+                        approvals
+                            .borrow_mut()
+                            .push(scope["url"].as_str().unwrap().to_owned());
+                    }
+                    true
+                }),
+                Cancellation::default(),
+            )
+            .unwrap();
+            runtime.set_search_engine("google").unwrap();
+            runtime.search_fixture_endpoint = Some(endpoint.clone());
+
+            if first_brokered {
+                let result = runtime.execute(
+                    "run_command",
+                    broker_gets(&[&first, &broker_retry, &reference]),
+                );
+                let requests = result["network_requests"].as_array().unwrap();
+                assert_eq!(requests.len(), 3, "{result}");
+                assert_eq!(requests[0]["http_status"], status, "{result}");
+                assert_eq!(requests[0]["status"], "failed", "{result}");
+                assert_eq!(requests[1]["status"], "not_run", "{result}");
+                assert!(requests[1]["error"].as_str().unwrap().contains("this task"));
+                assert_eq!(requests[2]["http_status"], 200, "{result}");
+                assert_eq!(requests[2]["status"], "completed", "{result}");
+                assert!(
+                    result["output"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Widget API reference")
+                );
+                assert!(!result.to_string().contains("/sorry/"), "{result}");
+            } else {
+                // The challenge Location exceeds the literal GET's result size limit.
+                let default_limit = runtime.output_limit;
+                runtime.output_limit = 128;
+                let result = runtime.execute("run_command", literal_get(&first));
+                runtime.output_limit = default_limit;
+                assert_eq!(result["http_status"], status, "{result}");
+                assert!(!result.to_string().contains("/sorry/"), "{result}");
+
+                let result = runtime.execute("run_command", broker_gets(&[&broker_retry]));
+                let request = &result["network_requests"][0];
+                assert_eq!(request["status"], "not_run", "{result}");
+                assert!(request["error"].as_str().unwrap().contains("this task"));
+
+                let result = runtime.execute("run_command", literal_get(&reference));
+                assert_eq!(result["status"], "passed", "{result}");
+                assert_eq!(result["http_status"], 200, "{result}");
+                assert!(
+                    result["output"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Widget API reference")
+                );
+            }
+
+            let retries = [
+                runtime.execute("web_search", json!({"query":"search retry"})),
+                runtime.execute(
+                    "run_command",
+                    literal_get(&format!("{endpoint}?q=literal-retry")),
+                ),
+            ];
+            for retry in retries {
+                assert_eq!(retry["executed"], false, "{retry}");
+                assert!(retry["error"].as_str().unwrap().contains("this task"));
+            }
+            if status == 302 {
+                let challenge = runtime.execute(
+                    "run_command",
+                    literal_get(&format!("{}/sorry/?continue=other", search.url)),
+                );
+                assert_eq!(challenge["executed"], false, "{challenge}");
+                assert!(challenge["error"].as_str().unwrap().contains("this task"));
+            }
+            assert_eq!(*approved_urls.borrow(), [first, reference]);
+            let sent = search.requests.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["path"], "/search?q=first");
+            let sent = docs.requests.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["path"], "/reference");
+        }
+    }
+}
+
 #[test]
 fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
     for phase in [

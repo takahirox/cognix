@@ -4,8 +4,8 @@ use crate::{
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
     network::{
-        BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead,
-        response_head,
+        CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead, ResponseMetadata,
+        broker_body, response_head,
     },
     schema,
 };
@@ -568,16 +568,7 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_prepared(prepared, cancel, timeout, limit)
-}
-
-pub(crate) fn run_prepared(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-    limit: usize,
-) -> Result<Value, String> {
-    run_command(prepared, cancel, timeout, limit, None)
+    run_command(&prepared, cancel, timeout, limit, None).map(|(result, _)| result)
 }
 
 fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
@@ -593,34 +584,36 @@ fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
 }
 
 pub(crate) fn run_command(
-    prepared: PreparedCommand,
+    prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<ResponseMetadata>), String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
+    let (mut result, output) = capture(prepared, cancel, timeout, limit, broker, false)?;
+    let mut response = None;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = literal_get_head(header) {
-                result["http_status"] = json!(head.status);
+                let metadata = response.insert(fetch.response_metadata(&head));
+                result["http_status"] = json!(metadata.status);
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
                 if html_redirect {
                     result["content_format"] = json!("html_redirect");
                 }
-                if let Some(location) = fetch.redirect(&head) {
+                if let Some(location) = &metadata.location {
                     if location.url().len() <= limit {
                         result["redirect_location"] = json!(location.url());
                         // Keep complete header-only redirects compact for follow-up GETs.
                         if output.len() == head.body_start && result["status"] == "passed" {
-                            return Ok(result);
+                            return Ok((result, response));
                         }
                     } else {
                         if result["status"] == "passed" {
@@ -636,22 +629,22 @@ pub(crate) fn run_command(
                     }
                 } else if head.is_successful_html() {
                     if cancel.is_canceled() {
-                        return Ok(result);
+                        return Ok((result, response));
                     }
                     let (text, truncated) =
                         documentation::extract(&output[head.body_start..], limit);
                     result["output"] = json!(text);
                     result["content_format"] = json!("readable_html");
                     result["truncated"] = json!(truncated || result["status"] != "passed");
-                    return Ok(result);
+                    return Ok((result, response));
                 }
                 // Location validation and body suppression are independent.
                 if html_redirect {
-                    return Ok(result);
+                    return Ok((result, response));
                 }
             } else if header.len() == MAX_BROKER_HEADERS {
                 result["error"] = json!("HTTP response exceeded the header size limit");
-                return Ok(result);
+                return Ok((result, response));
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
@@ -665,31 +658,44 @@ pub(crate) fn run_command(
         }
         result["output"] = json!(decoded);
     }
-    Ok(result)
+    Ok((result, response))
+}
+
+pub(crate) struct CapturedGet {
+    pub result: Value,
+    pub response: Option<ResponseMetadata>,
+    pub body: Option<Vec<u8>>,
 }
 
 pub(crate) fn capture_get(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<(Value, Option<BrokerResponse>), String> {
+) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
     let (mut result, bytes) = capture(prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    // Keep an observed status even when the response body cannot be relayed.
-    if let Some(head) = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]) {
-        result["http_status"] = json!(head.status);
+    // Keep observed headers even when the response body cannot be relayed.
+    let head = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]);
+    let response = head.as_ref().map(|head| fetch.response_metadata(head));
+    if let Some(response) = &response {
+        result["http_status"] = json!(response.status);
     }
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    let mut body = None;
+    if result["status"] == "passed" {
+        let body_start = head.map(|head| head.body_start);
+        match broker_body(bytes, body_start) {
+            Ok(bytes) => body = Some(bytes),
+            Err(error) => {
+                result["status"] = json!("failed");
+                result["error"] = json!(error);
+            }
         }
     }
+    Ok(CapturedGet {
+        result,
+        response,
+        body,
+    })
 }
 
 fn capture(

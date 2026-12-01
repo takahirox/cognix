@@ -1,5 +1,5 @@
 //! Search request construction and normalization of untrusted result fields.
-use crate::network::{BrokerResponse, Fetch};
+use crate::network::{Fetch, ResponseMetadata};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, str::FromStr};
@@ -17,11 +17,21 @@ const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 
-pub(crate) fn is_direct_endpoint(endpoint: &str) -> bool {
-    matches!(
-        endpoint,
-        google::ENDPOINT | bing::ENDPOINT | duckduckgo::ENDPOINT
-    )
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AccessRestriction {
+    Denied,
+    RateLimited,
+    Challenge,
+}
+
+impl AccessRestriction {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Denied => "Search provider denied access",
+            Self::RateLimited => "Search provider rate limit reached",
+            Self::Challenge => ACCESS_CHALLENGE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -48,6 +58,15 @@ impl FromStr for Engine {
 }
 
 impl Engine {
+    pub(crate) fn for_direct_endpoint(endpoint: &str) -> Option<Self> {
+        match endpoint {
+            google::ENDPOINT => Some(Self::Google),
+            bing::ENDPOINT => Some(Self::Bing),
+            duckduckgo::ENDPOINT => Some(Self::DuckDuckGo),
+            _ => None,
+        }
+    }
+
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
         let (default_endpoint, extra_params) = match self {
             Self::Searxng => (None, Some(("format", "json"))),
@@ -70,20 +89,34 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, request: &Fetch, reply: BrokerResponse) -> Value {
+    pub(crate) fn response_restriction(
+        self,
+        request: &Fetch,
+        response: &ResponseMetadata,
+    ) -> Option<AccessRestriction> {
+        match response.status {
+            401 | 403 | 451 => Some(AccessRestriction::Denied),
+            429 => Some(AccessRestriction::RateLimited),
+            300..=399
+                if self == Self::Google
+                    && response.location.as_ref().is_some_and(|location| {
+                        google::challenge_redirect(request.parsed_url(), location.parsed_url())
+                    }) =>
+            {
+                Some(AccessRestriction::Challenge)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn result(self, request: &Fetch, response: &ResponseMetadata, body: &[u8]) -> Value {
+        let status = response.status;
         let parse = || {
-            match reply.status {
+            if let Some(restriction) = self.response_restriction(request, response) {
+                return Err(restriction.message());
+            }
+            match status {
                 200..=299 => (),
-                401 | 403 | 451 => return Err("Search provider denied access"),
-                429 => return Err("Search provider rate limit reached"),
-                300..=399
-                    if self == Self::Google
-                        && reply.location.as_ref().is_some_and(|location| {
-                            google::challenge_redirect(request.parsed_url(), location.parsed_url())
-                        }) =>
-                {
-                    return Err(ACCESS_CHALLENGE);
-                }
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
                 _ => {
                     return Err(
@@ -92,26 +125,24 @@ impl Engine {
                 }
             }
             let (results, engines_unavailable) = match self {
-                Self::Searxng => parse_searxng(&reply.body)?,
-                Self::Google => (google::parse(&reply.body)?, false),
-                Self::Bing => (bing::parse(&reply.body)?, false),
-                Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
+                Self::Searxng => parse_searxng(body)?,
+                Self::Google => (google::parse(body)?, false),
+                Self::Bing => (bing::parse(body)?, false),
+                Self::DuckDuckGo => (duckduckgo::parse(body)?, false),
             };
             Ok(
-                json!({"executed":true,"untrusted":true,"http_status":reply.status,
+                json!({"executed":true,"untrusted":true,"http_status":status,
                 "results":results,"engines_unavailable":engines_unavailable}),
             )
         };
-        parse().unwrap_or_else(|error| {
-            json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
-        })
+        parse().unwrap_or_else(
+            |error| json!({"status":"failed","executed":true,"http_status":status,"error":error}),
+        )
     }
 
-    pub(crate) fn access_limited(self, result: &Value) -> bool {
-        result["http_status"] == 429
-            || (self != Self::Searxng
-                && (matches!(result["http_status"].as_u64(), Some(401 | 403 | 451))
-                    || result["error"].as_str() == Some(ACCESS_CHALLENGE)))
+    pub(crate) fn body_challenged(result: &Value) -> bool {
+        matches!(result["http_status"].as_u64(), Some(200..=299))
+            && result["error"].as_str() == Some(ACCESS_CHALLENGE)
     }
 }
 
@@ -292,11 +323,11 @@ mod tests {
             .unwrap();
         engine.result(
             &request,
-            BrokerResponse {
+            &ResponseMetadata {
                 status,
-                body: body.as_bytes().to_vec(),
                 location: None,
             },
+            body.as_bytes(),
         )
     }
 
@@ -488,11 +519,11 @@ mod tests {
             let request = Fetch::parse("https://search.test/search").unwrap();
             let res = Engine::Searxng.result(
                 &request,
-                BrokerResponse {
+                &ResponseMetadata {
                     status,
-                    body: body.to_vec(),
                     location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
                 },
+                body,
             );
             assert_eq!(res["status"], "failed");
             assert_eq!(res["http_status"], status);
