@@ -47,7 +47,7 @@ pub struct Runtime {
     pub searxng_url: Option<String>,
     search_engine: Engine,
     search_backoff: HashMap<String, (Instant, Duration)>,
-    denied_search_endpoints: BTreeSet<String>,
+    blocked_search_endpoints: HashMap<String, &'static str>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -262,7 +262,7 @@ impl Runtime {
             searxng_url: None,
             search_engine: Engine::default(),
             search_backoff: HashMap::new(),
-            denied_search_endpoints: BTreeSet::new(),
+            blocked_search_endpoints: HashMap::new(),
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -701,8 +701,8 @@ impl Runtime {
             return Err("This HTTP(S) GET was previously refused in this session".into());
         }
         let endpoint = fetch.endpoint();
-        if self.denied_search_endpoints.contains(endpoint) {
-            return Err(format!("{ACCESS_DENIED} earlier in this task"));
+        if let Some(reason) = self.blocked_search_endpoints.get(endpoint) {
+            return Err(format!("{reason} earlier in this task"));
         }
         if let Some(&(started, delay)) = self.search_backoff.get(endpoint) {
             let remaining = delay.saturating_sub(started.elapsed());
@@ -736,7 +736,8 @@ impl Runtime {
             return;
         }
         if denied {
-            self.denied_search_endpoints.insert(fetch.endpoint().into());
+            self.blocked_search_endpoints
+                .insert(fetch.endpoint().into(), ACCESS_DENIED);
         } else if let Some(delay) = status.rate_limit_delay {
             self.search_backoff
                 .insert(fetch.endpoint().into(), (Instant::now(), delay));
@@ -924,7 +925,12 @@ impl Runtime {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = engine.result(reply);
+                    let (result, block) = engine.result(reply);
+                    // SearXNG does not report the upstream retry delay in JSON.
+                    if let (Some(fetch), Some(reason)) = (command.fetch.as_ref(), block) {
+                        self.blocked_search_endpoints
+                            .insert(fetch.endpoint().into(), reason);
+                    }
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
@@ -1168,7 +1174,7 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
-        self.denied_search_endpoints.clear();
+        self.blocked_search_endpoints.clear();
     }
 
     pub(crate) async fn execute_with_history(
