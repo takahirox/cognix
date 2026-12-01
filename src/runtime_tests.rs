@@ -4,6 +4,14 @@ use super::*;
 #[path = "../tests/common/mod.rs"]
 mod http_fixture;
 
+#[cfg(target_os = "macos")]
+const SEARXNG_TIMEOUT_REASONS: [&str; 4] = [
+    "timeout",
+    "Suspended: timeout",
+    "expirado",
+    "Suspendido: expirado",
+];
+
 #[test]
 fn disabled_direct_search_engines_never_fall_back_to_searxng() {
     let project = tempfile::tempdir().unwrap();
@@ -102,29 +110,40 @@ async fn access_denied_search_keeps_queued_queries_local() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn searxng_upstream_restrictions_keep_queued_queries_local() {
+async fn searxng_upstream_failures_control_queued_queries() {
     use crate::agent::Agent;
     use http_fixture::{Reply, Server};
     use std::{cell::Cell, rc::Rc};
 
-    for (reason, expected_error, mixed) in [
-        (Some("Suspended: too many requests"), "rate limit", true),
-        (Some("Suspended: CAPTCHA"), "access challenge", true),
-        (Some("Suspendu : trop de requêtes"), "rate limit", false),
-        (Some("accès refusé"), "denied access", false),
-        (Some("Suspendu: CAPTCHA"), "access challenge", false),
+    for (reason, expected_block, mixed) in [
+        (
+            Some("Suspended: too many requests"),
+            Some("rate limit"),
+            true,
+        ),
+        (Some("Suspended: CAPTCHA"), Some("access challenge"), true),
+        (
+            Some("Suspendu : trop de requêtes"),
+            Some("rate limit"),
+            false,
+        ),
+        (Some("accès refusé"), Some("denied access"), false),
+        (Some("Suspendu: CAPTCHA"), Some("access challenge"), false),
         (
             Some("Suspendido: demasiadas peticiones"),
-            "were unavailable",
+            Some("were unavailable"),
             true,
         ),
         (
             Some("アクセスが制限されています"),
-            "were unavailable",
+            Some("were unavailable"),
             false,
         ),
-        (None, "", false),
-    ] {
+        (None, None, false),
+    ]
+    .into_iter()
+    .chain(SEARXNG_TIMEOUT_REASONS.map(|reason| (Some(reason), None, true)))
+    {
         let project = tempfile::tempdir().unwrap();
         let approvals = Rc::new(Cell::new(0));
         let calls = approvals.clone();
@@ -159,12 +178,12 @@ async fn searxng_upstream_restrictions_keep_queued_queries_local() {
         assert_eq!(first["executed"], true);
         assert_eq!(first["http_status"], 200);
         let queued = &events[1]["result"];
-        if reason.is_some() {
+        if let Some(expected) = expected_block {
             assert_eq!(search.requests.lock().unwrap().len(), 1, "{report}");
             assert_eq!(approvals.get(), 1);
             assert_eq!(queued["executed"], false, "{report}");
             assert!(
-                queued["error"].as_str().unwrap().contains(expected_error),
+                queued["error"].as_str().unwrap().contains(expected),
                 "{report}"
             );
             if mixed {
@@ -174,16 +193,21 @@ async fn searxng_upstream_restrictions_keep_queued_queries_local() {
             } else {
                 assert_eq!(first["status"], "failed", "{report}");
                 assert!(
-                    first["error"].as_str().unwrap().contains(expected_error),
+                    first["error"].as_str().unwrap().contains(expected),
                     "{report}"
                 );
             }
         } else {
-            assert_eq!(first["status"], "ok", "{report}");
-            assert_eq!(first["results"], json!([]));
-            assert_eq!(first["engines_unavailable"], false);
-            assert_eq!(queued["status"], "ok", "{report}");
-            assert_eq!(queued["results"], json!([]));
+            for result in [first, queued] {
+                assert_eq!(result["status"], "ok", "{reason:?}: {report}");
+                assert_eq!(result["executed"], true);
+                assert_eq!(result["engines_unavailable"], reason.is_some());
+                if mixed {
+                    assert_eq!(result["results"][0]["url"], "https://docs.test/");
+                } else {
+                    assert_eq!(result["results"], json!([]));
+                }
+            }
             assert_eq!(approvals.get(), 2);
             assert_eq!(search.requests.lock().unwrap().len(), 2, "{report}");
         }
@@ -461,7 +485,7 @@ fn approved_gets_observe_chunked_searxng_responses_with_wiby_selected() {
     use http_fixture::{Reply, Server};
     use std::{cell::Cell, rc::Rc};
 
-    for (brokered, reason, expected_block) in [
+    let cases = [
         (
             false,
             Some("Suspended: too many requests"),
@@ -479,7 +503,11 @@ fn approved_gets_observe_chunked_searxng_responses_with_wiby_selected() {
         ),
         (false, None, None),
         (true, None, None),
-    ] {
+    ];
+    let timeouts = [false, true]
+        .into_iter()
+        .flat_map(|brokered| SEARXNG_TIMEOUT_REASONS.map(|reason| (brokered, Some(reason), None)));
+    for (brokered, reason, expected_block) in cases.into_iter().chain(timeouts) {
         let project = tempfile::tempdir().unwrap();
         let approvals = Rc::new(Cell::new(0));
         let calls = approvals.clone();
@@ -568,7 +596,7 @@ fn approved_gets_observe_chunked_searxng_responses_with_wiby_selected() {
             assert_eq!(
                 follow_up["status"],
                 if brokered { "completed" } else { "passed" },
-                "{follow_up}"
+                "{reason:?}: {follow_up}"
             );
             assert_eq!(follow_up["http_status"], 200, "{follow_up}");
             paths.push("/search?q=retry&format=json");

@@ -172,17 +172,17 @@ impl SearxngResponse {
             engine.as_str()?;
             let reason = reason.as_str()?.trim();
             // SearXNG's webutils.py localizes the reason and suspension prefix
-            // before serializing the pair. The pair itself signals unavailability.
-            if reason == "timeout" {
-                return None;
-            }
+            // before serializing the pair. Match exact labels from its catalogs.
             let reason = match reason.split_once(':') {
-                Some((prefix, detail)) if matches!(prefix.trim(), "Suspended" | "Suspendu") => {
+                Some((prefix, detail))
+                    if matches!(prefix.trim(), "Suspended" | "Suspendu" | "Suspendido") =>
+                {
                     detail.trim()
                 }
                 _ => reason,
             };
             match reason {
+                "timeout" | "délai dépassé" | "expirado" => None,
                 "too many requests" | "trop de requêtes" => {
                     Some("SearXNG upstream search engine rate limit reached")
                 }
@@ -583,6 +583,10 @@ mod tests {
             ("access denied", "denied access", true),
             ("Suspended: CAPTCHA", "access challenge", true),
             ("timeout", "were unavailable", false),
+            ("délai dépassé", "were unavailable", false),
+            ("Suspendu : délai dépassé", "were unavailable", false),
+            ("unknown: timeout", "were unavailable", true),
+            ("Suspendido: expirado por límite", "were unavailable", true),
             ("untrusted error text", "were unavailable", true),
         ] {
             let body =
@@ -598,7 +602,7 @@ mod tests {
                 reply["error"].as_str().unwrap().contains(message),
                 "{reply}"
             );
-            assert_eq!(block.is_some(), blocks_retries);
+            assert_eq!(block.is_some(), blocks_retries, "{reason}");
             assert!(!reply.to_string().contains("untrusted"));
         }
     }
@@ -617,7 +621,8 @@ mod tests {
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
         let body = json!({"results":items,"unresponsive_engines":[
-            ["one","unknown localized failure"], ["two","Suspended: too many requests"]
+            ["one","unknown localized failure"], ["two","Suspendido: expirado"],
+            ["three","Suspended: too many requests"]
         ]})
         .to_string();
         let (res, block) = Engine::Searxng.result(BrokerResponse {
