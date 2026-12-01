@@ -261,16 +261,37 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-SearXNG is the only live search route. Cognix defaults to `searxng` when
-`COGNIX_SEARCH_ENGINE` is unset. Set it to `searxng` to select this route
-explicitly. The `google`, `bing`, and `duckduckgo` adapters are tested with
-fixtures. Selecting any of those engines prints its availability reason and
-disables `web_search` for the session, with no fallback to SearXNG. Local
-coding and approved GETs to known URLs still work. See the
-[provider review](docs/validation.md#issue-38-direct-search-evaluation).
+For authorized direct search, set `COGNIX_SEARCH_ENGINE` to `google`, `bing`,
+or `duckduckgo` when starting the installed CLI. Each adapter sends a single
+HTTPS GET to the selected provider and parses its HTML results. The adapters
+use fixed destinations and require no Cognix search key, account or server.
+Provider access conditions apply independently of your engine selection and
+Cognix approvals, including when using SearXNG. Use a route only when its
+conditions permit your automated requests and use of the results.
 
-Set `COGNIX_SEARXNG_URL` to the full, credential-free search endpoint of a
-trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
+| `COGNIX_SEARCH_ENGINE` | Direct GET route | Provider access conditions |
+| --- | --- | --- |
+| `google` | `https://www.google.com/search` | Google requires express permission for automated Search queries. Its terms require adherence to machine-readable restrictions, and `/search` is disallowed for general crawlers. [Search policy](https://developers.google.com/search/docs/essentials/spam-policies#machine-generated-traffic) · [Terms](https://policies.google.com/terms?hl=en) · [Robots](https://www.google.com/robots.txt) |
+| `bing` | `https://www.bing.com/search` | `/search` is disallowed for general crawlers. Microsoft's agreement restricts circumvention and limits Bing materials to personal, noncommercial use, with other uses subject to specific authorization or applicable copyright law. [Agreement](https://www.microsoft.com/en-us/servicesagreement) · [Robots](https://www.bing.com/robots.txt) |
+| `duckduckgo` | `https://html.duckduckgo.com/html/` | DuckDuckGo documents the HTML page for browsers without JavaScript. Its acceptable use policy limits access and display within another service. Check that automated result extraction and use are permitted for your integration. DuckDuckGo directs app integrations to its partnerships team. [HTML search](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) · [Terms](https://duckduckgo.com/terms) · [Acceptable use](https://duckduckgo.com/acceptable-use) · [Integrations](https://duckduckgo.com/duckduckgo-help-pages/company/partnerships) |
+
+For example, start an authorized DuckDuckGo session with:
+
+```sh
+COGNIX_SEARCH_ENGINE=duckduckgo cognix
+```
+
+Cognix sends each query to a single route with no fallback. If a direct
+provider denies access, returns HTTP 429, or presents a recognized challenge,
+Cognix reports the failure and stops direct searches for that task. Respect
+provider rate limits and access conditions before trying again. See the
+[direct search validation](docs/validation.md#issue-40-direct-search-validation)
+for the fixture evidence and outstanding live trials.
+
+Cognix selects `searxng` by default. To use it, leave `COGNIX_SEARCH_ENGINE`
+unset or set it to `searxng`, and set `COGNIX_SEARXNG_URL` to the full,
+credential-free search endpoint of a trusted
+[SearXNG instance](https://docs.searxng.org/admin/installation.html).
 Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
 with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
@@ -290,8 +311,8 @@ results can reduce the number returned to leave room for the page excerpt.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
 destination, then reviews each proposed page URL separately. An explicit
-`deny_network` origin blocks either request. Redirects require a separate GET
-to the reviewed destination.
+`deny_network` origin blocks either request. Search redirects are reported as
+failures. Documentation redirects require a separate, reviewed GET.
 In full-access mode, explicit origin denials still apply to `web_search`,
 and ordinary commands use full-access permissions.
 
@@ -303,9 +324,10 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-The configured SearXNG instance and its upstream engines receive the query.
-The selected site receives the requested URL. Use HTTPS for remote instances
-and review queries for secrets and private project details before approving.
+The selected direct provider, or the configured SearXNG instance and its
+upstream engines, receives the query. The documentation site receives the
+requested URL. Use HTTPS for remote instances and review queries for secrets
+and private project details before approving.
 Queries and URLs are visible in the local approval and execution history.
 Treat snippets and page text as untrusted reference material.
 [SearXNG live trial](docs/validation.md#issue-36-web-search-trial)
