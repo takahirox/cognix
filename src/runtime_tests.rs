@@ -102,6 +102,49 @@ async fn access_denied_search_keeps_queued_queries_local() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn searxng_upstream_rate_limit_keeps_queued_queries_local() {
+    use crate::agent::Agent;
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
+
+    let project = tempfile::tempdir().unwrap();
+    let approvals = Rc::new(Cell::new(0));
+    let calls = approvals.clone();
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(move |_, _| {
+            calls.set(calls.get() + 1);
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let search = Server::new(|_, _| {
+        Reply::json(json!({
+            "results": [],
+            "unresponsive_engines": [["upstream", "Suspended: too many requests"]]
+        }))
+    });
+    runtime.searxng_url = Some(format!("{}/search", search.url));
+
+    let mut agent = Agent::new(SearchBatch, runtime);
+    let report = agent.run("Look up the documentation").await;
+    let events = report["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{report}");
+    assert_eq!(search.requests.lock().unwrap().len(), 1, "{report}");
+    assert_eq!(approvals.get(), 1);
+    let first = &events[0]["result"];
+    assert_eq!(first["status"], "failed", "{report}");
+    assert_eq!(first["executed"], true);
+    assert_eq!(first["http_status"], 200);
+    assert!(first["error"].as_str().unwrap().contains("rate limit"));
+    let queued = &events[1]["result"];
+    assert_eq!(queued["executed"], false, "{report}");
+    assert!(queued["error"].as_str().unwrap().contains("rate limit"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn rate_limited_search_blocks_approved_gets_to_the_search_endpoint() {
     use crate::agent::Agent;
     use http_fixture::{Reply, Server};

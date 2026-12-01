@@ -24,6 +24,17 @@ pub(crate) fn is_access_denial(status: u16) -> bool {
     matches!(status, 401 | 403 | 451)
 }
 
+enum SearchError {
+    Failed(&'static str),
+    Restricted(&'static str),
+}
+
+impl From<&'static str> for SearchError {
+    fn from(message: &'static str) -> Self {
+        Self::Failed(message)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
     #[default]
@@ -82,13 +93,14 @@ impl Engine {
 
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
         let fetch = self.endpoint(endpoint)?;
-        let extra_params = match self {
-            Self::Searxng => Some(("format", "json")),
-            Self::Google => Some(("hl", "en")),
-            _ => None,
+        let extra_params: &[_] = match self {
+            // SearXNG localizes upstream errors using its UI locale.
+            Self::Searxng => &[("format", "json"), ("locale", "en")],
+            Self::Google => &[("hl", "en")],
+            _ => &[],
         };
         let mut pairs = vec![("q", query)];
-        pairs.extend(extra_params);
+        pairs.extend_from_slice(extra_params);
         fetch.with_query_pairs(&pairs).ok_or_else(|| match self {
             Self::Searxng => {
                 "COGNIX_SEARXNG_URL must be a search endpoint without query parameters".into()
@@ -97,16 +109,16 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> Value {
-        let parse = || {
+    pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
+        let parse = || -> Result<Value, SearchError> {
             match reply.status {
                 200..=299 => (),
-                status if is_access_denial(status) => return Err(ACCESS_DENIED),
-                429 => return Err(RATE_LIMITED),
-                300..=399 => return Err("Search provider returned an unexpected redirect"),
+                status if is_access_denial(status) => return Err(ACCESS_DENIED.into()),
+                429 => return Err(RATE_LIMITED.into()),
+                300..=399 => return Err("Search provider returned an unexpected redirect".into()),
                 _ => {
                     return Err(
-                        "Search provider did not return results. Check endpoint and service availability",
+                        "Search provider did not return results. Check endpoint and service availability".into(),
                     );
                 }
             }
@@ -124,13 +136,23 @@ impl Engine {
             }
             Ok(output)
         };
-        parse().unwrap_or_else(|error| {
-            json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
-        })
+        match parse() {
+            Ok(output) => (output, None),
+            Err(error) => {
+                let (message, block) = match error {
+                    SearchError::Failed(message) => (message, None),
+                    SearchError::Restricted(message) => (message, Some(message)),
+                };
+                (
+                    json!({"status":"failed","executed":true,"http_status":reply.status,"error":message}),
+                    block,
+                )
+            }
+        }
     }
 }
 
-fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), &'static str> {
+fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), SearchError> {
     let payload: Value = serde_json::from_slice(body)
         .map_err(|_| "SearXNG did not return valid JSON. Check that JSON search is enabled")?;
     let items = payload["results"]
@@ -144,10 +166,27 @@ fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), &'static str> {
         ))
     }))
     .unwrap_or_default();
-    let engines_unavailable = payload["unresponsive_engines"]
+    let unavailable = payload["unresponsive_engines"]
         .as_array()
-        .is_some_and(|engines| !engines.is_empty());
-    Ok((results, engines_unavailable))
+        .map_or(&[][..], Vec::as_slice);
+    if results.is_empty() && !unavailable.is_empty() {
+        for engine in unavailable {
+            let Some(reason) = engine[1].as_str() else {
+                continue;
+            };
+            let message = match reason.strip_prefix("Suspended: ").unwrap_or(reason) {
+                "too many requests" => "SearXNG upstream search engine rate limit reached",
+                "access denied" => "SearXNG upstream search engine denied access",
+                "CAPTCHA" => "SearXNG upstream search engine returned an access challenge",
+                _ => continue,
+            };
+            return Err(SearchError::Restricted(message));
+        }
+        return Err(
+            "SearXNG returned no results and some upstream engines were unavailable".into(),
+        );
+    }
+    Ok((results, !unavailable.is_empty()))
 }
 
 fn parse_wiby(body: &[u8]) -> Result<Vec<Value>, &'static str> {
@@ -322,11 +361,13 @@ mod tests {
     use super::*;
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
-        engine.result(BrokerResponse {
-            status,
-            body: body.as_bytes().to_vec(),
-            location: None,
-        })
+        engine
+            .result(BrokerResponse {
+                status,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            })
+            .0
     }
 
     #[test]
@@ -496,6 +537,40 @@ mod tests {
     }
 
     #[test]
+    fn searxng_distinguishes_upstream_errors_from_empty_results() {
+        let reply = response(
+            Engine::Searxng,
+            200,
+            r#"{"results":[],"unresponsive_engines":[]}"#,
+        );
+        assert_eq!(reply["results"], json!([]));
+        assert_eq!(reply["engines_unavailable"], false);
+
+        for (reason, message, blocks_retries) in [
+            ("access denied", "denied access", true),
+            ("Suspended: CAPTCHA", "access challenge", true),
+            ("timeout", "were unavailable", false),
+            ("untrusted error text", "were unavailable", false),
+        ] {
+            let body =
+                json!({"results":[],"unresponsive_engines":[["untrusted engine name",reason]]});
+            let (reply, block) = Engine::Searxng.result(BrokerResponse {
+                status: 200,
+                body: body.to_string().into_bytes(),
+                location: None,
+            });
+            assert_eq!(reply["status"], "failed");
+            assert_eq!(reply["results"], Value::Null);
+            assert!(
+                reply["error"].as_str().unwrap().contains(message),
+                "{reply}"
+            );
+            assert_eq!(block.is_some(), blocks_retries);
+            assert!(!reply.to_string().contains("untrusted"));
+        }
+    }
+
+    #[test]
     fn returns_only_bounded_deduplicated_http_results() {
         let mut items = vec![
             json!({"url":"file:///etc/hosts","title":"bad"}),
@@ -508,8 +583,8 @@ mod tests {
             json!({"url":format!("https://docs.test/page/{n}"),
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
-        let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let res = Engine::Searxng.result(BrokerResponse {
+        let body = json!({"results":items,"unresponsive_engines":[["one","Suspended: too many requests"]]}).to_string();
+        let (res, block) = Engine::Searxng.result(BrokerResponse {
             status: 200,
             body: body.into_bytes(),
             location: None,
@@ -524,6 +599,7 @@ mod tests {
         assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 318);
         assert_eq!(res["untrusted"], true);
         assert_eq!(res["engines_unavailable"], true);
+        assert!(block.is_none());
     }
 
     #[test]
@@ -534,7 +610,7 @@ mod tests {
             (403, b"secret"),
             (302, b"secret"),
         ] {
-            let res = Engine::Searxng.result(BrokerResponse {
+            let (res, _) = Engine::Searxng.result(BrokerResponse {
                 status,
                 body: body.to_vec(),
                 location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
