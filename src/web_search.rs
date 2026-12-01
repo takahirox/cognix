@@ -17,6 +17,11 @@ const WIBY_ENDPOINT: &str = "https://wiby.me/json/";
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
+pub(crate) const ACCESS_DENIED: &str = "Search provider denied access";
+
+pub(crate) fn is_access_denial(status: u16) -> bool {
+    matches!(status, 401 | 403 | 451)
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
@@ -86,7 +91,7 @@ impl Engine {
         let parse = || {
             match reply.status {
                 200..=299 => (),
-                401 | 403 | 451 => return Err("Search provider denied access"),
+                status if is_access_denial(status) => return Err(ACCESS_DENIED),
                 429 => return Err("Search provider rate limit reached"),
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
                 _ => {

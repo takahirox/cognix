@@ -5,7 +5,7 @@ use crate::{
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED},
+    web_search::{ACCESS_DENIED, Engine, SEARXNG_UNCONFIGURED, is_access_denial},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -47,6 +47,7 @@ pub struct Runtime {
     pub searxng_url: Option<String>,
     search_engine: Engine,
     search_backoff: HashMap<String, (Instant, Duration)>,
+    denied_search_endpoints: BTreeSet<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -261,6 +262,7 @@ impl Runtime {
             searxng_url: None,
             search_engine: Engine::default(),
             search_backoff: HashMap::new(),
+            denied_search_endpoints: BTreeSet::new(),
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -651,17 +653,6 @@ impl Runtime {
             let query = args["query"].as_str().unwrap();
             let fetch = self.search_engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
-            if let Some(&(started, delay)) = self.search_backoff.get(&fetch.origin()) {
-                let remaining = delay.saturating_sub(started.elapsed());
-                if !remaining.is_zero() {
-                    let seconds = remaining
-                        .as_secs()
-                        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
-                    return Err(format!(
-                        "Search provider rate limit is active. Retry in {seconds} seconds"
-                    ));
-                }
-            }
             let prepared = PreparedCommand::new(
                 &self.root,
                 vec!["curl".into(), fetch.url().into()],
@@ -708,6 +699,21 @@ impl Runtime {
         }
         if self.denied_gets.contains(fetch.url()) {
             return Err("This HTTP(S) GET was previously refused in this session".into());
+        }
+        let endpoint = fetch.endpoint();
+        if self.denied_search_endpoints.contains(endpoint) {
+            return Err(format!("{ACCESS_DENIED} earlier in this task"));
+        }
+        if let Some(&(started, delay)) = self.search_backoff.get(endpoint) {
+            let remaining = delay.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                let seconds = remaining
+                    .as_secs()
+                    .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                return Err(format!(
+                    "Search provider rate limit is active. Retry in {seconds} seconds"
+                ));
+            }
         }
         Ok(())
     }
@@ -862,18 +868,27 @@ impl Runtime {
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
-                let origin = command
+                let endpoint = command
                     .fetch
                     .as_ref()
                     .ok_or("Missing approved GET")?
-                    .origin();
+                    .endpoint()
+                    .to_owned();
                 let commands::CapturedGet {
                     mut outcome,
                     reply,
+                    http_status,
                     rate_limit_delay,
                 } = commands::capture_get(command, &self.cancel, self.timeout)?;
-                if let Some(delay) = rate_limit_delay {
-                    self.search_backoff.insert(origin, (Instant::now(), delay));
+                if let Some(status) = http_status.filter(|&status| is_access_denial(status)) {
+                    self.denied_search_endpoints.insert(endpoint);
+                    outcome["http_status"] = json!(status);
+                    if outcome["status"] != "canceled" {
+                        outcome["error"] = json!(ACCESS_DENIED);
+                    }
+                } else if let Some(delay) = rate_limit_delay {
+                    self.search_backoff
+                        .insert(endpoint, (Instant::now(), delay));
                 }
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
@@ -1115,6 +1130,7 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
+        self.denied_search_endpoints.clear();
     }
 
     pub(crate) async fn execute_with_history(
