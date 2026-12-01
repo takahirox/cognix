@@ -666,6 +666,7 @@ pub(crate) fn broker_get(
 pub(crate) struct CapturedGet {
     pub outcome: Value,
     pub reply: Option<BrokerResponse>,
+    pub http_status: Option<u16>,
     pub rate_limit_delay: Option<Duration>,
 }
 
@@ -676,9 +677,10 @@ pub(crate) fn capture_get(
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
     let (mut outcome, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    // Respect a known rate limit even if the error body fails to finish or exceeds the cap.
-    let rate_limit_delay = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)])
-        .and_then(|head| head.rate_limit_delay(SystemTime::now()));
+    // Keep the status and cooldown even if the response body is incomplete or too large.
+    let head = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]);
+    let http_status = head.as_ref().map(|head| head.status);
+    let rate_limit_delay = head.and_then(|head| head.rate_limit_delay(SystemTime::now()));
     let reply = if outcome["status"] == "passed" {
         match fetch.broker_response(bytes) {
             Ok(reply) => Some(reply),
@@ -694,6 +696,7 @@ pub(crate) fn capture_get(
     Ok(CapturedGet {
         outcome,
         reply,
+        http_status,
         rate_limit_delay,
     })
 }

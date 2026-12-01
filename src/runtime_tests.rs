@@ -34,30 +34,78 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
 }
 
 #[cfg(target_os = "macos")]
+struct SearchBatch;
+
+#[cfg(target_os = "macos")]
+impl crate::provider::Provider for SearchBatch {
+    async fn chat(
+        &mut self,
+        history: &[Value],
+        _: &Value,
+        _: &Cancellation,
+    ) -> Result<Value, crate::Error> {
+        if history.last().unwrap()["role"] == "user" {
+            let calls = ["first query", "queued query"]
+                .map(|query| json!({"function":{"name":"web_search","arguments":{"query":query}}}));
+            Ok(json!({"role":"assistant","content":"","tool_calls":calls}))
+        } else {
+            Ok(json!({"role":"assistant","content":"Finished"}))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn rate_limited_search_keeps_queued_queries_local() {
-    use crate::{Error, agent::Agent, provider::Provider};
+async fn access_denied_search_keeps_queued_queries_local() {
+    use crate::agent::Agent;
     use http_fixture::{Reply, Server};
     use std::{cell::Cell, rc::Rc};
 
-    struct SearchBatch;
-    impl Provider for SearchBatch {
-        async fn chat(
-            &mut self,
-            history: &[Value],
-            _: &Value,
-            _: &Cancellation,
-        ) -> Result<Value, Error> {
-            if history.last().unwrap()["role"] == "user" {
-                let calls = ["first query", "queued query"].map(
-                    |query| json!({"function":{"name":"web_search","arguments":{"query":query}}}),
-                );
-                Ok(json!({"role":"assistant","content":"","tool_calls":calls}))
-            } else {
-                Ok(json!({"role":"assistant","content":"Finished"}))
-            }
-        }
+    for status in [401, 403, 451] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(Cell::new(0));
+        let calls = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |_, _| {
+                calls.set(calls.get() + 1);
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let search = Server::new(move |_, _| Reply {
+            status,
+            body: "untrusted error body".into(),
+            delay: Duration::ZERO,
+        });
+        runtime.searxng_url = Some(format!("{}/search", search.url));
+
+        let mut agent = Agent::new(SearchBatch, runtime);
+        let report = agent.run("Look up the documentation").await;
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{report}");
+        assert_eq!(events[0]["result"]["http_status"], status);
+        assert_eq!(events[0]["result"]["executed"], true);
+        assert_eq!(events[1]["result"]["executed"], false, "{report}");
+        assert!(
+            events[1]["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("denied access"),
+            "{report}"
+        );
+        assert_eq!(approvals.get(), 1);
+        assert_eq!(search.requests.lock().unwrap().len(), 1);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn rate_limited_search_blocks_approved_gets_to_the_search_endpoint() {
+    use crate::agent::Agent;
+    use http_fixture::{Reply, Server};
+    use std::{cell::Cell, rc::Rc};
 
     for engine in [Engine::Searxng, Engine::Wiby] {
         let project = tempfile::tempdir().unwrap();
@@ -79,6 +127,8 @@ async fn rate_limited_search_keeps_queued_queries_local() {
                     body: "untrusted error body".into(),
                     delay: Duration::ZERO,
                 }
+            } else if path == "/docs" {
+                Reply::json(json!("documentation"))
             } else if engine == Engine::Searxng {
                 Reply::json(json!({"results":[]}))
             } else {
@@ -88,9 +138,9 @@ async fn rate_limited_search_keeps_queued_queries_local() {
         let endpoint = format!("{}/search", search.url);
         runtime.search_engine = engine;
         if engine == Engine::Searxng {
-            runtime.searxng_url = Some(endpoint);
+            runtime.searxng_url = Some(endpoint.clone());
         } else {
-            runtime.search_fixture_endpoint = Some(endpoint);
+            runtime.search_fixture_endpoint = Some(endpoint.clone());
         }
         let mut agent = Agent::new(SearchBatch, runtime);
         let report = agent.run("Look up the documentation").await;
@@ -110,7 +160,47 @@ async fn rate_limited_search_keeps_queued_queries_local() {
         assert_eq!(approvals.get(), 1);
         assert_eq!(search.requests.lock().unwrap().len(), 1);
 
-        let (started, delay) = agent.runtime.search_backoff.get_mut(&search.url).unwrap();
+        let alternate_query = format!("{}/search?q=another", search.url);
+        let docs = format!("{}/docs", search.url);
+        let blocked = agent
+            .runtime
+            .execute("run_command", json!({"argv":["curl", &alternate_query]}));
+        assert_eq!(blocked["executed"], false, "{blocked}");
+        assert!(blocked["error"].as_str().unwrap().contains("rate limit"));
+        let direct = agent
+            .runtime
+            .execute("run_command", json!({"argv":["curl", &docs]}));
+        assert_eq!(direct["status"], "passed", "{direct}");
+        assert!(direct["output"].as_str().unwrap().contains("documentation"));
+        assert_eq!(approvals.get(), 2);
+
+        let script = r#"
+            get() { /usr/bin/curl --disable --silent --fail --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/; }
+            if get "$1"; then exit 2; fi
+            get "$2"
+        "#;
+        let broker = agent.runtime.execute(
+            "run_command",
+            json!({"argv":["/bin/bash","-c",script,"get",&alternate_query,&docs],"http_get":true}),
+        );
+        assert_eq!(broker["status"], "passed", "{broker}");
+        let gets = broker["network_requests"].as_array().unwrap();
+        assert_eq!(gets.len(), 2, "{broker}");
+        assert_eq!(gets[0]["scope"]["url"], alternate_query);
+        assert_eq!(gets[0]["status"], "not_run", "{broker}");
+        assert!(gets[0]["error"].as_str().unwrap().contains("rate limit"));
+        assert_eq!(gets[1]["scope"]["url"], docs);
+        assert_eq!(gets[1]["status"], "completed", "{broker}");
+        assert_eq!(gets[1]["http_status"], 200);
+        assert_eq!(approvals.get(), 4);
+        {
+            let requests = search.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1]["path"], "/docs");
+            assert_eq!(requests[2]["path"], "/docs");
+        }
+
+        let (started, delay) = agent.runtime.search_backoff.get_mut(&endpoint).unwrap();
         assert_eq!(*delay, Duration::from_secs(300));
         // Expire the cooldown without sleeping for the provider's requested delay.
         *delay = started.elapsed();
@@ -118,8 +208,8 @@ async fn rate_limited_search_keeps_queued_queries_local() {
             .runtime
             .execute("web_search", json!({"query":"queued query"}));
         assert_eq!(retry["status"], "ok", "{retry}");
-        assert_eq!(approvals.get(), 2);
-        assert_eq!(search.requests.lock().unwrap().len(), 2);
+        assert_eq!(approvals.get(), 5);
+        assert_eq!(search.requests.lock().unwrap().len(), 4);
     }
 }
 
