@@ -70,9 +70,13 @@ fn startup_uses_the_configured_model_timeout_for_an_existing_server() {
 }
 
 fn tool(name: &str, args: Value) -> Reply {
-    Reply::json(
-        json!({"done":true,"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":name,"arguments":args}}]}}),
-    )
+    tool_batch(vec![call(name, args)])
+}
+fn call(name: &str, args: Value) -> Value {
+    json!({"function":{"name":name,"arguments":args}})
+}
+fn tool_batch(calls: Vec<Value>) -> Reply {
+    Reply::json(json!({"done":true,"message":{"role":"assistant","content":"","tool_calls":calls}}))
 }
 fn final_answer() -> Reply {
     Reply::json(
@@ -193,6 +197,194 @@ fn selected_direct_search_requests_cli_approval_for_its_own_destination() {
         assert!(stdout.contains("\"executed\":false"), "{stdout}");
     }
     assert!(searxng.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_rate_limit_is_shared_by_the_cli_get_paths() {
+    let project = tempfile::tempdir().unwrap();
+    for first in ["search", "get", "broker"] {
+        let destination = Server::new(|path, _| {
+            if path.starts_with("/search?") {
+                Reply {
+                    status: 429,
+                    ..Reply::json(json!("rate limited"))
+                }
+            } else {
+                assert_eq!(path, "/reference");
+                Reply::json(json!("Widget API reference"))
+            }
+        });
+        let endpoint = format!("{}/search", destination.url);
+        let search_get = |query| json!({"argv":["curl",format!("{endpoint}?q={query}")]});
+        let broker_get = |query| {
+            json!({"argv":["/bin/bash","-c",format!("{BROKER_CURL} || exit 0"),
+                           "get",format!("{endpoint}?q={query}")],"http_get":true})
+        };
+        let (name, args) = match first {
+            "search" => ("web_search", json!({"query":"first"})),
+            "get" => ("run_command", search_get("first")),
+            "broker" => ("run_command", broker_get("first")),
+            _ => unreachable!(),
+        };
+        let retries = vec![
+            call("web_search", json!({"query":"retry"})),
+            call("run_command", search_get("get-retry")),
+            call("run_command", broker_get("broker-retry")),
+            call(
+                "run_command",
+                json!({"argv":["curl",format!("{}/reference", destination.url)]}),
+            ),
+        ];
+        let ollama = Server::new(move |path, request| {
+            let messages = request["messages"].as_array();
+            match (path, messages.map(Vec::len)) {
+                ("/api/chat", Some(2)) => tool(name, args.clone()),
+                ("/api/chat", Some(4)) => tool_batch(retries.clone()),
+                ("/api/chat", Some(9)) => final_answer(),
+                _ => ready(path, request),
+            }
+        });
+        let expected_approvals = if first == "broker" { 4 } else { 3 };
+        let out = run(
+            command(project.path(), &ollama.url)
+                .env("COGNIX_SEARXNG_URL", &endpoint)
+                .args([
+                    "--task",
+                    "Find the Widget API reference",
+                    "--num-ctx",
+                    "32768",
+                ]),
+            &"y\n".repeat(expected_approvals),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{first}: {stdout}");
+        assert_eq!(
+            stdout.matches("Approve this action?").count(),
+            expected_approvals,
+            "{stdout}"
+        );
+        assert_eq!(
+            stdout.matches("Search stopped for this task").count(),
+            2,
+            "{first}: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "Network GET \"{endpoint}?q=broker-retry\" \"not_run\""
+            )),
+            "{first}: {stdout}"
+        );
+        assert!(
+            stdout.contains("HTTP 429") || stdout.contains("\"http_status\":429"),
+            "{stdout}"
+        );
+        let sent = destination.requests.lock().unwrap();
+        let first_path = if first == "search" {
+            "/search?q=first&format=json"
+        } else {
+            "/search?q=first"
+        };
+        assert_eq!(
+            sent.iter()
+                .map(|r| r["path"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [first_path, "/reference"]
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn automatic_approval_shares_the_search_budget_across_turns_and_batches() {
+    let project = tempfile::tempdir().unwrap();
+    let destination = Server::new(|path, _| match path {
+        "/reference" => Reply::json(json!("Widget API reference")),
+        _ => Reply::json(json!({"results":[]})),
+    });
+    let endpoint = format!("{}/search", destination.url);
+    let search = call("web_search", json!({"query":"Widget"}));
+    let get = |url: String| call("run_command", json!({"argv":["curl",url]}));
+    let batches = [
+        vec![search.clone(), get(format!("{endpoint}?q=other"))],
+        vec![
+            search,
+            call("web_search", json!({"query":"another query"})),
+            get(format!("{endpoint}?q=after-budget")),
+            get(format!("{}/reference", destination.url)),
+        ],
+    ];
+    let ollama = Server::new(move |path, request| {
+        if request["format"]["type"] == "object" {
+            return Reply::json(json!({"done":true,"message":{"role":"assistant",
+                "content":"{\"decision\":\"allow\",\"reason\":\"In scope\"}"}}));
+        }
+        let messages = request["messages"].as_array();
+        match (path, messages.map(Vec::len)) {
+            ("/api/chat", Some(2)) => tool_batch(batches[0].clone()),
+            ("/api/chat", Some(5)) => tool_batch(batches[1].clone()),
+            ("/api/chat", Some(10)) => final_answer(),
+            _ => ready(path, request),
+        }
+    });
+    let out = run(
+        command(project.path(), &ollama.url)
+            .env("COGNIX_SEARXNG_URL", &endpoint)
+            .args([
+                "--task",
+                "Find the Widget API reference",
+                "--approval-mode",
+                "auto",
+                "--num-ctx",
+                "32768",
+            ]),
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert_eq!(
+        stdout
+            .matches("Search request limit reached for this task (3 requests)")
+            .count(),
+        2,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Approve this action?"), "{stdout}");
+    let requests = ollama.requests.lock().unwrap();
+    let reviewed: Vec<_> = requests
+        .iter()
+        .filter(|r| r["body"]["format"]["type"] == "object")
+        .map(|r| {
+            let evidence: Value =
+                serde_json::from_str(r["body"]["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            evidence["prepared_action"]["effective_policy"]["additional_network_permission"]["url"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        reviewed,
+        [
+            format!("{endpoint}?q=Widget&format=json"),
+            format!("{endpoint}?q=other"),
+            format!("{endpoint}?q=Widget&format=json"),
+            format!("{}/reference", destination.url),
+        ]
+    );
+    let sent = destination.requests.lock().unwrap();
+    assert_eq!(
+        sent.iter()
+            .map(|r| r["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "/search?q=Widget&format=json",
+            "/search?q=other",
+            "/search?q=Widget&format=json",
+            "/reference"
+        ]
+    );
 }
 
 #[cfg(target_os = "macos")]

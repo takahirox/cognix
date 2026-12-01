@@ -38,22 +38,35 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen_with_content_type(listener, "application/json", handler)
+        Self::listen_with_headers(listener, "Content-Type: application/json\r\n", handler)
     }
 
     pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
-        Self::listen_with_content_type(
+        Self::listen_with_headers(
             TcpListener::bind("127.0.0.1:0").unwrap(),
-            "text/html",
+            "Content-Type: text/html\r\n",
             handler,
         )
     }
 
-    fn listen_with_content_type(
+    pub fn redirect(location: &str) -> Self {
+        Self::listen_with_headers(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            format!("Location: {location}\r\n"),
+            |_, _| Reply {
+                status: 302,
+                body: String::new(),
+                delay: Duration::ZERO,
+            },
+        )
+    }
+
+    fn listen_with_headers(
         listener: TcpListener,
-        content_type: &'static str,
+        headers: impl Into<String>,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
+        let headers = headers.into();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -82,7 +95,7 @@ impl Server {
                     std::thread::sleep(reply.delay);
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {} OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
                         reply.body.len(),
                         reply.body

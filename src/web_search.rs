@@ -17,6 +17,13 @@ const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 
+pub(crate) fn is_direct_endpoint(endpoint: &str) -> bool {
+    matches!(
+        endpoint,
+        google::ENDPOINT | bing::ENDPOINT | duckduckgo::ENDPOINT
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
     #[default]
@@ -63,12 +70,20 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> Value {
+    pub(crate) fn result(self, request: &Fetch, reply: BrokerResponse) -> Value {
         let parse = || {
             match reply.status {
                 200..=299 => (),
                 401 | 403 | 451 => return Err("Search provider denied access"),
                 429 => return Err("Search provider rate limit reached"),
+                300..=399
+                    if self == Self::Google
+                        && reply.location.as_ref().is_some_and(|location| {
+                            google::challenge_redirect(request.parsed_url(), location.parsed_url())
+                        }) =>
+                {
+                    return Err(ACCESS_CHALLENGE);
+                }
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
                 _ => {
                     return Err(
@@ -93,9 +108,10 @@ impl Engine {
     }
 
     pub(crate) fn access_limited(self, result: &Value) -> bool {
-        self != Self::Searxng
-            && (matches!(result["http_status"].as_u64(), Some(401 | 403 | 429 | 451))
-                || result["error"].as_str() == Some(ACCESS_CHALLENGE))
+        result["http_status"] == 429
+            || (self != Self::Searxng
+                && (matches!(result["http_status"].as_u64(), Some(401 | 403 | 451))
+                    || result["error"].as_str() == Some(ACCESS_CHALLENGE)))
     }
 }
 
@@ -271,11 +287,17 @@ mod tests {
     use super::*;
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
-        engine.result(BrokerResponse {
-            status,
-            body: body.as_bytes().to_vec(),
-            location: None,
-        })
+        let request = engine
+            .request(Some("https://search.test/search"), "test")
+            .unwrap();
+        engine.result(
+            &request,
+            BrokerResponse {
+                status,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            },
+        )
     }
 
     #[test]
@@ -442,11 +464,7 @@ mod tests {
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
         let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let res = Engine::Searxng.result(BrokerResponse {
-            status: 200,
-            body: body.into_bytes(),
-            location: None,
-        });
+        let res = response(Engine::Searxng, 200, &body);
         let results = res["results"].as_array().unwrap();
         assert_eq!(results.len(), MAX_RESULTS);
         assert_eq!(
@@ -467,11 +485,15 @@ mod tests {
             (403, b"secret"),
             (302, b"secret"),
         ] {
-            let res = Engine::Searxng.result(BrokerResponse {
-                status,
-                body: body.to_vec(),
-                location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
-            });
+            let request = Fetch::parse("https://search.test/search").unwrap();
+            let res = Engine::Searxng.result(
+                &request,
+                BrokerResponse {
+                    status,
+                    body: body.to_vec(),
+                    location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
+                },
+            );
             assert_eq!(res["status"], "failed");
             assert_eq!(res["http_status"], status);
             assert!(!res.to_string().contains("secret"));

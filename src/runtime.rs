@@ -5,7 +5,7 @@ use crate::{
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED},
+    web_search::{Engine, SEARXNG_UNCONFIGURED, is_direct_endpoint},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -35,6 +35,8 @@ pub use crate::action::{Approval, ApprovalMode, SandboxMode};
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
+const SEARCH_REQUESTS_PER_TASK: usize = 3;
+
 pub struct Runtime {
     pub root: PathBuf,
     root_fd: File,
@@ -46,7 +48,8 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Engine,
-    search_limited_engine: Option<Engine>,
+    stopped_search_endpoints: BTreeSet<String>,
+    search_requests: usize,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -260,7 +263,8 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: Engine::default(),
-            search_limited_engine: None,
+            stopped_search_endpoints: BTreeSet::new(),
+            search_requests: 0,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -640,11 +644,6 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            if self.search_limited_engine == Some(self.search_engine) {
-                return Err(
-                    "Search stopped for this task because the provider restricted access".into(),
-                );
-            }
             let query = args["query"].as_str().unwrap();
             let fetch = self
                 .search_engine
@@ -697,7 +696,47 @@ impl Runtime {
         if self.denied_gets.contains(fetch.url()) {
             return Err("This HTTP(S) GET was previously refused in this session".into());
         }
+        let endpoint = fetch.endpoint();
+        if self.stopped_search_endpoints.contains(endpoint) {
+            return Err(
+                "Search stopped for this task because the provider restricted access".into(),
+            );
+        }
+        if self.search_requests >= SEARCH_REQUESTS_PER_TASK && self.is_search_endpoint(endpoint) {
+            return Err(format!(
+                "Search request limit reached for this task ({SEARCH_REQUESTS_PER_TASK} requests)"
+            ));
+        }
         Ok(())
+    }
+
+    fn is_search_endpoint(&self, endpoint: &str) -> bool {
+        let configured = |url: Option<&str>| {
+            url.and_then(|url| Fetch::parse(url).ok())
+                .is_some_and(|fetch| fetch.url() == endpoint)
+        };
+        #[cfg(test)]
+        if configured(self.search_fixture_endpoint.as_deref()) {
+            return true;
+        }
+        is_direct_endpoint(endpoint) || configured(self.searxng_url.as_deref())
+    }
+
+    fn charge_search_request(&mut self, fetch: Option<&Fetch>) -> Option<String> {
+        let endpoint = fetch?.endpoint();
+        if self.is_search_endpoint(endpoint) {
+            // Tool calls and private broker requests run serially. Only an
+            // approved attempt takes a slot, even if the transport fails.
+            self.search_requests += 1;
+            return Some(endpoint.to_owned());
+        }
+        None
+    }
+
+    fn stop_search(&mut self, endpoint: Option<String>, restricted: bool) {
+        if let Some(endpoint) = endpoint.filter(|_| restricted) {
+            self.stopped_search_endpoints.insert(endpoint);
+        }
     }
 
     fn check_command_root(&self) -> Result<(), String> {
@@ -773,6 +812,7 @@ impl Runtime {
     }
 
     fn serve_broker_get(
+        &mut self,
         job: &mut BrokerJob,
         request: Request,
         fetch: PreparedCommand,
@@ -787,13 +827,15 @@ impl Runtime {
                 None,
             );
         } else {
-            let outcome = commands::broker_get(
-                fetch,
+            let endpoint = self.charge_search_request(fetch.fetch.as_ref());
+            let outcome = commands::capture_get(
+                &fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
             );
             match outcome {
-                Ok(reply) => {
+                Ok((_, Some(reply))) => {
+                    self.stop_search(endpoint, reply.status == 429);
                     event["status"] = json!(if reply.status >= 400 {
                         "failed"
                     } else {
@@ -804,6 +846,16 @@ impl Runtime {
                         event["redirect_location"] = json!(location.url());
                     }
                     request.respond(reply.status, &reply.body, reply.location.as_ref());
+                }
+                Ok((result, None)) => {
+                    self.stop_search(endpoint, result["http_status"] == 429);
+                    event["status"] = json!("failed");
+                    if let Some(status) = result.get("http_status") {
+                        event["http_status"] = status.clone();
+                    }
+                    let error = "Upstream GET failed or exceeded its action limits";
+                    event["error"] = json!(error);
+                    request.respond(502, error.as_bytes(), None);
                 }
                 Err(error) => {
                     event["status"] = json!("failed");
@@ -846,27 +898,32 @@ impl Runtime {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
+                let endpoint = self.charge_search_request(command.fetch.as_ref());
+                let result =
+                    commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)?;
+                self.stop_search(endpoint, result["http_status"] == 429);
+                Ok(result)
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
+                let endpoint = self.charge_search_request(command.fetch.as_ref());
                 let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                    commands::capture_get(&command, &self.cancel, self.timeout)?;
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
+                        self.stop_search(endpoint, reply.status == 429);
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = engine.result(reply);
+                    let result = engine.result(command.fetch.as_ref().unwrap(), reply);
+                    self.stop_search(endpoint, engine.access_limited(&result));
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
-                    }
-                    if engine.access_limited(&result) {
-                        self.search_limited_engine = Some(engine);
                     }
                     return Ok(result);
                 }
+                self.stop_search(endpoint, outcome["http_status"] == 429);
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(
                         "Could not complete search GET. Check the endpoint and action limits."
@@ -1056,7 +1113,7 @@ impl Runtime {
                     .await;
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                self.serve_broker_get(&mut job, request, fetch, event, allowed);
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1085,7 +1142,7 @@ impl Runtime {
                     &job.network_lifetime,
                 );
                 let event = json!({"scope":plan.evidence["requested_network"]});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                self.serve_broker_get(&mut job, request, fetch, event, allowed);
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1095,7 +1152,8 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
-        self.search_limited_engine = None;
+        self.stopped_search_endpoints.clear();
+        self.search_requests = 0;
     }
 
     pub(crate) async fn execute_with_history(

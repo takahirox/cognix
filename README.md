@@ -281,10 +281,12 @@ For example, start an authorized DuckDuckGo session with:
 COGNIX_SEARCH_ENGINE=duckduckgo cognix
 ```
 
-Cognix sends each query to a single route with no fallback. If a direct
-provider denies access, returns HTTP 429, or presents a recognized challenge,
-Cognix reports the failure and stops direct searches for that task. Respect
-provider rate limits and access conditions before trying again. See the
+Cognix sends each query to a single route with no fallback. HTTP 429 from a
+direct or SearXNG search endpoint stops further requests to that endpoint for
+the current task, across `web_search` and reviewed GETs. If a direct search
+returns an access denial or a recognized challenge, Cognix also stops requests
+to that endpoint. Respect provider rate limits and access conditions before
+trying again. See the
 [direct search validation](docs/validation.md#issue-40-direct-search-validation)
 for the fixture evidence and outstanding live trials.
 
@@ -308,6 +310,10 @@ COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
 Each `web_search` call sends one request with a `query` of up to 256 characters
 and returns up to five results with titles, URLs, and short snippets. Long
 results can reduce the number returned to leave room for the page excerpt.
+Cognix allows up to three search requests per task, counting approved attempts
+through `web_search` and reviewed GETs to search endpoints against the same
+limit. Documentation GETs to other endpoints have their own approval and
+do not count toward this limit.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
 destination, then reviews each proposed page URL separately. An explicit

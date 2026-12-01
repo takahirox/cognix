@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -577,6 +580,18 @@ pub(crate) fn run_prepared(
     run_command(prepared, cancel, timeout, limit, None)
 }
 
+fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
+    // Curl --fail can write its HTTP error to the shared pipe before its headers.
+    let offset = if output.starts_with(b"curl: (22) ") {
+        output.iter().position(|&byte| byte == b'\n')? + 1
+    } else {
+        0
+    };
+    let mut head = response_head(&output[offset..])?;
+    head.body_start += offset;
+    Some(head)
+}
+
 pub(crate) fn run_command(
     prepared: PreparedCommand,
     cancel: &Cancellation,
@@ -593,7 +608,7 @@ pub(crate) fn run_command(
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
-            if let Some(head) = response_head(header) {
+            if let Some(head) = literal_get_head(header) {
                 result["http_status"] = json!(head.status);
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
@@ -653,22 +668,17 @@ pub(crate) fn run_command(
     Ok(result)
 }
 
-pub(crate) fn broker_get(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
-}
-
 pub(crate) fn capture_get(
-    prepared: PreparedCommand,
+    prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<(Value, Option<BrokerResponse>), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut result, bytes) = capture(prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    // Keep an observed status even when the response body cannot be relayed.
+    if let Some(head) = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]) {
+        result["http_status"] = json!(head.status);
+    }
     if result["status"] != "passed" {
         return Ok((result, None));
     }
@@ -866,7 +876,7 @@ fn capture(
                 let mut header_end = 0;
                 if get_html.is_none() {
                     let prefix = &output[..output.len().min(MAX_BROKER_HEADERS)];
-                    let head = response_head(prefix);
+                    let head = literal_get_head(prefix);
                     if head.is_none() && prefix.len() == MAX_BROKER_HEADERS {
                         output.truncate(MAX_BROKER_HEADERS);
                         get_html = Some(false);

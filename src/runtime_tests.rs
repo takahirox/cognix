@@ -183,6 +183,7 @@ fn direct_search_stops_for_the_task_after_provider_access_limits() {
 
     for (name, status, body, reason) in [
         ("google", 403, "", "denied access"),
+        ("google", 302, "", "access challenge"),
         ("bing", 429, "", "rate limit"),
         (
             "duckduckgo",
@@ -192,11 +193,15 @@ fn direct_search_stops_for_the_task_after_provider_access_limits() {
         ),
     ] {
         let project = tempfile::tempdir().unwrap();
-        let search = Server::html(move |_, _| Reply {
-            status,
-            body: body.into(),
-            delay: Duration::ZERO,
-        });
+        let search = if status == 302 {
+            Server::redirect("/sorry/?continue=private")
+        } else {
+            Server::html(move |_, _| Reply {
+                status,
+                body: body.into(),
+                delay: Duration::ZERO,
+            })
+        };
         let mut approved = false;
         let mut runtime = Runtime::new(
             project.path(),
@@ -215,9 +220,16 @@ fn direct_search_stops_for_the_task_after_provider_access_limits() {
         assert_eq!(result["status"], "failed", "{name}: {result}");
         assert_eq!(result["http_status"], status);
         assert!(result["error"].as_str().unwrap().contains(reason));
+        assert!(!result.to_string().contains("/sorry/"));
         let retry = runtime.execute("web_search", json!({"query":"Widget docs"}));
         assert_eq!(retry["executed"], false);
         assert!(retry["error"].as_str().unwrap().contains("this task"));
+        let get = runtime.execute(
+            "run_command",
+            json!({"argv":["curl",format!("{}/search?q=different", search.url)]}),
+        );
+        assert_eq!(get["executed"], false, "{get}");
+        assert!(get["error"].as_str().unwrap().contains("this task"));
         assert_eq!(search.requests.lock().unwrap().len(), 1);
     }
 }
