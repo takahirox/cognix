@@ -149,6 +149,11 @@ impl Fetch {
         self.0.as_str()
     }
 
+    pub(crate) fn endpoint(&self) -> &str {
+        // Fetch URLs have no fragment.
+        self.url().split('?').next().unwrap()
+    }
+
     pub(crate) fn scope(&self) -> Value {
         json!({"url":self.0.as_str(),"protocol":self.0.scheme(),"host":self.0.host_str(),
                "port":self.0.port_or_known_default(),"method":"GET","redirects":false})

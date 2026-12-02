@@ -15,12 +15,14 @@ const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
+const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
+const JAVASCRIPT_INTERSTITIAL: &str = "Search provider returned a JavaScript interstitial";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
-    #[default]
     Searxng,
     Google,
+    #[default]
     Bing,
     DuckDuckGo,
 }
@@ -40,21 +42,6 @@ impl FromStr for Engine {
 }
 
 impl Engine {
-    pub(crate) fn direct_restriction(self) -> Option<&'static str> {
-        match self {
-            Self::Searxng => None,
-            Self::Google => Some(
-                "Direct Google search is disabled. Automated access to its results page requires permission",
-            ),
-            Self::Bing => {
-                Some("Direct Bing search is disabled. Its results page disallows automated access")
-            }
-            Self::DuckDuckGo => Some(
-                "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
-            ),
-        }
-    }
-
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
         let (default_endpoint, extra_params) = match self {
             Self::Searxng => (None, Some(("format", "json"))),
@@ -77,7 +64,8 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> Value {
+    // Access failures should stop further requests to this search endpoint.
+    pub(crate) fn result(self, reply: BrokerResponse) -> (Value, bool) {
         let parse = || {
             match reply.status {
                 200..=299 => (),
@@ -101,9 +89,14 @@ impl Engine {
                 "results":results,"engines_unavailable":engines_unavailable}),
             )
         };
-        parse().unwrap_or_else(|error| {
-            json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
-        })
+        match parse() {
+            Ok(result) => (result, false),
+            Err(error) => (
+                json!({"status":"failed","executed":true,"http_status":reply.status,"error":error}),
+                matches!(reply.status, 401 | 403 | 429 | 451)
+                    || matches!(error, ACCESS_CHALLENGE | JAVASCRIPT_INTERSTITIAL),
+            ),
+        }
     }
 }
 
@@ -192,7 +185,7 @@ impl Markup {
         let page = Html::parse_document(std::str::from_utf8(body).map_err(|_| malformed)?);
         let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
         if page.select(&selector(self.challenge)).next().is_some() {
-            return Err("Search provider returned an access challenge");
+            return Err(ACCESS_CHALLENGE);
         }
         let cards = selector(self.cards);
         let link = selector(self.link);
@@ -279,11 +272,13 @@ mod tests {
     use super::*;
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
-        engine.result(BrokerResponse {
-            status,
-            body: body.as_bytes().to_vec(),
-            location: None,
-        })
+        engine
+            .result(BrokerResponse {
+                status,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            })
+            .0
     }
 
     #[test]
@@ -421,6 +416,19 @@ mod tests {
     }
 
     #[test]
+    fn google_reports_javascript_interstitial_without_exposing_retry_url() {
+        let result = response(
+            Engine::Google,
+            200,
+            r#"<noscript><meta content="0;url=/httpservice/retry/enablejs?sei=sample"
+                http-equiv="refresh"></noscript>"#,
+        );
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"], JAVASCRIPT_INTERSTITIAL);
+        assert!(!result.to_string().contains("sample"));
+    }
+
+    #[test]
     fn direct_search_distinguishes_http_failures_without_returning_the_body() {
         for (status, reason) in [
             (302, "redirect"),
@@ -450,7 +458,7 @@ mod tests {
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
         let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let res = Engine::Searxng.result(BrokerResponse {
+        let (res, _) = Engine::Searxng.result(BrokerResponse {
             status: 200,
             body: body.into_bytes(),
             location: None,
@@ -475,7 +483,7 @@ mod tests {
             (403, b"secret"),
             (302, b"secret"),
         ] {
-            let res = Engine::Searxng.result(BrokerResponse {
+            let (res, _) = Engine::Searxng.result(BrokerResponse {
                 status,
                 body: body.to_vec(),
                 location: Some(Fetch::parse("https://docs.test/secret").unwrap()),

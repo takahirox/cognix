@@ -5,30 +5,122 @@ use super::*;
 mod http_fixture;
 
 #[test]
-fn disabled_direct_search_engines_never_fall_back_to_searxng() {
+fn search_uses_bing_by_default_and_preserves_explicit_provider_selection() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
-        Box::new(|_, _| panic!("Disabled search must not ask for approval")),
+        Box::new(|_, _| panic!("Preparing a search must not ask for approval")),
         Cancellation::default(),
     )
     .unwrap();
-    assert!(runtime.search_unavailability().is_some());
+    assert_eq!(runtime.search_engine(), Engine::Bing);
+    assert!(runtime.search_unavailability().is_none());
     runtime.searxng_url = Some("https://search.example.invalid/search".into());
-    assert!(runtime.search_unavailability().is_none());
+    assert_eq!(runtime.search_engine(), Engine::Searxng);
     assert!(runtime.set_search_engine("unknown").is_err());
-    assert!(runtime.search_unavailability().is_none());
 
-    for (_, name, _) in crate::web_search::DIRECT_FIXTURES {
+    for (name, url) in [
+        ("google", "https://www.google.com/search?q=Widget+API&hl=en"),
+        ("bing", "https://www.bing.com/search?q=Widget+API"),
+        (
+            "duckduckgo",
+            "https://html.duckduckgo.com/html/?q=Widget+API",
+        ),
+        (
+            "searxng",
+            "https://search.example.invalid/search?q=Widget+API&format=json",
+        ),
+    ] {
         runtime.set_search_engine(name).unwrap();
-        let reason = runtime.search_unavailability().unwrap();
-        assert!(reason.contains("disabled"));
-        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
-        assert_eq!(result["error"], reason);
-        assert_eq!(result["executed"], false);
+        assert!(runtime.search_unavailability().is_none());
+        let engine = runtime.search_engine();
+        let fetch = engine
+            .request(runtime.search_endpoint(engine), "Widget API")
+            .unwrap();
+        assert_eq!(fetch.url(), url);
     }
-    runtime.set_search_engine("searxng").unwrap();
-    assert!(runtime.search_unavailability().is_none());
+    runtime.searxng_url = None;
+    assert_eq!(runtime.search_unavailability(), Some(SEARXNG_UNCONFIGURED));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_stops_after_rate_limit_and_leaves_other_gets_available() {
+    use http_fixture::{Reply, Server};
+    let project = tempfile::tempdir().unwrap();
+    let server = Server::new(|path, _| {
+        if path.starts_with("/search?") {
+            Reply {
+                status: 429,
+                body: "rate limit page".into(),
+                delay: Duration::ZERO,
+            }
+        } else {
+            Reply::json(json!({"reference":true}))
+        }
+    });
+    let endpoint = format!("{}/search", server.url);
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, preview| {
+            assert!(!preview.contains("retry"));
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.searxng_url = Some(endpoint.clone());
+    let limited = runtime.execute("web_search", json!({"query":"Widget API"}));
+    assert_eq!(limited["http_status"], 429);
+    assert_eq!(limited["error"], "Search provider rate limit reached");
+    assert!(!limited.to_string().contains("rate limit page"));
+
+    runtime.begin_task();
+    let retry = runtime.execute("web_search", json!({"query":"retry"}));
+    assert_eq!(retry["executed"], false);
+    let alternate_tool = runtime.execute(
+        "run_command",
+        json!({"argv":["curl",format!("{endpoint}?q=retry")]}),
+    );
+    assert_eq!(alternate_tool["executed"], false);
+    let get = runtime.execute(
+        "run_command",
+        json!({"argv":["curl",format!("{}/reference", server.url)]}),
+    );
+    assert_eq!(get["status"], "passed");
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_budget_counts_sent_requests_and_resets_for_a_new_task() {
+    use http_fixture::{Reply, Server};
+    let project = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, _| Reply::json(json!({"results":[]})));
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, preview| !preview.contains("refuse")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.searxng_url = Some(format!("{}/search", server.url));
+    let refused = runtime.execute("web_search", json!({"query":"refuse"}));
+    assert_eq!(refused["status"], "denied");
+    let args = json!({"query":"Widget API"});
+    for _ in 0..MAX_SEARCH_REQUESTS_PER_TASK {
+        assert_eq!(runtime.execute("web_search", args.clone())["status"], "ok");
+    }
+    assert_eq!(
+        runtime.execute("web_search", args.clone())["executed"],
+        false
+    );
+    assert_eq!(
+        server.requests.lock().unwrap().len(),
+        MAX_SEARCH_REQUESTS_PER_TASK
+    );
+
+    runtime.begin_task();
+    assert_eq!(runtime.execute("web_search", args)["status"], "ok");
 }
 
 #[cfg(target_os = "macos")]

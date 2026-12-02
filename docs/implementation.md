@@ -58,7 +58,7 @@ a server lying about its configuration is outside the client trust boundary.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `apply_patch` | `path`, `old_text`, `new_text` | Preview and approve a single-file update or creation. `old_text: null` selects creation. |
-| `web_search` | `query` | Search through a configured SearXNG endpoint. The query uses the scoped GET transport and returns bounded, untrusted results. |
+| `web_search` | `query` | Search one configured engine, with direct Bing as the default. The query uses the scoped GET transport and returns bounded, untrusted results. |
 
 Updates require a unique exact `old_text` match, including overlapping
 occurrences when testing uniqueness. Empty `old_text` matches only an empty

@@ -435,7 +435,8 @@ documentation checker, and the staged whitespace check passed.
 
 On December 1, 2026 (JST), none of the three providers had a confirmed route
 for Cognix to retrieve and reuse organic search results without an account,
-API key, or separate service. SearXNG remains the optional live route.
+API key, or separate service. At that point, configured SearXNG was the live
+route.
 
 | Engine | Provider evidence | Live documentation search |
 | --- | --- | --- |
@@ -460,3 +461,51 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #40 direct search validation
+
+On December 3, 2026 (JST), the maintainer's authorization covered live tests
+of the three existing direct routes. The first trial used one bounded HTTPS
+GET per engine with `Python pathlib official documentation`, using the same
+endpoint, query parameters, and redirect policy as Cognix. The provider
+conditions reviewed in [Issue #38](#issue-38-direct-search-evaluation) still
+apply to use outside that authorization. [Maintainer authorization](https://github.com/takahirox/cognix/issues/40#issuecomment-7350068807)
+
+| Engine and route | Live response | Outcome |
+| --- | --- | --- |
+| Google · `GET https://www.google.com/search` | HTTP 200. The page offered a JavaScript retry and contained no organic result cards. | Blocked on the observed route. Cognix recognizes the interstitial and withholds the retry URL. |
+| Bing · `GET https://www.bing.com/search` | HTTP 200 with organic result cards and decodable result links. | Working. The installed CLI discovered and retrieved an official Git manual page in a separate trial. |
+| DuckDuckGo · `GET https://html.duckduckgo.com/html/` | HTTP 202 with an anomaly form asking for human verification. | Blocked on the observed route. Cognix recognizes the challenge and withholds the form. |
+
+The Google and DuckDuckGo trials stopped at the interstitial and challenge.
+The observed responses provided no documentation URLs to retrieve. SearXNG
+uses `GET /search` for Google and Bing and submits the DuckDuckGo HTML form
+with POST. Verification of an ordinary route that returns usable results
+for Google and DuckDuckGo remains open for maintainer review.
+[Google engine](https://github.com/searxng/searxng/blob/master/searx/engines/google.py) · [Bing engine](https://github.com/searxng/searxng/blob/master/searx/engines/bing.py) · [DuckDuckGo engine](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py)
+
+The release binary was installed with
+`cargo install --locked --offline --path . --bin cognix --root <temporary-install-root>`
+on Apple Silicon macOS 27.2.1. The installed CLI ran in manual approval mode
+with local Ollama 0.34.4 and the installed `qwen3-coder:30b` model
+(`06c1097efce0`). Both search environment variables were unset. The prompt
+specified the search query and asked for the official manual, with no
+documentation URL supplied. The trial approved the displayed Bing query and
+the selected Git documentation GET separately. The CLI exited 0 in 4.5 seconds.
+
+| Action | Recorded execution |
+| --- | --- |
+| `web_search` via default Bing for `git rev-parse site:git-scm.com` | Returned five results. Ollama selected the [official Git manual](https://git-scm.com/docs/git-rev-parse). |
+| `run_command` with `["curl", "https://git-scm.com/docs/git-rev-parse"]` | The scoped GET returned HTTP 200 and exited 0. Its 3 KiB excerpt contained site navigation, the manual heading, and version history. |
+
+In two other installed CLI searches, Bing returned five results each and the
+model found no exact official reference to retrieve. The queries were
+`Python pathlib Path.joinpath site:docs.python.org` and
+`JavaScript Array map MDN site:developer.mozilla.org`.
+
+The all-target Cargo suite passed 167 tests with the opt-in local reviewer
+trial ignored. It covered manual and automatic review, explicit origin and
+action denials, response bounds, untrusted content, the search request cap, and
+stopping requests after a provider rate limit. Formatting, Clippy with
+warnings denied, the documentation checker, the release install, and the
+whitespace check passed.
