@@ -37,6 +37,8 @@ pub use crate::action::{Approval, ApprovalMode, SandboxMode};
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
 const SEARCH_REQUESTS_PER_TASK: usize = 3;
+const INCOMPLETE_SEARCH_GET: &str =
+    "Could not complete search GET. Check the endpoint and action limits.";
 
 pub struct Runtime {
     pub root: PathBuf,
@@ -857,8 +859,12 @@ impl Runtime {
                 Ok(outcome) => {
                     let response = outcome.response.as_ref();
                     let restriction = response.and_then(|response| {
-                        self.classify_search_response(target, response, outcome.body.as_deref())
-                            .err()
+                        self.classify_search_response(
+                            target,
+                            response,
+                            outcome.classification_body(),
+                        )
+                        .err()
                     });
                     if let Some(response) = response {
                         event["http_status"] = json!(response.status);
@@ -955,6 +961,15 @@ impl Runtime {
                         result["status"] = json!("failed");
                     }
                     result["error"] = json!(AccessRestriction::Challenge.message());
+                } else if result["status"] == "limit_reached"
+                    && fetch.is_some_and(|fetch| self.search_endpoint(fetch.endpoint()).is_some())
+                {
+                    let fields = result.as_object_mut().unwrap();
+                    fields.remove("output");
+                    fields.remove("content_format");
+                    if result["error"].is_null() {
+                        result["error"] = json!(INCOMPLETE_SEARCH_GET);
+                    }
                 }
                 Ok(result)
             }
@@ -962,31 +977,32 @@ impl Runtime {
                 self.check_command_root()?;
                 let fetch = command.fetch.as_ref().unwrap();
                 self.charge_search_request(Some(fetch));
-                let commands::CapturedGet {
-                    mut result,
-                    response,
-                    body,
-                } = commands::capture_get(&command, &self.cancel, self.timeout)?;
-                if let Some(response) = response {
-                    let classification =
-                        self.classify_search_response(fetch, &response, body.as_deref());
-                    if let Some(body) = body {
+                let mut outcome = commands::capture_get(&command, &self.cancel, self.timeout)?;
+                if let Some(response) = &outcome.response {
+                    let classification = self.classify_search_response(
+                        fetch,
+                        response,
+                        outcome.classification_body(),
+                    );
+                    if let Some(body) = outcome.body {
                         if self.cancel.is_canceled() {
-                            result["status"] = json!("canceled");
-                            return Ok(result);
+                            outcome.result["status"] = json!("canceled");
+                            return Ok(outcome.result);
                         }
-                        let search = engine.result(&response, &body, classification);
+                        let search = engine.result(response, &body, classification);
                         if self.cancel.is_canceled() {
-                            result["status"] = json!("canceled");
-                            return Ok(result);
+                            outcome.result["status"] = json!("canceled");
+                            return Ok(outcome.result);
                         }
                         return Ok(search);
                     }
+                    if let Err(AccessRestriction::Challenge) = classification {
+                        outcome.result["error"] = json!(AccessRestriction::Challenge.message());
+                    }
                 }
+                let mut result = outcome.result;
                 if result["error"].is_null() && result["status"] != "canceled" {
-                    result["error"] = json!(
-                        "Could not complete search GET. Check the endpoint and action limits."
-                    );
+                    result["error"] = json!(INCOMPLETE_SEARCH_GET);
                 }
                 Ok(result)
             }

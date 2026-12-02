@@ -86,10 +86,7 @@ pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
     }
 }
 
-pub(crate) fn broker_body(
-    mut bytes: Vec<u8>,
-    body_start: Option<usize>,
-) -> Result<Vec<u8>, String> {
+pub(crate) fn broker_body(bytes: &[u8], body_start: Option<usize>) -> Result<&[u8], String> {
     let malformed = "Invalid upstream response";
     let footer = bytes.iter().rposition(|&b| b == b'\n').ok_or(malformed)?;
     let body_size = std::str::from_utf8(&bytes[footer + 1..])
@@ -105,8 +102,7 @@ pub(crate) fn broker_body(
     let body_start = body_start
         .filter(|&start| start <= extra)
         .ok_or(malformed)?;
-    bytes.truncate(body_start + body_size);
-    Ok(bytes.split_off(body_start))
+    Ok(&bytes[body_start..body_start + body_size])
 }
 
 fn valid_url_characters(url: &str) -> bool {
@@ -411,7 +407,7 @@ mod tests {
             assert_eq!(reply.status, 302);
             let body_start = Some(head.body_start);
             assert_eq!(
-                broker_body(response.into_bytes(), body_start).unwrap(),
+                broker_body(response.as_bytes(), body_start).unwrap(),
                 b"body"
             );
             assert_eq!(

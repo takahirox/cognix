@@ -583,6 +583,15 @@ fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
     Some(head)
 }
 
+fn bounded_body_prefix(body: &[u8]) -> &[u8] {
+    let prefix = &body[..body.len().min(MAX_BROKER_BODY)];
+    // A byte limit can cut a UTF-8 character after otherwise valid markup.
+    match std::str::from_utf8(prefix) {
+        Err(error) if error.error_len().is_none() => &prefix[..error.valid_up_to()],
+        _ => prefix,
+    }
+}
+
 pub(crate) fn run_command(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
@@ -603,7 +612,7 @@ pub(crate) fn run_command(
             if let Some(head) = literal_get_head(header) {
                 let metadata = fetch.response_metadata(&head);
                 let body = &output[head.body_start..];
-                observe_response(&metadata, &body[..body.len().min(MAX_BROKER_BODY)]);
+                observe_response(&metadata, bounded_body_prefix(body));
                 result["http_status"] = json!(metadata.status);
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
@@ -666,6 +675,13 @@ pub(crate) struct CapturedGet {
     pub result: Value,
     pub response: Option<ResponseMetadata>,
     pub body: Option<Vec<u8>>,
+    body_prefix: Option<Vec<u8>>,
+}
+
+impl CapturedGet {
+    pub(crate) fn classification_body(&self) -> Option<&[u8]> {
+        self.body.as_deref().or(self.body_prefix.as_deref())
+    }
 }
 
 pub(crate) fn capture_get(
@@ -681,21 +697,34 @@ pub(crate) fn capture_get(
     if let Some(response) = &response {
         result["http_status"] = json!(response.status);
     }
-    let mut body = None;
-    if result["status"] == "passed" {
-        let body_start = head.map(|head| head.body_start);
-        match broker_body(bytes, body_start) {
-            Ok(bytes) => body = Some(bytes),
+    let body_start = head.map(|head| head.body_start);
+    let body = if result["status"] == "passed" {
+        match broker_body(&bytes, body_start) {
+            Ok(body) => Some(body.to_vec()),
             Err(error) => {
                 result["status"] = json!("failed");
                 result["error"] = json!(error);
+                None
             }
         }
-    }
+    } else {
+        None
+    };
+    // Keep the already captured body prefix only for restriction classification.
+    // An incomplete or oversized response must still have no relayable body.
+    let body_prefix = if body.is_none() {
+        body_start
+            .map(|start| &bytes[start..])
+            .filter(|body| body.len() >= MAX_BROKER_BODY)
+            .map(|body| bounded_body_prefix(body).to_vec())
+    } else {
+        None
+    };
     Ok(CapturedGet {
         result,
         response,
         body,
+        body_prefix,
     })
 }
 

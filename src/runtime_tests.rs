@@ -487,6 +487,156 @@ fn approved_gets_stop_all_search_paths_on_verification_pages() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn oversized_search_responses_stop_all_paths_only_when_a_challenge_is_recognized() {
+    use crate::network::MAX_BROKER_OUTPUT;
+    use http_fixture::{Reply, Server};
+
+    const RESULT: &str = "Widget search result";
+    const VERIFICATION: &str = "Provider verification page";
+    const REFERENCE: &str = "Widget API reference";
+    const PATHS: [&str; 3] = ["web_search", "brokered GET", "literal GET"];
+    for first in PATHS {
+        let project = tempfile::tempdir().unwrap();
+        let server = Server::html(|path, _| {
+            let body = if path.starts_with("/reference/") {
+                format!("<main><h1>{REFERENCE}</h1></main>")
+            } else {
+                let mut body = if path == "/search?q=oversized" {
+                    format!(
+                        "<div id='links'><div class='result'><a class='result__a' \
+                         href='https://docs.example.test/'>{RESULT}</a></div></div>"
+                    )
+                } else {
+                    format!("<form id='challenge-form'>{VERIFICATION}</form>")
+                };
+                body.push_str(&" ".repeat(MAX_BROKER_BODY - 1 - body.len()));
+                // The body cap splits this character. The marker is before it.
+                body.push('é');
+                body.push_str(&" ".repeat(MAX_BROKER_OUTPUT - body.len() + 1));
+                body
+            };
+            Reply {
+                status: 200,
+                body,
+                delay: Duration::ZERO,
+            }
+        });
+        let endpoint = format!("{}/search", server.url);
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(|_, _| true),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.set_search_engine("duckduckgo").unwrap();
+        runtime.search_fixture_endpoint = Some(endpoint.clone());
+        let get = |runtime: &mut Runtime, path, query| {
+            let url = format!("{endpoint}?q={query}");
+            match path {
+                "web_search" => runtime.execute("web_search", json!({"query":query})),
+                "brokered GET" => runtime.execute("run_command", broker_gets(&[&url])),
+                _ => runtime.execute("run_command", json!({"argv":["curl",url]})),
+            }
+        };
+
+        let ordinary = get(&mut runtime, first, "oversized");
+        let response = if first == "brokered GET" {
+            &ordinary["network_requests"][0]
+        } else {
+            &ordinary
+        };
+        assert_eq!(response["http_status"], 200, "{first}: {ordinary}");
+        let (status, error) = match first {
+            "brokered GET" => (
+                "failed",
+                "Upstream GET failed or exceeded its action limits",
+            ),
+            _ => (
+                "limit_reached",
+                "Could not complete search GET. Check the endpoint and action limits.",
+            ),
+        };
+        assert_eq!(response["status"], status, "{first}: {ordinary}");
+        assert_eq!(response["error"], error, "{first}: {ordinary}");
+        assert!(ordinary["results"].is_null(), "{first}: {ordinary}");
+        assert!(
+            !ordinary.to_string().contains(RESULT),
+            "{first}: {ordinary}"
+        );
+
+        let challenge = get(&mut runtime, first, "challenge");
+        let response = if first == "brokered GET" {
+            &challenge["network_requests"][0]
+        } else {
+            &challenge
+        };
+        assert_eq!(response["http_status"], 200, "{first}: {challenge}");
+        let error = AccessRestriction::Challenge.message();
+        assert_eq!(response["error"], error, "{first}: {challenge}");
+        if first == "brokered GET" {
+            assert!(challenge["output"].as_str().unwrap().contains(error));
+        }
+        assert!(
+            !challenge.to_string().contains(VERIFICATION),
+            "{first}: {challenge}"
+        );
+
+        for path in PATHS {
+            let retry = get(&mut runtime, path, "retry");
+            let response = if path == "brokered GET" {
+                let request = &retry["network_requests"][0];
+                assert_eq!(request["status"], "not_run", "{first}: {retry}");
+                request
+            } else {
+                assert_eq!(retry["executed"], false, "{first}: {retry}");
+                &retry
+            };
+            assert!(response["error"].as_str().unwrap().contains("this task"));
+        }
+        for brokered in [false, true] {
+            let url = format!("{}/reference/{brokered}", server.url);
+            let args = if brokered {
+                broker_gets(&[&url])
+            } else {
+                json!({"argv":["curl",url]})
+            };
+            let docs = runtime.execute("run_command", args);
+            assert!(
+                docs["output"].as_str().unwrap().contains(REFERENCE),
+                "{docs}"
+            );
+        }
+
+        let approved = runtime
+            .human_decisions
+            .iter()
+            .filter(|decision| decision["network_origin"] == server.url);
+        assert_eq!(
+            approved.count(),
+            4,
+            "{first}: {:?}",
+            runtime.human_decisions
+        );
+        let sent = server.requests.lock().unwrap();
+        let paths: Vec<_> = sent
+            .iter()
+            .map(|request| request["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/search?q=oversized",
+                "/search?q=challenge",
+                "/reference/false",
+                "/reference/true",
+            ],
+            "{first}"
+        );
+    }
+}
+
 #[test]
 fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
     for phase in [
