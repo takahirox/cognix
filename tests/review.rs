@@ -343,6 +343,7 @@ fn unconfigured_or_invalid_search_leaves_local_edits_available() {
         Cancellation::default(),
     )
     .unwrap();
+    runtime.set_search_engine("searxng").unwrap();
     let args = json!({"query":"Widget API"});
     let disabled = runtime.execute("web_search", args.clone());
     assert_eq!(disabled["status"], "failed");
