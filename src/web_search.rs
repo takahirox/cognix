@@ -17,6 +17,7 @@ pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
 const JAVASCRIPT_INTERSTITIAL: &str = "Search provider returned a JavaScript interstitial";
+const UNRECOGNIZED_RESULTS: &str = "Search provider returned an unrecognized results page";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Engine {
@@ -175,14 +176,26 @@ struct Markup {
     empty_text: &'static str,
 }
 
+fn parse_search_document(body: &[u8]) -> Result<Html, &'static str> {
+    Ok(Html::parse_document(
+        std::str::from_utf8(body).map_err(|_| UNRECOGNIZED_RESULTS)?,
+    ))
+}
+
 impl Markup {
     fn parse(
         &self,
         body: &[u8],
         destination: impl Fn(&str) -> Option<Cow<'_, str>>,
     ) -> Result<Vec<Value>, &'static str> {
-        let malformed = "Search provider returned an unrecognized results page";
-        let page = Html::parse_document(std::str::from_utf8(body).map_err(|_| malformed)?);
+        self.parse_page(&parse_search_document(body)?, destination)
+    }
+
+    fn parse_page(
+        &self,
+        page: &Html,
+        destination: impl Fn(&str) -> Option<Cow<'_, str>>,
+    ) -> Result<Vec<Value>, &'static str> {
         let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
         if page.select(&selector(self.challenge)).next().is_some() {
             return Err(ACCESS_CHALLENGE);
@@ -216,7 +229,7 @@ impl Markup {
                 .unwrap_or_default();
             Some((title, url, snippet))
         }))
-        .ok_or(malformed)
+        .ok_or(UNRECOGNIZED_RESULTS)
     }
 }
 
@@ -417,15 +430,50 @@ mod tests {
 
     #[test]
     fn google_reports_javascript_interstitial_without_exposing_retry_url() {
-        let result = response(
-            Engine::Google,
-            200,
-            r#"<noscript><meta content="0;url=/httpservice/retry/enablejs?sei=sample"
-                http-equiv="refresh"></noscript>"#,
+        for body in [
+            r#"<head><noscript><meta content="0;url=/httpservice/retry/enablejs?sei=sample"
+                http-equiv="refresh"></noscript></head>"#,
+            "<body><noscript><meta http-equiv='Refresh'
+                content='0; URL = /httpservice/retry/enablejs?sei=sample'></noscript></body>",
+        ] {
+            let (result, blocked) = Engine::Google.result(BrokerResponse {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            });
+            assert!(blocked);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["error"], JAVASCRIPT_INTERSTITIAL);
+            assert!(!result.to_string().contains("sample"));
+        }
+    }
+
+    #[test]
+    fn google_keeps_organic_results_that_quote_the_retry_marker() {
+        let marker = "0;url=/httpservice/retry/enablejs";
+        let body = format!(
+            "<div id='search'><div class='g'>
+                <a href='https://docs.example.invalid/reference'><h3>Widget API</h3></a>
+                <p class='VwiC3b'>Example: &lt;meta http-equiv='refresh' content='{marker}'&gt;</p>
+            </div></div>"
         );
-        assert_eq!(result["status"], "failed");
-        assert_eq!(result["error"], JAVASCRIPT_INTERSTITIAL);
-        assert!(!result.to_string().contains("sample"));
+        let (result, blocked) = Engine::Google.result(BrokerResponse {
+            status: 200,
+            body: body.into_bytes(),
+            location: None,
+        });
+        assert!(!blocked);
+        assert_eq!(result["untrusted"], true);
+        assert_eq!(
+            result["results"][0]["url"],
+            "https://docs.example.invalid/reference"
+        );
+        assert!(
+            result["results"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains(marker)
+        );
     }
 
     #[test]
