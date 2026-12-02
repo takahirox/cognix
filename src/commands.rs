@@ -4,8 +4,8 @@ use crate::{
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
     network::{
-        CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead, ResponseMetadata,
-        broker_body, response_head,
+        CURL, Fetch, MAX_BROKER_BODY, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead,
+        ResponseMetadata, broker_body, response_head,
     },
     schema,
 };
@@ -568,7 +568,7 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_command(&prepared, cancel, timeout, limit, None).map(|(result, _)| result)
+    run_command(&prepared, cancel, timeout, limit, None, |_, _| {})
 }
 
 fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
@@ -589,19 +589,21 @@ pub(crate) fn run_command(
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-) -> Result<(Value, Option<ResponseMetadata>), String> {
+    observe_response: impl FnOnce(&ResponseMetadata, &[u8]),
+) -> Result<Value, String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
     let (mut result, output) = capture(prepared, cancel, timeout, limit, broker, false)?;
-    let mut response = None;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
             if let Some(head) = literal_get_head(header) {
-                let metadata = response.insert(fetch.response_metadata(&head));
+                let metadata = fetch.response_metadata(&head);
+                let body = &output[head.body_start..];
+                observe_response(&metadata, &body[..body.len().min(MAX_BROKER_BODY)]);
                 result["http_status"] = json!(metadata.status);
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
@@ -613,7 +615,7 @@ pub(crate) fn run_command(
                         result["redirect_location"] = json!(location.url());
                         // Keep complete header-only redirects compact for follow-up GETs.
                         if output.len() == head.body_start && result["status"] == "passed" {
-                            return Ok((result, response));
+                            return Ok(result);
                         }
                     } else {
                         if result["status"] == "passed" {
@@ -629,22 +631,21 @@ pub(crate) fn run_command(
                     }
                 } else if head.is_successful_html() {
                     if cancel.is_canceled() {
-                        return Ok((result, response));
+                        return Ok(result);
                     }
-                    let (text, truncated) =
-                        documentation::extract(&output[head.body_start..], limit);
+                    let (text, truncated) = documentation::extract(body, limit);
                     result["output"] = json!(text);
                     result["content_format"] = json!("readable_html");
                     result["truncated"] = json!(truncated || result["status"] != "passed");
-                    return Ok((result, response));
+                    return Ok(result);
                 }
                 // Location validation and body suppression are independent.
                 if html_redirect {
-                    return Ok((result, response));
+                    return Ok(result);
                 }
             } else if header.len() == MAX_BROKER_HEADERS {
                 result["error"] = json!("HTTP response exceeded the header size limit");
-                return Ok((result, response));
+                return Ok(result);
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
@@ -658,7 +659,7 @@ pub(crate) fn run_command(
         }
         result["output"] = json!(decoded);
     }
-    Ok((result, response))
+    Ok(result)
 }
 
 pub(crate) struct CapturedGet {

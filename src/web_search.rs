@@ -12,7 +12,7 @@ const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
 // Leave room in the default session context for the selected page and a reply.
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
-const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
+const UNRECOGNIZED_RESULTS: &str = "Search provider returned an unrecognized results page";
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
@@ -29,7 +29,7 @@ impl AccessRestriction {
         match self {
             Self::Denied => "Search provider denied access",
             Self::RateLimited => "Search provider rate limit reached",
-            Self::Challenge => ACCESS_CHALLENGE,
+            Self::Challenge => "Search provider returned an access challenge",
         }
     }
 }
@@ -58,6 +58,15 @@ impl FromStr for Engine {
 }
 
 impl Engine {
+    fn direct_markup(self) -> Option<&'static Markup> {
+        match self {
+            Self::Searxng => None,
+            Self::Google => Some(&google::MARKUP),
+            Self::Bing => Some(&bing::MARKUP),
+            Self::DuckDuckGo => Some(&duckduckgo::MARKUP),
+        }
+    }
+
     pub(crate) fn for_direct_endpoint(endpoint: &str) -> Option<Self> {
         match endpoint {
             google::ENDPOINT => Some(Self::Google),
@@ -89,32 +98,48 @@ impl Engine {
         })
     }
 
-    pub(crate) fn response_restriction(
+    pub(crate) fn classify_response(
         self,
         request: &Fetch,
         response: &ResponseMetadata,
-    ) -> Option<AccessRestriction> {
+        body: Option<&[u8]>,
+    ) -> Result<Option<Html>, AccessRestriction> {
         match response.status {
-            401 | 403 | 451 => Some(AccessRestriction::Denied),
-            429 => Some(AccessRestriction::RateLimited),
+            401 | 403 | 451 => Err(AccessRestriction::Denied),
+            429 => Err(AccessRestriction::RateLimited),
             300..=399
                 if self == Self::Google
                     && response.location.as_ref().is_some_and(|location| {
                         google::challenge_redirect(request.parsed_url(), location.parsed_url())
                     }) =>
             {
-                Some(AccessRestriction::Challenge)
+                Err(AccessRestriction::Challenge)
             }
-            _ => None,
+            200..=299 => {
+                let Some(markup) = self.direct_markup() else {
+                    return Ok(None);
+                };
+                let page = body
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(Html::parse_document);
+                if page.as_ref().is_some_and(|page| markup.is_challenge(page)) {
+                    return Err(AccessRestriction::Challenge);
+                }
+                Ok(page)
+            }
+            _ => Ok(None),
         }
     }
 
-    pub(crate) fn result(self, request: &Fetch, response: &ResponseMetadata, body: &[u8]) -> Value {
+    pub(crate) fn result(
+        self,
+        response: &ResponseMetadata,
+        body: &[u8],
+        classification: Result<Option<Html>, AccessRestriction>,
+    ) -> Value {
         let status = response.status;
         let parse = || {
-            if let Some(restriction) = self.response_restriction(request, response) {
-                return Err(restriction.message());
-            }
+            let page = classification.map_err(AccessRestriction::message)?;
             match status {
                 200..=299 => (),
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
@@ -124,11 +149,10 @@ impl Engine {
                     );
                 }
             }
-            let (results, engines_unavailable) = match self {
-                Self::Searxng => parse_searxng(body)?,
-                Self::Google => (google::parse(body)?, false),
-                Self::Bing => (bing::parse(body)?, false),
-                Self::DuckDuckGo => (duckduckgo::parse(body)?, false),
+            let (results, engines_unavailable) = if let Some(markup) = self.direct_markup() {
+                (markup.parse(&page.ok_or(UNRECOGNIZED_RESULTS)?)?, false)
+            } else {
+                parse_searxng(body)?
             };
             Ok(
                 json!({"executed":true,"untrusted":true,"http_status":status,
@@ -138,11 +162,6 @@ impl Engine {
         parse().unwrap_or_else(
             |error| json!({"status":"failed","executed":true,"http_status":status,"error":error}),
         )
-    }
-
-    pub(crate) fn body_challenged(result: &Value) -> bool {
-        matches!(result["http_status"].as_u64(), Some(200..=299))
-            && result["error"].as_str() == Some(ACCESS_CHALLENGE)
     }
 }
 
@@ -219,20 +238,18 @@ struct Markup {
     challenge: &'static str,
     empty: &'static str,
     empty_text: &'static str,
+    destination: fn(&str) -> Option<Cow<'_, str>>,
 }
 
 impl Markup {
-    fn parse(
-        &self,
-        body: &[u8],
-        destination: impl Fn(&str) -> Option<Cow<'_, str>>,
-    ) -> Result<Vec<Value>, &'static str> {
-        let malformed = "Search provider returned an unrecognized results page";
-        let page = Html::parse_document(std::str::from_utf8(body).map_err(|_| malformed)?);
+    fn is_challenge(&self, page: &Html) -> bool {
+        page.select(&Selector::parse(self.challenge).expect("fixed search selector"))
+            .next()
+            .is_some()
+    }
+
+    fn parse(&self, page: &Html) -> Result<Vec<Value>, &'static str> {
         let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
-        if page.select(&selector(self.challenge)).next().is_some() {
-            return Err(ACCESS_CHALLENGE);
-        }
         let cards = selector(self.cards);
         let link = selector(self.link);
         let title = selector(self.title);
@@ -247,7 +264,7 @@ impl Markup {
         }
         normalize(matches.filter_map(|card| {
             let link = card.select(&link).next()?;
-            let url = destination(link.attr("href")?)?;
+            let url = (self.destination)(link.attr("href")?)?;
             let title: String = card.select(&title).next()?.text().collect();
             if !title
                 .chars()
@@ -262,7 +279,7 @@ impl Markup {
                 .unwrap_or_default();
             Some((title, url, snippet))
         }))
-        .ok_or(malformed)
+        .ok_or(UNRECOGNIZED_RESULTS)
     }
 }
 
@@ -321,13 +338,15 @@ mod tests {
         let request = engine
             .request(Some("https://search.test/search"), "test")
             .unwrap();
+        let response = ResponseMetadata {
+            status,
+            location: None,
+        };
+        let body = body.as_bytes();
         engine.result(
-            &request,
-            &ResponseMetadata {
-                status,
-                location: None,
-            },
-            body.as_bytes(),
+            &response,
+            body,
+            engine.classify_response(&request, &response, Some(body)),
         )
     }
 
@@ -517,13 +536,15 @@ mod tests {
             (302, b"secret"),
         ] {
             let request = Fetch::parse("https://search.test/search").unwrap();
-            let res = Engine::Searxng.result(
-                &request,
-                &ResponseMetadata {
-                    status,
-                    location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
-                },
+            let response = ResponseMetadata {
+                status,
+                location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
+            };
+            let engine = Engine::Searxng;
+            let res = engine.result(
+                &response,
                 body,
+                engine.classify_response(&request, &response, Some(body)),
             );
             assert_eq!(res["status"], "failed");
             assert_eq!(res["http_status"], status);

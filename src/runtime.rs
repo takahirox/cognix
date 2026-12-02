@@ -7,6 +7,7 @@ use crate::{
     schema,
     web_search::{AccessRestriction, Engine, SEARXNG_UNCONFIGURED},
 };
+use scraper::Html;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -733,25 +734,27 @@ impl Runtime {
         }
     }
 
-    fn stop_search_on_response(
+    fn classify_search_response(
         &mut self,
-        fetch: Option<&Fetch>,
-        response: Option<&ResponseMetadata>,
-    ) -> Option<AccessRestriction> {
-        let fetch = fetch?;
-        let response = response?;
+        fetch: &Fetch,
+        response: &ResponseMetadata,
+        body: Option<&[u8]>,
+    ) -> Result<Option<Html>, AccessRestriction> {
         let endpoint = fetch.endpoint();
-        let restriction = self
-            .search_endpoint(endpoint)?
-            .response_restriction(fetch, response)?;
-        self.stopped_network_endpoints.insert(endpoint.to_owned());
-        if restriction == AccessRestriction::Challenge
-            && let Some(location) = &response.location
-        {
-            self.stopped_network_endpoints
-                .insert(location.endpoint().to_owned());
+        let Some(engine) = self.search_endpoint(endpoint) else {
+            return Ok(None);
+        };
+        let classification = engine.classify_response(fetch, response, body);
+        if let Err(restriction) = classification {
+            self.stopped_network_endpoints.insert(endpoint.to_owned());
+            if restriction == AccessRestriction::Challenge
+                && let Some(location) = &response.location
+            {
+                self.stopped_network_endpoints
+                    .insert(location.endpoint().to_owned());
+            }
         }
-        Some(restriction)
+        classification
     }
 
     fn check_command_root(&self) -> Result<(), String> {
@@ -788,8 +791,8 @@ impl Runtime {
                     deadline.saturating_duration_since(Instant::now()),
                     limit,
                     Some((&socket, &requests)),
-                )
-                .map(|(result, _)| result);
+                    |_, _| {},
+                );
                 requests.cancel();
                 result
             })
@@ -843,7 +846,8 @@ impl Runtime {
                 None,
             );
         } else {
-            self.charge_search_request(fetch.fetch.as_ref());
+            let target = fetch.fetch.as_ref().expect("prepared broker GET");
+            self.charge_search_request(Some(target));
             let outcome = commands::capture_get(
                 &fetch,
                 &job.network_lifetime,
@@ -852,7 +856,10 @@ impl Runtime {
             match outcome {
                 Ok(outcome) => {
                     let response = outcome.response.as_ref();
-                    let restriction = self.stop_search_on_response(fetch.fetch.as_ref(), response);
+                    let restriction = response.and_then(|response| {
+                        self.classify_search_response(target, response, outcome.body.as_deref())
+                            .err()
+                    });
                     if let Some(response) = response {
                         event["http_status"] = json!(response.status);
                     }
@@ -923,16 +930,23 @@ impl Runtime {
                 self.check_command_root()?;
                 let fetch = command.fetch.as_ref();
                 self.charge_search_request(fetch);
-                let (mut result, response) = commands::run_command(
+                let mut restriction = None;
+                let cancel = self.cancel.clone();
+                let mut result = commands::run_command(
                     &command,
-                    &self.cancel,
+                    &cancel,
                     self.timeout,
                     self.output_limit,
                     None,
+                    |response, body| {
+                        if let Some(fetch) = fetch {
+                            restriction = self
+                                .classify_search_response(fetch, response, Some(body))
+                                .err();
+                        }
+                    },
                 )?;
-                if self.stop_search_on_response(fetch, response.as_ref())
-                    == Some(AccessRestriction::Challenge)
-                {
+                if restriction == Some(AccessRestriction::Challenge) {
                     let fields = result.as_object_mut().unwrap();
                     fields.remove("redirect_location");
                     fields.remove("output");
@@ -953,22 +967,21 @@ impl Runtime {
                     response,
                     body,
                 } = commands::capture_get(&command, &self.cancel, self.timeout)?;
-                self.stop_search_on_response(Some(fetch), response.as_ref());
-                if let (Some(response), Some(body)) = (response, body) {
-                    if self.cancel.is_canceled() {
-                        result["status"] = json!("canceled");
-                        return Ok(result);
+                if let Some(response) = response {
+                    let classification =
+                        self.classify_search_response(fetch, &response, body.as_deref());
+                    if let Some(body) = body {
+                        if self.cancel.is_canceled() {
+                            result["status"] = json!("canceled");
+                            return Ok(result);
+                        }
+                        let search = engine.result(&response, &body, classification);
+                        if self.cancel.is_canceled() {
+                            result["status"] = json!("canceled");
+                            return Ok(result);
+                        }
+                        return Ok(search);
                     }
-                    let search = engine.result(fetch, &response, &body);
-                    if Engine::body_challenged(&search) {
-                        self.stopped_network_endpoints
-                            .insert(fetch.endpoint().to_owned());
-                    }
-                    if self.cancel.is_canceled() {
-                        result["status"] = json!("canceled");
-                        return Ok(result);
-                    }
-                    return Ok(search);
                 }
                 if result["error"].is_null() && result["status"] != "canceled" {
                     result["error"] = json!(

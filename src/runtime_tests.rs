@@ -235,22 +235,24 @@ fn direct_search_stops_for_the_task_after_provider_access_limits() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn approved_gets_stop_search_on_access_denial_or_challenge_redirect() {
-    use http_fixture::{Reply, Server};
-    use std::{cell::RefCell, rc::Rc};
-
-    let broker_gets = |urls: &[&str]| {
-        let script = r#"
+fn broker_gets(urls: &[&str]) -> Value {
+    let script = r#"
             for url in "$@"; do
                 /usr/bin/curl --disable --silent --include --location --max-redirs 1 \
                     --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$url" http://localhost/
             done
         "#;
-        let mut argv = vec!["/bin/bash", "-c", script, "get"];
-        argv.extend_from_slice(urls);
-        json!({"argv":argv,"http_get":true})
-    };
+    let mut argv = vec!["/bin/bash", "-c", script, "get"];
+    argv.extend_from_slice(urls);
+    json!({"argv":argv,"http_get":true})
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_stop_search_on_access_denial_or_challenge_redirect() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::RefCell, rc::Rc};
+
     let literal_get = |url: &str| json!({"argv":["curl",url]});
     for first_brokered in [false, true] {
         for status in [403, 302] {
@@ -365,6 +367,122 @@ fn approved_gets_stop_search_on_access_denial_or_challenge_redirect() {
             let sent = docs.requests.lock().unwrap();
             assert_eq!(sent.len(), 1, "{sent:?}");
             assert_eq!(sent[0]["path"], "/reference");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn approved_gets_stop_all_search_paths_on_verification_pages() {
+    use http_fixture::{Reply, Server};
+
+    const ORDINARY: &str = "Widget API overview";
+    const REFERENCE: &str = "Widget API reference";
+    const VERIFICATION: &str = "Provider verification page";
+    for (name, marker) in [
+        ("google", "<form id='captcha-form'></form>"),
+        ("bing", "<div id='b_captcha'></div>"),
+        ("duckduckgo", "<form id='challenge-form'></form>"),
+    ] {
+        for brokered in [false, true] {
+            let project = tempfile::tempdir().unwrap();
+            let server = Server::html(move |path, _| {
+                let body = match path {
+                    "/search?q=ordinary" => format!("<main><h1>{ORDINARY}</h1></main>"),
+                    // A separate path can contain the same markup without being a search response.
+                    "/reference" => format!("<main><h1>{REFERENCE}</h1>{marker}</main>"),
+                    _ => format!("<main><h1>{VERIFICATION}</h1>{marker}</main>"),
+                };
+                Reply {
+                    status: 200,
+                    body,
+                    delay: Duration::ZERO,
+                }
+            });
+            let endpoint = format!("{}/search", server.url);
+            let mut runtime = Runtime::new(
+                project.path(),
+                Box::new(|_, _| true),
+                Cancellation::default(),
+            )
+            .unwrap();
+            runtime.set_search_engine(name).unwrap();
+            runtime.search_fixture_endpoint = Some(endpoint.clone());
+            let get = |runtime: &mut Runtime, url: &str| {
+                let args = if brokered {
+                    broker_gets(&[url])
+                } else {
+                    json!({"argv":["curl",url]})
+                };
+                runtime.execute("run_command", args)
+            };
+
+            for (url, text) in [
+                (format!("{endpoint}?q=ordinary"), ORDINARY),
+                (format!("{endpoint}?q=verify"), VERIFICATION),
+                (format!("{}/reference", server.url), REFERENCE),
+            ] {
+                let result = get(&mut runtime, &url);
+                let response = if brokered {
+                    &result["network_requests"][0]
+                } else {
+                    &result
+                };
+                assert_eq!(response["http_status"], 200, "{name}: {result}");
+                if text == VERIFICATION {
+                    assert_eq!(response["status"], "failed", "{name}: {result}");
+                    let error = AccessRestriction::Challenge.message();
+                    assert_eq!(response["error"], error, "{name}: {result}");
+                    if brokered {
+                        assert!(result["output"].as_str().unwrap().contains(error));
+                    }
+                    assert!(!result.to_string().contains(VERIFICATION), "{result}");
+                } else {
+                    let status = if brokered { "completed" } else { "passed" };
+                    assert_eq!(response["status"], status, "{name}: {result}");
+                    if !brokered {
+                        assert_eq!(result["content_format"], "readable_html", "{result}");
+                    }
+                    assert!(
+                        result["output"].as_str().unwrap().contains(text),
+                        "{result}"
+                    );
+                }
+            }
+
+            for retry in [
+                runtime.execute("web_search", json!({"query":"retry search"})),
+                runtime.execute(
+                    "run_command",
+                    json!({"argv":["curl",format!("{endpoint}?q=retry-literal")]}),
+                ),
+            ] {
+                assert_eq!(retry["executed"], false, "{name}: {retry}");
+                assert!(retry["error"].as_str().unwrap().contains("this task"));
+            }
+            let retry = runtime.execute(
+                "run_command",
+                broker_gets(&[&format!("{endpoint}?q=retry-brokered")]),
+            );
+            let request = &retry["network_requests"][0];
+            assert_eq!(request["status"], "not_run", "{name}: {retry}");
+            assert!(request["error"].as_str().unwrap().contains("this task"));
+
+            let approved = runtime
+                .human_decisions
+                .iter()
+                .filter(|decision| decision["network_origin"] == server.url);
+            assert_eq!(approved.count(), 3, "{name}: {:?}", runtime.human_decisions);
+            let sent = server.requests.lock().unwrap();
+            let paths: Vec<_> = sent
+                .iter()
+                .map(|request| request["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                paths,
+                ["/search?q=ordinary", "/search?q=verify", "/reference"],
+                "{name}"
+            );
         }
     }
 }
