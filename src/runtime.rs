@@ -32,6 +32,7 @@ mod tests;
 pub(crate) mod patch;
 
 pub use crate::action::{Approval, ApprovalMode, SandboxMode};
+const MAX_SEARCH_REQUESTS_PER_TASK: usize = 3;
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
@@ -45,7 +46,9 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
-    search_engine: Engine,
+    search_engine: Option<Engine>,
+    search_requests: usize,
+    paused_search_endpoints: BTreeSet<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -258,7 +261,9 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             searxng_url: None,
-            search_engine: Engine::default(),
+            search_engine: None,
+            search_requests: 0,
+            paused_search_endpoints: BTreeSet::new(),
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -284,24 +289,35 @@ impl Runtime {
     }
 
     pub fn set_search_engine(&mut self, engine: &str) -> Result<(), &'static str> {
-        self.search_engine = engine.parse()?;
+        self.search_engine = Some(engine.parse()?);
         Ok(())
     }
 
     pub fn search_unavailability(&self) -> Option<&'static str> {
-        self.search_endpoint().err()
+        (self.search_engine() == Engine::Searxng && self.searxng_url.is_none())
+            .then_some(SEARXNG_UNCONFIGURED)
     }
 
-    fn search_endpoint(&self) -> Result<&str, &'static str> {
-        if let Some(reason) = self.search_engine.direct_restriction() {
-            // Exercise the normal reviewed GET path against local fixtures in tests.
-            #[cfg(test)]
-            if let Some(endpoint) = &self.search_fixture_endpoint {
-                return Ok(endpoint);
+    fn search_engine(&self) -> Engine {
+        self.search_engine.unwrap_or_else(|| {
+            if self.searxng_url.is_some() {
+                Engine::Searxng
+            } else {
+                Engine::default()
             }
-            return Err(reason);
+        })
+    }
+
+    fn search_endpoint(&self, engine: Engine) -> Option<&str> {
+        if engine == Engine::Searxng {
+            return self.searxng_url.as_deref();
         }
-        self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)
+        // Exercise the normal reviewed GET path against local fixtures in tests.
+        #[cfg(test)]
+        if let Some(endpoint) = self.search_fixture_endpoint.as_deref() {
+            return Some(endpoint);
+        }
+        None
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -638,9 +654,12 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let endpoint = self.search_endpoint()?;
+            if self.search_requests >= MAX_SEARCH_REQUESTS_PER_TASK {
+                return Err("Web search request limit reached for this task".into());
+            }
+            let engine = self.search_engine();
             let query = args["query"].as_str().unwrap();
-            let fetch = self.search_engine.request(Some(endpoint), query)?;
+            let fetch = engine.request(self.search_endpoint(engine), query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
                 &self.root,
@@ -655,7 +674,7 @@ impl Runtime {
             );
             plan.evidence["effective_argv"] = json!(fetch.broker_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared, self.search_engine), plan));
+            return Ok((PreparedAction::Search(prepared, engine), plan));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
@@ -688,6 +707,9 @@ impl Runtime {
         }
         if self.denied_gets.contains(fetch.url()) {
             return Err("This HTTP(S) GET was previously refused in this session".into());
+        }
+        if self.paused_search_endpoints.contains(fetch.endpoint()) {
+            return Err("Search endpoint previously denied access, returned an interstitial or rate-limited requests in this session".into());
         }
         Ok(())
     }
@@ -842,6 +864,8 @@ impl Runtime {
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
+                self.search_requests += 1;
+                let endpoint = command.fetch.as_ref().unwrap().endpoint().to_owned();
                 let (mut outcome, reply) =
                     commands::capture_get(command, &self.cancel, self.timeout)?;
                 if let Some(reply) = reply {
@@ -849,7 +873,10 @@ impl Runtime {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = engine.result(reply);
+                    let (result, stop) = engine.result(reply);
+                    if stop {
+                        self.paused_search_endpoints.insert(endpoint);
+                    }
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
@@ -1084,6 +1111,7 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
+        self.search_requests = 0;
     }
 
     pub(crate) async fn execute_with_history(

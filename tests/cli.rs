@@ -91,9 +91,13 @@ fn search_engine_selection_controls_cli_tool_availability() {
     });
     let search = Server::new(|_, _| panic!("Unexpected search request"));
     for (engine, has_endpoint, expected_search) in [
-        (None, false, false),
+        (None, false, true),
         (None, true, true),
-        (Some("google"), true, false),
+        (Some("bing"), false, true),
+        (Some("google"), false, true),
+        (Some("duckduckgo"), false, true),
+        (Some("searxng"), true, true),
+        (Some("searxng"), false, false),
     ] {
         let mut cli = command(project.path(), &ollama.url);
         cli.args(["--task", "Describe Widget API"]);
@@ -106,12 +110,7 @@ fn search_engine_selection_controls_cli_tool_availability() {
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
-        if engine.is_some() {
-            assert!(
-                stdout.contains("Direct Google search is disabled"),
-                "{stdout}"
-            );
-        }
+        assert_eq!(stdout.contains("Set COGNIX_SEARXNG_URL"), !expected_search);
         let requests = ollama.requests.lock().unwrap();
         let tools = requests.last().unwrap()["body"]["tools"]
             .as_array()
