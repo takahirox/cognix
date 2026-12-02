@@ -261,28 +261,33 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-SearXNG is the only live search route. Cognix defaults to `searxng` when
-`COGNIX_SEARCH_ENGINE` is unset. Set it to `searxng` to select this route
-explicitly. The `google`, `bing`, and `duckduckgo` adapters are tested with
-fixtures. Selecting any of those engines prints its availability reason and
-disables `web_search` for the session, with no fallback to SearXNG. Local
-coding and approved GETs to known URLs still work. See the
-[provider review](docs/validation.md#issue-38-direct-search-evaluation).
+With both `COGNIX_SEARCH_ENGINE` and `COGNIX_SEARXNG_URL` unset, Cognix
+searches Bing directly using `web_search`. Direct Bing search requires no
+search server, account, or API key. Set `COGNIX_SEARCH_ENGINE=bing` to use
+Bing even when a SearXNG endpoint is configured.
 
-Set `COGNIX_SEARXNG_URL` to the full, credential-free search endpoint of a
-trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
+To use SearXNG, set `COGNIX_SEARXNG_URL` to the full, credential-free search
+endpoint of a trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
+Setting that URL selects SearXNG when `COGNIX_SEARCH_ENGINE` is unset.
+Setting `COGNIX_SEARCH_ENGINE=searxng` explicitly requires the endpoint.
 Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
 with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
-Many public instances disable JSON or rate-limit API requests. Cognix needs
-no search API key. If your SearXNG engines require credentials, configure
-them on the SearXNG server. Leave `COGNIX_SEARXNG_URL` unset to disable
-`web_search` with the default engine selection.
+Many public instances disable JSON or rate-limit API requests. If your SearXNG
+engines require credentials, configure them on the SearXNG server. Selecting
+`google` or `duckduckgo` prints the availability reason and disables
+`web_search` for the session.
+
+With `qwen3-coder:30b` installed locally, use the installed CLI to find and
+retrieve the official Git installation instructions.
 
 ```sh
-COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
-  --task 'Call web_search with query "Python pathlib official documentation". Then fetch the official documentation returned and give one short code example from it showing how / joins path components.'
+env -u COGNIX_SEARCH_ENGINE -u COGNIX_SEARXNG_URL cognix \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --task 'Call web_search once with query "git installation documentation". If the results contain the official Git installation instructions, use its exact result URL in run_command with ["curl", URL]. Report the Bing result title, URL, and GET HTTP status. If the search fails or the official instructions are absent, report that and stop.'
 ```
+
+Review and approve the Bing search and the documentation GET separately.
 
 Each `web_search` call sends one request with a `query` of up to 256 characters
 and returns up to five results with titles, URLs, and short snippets. Long
@@ -303,7 +308,8 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-The configured SearXNG instance and its upstream engines receive the query.
+Bing receives the query for direct searches. For SearXNG searches, the
+configured instance and its upstream engines receive the query.
 The selected site receives the requested URL. Use HTTPS for remote instances
 and review queries for secrets and private project details before approving.
 Queries and URLs are visible in the local approval and execution history.

@@ -16,9 +16,8 @@ const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Engine {
-    #[default]
     Searxng,
     Google,
     Bing,
@@ -42,13 +41,10 @@ impl FromStr for Engine {
 impl Engine {
     pub(crate) fn direct_restriction(self) -> Option<&'static str> {
         match self {
-            Self::Searxng => None,
+            Self::Searxng | Self::Bing => None,
             Self::Google => Some(
                 "Direct Google search is disabled. Automated access to its results page requires permission",
             ),
-            Self::Bing => {
-                Some("Direct Bing search is disabled. Its results page disallows automated access")
-            }
             Self::DuckDuckGo => Some(
                 "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
             ),
