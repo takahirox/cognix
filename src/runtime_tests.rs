@@ -5,6 +5,34 @@ use super::*;
 mod http_fixture;
 
 #[test]
+fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() {
+    let project = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| false),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let endpoint = "https://search.example.invalid/search";
+
+    assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
+    runtime.searxng_url = Some(endpoint.into());
+    assert_eq!(
+        runtime.search_route(),
+        Ok((Engine::Searxng, Some(endpoint)))
+    );
+    runtime.set_search_engine("bing").unwrap();
+    assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
+    runtime.set_search_engine("searxng").unwrap();
+    assert_eq!(
+        runtime.search_route(),
+        Ok((Engine::Searxng, Some(endpoint)))
+    );
+    runtime.searxng_url = None;
+    assert_eq!(runtime.search_route(), Err(SEARXNG_UNCONFIGURED));
+}
+
+#[test]
 fn disabled_direct_search_engines_never_fall_back_to_searxng() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
@@ -13,13 +41,11 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
         Cancellation::default(),
     )
     .unwrap();
-    assert!(runtime.search_unavailability().is_some());
     runtime.searxng_url = Some("https://search.example.invalid/search".into());
-    assert!(runtime.search_unavailability().is_none());
     assert!(runtime.set_search_engine("unknown").is_err());
     assert!(runtime.search_unavailability().is_none());
 
-    for (_, name, _) in crate::web_search::DIRECT_FIXTURES {
+    for name in ["google", "duckduckgo"] {
         runtime.set_search_engine(name).unwrap();
         let reason = runtime.search_unavailability().unwrap();
         assert!(reason.contains("disabled"));
@@ -27,8 +53,6 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
         assert_eq!(result["error"], reason);
         assert_eq!(result["executed"], false);
     }
-    runtime.set_search_engine("searxng").unwrap();
-    assert!(runtime.search_unavailability().is_none());
 }
 
 #[cfg(target_os = "macos")]
@@ -132,7 +156,9 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             Cancellation::default(),
         )
         .unwrap();
-        runtime.set_search_engine(name).unwrap();
+        if engine != Engine::Bing {
+            runtime.set_search_engine(name).unwrap();
+        }
         runtime.search_fixture_endpoint = Some(endpoint);
         runtime.denied_network_origins.push(search.url.clone());
         let denied = runtime.execute("web_search", json!({"query":QUERY}));

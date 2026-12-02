@@ -90,10 +90,22 @@ fn search_engine_selection_controls_cli_tool_availability() {
         ready(path, request)
     });
     let search = Server::new(|_, _| panic!("Unexpected search request"));
-    for (engine, has_endpoint, expected_search) in [
-        (None, false, false),
-        (None, true, true),
-        (Some("google"), true, false),
+    for (engine, has_endpoint, unavailable) in [
+        (None, false, None),
+        (None, true, None),
+        (Some("bing"), true, None),
+        (Some("searxng"), true, None),
+        (Some("searxng"), false, Some("Set COGNIX_SEARXNG_URL")),
+        (
+            Some("google"),
+            true,
+            Some("Direct Google search is disabled"),
+        ),
+        (
+            Some("duckduckgo"),
+            true,
+            Some("Direct DuckDuckGo search is disabled"),
+        ),
     ] {
         let mut cli = command(project.path(), &ollama.url);
         cli.args(["--task", "Describe Widget API"]);
@@ -106,11 +118,8 @@ fn search_engine_selection_controls_cli_tool_availability() {
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
-        if engine.is_some() {
-            assert!(
-                stdout.contains("Direct Google search is disabled"),
-                "{stdout}"
-            );
+        if let Some(reason) = unavailable {
+            assert!(stdout.contains(reason), "{stdout}");
         }
         let requests = ollama.requests.lock().unwrap();
         let tools = requests.last().unwrap()["body"]["tools"]
@@ -120,7 +129,8 @@ fn search_engine_selection_controls_cli_tool_availability() {
             tools
                 .iter()
                 .any(|tool| tool["function"]["name"] == "web_search"),
-            expected_search
+            unavailable.is_none(),
+            "{engine:?}, SearXNG endpoint configured: {has_endpoint}"
         );
     }
     let output = run(

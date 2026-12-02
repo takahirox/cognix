@@ -45,7 +45,7 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
-    search_engine: Engine,
+    search_engine: Option<Engine>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -258,7 +258,7 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             searxng_url: None,
-            search_engine: Engine::default(),
+            search_engine: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -284,24 +284,33 @@ impl Runtime {
     }
 
     pub fn set_search_engine(&mut self, engine: &str) -> Result<(), &'static str> {
-        self.search_engine = engine.parse()?;
+        self.search_engine = Some(engine.parse()?);
         Ok(())
     }
 
     pub fn search_unavailability(&self) -> Option<&'static str> {
-        self.search_endpoint().err()
+        self.search_route().err()
     }
 
-    fn search_endpoint(&self) -> Result<&str, &'static str> {
-        if let Some(reason) = self.search_engine.direct_restriction() {
-            // Exercise the normal reviewed GET path against local fixtures in tests.
-            #[cfg(test)]
-            if let Some(endpoint) = &self.search_fixture_endpoint {
-                return Ok(endpoint);
-            }
+    fn search_route(&self) -> Result<(Engine, Option<&str>), &'static str> {
+        let engine = self.search_engine.unwrap_or(if self.searxng_url.is_some() {
+            Engine::Searxng
+        } else {
+            Engine::Bing
+        });
+        if engine == Engine::Searxng {
+            let endpoint = self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)?;
+            return Ok((engine, Some(endpoint)));
+        }
+        // Exercise the normal reviewed GET path against local fixtures in tests.
+        #[cfg(test)]
+        if let Some(endpoint) = self.search_fixture_endpoint.as_deref() {
+            return Ok((engine, Some(endpoint)));
+        }
+        if let Some(reason) = engine.direct_restriction() {
             return Err(reason);
         }
-        self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)
+        Ok((engine, None))
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -638,9 +647,9 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let endpoint = self.search_endpoint()?;
+            let (engine, endpoint) = self.search_route()?;
             let query = args["query"].as_str().unwrap();
-            let fetch = self.search_engine.request(Some(endpoint), query)?;
+            let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
                 &self.root,
@@ -655,7 +664,7 @@ impl Runtime {
             );
             plan.evidence["effective_argv"] = json!(fetch.broker_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared, self.search_engine), plan));
+            return Ok((PreparedAction::Search(prepared, engine), plan));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
