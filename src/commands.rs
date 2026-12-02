@@ -5,7 +5,7 @@ use crate::{
     documentation,
     network::{
         CURL, Fetch, MAX_BROKER_BODY, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, ResponseHead,
-        ResponseMetadata, broker_body, response_head,
+        ResponseMetadata, SEARCH_BODY_LIMIT_ERROR, broker_body, response_head,
     },
     schema,
 };
@@ -522,12 +522,22 @@ impl RunningCommand {
     }
 }
 
-fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), String> {
-    // One pipe keeps stdout/stderr ordering and permits a single combined byte cap.
+fn spawn_local(
+    mut command: Command,
+    separate_headers: bool,
+) -> Result<(fs::File, Option<fs::File>, RunningCommand), String> {
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
-    command
-        .stdout(writer.try_clone().map_err(|e| e.to_string())?)
-        .stderr(writer);
+    let headers = if separate_headers {
+        let (headers, header_writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        command.stdout(writer).stderr(header_writer);
+        Some(OwnedFd::from(headers).into())
+    } else {
+        // One pipe keeps stdout/stderr ordering and permits a single combined byte cap.
+        command
+            .stdout(writer.try_clone().map_err(|e| e.to_string())?)
+            .stderr(writer);
+        None
+    };
     #[cfg(target_os = "macos")]
     let mut descriptors = descriptor_buffer()
         .map_err(|e| format!("Cannot prepare descriptor isolation; command not run: {e}"))?;
@@ -545,7 +555,11 @@ fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), Strin
     let child = command
         .spawn()
         .map_err(|e| format!("Command launch failed: {e}"))?;
-    Ok((OwnedFd::from(reader).into(), RunningCommand::Local(child)))
+    Ok((
+        OwnedFd::from(reader).into(),
+        headers,
+        RunningCommand::Local(child),
+    ))
 }
 
 pub fn run(
@@ -568,7 +582,7 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_command(&prepared, cancel, timeout, limit, None, |_, _| {})
+    run_command(&prepared, cancel, timeout, limit, None, false, |_, _, _| {})
 }
 
 fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
@@ -583,13 +597,15 @@ fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
     Some(head)
 }
 
-fn bounded_body_prefix(body: &[u8]) -> &[u8] {
-    let prefix = &body[..body.len().min(MAX_BROKER_BODY)];
+fn search_body_prefix(prefix: &[u8]) -> Option<&[u8]> {
+    if prefix.len() != MAX_BROKER_BODY {
+        return None;
+    }
     // A byte limit can cut a UTF-8 character after otherwise valid markup.
-    match std::str::from_utf8(prefix) {
+    Some(match std::str::from_utf8(prefix) {
         Err(error) if error.error_len().is_none() => &prefix[..error.valid_up_to()],
         _ => prefix,
-    }
+    })
 }
 
 pub(crate) fn run_command(
@@ -598,22 +614,59 @@ pub(crate) fn run_command(
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-    observe_response: impl FnOnce(&ResponseMetadata, &[u8]),
+    search: bool,
+    observe_response: impl FnOnce(Option<&ResponseMetadata>, Option<&[u8]>, bool),
 ) -> Result<Value, String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(prepared, cancel, timeout, limit, broker, false)?;
+    let CapturedOutput {
+        mut result,
+        output,
+        body_overflow,
+    } = capture(
+        prepared,
+        cancel,
+        timeout,
+        limit,
+        broker,
+        if search {
+            CaptureMode::Search
+        } else {
+            CaptureMode::Command
+        },
+    )?;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
             let header = &output[..output.len().min(MAX_BROKER_HEADERS)];
-            if let Some(head) = literal_get_head(header) {
-                let metadata = fetch.response_metadata(&head);
+            let head = literal_get_head(header);
+            let metadata = head.as_ref().map(|head| fetch.response_metadata(head));
+            if search {
+                let body = head.as_ref().and_then(|head| {
+                    let body = &output[head.body_start..];
+                    if result["status"] == "passed" {
+                        Some(body)
+                    } else {
+                        search_body_prefix(body)
+                    }
+                });
+                observe_response(metadata.as_ref(), body, body_overflow);
+                if let Some(metadata) = &metadata {
+                    result["http_status"] = json!(metadata.status);
+                }
+                if result["status"] != "passed" {
+                    return Ok(result);
+                }
+            }
+            if let (Some(head), Some(metadata)) = (head, metadata) {
                 let body = &output[head.body_start..];
-                observe_response(&metadata, bounded_body_prefix(body));
                 result["http_status"] = json!(metadata.status);
+                if search && metadata.status >= 400 {
+                    result["status"] = json!("failed");
+                    return Ok(result);
+                }
                 let html_redirect =
                     (300..400).contains(&head.status) && head.has_html_content_type();
                 if html_redirect {
@@ -655,6 +708,10 @@ pub(crate) fn run_command(
             } else if header.len() == MAX_BROKER_HEADERS {
                 result["error"] = json!("HTTP response exceeded the header size limit");
                 return Ok(result);
+            } else if search {
+                result["status"] = json!("failed");
+                result["error"] = json!("Invalid upstream response");
+                return Ok(result);
             }
         }
         // Lossy decoding can expand invalid bytes; keep even decoded text bounded.
@@ -667,6 +724,9 @@ pub(crate) fn run_command(
             decoded.truncate(end);
         }
         result["output"] = json!(decoded);
+        if search && output.len() > limit {
+            result["truncated"] = json!(true);
+        }
     }
     Ok(result)
 }
@@ -675,6 +735,7 @@ pub(crate) struct CapturedGet {
     pub result: Value,
     pub response: Option<ResponseMetadata>,
     pub body: Option<Vec<u8>>,
+    pub body_overflow: bool,
     body_prefix: Option<Vec<u8>>,
 }
 
@@ -688,9 +749,25 @@ pub(crate) fn capture_get(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
+    search: bool,
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let CapturedOutput {
+        mut result,
+        output: bytes,
+        body_overflow,
+    } = capture(
+        prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        if search {
+            CaptureMode::Search
+        } else {
+            CaptureMode::Broker
+        },
+    )?;
     // Keep observed headers even when the response body cannot be relayed.
     let head = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]);
     let response = head.as_ref().map(|head| fetch.response_metadata(head));
@@ -699,7 +776,14 @@ pub(crate) fn capture_get(
     }
     let body_start = head.map(|head| head.body_start);
     let body = if result["status"] == "passed" {
-        match broker_body(&bytes, body_start) {
+        let body = if search {
+            body_start
+                .map(|start| &bytes[start..])
+                .ok_or_else(|| "Invalid upstream response".into())
+        } else {
+            broker_body(&bytes, body_start)
+        };
+        match body {
             Ok(body) => Some(body.to_vec()),
             Err(error) => {
                 result["status"] = json!("failed");
@@ -712,11 +796,10 @@ pub(crate) fn capture_get(
     };
     // Keep the already captured body prefix only for restriction classification.
     // An incomplete or oversized response must still have no relayable body.
-    let body_prefix = if body.is_none() {
+    let body_prefix = if search && body.is_none() {
         body_start
-            .map(|start| &bytes[start..])
-            .filter(|body| body.len() >= MAX_BROKER_BODY)
-            .map(|body| bounded_body_prefix(body).to_vec())
+            .and_then(|start| search_body_prefix(&bytes[start..]))
+            .map(<[u8]>::to_vec)
     } else {
         None
     };
@@ -724,8 +807,32 @@ pub(crate) fn capture_get(
         result,
         response,
         body,
+        body_overflow,
         body_prefix,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Command,
+    Broker,
+    Search,
+}
+
+struct CapturedOutput {
+    result: Value,
+    output: Vec<u8>,
+    body_overflow: bool,
+}
+
+impl CapturedOutput {
+    fn unexecuted(status: &str) -> Self {
+        Self {
+            result: unexecuted(status),
+            output: Vec::new(),
+            body_overflow: false,
+        }
+    }
 }
 
 fn capture(
@@ -734,21 +841,21 @@ fn capture(
     timeout: Duration,
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
-    broker_reply: bool,
-) -> Result<(Value, Vec<u8>), String> {
+    mode: CaptureMode,
+) -> Result<CapturedOutput, String> {
     let root = &prepared.root;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or("Command timeout is too large")?;
     if cancel.is_canceled() {
-        return Ok((unexecuted("canceled"), Vec::new()));
+        return Ok(CapturedOutput::unexecuted("canceled"));
     }
     let mut temporary = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
     let mut command = Command::new(&prepared.invocation);
     command.current_dir(root).stdin(Stdio::null());
-    if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
+    if let ExecutionPolicy::Sandbox(sandbox_mode) = prepared.policy {
         let scratch_parent = std::env::temp_dir()
             .canonicalize()
             .map_err(|e| e.to_string())?;
@@ -765,22 +872,22 @@ fn capture(
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
             // this boundary. The reviewed URL is the only outbound request.
-            command.current_dir(&scratch).args(if broker_reply {
-                fetch.broker_args()
-            } else {
-                fetch.args()
+            command.current_dir(&scratch).args(match mode {
+                CaptureMode::Command => fetch.args(),
+                CaptureMode::Broker => fetch.broker_args(),
+                CaptureMode::Search => fetch.search_args(),
             });
         } else {
             #[cfg(target_os = "macos")]
-            if mode == SandboxMode::WorkspaceWrite {
+            if sandbox_mode == SandboxMode::WorkspaceWrite {
                 workspace_scratch_parent = Some(scratch_parent);
             }
             let validation = validate_project_reads(root, cancel, deadline);
             if cancel.is_canceled() {
-                return Ok((unexecuted("canceled"), Vec::new()));
+                return Ok(CapturedOutput::unexecuted("canceled"));
             }
             if Instant::now() >= deadline {
-                return Ok((unexecuted("limit_reached"), Vec::new()));
+                return Ok(CapturedOutput::unexecuted("limit_reached"));
             }
             validation?;
             let mut argv = prepared.argv.clone();
@@ -793,7 +900,7 @@ fn capture(
                 root,
                 &scratch,
                 &argv,
-                mode,
+                sandbox_mode,
                 broker.map(|(socket, _)| socket),
             )?;
             command = Command::new(&wrapped[0]);
@@ -832,14 +939,11 @@ fn capture(
         })? {
             Some(job) => Some(job),
             None => {
-                return Ok((
-                    unexecuted(if cancel.is_canceled() {
-                        "canceled"
-                    } else {
-                        "limit_reached"
-                    }),
-                    Vec::new(),
-                ));
+                return Ok(CapturedOutput::unexecuted(if cancel.is_canceled() {
+                    "canceled"
+                } else {
+                    "limit_reached"
+                }));
             }
         }
     } else {
@@ -848,39 +952,41 @@ fn capture(
     // Refuse to launch if the submitted path no longer resolves to the approved executable.
     let executable_check = prepared.check_executable();
     if cancel.is_canceled() {
-        return Ok((unexecuted("canceled"), Vec::new()));
+        return Ok(CapturedOutput::unexecuted("canceled"));
     }
     if Instant::now() >= deadline {
-        return Ok((unexecuted("limit_reached"), Vec::new()));
+        return Ok(CapturedOutput::unexecuted("limit_reached"));
     }
     executable_check?;
+    let search = mode == CaptureMode::Search;
     #[cfg(target_os = "macos")]
-    let (mut reader, mut child) = if let Some((reader, mut job)) = job {
+    let (mut reader, mut header_reader, mut child) = if let Some((reader, mut job)) = job {
         job.start()
             .map_err(|e| format!("Command launch failed: {e}"))?;
-        (reader, RunningCommand::Workspace(job))
+        (reader, None, RunningCommand::Workspace(job))
     } else {
-        spawn_local(command)?
+        spawn_local(command, search)?
     };
     #[cfg(not(target_os = "macos"))]
-    let (mut reader, mut child) = spawn_local(command)?;
+    let (mut reader, mut header_reader, mut child) = spawn_local(command, search)?;
     #[cfg(test)]
     boundary("spawned");
     // A signal handler only sets an atomic flag: spawn ownership, commit and ledger
     // updates cannot be unwound by SIGINT, even at the return from spawn/rename.
     let pid = child.id();
     let fd = reader.as_raw_fd();
-    // SAFETY: fd belongs to reader and remains open throughout the loop.
-    let nonblocking = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
     let mut output = Vec::new();
-    // Only a direct, model-facing HTML GET uses the larger transport budget.
-    // Keep the normal raw output cap for every other command and media type.
-    let mut get_html = if prepared.fetch.is_some() && !broker_reply {
+    let mut headers = Vec::new();
+    let mut body_overflow = false;
+    // Ordinary literal GETs inspect their headers before choosing an output budget.
+    let mut get_html = if prepared.fetch.is_some() && mode == CaptureMode::Command {
         None
     } else {
         Some(false)
     };
-    let mut capture_limit = if get_html.is_none() {
+    let mut capture_limit = if search {
+        MAX_BROKER_BODY
+    } else if get_html.is_none() {
         limit.max(MAX_BROKER_HEADERS)
     } else {
         limit
@@ -890,8 +996,12 @@ fn capture(
     let mut eof = false;
     #[cfg(target_os = "macos")]
     let mut drain_after_cleanup = false;
-    if nonblocking < 0 {
-        io_error = Some(std::io::Error::last_os_error().to_string());
+    for pipe in std::iter::once(&reader).chain(header_reader.as_ref()) {
+        // SAFETY: the pipe owns the descriptor for the duration of the call.
+        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            io_error = Some(std::io::Error::last_os_error().to_string());
+            break;
+        }
     }
     while io_error.is_none() {
         if cancel.is_canceled() {
@@ -902,8 +1012,31 @@ fn capture(
             state = Some("limit_reached");
             break;
         }
+        if let Some(pipe) = &mut header_reader {
+            let remaining = MAX_BROKER_HEADERS - headers.len();
+            match pipe.take((remaining + 1) as u64).read_to_end(&mut headers) {
+                Ok(_) => header_reader = None,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    io_error = Some(error.to_string());
+                    break;
+                }
+            }
+            if headers.len() > MAX_BROKER_HEADERS {
+                headers.truncate(MAX_BROKER_HEADERS);
+                state = Some("limit_reached");
+                io_error = Some("Upstream response exceeded its header limit".into());
+                break;
+            }
+        }
         let mut buf = [0u8; 4096];
-        match reader.read(&mut buf) {
+        // Read at most one byte beyond the search body cap, and discard it below.
+        let read_limit = if search {
+            (capture_limit - output.len() + 1).min(buf.len())
+        } else {
+            buf.len()
+        };
+        match reader.read(&mut buf[..read_limit]) {
             Ok(0) => eof = true,
             Ok(n) => {
                 let remaining = capture_limit.saturating_sub(output.len());
@@ -936,6 +1069,7 @@ fn capture(
                     // Keep a complete, bounded header for status and redirect
                     // validation. The raw display still uses the caller's cap.
                     output.truncate(capture_limit.max(header_end));
+                    body_overflow = search;
                     state = Some("limit_reached");
                     break;
                 }
@@ -961,7 +1095,7 @@ fn capture(
                     drain_after_cleanup = !eof;
                     break;
                 }
-                if eof {
+                if eof && header_reader.is_none() {
                     break;
                 }
             }
@@ -1057,8 +1191,24 @@ fn capture(
     if let Some(error) = io_error {
         result["error"] = json!(error);
     }
+    if body_overflow {
+        result["error"] = json!(SEARCH_BODY_LIMIT_ERROR);
+    }
+    if search {
+        // Exclude trailers so the shared response renderer sees just the final
+        // head (and any interim heads) followed by the bounded body.
+        if let Some(head) = response_head(&headers) {
+            headers.truncate(head.body_start);
+            headers.extend_from_slice(&output);
+        }
+        output = headers;
+    }
     drop(temporary);
-    Ok((result, output))
+    Ok(CapturedOutput {
+        result,
+        output,
+        body_overflow,
+    })
 }
 
 #[cfg(all(test, target_os = "macos"))]

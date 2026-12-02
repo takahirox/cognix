@@ -10,6 +10,7 @@ use std::{
 
 pub(crate) const CURL: &str = "/usr/bin/curl";
 pub(crate) const MAX_BROKER_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const SEARCH_BODY_LIMIT_ERROR: &str = "Search response exceeded the body size limit";
 pub(crate) const MAX_BROKER_HEADERS: usize = 64 * 1024;
 // Curl appends a newline and the decimal body length.
 pub(crate) const MAX_BROKER_OUTPUT: usize = MAX_BROKER_BODY + MAX_BROKER_HEADERS + 24;
@@ -210,6 +211,15 @@ impl Fetch {
         let mut args = self.args();
         args.retain(|arg| arg != "--fail");
         args.extend(["--write-out".into(), "\\n%{size_download}".into()]);
+        args
+    }
+
+    pub(crate) fn search_args(&self) -> Vec<String> {
+        let mut args = self.args();
+        args.retain(|arg| !matches!(arg.as_str(), "--include" | "--fail" | "--show-error"));
+        // Keep headers and trailers separate from the body, with no diagnostics
+        // on either stream. The curl exit status still indicates transfer failure.
+        args.extend(["--dump-header".into(), "/dev/stderr".into()]);
         args
     }
 

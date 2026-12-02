@@ -2,7 +2,7 @@ use crate::{
     Cancellation,
     action::{ActionPlan, finish_result, unexecuted},
     commands::{self, ExecutionPolicy, PreparedCommand},
-    network::{Broker, Fetch, MAX_BROKER_BODY, Request, ResponseMetadata},
+    network::{Broker, Fetch, MAX_BROKER_BODY, Request, ResponseMetadata, SEARCH_BODY_LIMIT_ERROR},
     review::{Decision, Reviewer},
     schema,
     web_search::{AccessRestriction, Engine, SEARXNG_UNCONFIGURED},
@@ -51,7 +51,7 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Engine,
-    stopped_network_endpoints: BTreeSet<String>,
+    stopped_network_endpoints: HashMap<String, &'static str>,
     search_requests: usize,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
@@ -266,7 +266,7 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: Engine::default(),
-            stopped_network_endpoints: BTreeSet::new(),
+            stopped_network_endpoints: HashMap::new(),
             search_requests: 0,
             #[cfg(test)]
             search_fixture_endpoint: None,
@@ -663,7 +663,7 @@ impl Runtime {
                 "Search query (public information only) = {query:?}\n{}",
                 plan.preview
             );
-            plan.evidence["effective_argv"] = json!(fetch.broker_args());
+            plan.evidence["effective_argv"] = json!(fetch.search_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
             return Ok((PreparedAction::Search(prepared, self.search_engine), plan));
         }
@@ -683,7 +683,13 @@ impl Runtime {
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
         }
-        let plan = prepared.plan();
+        let mut plan = prepared.plan();
+        if let Some(fetch) = &prepared.fetch
+            && self.search_endpoint(fetch.endpoint()).is_some()
+        {
+            plan.evidence["effective_argv"] = json!(fetch.search_args());
+            plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
+        }
         Ok((PreparedAction::Command(prepared), plan))
     }
 
@@ -700,10 +706,8 @@ impl Runtime {
             return Err("This HTTP(S) GET was previously refused in this session".into());
         }
         let endpoint = fetch.endpoint();
-        if self.stopped_network_endpoints.contains(endpoint) {
-            return Err(
-                "Search stopped for this task because the provider restricted access".into(),
-            );
+        if let Some(error) = self.stopped_network_endpoints.get(endpoint) {
+            return Err(format!("Search stopped for this task. {error}"));
         }
         if self.search_requests >= SEARCH_REQUESTS_PER_TASK
             && self.search_endpoint(endpoint).is_some()
@@ -739,21 +743,31 @@ impl Runtime {
     fn classify_search_response(
         &mut self,
         fetch: &Fetch,
-        response: &ResponseMetadata,
+        response: Option<&ResponseMetadata>,
         body: Option<&[u8]>,
+        body_overflow: bool,
     ) -> Result<Option<Html>, AccessRestriction> {
         let endpoint = fetch.endpoint();
         let Some(engine) = self.search_endpoint(endpoint) else {
             return Ok(None);
         };
-        let classification = engine.classify_response(fetch, response, body);
-        if let Err(restriction) = classification {
-            self.stopped_network_endpoints.insert(endpoint.to_owned());
-            if restriction == AccessRestriction::Challenge
-                && let Some(location) = &response.location
+        let classification = response.map_or(Ok(None), |response| {
+            engine.classify_response(fetch, response, body)
+        });
+        let stop_reason = match classification {
+            Err(AccessRestriction::Challenge) => Some(AccessRestriction::Challenge.message()),
+            _ if body_overflow => Some(SEARCH_BODY_LIMIT_ERROR),
+            Err(restriction) => Some(restriction.message()),
+            _ => None,
+        };
+        if let Some(reason) = stop_reason {
+            self.stopped_network_endpoints
+                .insert(endpoint.to_owned(), reason);
+            if classification.as_ref().err() == Some(&AccessRestriction::Challenge)
+                && let Some(location) = response.and_then(|response| response.location.as_ref())
             {
                 self.stopped_network_endpoints
-                    .insert(location.endpoint().to_owned());
+                    .insert(location.endpoint().to_owned(), reason);
             }
         }
         classification
@@ -793,7 +807,8 @@ impl Runtime {
                     deadline.saturating_duration_since(Instant::now()),
                     limit,
                     Some((&socket, &requests)),
-                    |_, _| {},
+                    false,
+                    |_, _, _| {},
                 );
                 requests.cancel();
                 result
@@ -827,7 +842,12 @@ impl Runtime {
             parent.preview
         );
         plan.evidence["parent_command"] = parent.evidence.clone();
-        plan.evidence["effective_argv"] = json!(fetch.broker_args());
+        plan.evidence["effective_argv"] =
+            json!(if self.search_endpoint(fetch.endpoint()).is_some() {
+                fetch.search_args()
+            } else {
+                fetch.broker_args()
+            });
         plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
         Ok((prepared, plan))
     }
@@ -849,23 +869,25 @@ impl Runtime {
             );
         } else {
             let target = fetch.fetch.as_ref().expect("prepared broker GET");
+            let search = self.search_endpoint(target.endpoint()).is_some();
             self.charge_search_request(Some(target));
             let outcome = commands::capture_get(
                 &fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
+                search,
             );
             match outcome {
                 Ok(outcome) => {
                     let response = outcome.response.as_ref();
-                    let restriction = response.and_then(|response| {
-                        self.classify_search_response(
+                    let restriction = self
+                        .classify_search_response(
                             target,
                             response,
                             outcome.classification_body(),
+                            outcome.body_overflow,
                         )
-                        .err()
-                    });
+                        .err();
                     if let Some(response) = response {
                         event["http_status"] = json!(response.status);
                     }
@@ -888,7 +910,11 @@ impl Runtime {
                         request.respond(response.status, &body, response.location.as_ref());
                     } else {
                         event["status"] = json!("failed");
-                        let error = "Upstream GET failed or exceeded its action limits";
+                        let error = if outcome.body_overflow {
+                            SEARCH_BODY_LIMIT_ERROR
+                        } else {
+                            "Upstream GET failed or exceeded its action limits"
+                        };
                         event["error"] = json!(error);
                         request.respond(502, error.as_bytes(), None);
                     }
@@ -935,6 +961,8 @@ impl Runtime {
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
                 let fetch = command.fetch.as_ref();
+                let search =
+                    fetch.is_some_and(|fetch| self.search_endpoint(fetch.endpoint()).is_some());
                 self.charge_search_request(fetch);
                 let mut restriction = None;
                 let cancel = self.cancel.clone();
@@ -944,10 +972,11 @@ impl Runtime {
                     self.timeout,
                     self.output_limit,
                     None,
-                    |response, body| {
+                    search,
+                    |response, body, body_overflow| {
                         if let Some(fetch) = fetch {
                             restriction = self
-                                .classify_search_response(fetch, response, Some(body))
+                                .classify_search_response(fetch, response, body, body_overflow)
                                 .err();
                         }
                     },
@@ -961,9 +990,7 @@ impl Runtime {
                         result["status"] = json!("failed");
                     }
                     result["error"] = json!(AccessRestriction::Challenge.message());
-                } else if result["status"] == "limit_reached"
-                    && fetch.is_some_and(|fetch| self.search_endpoint(fetch.endpoint()).is_some())
-                {
+                } else if result["status"] == "limit_reached" && search {
                     let fields = result.as_object_mut().unwrap();
                     fields.remove("output");
                     fields.remove("content_format");
@@ -977,13 +1004,15 @@ impl Runtime {
                 self.check_command_root()?;
                 let fetch = command.fetch.as_ref().unwrap();
                 self.charge_search_request(Some(fetch));
-                let mut outcome = commands::capture_get(&command, &self.cancel, self.timeout)?;
+                let mut outcome =
+                    commands::capture_get(&command, &self.cancel, self.timeout, true)?;
+                let classification = self.classify_search_response(
+                    fetch,
+                    outcome.response.as_ref(),
+                    outcome.classification_body(),
+                    outcome.body_overflow,
+                );
                 if let Some(response) = &outcome.response {
-                    let classification = self.classify_search_response(
-                        fetch,
-                        response,
-                        outcome.classification_body(),
-                    );
                     if let Some(body) = outcome.body {
                         if self.cancel.is_canceled() {
                             outcome.result["status"] = json!("canceled");
