@@ -261,32 +261,43 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-SearXNG is the only live search route. Cognix defaults to `searxng` when
-`COGNIX_SEARCH_ENGINE` is unset. Set it to `searxng` to select this route
-explicitly. The `google`, `bing`, and `duckduckgo` adapters are tested with
-fixtures. Selecting any of those engines prints its availability reason and
-disables `web_search` for the session, with no fallback to SearXNG. Local
-coding and approved GETs to known URLs still work. See the
-[provider review](docs/validation.md#issue-38-direct-search-evaluation).
+Cognix uses Bing for `web_search` when no search environment variables are set.
+Start `cognix` with your local Ollama model as usual. Direct search requires no
+search server, account, or API key.
+
+```sh
+cognix --task 'Call web_search once with query "git rev-parse site:git-scm.com". Open the official Git manual URL from the results using curl and report what the GET returned.'
+```
+
+Set `COGNIX_SEARCH_ENGINE` to `bing`, `google`, or `duckduckgo` to select an
+engine explicitly, for example `COGNIX_SEARCH_ENGINE=bing cognix`. Use
+providers where your access is authorized. In the live trial, Google returned a
+JavaScript interstitial and DuckDuckGo returned a verification challenge.
+Cognix reports these as search failures. See the
+[direct search validation](docs/validation.md#issue-40-direct-search-validation).
 
 Set `COGNIX_SEARXNG_URL` to the full, credential-free search endpoint of a
 trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
 Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
-with `q` and `format=json`. For a self-hosted instance, enable `json` in
-`search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
-Many public instances disable JSON or rate-limit API requests. Cognix needs
-no search API key. If your SearXNG engines require credentials, configure
-them on the SearXNG server. Leave `COGNIX_SEARXNG_URL` unset to disable
-`web_search` with the default engine selection.
+with `q` and `format=json`. When `COGNIX_SEARCH_ENGINE` is unset, setting
+`COGNIX_SEARXNG_URL` selects SearXNG. An explicit engine selection takes
+precedence. Selecting `searxng` without an endpoint disables `web_search`
+for that session. For a self-hosted instance, enable `json` in
+`search.formats` in SearXNG's `settings.yml` and configure authorized
+upstream engines and their credentials there.
 
 ```sh
-COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix \
-  --task 'Call web_search with query "Python pathlib official documentation". Then fetch the official documentation returned and give one short code example from it showing how / joins path components.'
+COGNIX_SEARCH_ENGINE=searxng COGNIX_SEARXNG_URL=http://127.0.0.1:8080/search cognix
 ```
 
-Each `web_search` call sends one request with a `query` of up to 256 characters
-and returns up to five results with titles, URLs, and short snippets. Long
-results can reduce the number returned to leave room for the page excerpt.
+Each `web_search` call sends one GET to the selected engine with a `query` of
+up to 256 characters. Cognix caps search at three requests per task and
+returns up to five results with titles, URLs, and short snippets per request.
+Long results can reduce the number returned to leave room for the page
+excerpt. Search failures end the request. Cognix reports redirects without
+following them or switching providers. A provider denial, rate limit, or
+recognized challenge from `web_search` stops further reviewed GETs to that
+search endpoint for the session.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
 destination, then reviews each proposed page URL separately. An explicit
@@ -303,11 +314,12 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-The configured SearXNG instance and its upstream engines receive the query.
-The selected site receives the requested URL. Use HTTPS for remote instances
-and review queries for secrets and private project details before approving.
-Queries and URLs are visible in the local approval and execution history.
-Treat snippets and page text as untrusted reference material.
+The selected direct engine, or the configured SearXNG instance and its
+upstream engines, receives the query. The selected site receives the requested
+URL. Use HTTPS for remote instances and review queries for secrets and private
+project details before approving. Queries and URLs are visible in the local
+approval and execution history. Treat snippets and page text as untrusted
+reference material.
 [SearXNG live trial](docs/validation.md#issue-36-web-search-trial)
 
 ### Verify a fix

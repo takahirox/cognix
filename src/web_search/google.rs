@@ -1,10 +1,18 @@
-use super::{Markup, query_value};
+use super::{JAVASCRIPT_INTERSTITIAL, Markup, query_value};
 use serde_json::Value;
 use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://www.google.com/search";
 
 pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, &'static str> {
+    // The refresh is inside <noscript>, which the HTML parser treats as text.
+    let interstitial = b"0;url=/httpservice/retry/enablejs";
+    if body
+        .windows(interstitial.len())
+        .any(|part| part == interstitial)
+    {
+        return Err(JAVASCRIPT_INTERSTITIAL);
+    }
     Markup {
         cards: "#search :is(.g, .tF2Cxc)",
         link: "a:has(h3)",
