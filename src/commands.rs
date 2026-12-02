@@ -639,16 +639,15 @@ pub(crate) fn run_command(
             let head = literal_get_head(header);
             let metadata = head.as_ref().map(|head| fetch.response_metadata(head));
             if search {
-                let body = head.as_ref().and_then(|head| {
-                    let body = &output[head.body_start..];
-                    (result["status"] == "passed" || body.len() == MAX_BROKER_BODY).then_some(body)
-                });
+                let body_prefix = head.as_ref().map(|head| &output[head.body_start..]);
                 if let Some(metadata) = &metadata {
                     result["http_status"] = json!(metadata.status);
                 }
-                // A challenge must be withheld before rendering or exposing
-                // a redirect location from the response.
-                if let Some(error) = classify_response(metadata.as_ref(), body, body_overflow) {
+                // Even a failed transfer can contain a recognizable challenge.
+                // Classify before rendering any body or redirect location.
+                if let Some(error) =
+                    classify_response(metadata.as_ref(), body_prefix, body_overflow)
+                {
                     if result["status"] == "passed" {
                         result["status"] = json!("failed");
                     }
@@ -796,10 +795,7 @@ pub(crate) fn capture_get(
     // Keep the already captured body prefix only for restriction classification.
     // An incomplete or oversized response must still have no relayable body.
     let body_prefix = if search && body.is_none() {
-        body_start
-            .map(|start| &bytes[start..])
-            .filter(|body| body.len() == MAX_BROKER_BODY)
-            .map(<[u8]>::to_vec)
+        body_start.map(|start| bytes[start..].to_vec())
     } else {
         None
     };

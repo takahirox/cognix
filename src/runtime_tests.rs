@@ -497,8 +497,15 @@ fn search_status_and_body_boundary_are_shared_by_all_get_paths() {
     const VERIFICATION: &str = "Provider verification page";
     const REFERENCE: &str = "Widget API reference";
     const PATHS: [&str; 3] = ["web_search", "brokered GET", "literal GET"];
+    const SHORT_BODY_PATHS: &[&str] = &[
+        "/search?q=200-incomplete",
+        "/search?q=403-plain-short",
+        "/search?q=403-challenge-short",
+        "/search?q=503-plain-short",
+        "/search?q=503-challenge-short",
+    ];
     let project = tempfile::tempdir().unwrap();
-    let server = Server::html_with_short_body(Some("/search?q=200-incomplete"), |path, _| {
+    let server = Server::html_with_short_body(SHORT_BODY_PATHS, |path, _| {
         let (status, variant) = path
             .strip_prefix("/search?q=")
             .and_then(|query| query.split_once('-'))
@@ -526,6 +533,7 @@ fn search_status_and_body_boundary_are_shared_by_all_get_paths() {
                 MAX_BROKER_BODY + 1,
                 "<form id='challenge-form'>",
             ),
+            "challenge-short" => format!("{verification}{organic}"),
             "/reference" => format!("<main><h1>{REFERENCE}</h1>{verification}</main>"),
             _ => organic,
         };
@@ -569,9 +577,13 @@ fn search_status_and_body_boundary_are_shared_by_all_get_paths() {
                 "challenge-over",
                 "split-marker",
                 "incomplete",
+                "plain-short",
+                "challenge-short",
             ] {
-                if matches!(variant, "split-marker" | "incomplete") && status != 200 {
-                    continue;
+                match variant {
+                    "split-marker" | "incomplete" if status != 200 => continue,
+                    "plain-short" | "challenge-short" if !matches!(status, 403 | 503) => continue,
+                    _ => {}
                 }
                 let challenge = variant.starts_with("challenge");
                 let oversized = variant.ends_with("-over") || variant == "split-marker";
@@ -623,9 +635,15 @@ fn search_status_and_body_boundary_are_shared_by_all_get_paths() {
                     } else {
                         assert!(result["output"].is_null(), "{case}: {result}");
                     }
-                } else if variant == "incomplete" {
+                } else if matches!(variant, "incomplete" | "plain-short") {
                     assert_eq!(response["status"], "failed", "{case}: {result}");
                     assert!(!result.to_string().contains(RESULT), "{case}: {result}");
+                    assert!(result["results"].is_null(), "{case}: {result}");
+                    assert!(result["content_format"].is_null(), "{case}: {result}");
+                    assert!(response["redirect_location"].is_null(), "{case}: {result}");
+                    if first != "brokered GET" {
+                        assert!(result["output"].is_null(), "{case}: {result}");
+                    }
                     match first {
                         "web_search" => assert_eq!(response["error"], INCOMPLETE_SEARCH_GET),
                         "brokered GET" => assert_eq!(
