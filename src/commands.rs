@@ -582,7 +582,9 @@ pub fn run(
     if prepared.fetch.is_some() {
         return Err("Brokered network requests require approval through the runtime".into());
     }
-    run_command(&prepared, cancel, timeout, limit, None, false, |_, _, _| {})
+    run_command(&prepared, cancel, timeout, limit, None, false, |_, _, _| {
+        None
+    })
 }
 
 fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
@@ -597,17 +599,6 @@ fn literal_get_head(output: &[u8]) -> Option<ResponseHead<'_>> {
     Some(head)
 }
 
-fn search_body_prefix(prefix: &[u8]) -> Option<&[u8]> {
-    if prefix.len() != MAX_BROKER_BODY {
-        return None;
-    }
-    // A byte limit can cut a UTF-8 character after otherwise valid markup.
-    Some(match std::str::from_utf8(prefix) {
-        Err(error) if error.error_len().is_none() => &prefix[..error.valid_up_to()],
-        _ => prefix,
-    })
-}
-
 pub(crate) fn run_command(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
@@ -615,7 +606,11 @@ pub(crate) fn run_command(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     search: bool,
-    observe_response: impl FnOnce(Option<&ResponseMetadata>, Option<&[u8]>, bool),
+    classify_response: impl FnOnce(
+        Option<&ResponseMetadata>,
+        Option<&[u8]>,
+        bool,
+    ) -> Option<&'static str>,
 ) -> Result<Value, String> {
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
@@ -646,15 +641,19 @@ pub(crate) fn run_command(
             if search {
                 let body = head.as_ref().and_then(|head| {
                     let body = &output[head.body_start..];
-                    if result["status"] == "passed" {
-                        Some(body)
-                    } else {
-                        search_body_prefix(body)
-                    }
+                    (result["status"] == "passed" || body.len() == MAX_BROKER_BODY).then_some(body)
                 });
-                observe_response(metadata.as_ref(), body, body_overflow);
                 if let Some(metadata) = &metadata {
                     result["http_status"] = json!(metadata.status);
+                }
+                // A challenge must be withheld before rendering or exposing
+                // a redirect location from the response.
+                if let Some(error) = classify_response(metadata.as_ref(), body, body_overflow) {
+                    if result["status"] == "passed" {
+                        result["status"] = json!("failed");
+                    }
+                    result["error"] = json!(error);
+                    return Ok(result);
                 }
                 if result["status"] != "passed" {
                     return Ok(result);
@@ -798,7 +797,8 @@ pub(crate) fn capture_get(
     // An incomplete or oversized response must still have no relayable body.
     let body_prefix = if search && body.is_none() {
         body_start
-            .and_then(|start| search_body_prefix(&bytes[start..]))
+            .map(|start| &bytes[start..])
+            .filter(|body| body.len() == MAX_BROKER_BODY)
             .map(<[u8]>::to_vec)
     } else {
         None

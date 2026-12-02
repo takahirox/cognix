@@ -38,13 +38,26 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen_with_headers(listener, "Content-Type: application/json\r\n", handler)
+        Self::listen_with_headers(
+            listener,
+            "Content-Type: application/json\r\n",
+            None,
+            handler,
+        )
     }
 
     pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
+        Self::html_with_short_body(None, handler)
+    }
+
+    pub fn html_with_short_body(
+        short_body_path: Option<&'static str>,
+        handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
+    ) -> Self {
         Self::listen_with_headers(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             "Content-Type: text/html\r\n",
+            short_body_path,
             handler,
         )
     }
@@ -53,6 +66,7 @@ impl Server {
         Self::listen_with_headers(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             format!("Location: {location}\r\n"),
+            None,
             |_, _| Reply {
                 status: 302,
                 body: String::new(),
@@ -64,6 +78,7 @@ impl Server {
     fn listen_with_headers(
         listener: TcpListener,
         headers: impl Into<String>,
+        short_body_path: Option<&'static str>,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
         let headers = headers.into();
@@ -97,7 +112,7 @@ impl Server {
                         stream,
                         "HTTP/1.1 {} OK\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
-                        reply.body.len(),
+                        reply.body.len() + usize::from(short_body_path == Some(path.as_str())),
                         reply.body
                     );
                 }

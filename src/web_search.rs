@@ -98,35 +98,42 @@ impl Engine {
         })
     }
 
+    pub(crate) fn is_challenge_redirect(self, request: &Fetch, location: &Fetch) -> bool {
+        self == Self::Google
+            && google::challenge_redirect(request.parsed_url(), location.parsed_url())
+    }
+
     pub(crate) fn classify_response(
         self,
         request: &Fetch,
         response: &ResponseMetadata,
         body: Option<&[u8]>,
     ) -> Result<Option<Html>, AccessRestriction> {
+        let mut page = None;
+        if let (Some(markup), Some(body)) = (self.direct_markup(), body) {
+            let text = String::from_utf8_lossy(body);
+            let parsed = Html::parse_document(&text);
+            if markup.is_challenge(&parsed) {
+                return Err(AccessRestriction::Challenge);
+            }
+            // Recognize verification markup even when some bytes cannot be
+            // decoded. Organic results still require valid UTF-8.
+            if matches!(text, Cow::Borrowed(_)) {
+                page = Some(parsed);
+            }
+        }
         match response.status {
             401 | 403 | 451 => Err(AccessRestriction::Denied),
             429 => Err(AccessRestriction::RateLimited),
             300..=399
-                if self == Self::Google
-                    && response.location.as_ref().is_some_and(|location| {
-                        google::challenge_redirect(request.parsed_url(), location.parsed_url())
-                    }) =>
+                if response
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| self.is_challenge_redirect(request, location)) =>
             {
                 Err(AccessRestriction::Challenge)
             }
-            200..=299 => {
-                let Some(markup) = self.direct_markup() else {
-                    return Ok(None);
-                };
-                let page = body
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                    .map(Html::parse_document);
-                if page.as_ref().is_some_and(|page| markup.is_challenge(page)) {
-                    return Err(AccessRestriction::Challenge);
-                }
-                Ok(page)
-            }
+            200..=299 => Ok(page),
             _ => Ok(None),
         }
     }

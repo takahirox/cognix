@@ -489,8 +489,8 @@ fn approved_gets_stop_all_search_paths_on_verification_pages() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn search_body_boundary_is_shared_by_all_get_paths() {
-    use crate::network::{MAX_BROKER_OUTPUT, SEARCH_BODY_LIMIT_ERROR};
+fn search_status_and_body_boundary_are_shared_by_all_get_paths() {
+    use crate::network::SEARCH_BODY_LIMIT_ERROR;
     use http_fixture::{Reply, Server};
 
     const RESULT: &str = "Widget search result";
@@ -498,36 +498,39 @@ fn search_body_boundary_is_shared_by_all_get_paths() {
     const REFERENCE: &str = "Widget API reference";
     const PATHS: [&str; 3] = ["web_search", "brokered GET", "literal GET"];
     let project = tempfile::tempdir().unwrap();
-    let server = Server::html(|path, _| {
-        let body = if path == "/reference" {
-            format!("<main><h1>{REFERENCE}</h1></main>")
-        } else if path == "/search?q=split-marker" {
-            let mut body = format!("<main><h1>{VERIFICATION}</h1></main>");
-            // The byte beyond the cap would finish the challenge start tag.
-            let marker = "<form id='challenge-form'>";
-            body.push_str(&" ".repeat(MAX_BROKER_BODY + 1 - body.len() - marker.len()));
-            body.push_str(marker);
-            body
-        } else if path == "/search?q=challenge" {
-            let mut body = format!("<form id='challenge-form'>{VERIFICATION}</form>");
-            body.push_str(&" ".repeat(MAX_BROKER_BODY - 1 - body.len()));
-            // Preserve recognition across an incomplete UTF-8 character at the cap.
-            body.push('é');
-            body.push_str(&" ".repeat(MAX_BROKER_OUTPUT - body.len() + 1));
-            body
-        } else {
-            let mut body = format!(
-                "<div id='links'><div class='result'><a class='result__a' \
-                 href='https://docs.example.test/'>{RESULT}</a></div></div>"
-            );
-            body.push_str(&" ".repeat(MAX_BROKER_BODY - body.len()));
-            if path == "/search?q=oversized" {
-                body.push('x');
-            }
+    let server = Server::html_with_short_body(Some("/search?q=200-incomplete"), |path, _| {
+        let (status, variant) = path
+            .strip_prefix("/search?q=")
+            .and_then(|query| query.split_once('-'))
+            .and_then(|(status, variant)| Some((status.parse().ok()?, variant)))
+            .unwrap_or((200, path));
+        let organic = format!(
+            "<div id='links'><div class='result'><a class='result__a' \
+             href='https://docs.example.test/'>{RESULT}</a></div></div>"
+        );
+        let verification = format!("<form id='challenge-form'>{VERIFICATION}</form>");
+        let pad = |mut body: String, size: usize, tail: &str| {
+            body.push_str(&" ".repeat(size - body.len() - tail.len()));
+            body.push_str(tail);
             body
         };
+        let body = match variant {
+            "plain-at" | "incomplete" => pad(organic, MAX_BROKER_BODY, ""),
+            "plain-over" => pad(organic, MAX_BROKER_BODY + 1, "x"),
+            "challenge-at" => pad(verification, MAX_BROKER_BODY, ""),
+            // The hard cap splits the final UTF-8 character. The earlier marker is complete.
+            "challenge-over" => pad(verification, MAX_BROKER_BODY + 1, "é"),
+            // The byte beyond the cap would finish the challenge start tag.
+            "split-marker" => pad(
+                VERIFICATION.into(),
+                MAX_BROKER_BODY + 1,
+                "<form id='challenge-form'>",
+            ),
+            "/reference" => format!("<main><h1>{REFERENCE}</h1>{verification}</main>"),
+            _ => organic,
+        };
         Reply {
-            status: 200,
+            status,
             body,
             delay: Duration::ZERO,
         }
@@ -541,7 +544,7 @@ fn search_body_boundary_is_shared_by_all_get_paths() {
     .unwrap();
     runtime.set_search_engine("duckduckgo").unwrap();
     runtime.search_fixture_endpoint = Some(endpoint.clone());
-    let get = |runtime: &mut Runtime, path, query| {
+    let get = |runtime: &mut Runtime, path, query: &str| {
         let url = format!("{endpoint}?q={query}");
         match path {
             "web_search" => runtime.execute("web_search", json!({"query":query})),
@@ -558,98 +561,167 @@ fn search_body_boundary_is_shared_by_all_get_paths() {
             .count()
     };
     for first in PATHS {
-        runtime.begin_task();
-        let exact = get(&mut runtime, first, "exact");
-        match first {
-            "web_search" => assert_eq!(exact["results"][0]["title"], RESULT, "{exact}"),
-            "brokered GET" => {
-                assert_eq!(
-                    exact["network_requests"][0]["status"], "completed",
-                    "{exact}"
-                );
-                assert!(
-                    exact["output"].as_str().unwrap().contains(RESULT),
-                    "{exact}"
-                );
-            }
-            _ => {
-                assert_eq!(exact["status"], "passed", "{exact}");
-                assert!(
-                    exact["output"].as_str().unwrap().contains(RESULT),
-                    "{exact}"
-                );
-            }
-        }
-
-        for (query, error) in [
-            ("oversized", SEARCH_BODY_LIMIT_ERROR),
-            ("split-marker", SEARCH_BODY_LIMIT_ERROR),
-            ("challenge", AccessRestriction::Challenge.message()),
-        ] {
-            if query != "oversized" {
-                runtime.begin_task();
-            }
-            let approved_before = approved(&runtime);
-            let sent_before = server.requests.lock().unwrap().len();
-            let result = if first == "brokered GET" {
-                // Check that a subsequent request from the same command is stopped too.
-                let first_url = format!("{endpoint}?q={query}");
-                let retry_url = format!("{endpoint}?q=same-command-retry");
-                runtime.execute("run_command", broker_gets(&[&first_url, &retry_url]))
-            } else {
-                get(&mut runtime, first, query)
-            };
-            let response = if first == "brokered GET" {
-                assert_eq!(
-                    result["network_requests"][1]["status"], "not_run",
-                    "{result}"
-                );
-                assert!(
-                    result["network_requests"][1]["error"]
-                        .as_str()
-                        .unwrap()
-                        .contains(error)
-                );
-                assert!(
-                    result["output"].as_str().unwrap().contains(error),
-                    "{result}"
-                );
-                &result["network_requests"][0]
-            } else {
-                assert!(result["output"].is_null(), "{result}");
-                &result
-            };
-            assert_eq!(response["http_status"], 200, "{first}: {result}");
-            assert_eq!(response["error"], error, "{first}: {result}");
-            assert!(result["results"].is_null(), "{first}: {result}");
-            assert!(!result.to_string().contains(RESULT), "{first}: {result}");
-            assert!(
-                !result.to_string().contains(VERIFICATION),
-                "{first}: {result}"
-            );
-
-            for retry_path in PATHS {
-                let retry = get(&mut runtime, retry_path, "retry");
-                let response = if retry_path == "brokered GET" {
-                    let request = &retry["network_requests"][0];
-                    assert_eq!(request["status"], "not_run", "{first}: {retry}");
-                    request
-                } else {
-                    assert_eq!(retry["executed"], false, "{first}: {retry}");
-                    &retry
+        for status in [200, 403, 429, 503] {
+            for variant in [
+                "plain-at",
+                "plain-over",
+                "challenge-at",
+                "challenge-over",
+                "split-marker",
+                "incomplete",
+            ] {
+                if matches!(variant, "split-marker" | "incomplete") && status != 200 {
+                    continue;
+                }
+                let challenge = variant.starts_with("challenge");
+                let oversized = variant.ends_with("-over") || variant == "split-marker";
+                let denied = AccessRestriction::Denied.message();
+                let rate_limited = AccessRestriction::RateLimited.message();
+                let stop_reason = match (challenge, oversized, status) {
+                    (true, _, _) => Some(AccessRestriction::Challenge.message()),
+                    (_, true, _) => Some(SEARCH_BODY_LIMIT_ERROR),
+                    (_, _, 403) => Some(denied),
+                    (_, _, 429) => Some(rate_limited),
+                    _ => None,
                 };
-                let message = response["error"].as_str().unwrap();
+                let query = format!("{status}-{variant}");
+                let case = format!("{first} {query}");
+                runtime.begin_task();
+                let approved_before = approved(&runtime);
+                let sent_before = server.requests.lock().unwrap().len();
+                let same_command_retry = first == "brokered GET" && (challenge || oversized);
+                let result = if same_command_retry {
+                    // A subsequent request from this command must also be stopped.
+                    let url = format!("{endpoint}?q={query}");
+                    let retry = format!("{endpoint}?q=same-command-retry");
+                    runtime.execute("run_command", broker_gets(&[&url, &retry]))
+                } else {
+                    get(&mut runtime, first, &query)
+                };
+                let response = if first == "brokered GET" {
+                    &result["network_requests"][0]
+                } else {
+                    &result
+                };
+                assert_eq!(response["http_status"], status, "{case}: {result}");
                 assert!(
-                    message.contains("this task") && message.contains(error),
-                    "{retry}"
+                    !result.to_string().contains(VERIFICATION),
+                    "{case}: {result}"
                 );
+                if challenge || oversized {
+                    let error = stop_reason.unwrap();
+                    assert_eq!(response["error"], error, "{case}: {result}");
+                    assert!(result["results"].is_null(), "{case}: {result}");
+                    assert!(result["content_format"].is_null(), "{case}: {result}");
+                    assert!(!result.to_string().contains(RESULT), "{case}: {result}");
+                    if first == "brokered GET" {
+                        assert!(
+                            result["output"].as_str().unwrap().contains(error),
+                            "{case}: {result}"
+                        );
+                        assert!(response["redirect_location"].is_null(), "{case}: {result}");
+                    } else {
+                        assert!(result["output"].is_null(), "{case}: {result}");
+                    }
+                } else if variant == "incomplete" {
+                    assert_eq!(response["status"], "failed", "{case}: {result}");
+                    assert!(!result.to_string().contains(RESULT), "{case}: {result}");
+                    match first {
+                        "web_search" => assert_eq!(response["error"], INCOMPLETE_SEARCH_GET),
+                        "brokered GET" => assert_eq!(
+                            response["error"],
+                            "Upstream GET failed or exceeded its action limits"
+                        ),
+                        // Curl's partial transfer exit code survives without a body or a size error.
+                        _ => {
+                            assert_eq!(response["exit_code"], 18, "{case}: {result}");
+                            assert!(response["error"].is_null(), "{case}: {result}");
+                        }
+                    }
+                } else if status == 200 {
+                    match first {
+                        "web_search" => {
+                            assert_eq!(result["results"][0]["title"], RESULT, "{case}: {result}")
+                        }
+                        "brokered GET" => {
+                            assert_eq!(response["status"], "completed", "{case}: {result}");
+                            assert!(
+                                result["output"].as_str().unwrap().contains(RESULT),
+                                "{case}: {result}"
+                            );
+                        }
+                        _ => {
+                            assert_eq!(response["status"], "passed", "{case}: {result}");
+                            assert!(
+                                result["output"].as_str().unwrap().contains(RESULT),
+                                "{case}: {result}"
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(response["status"], "failed", "{case}: {result}");
+                    let error = match first {
+                        "web_search" => stop_reason.or(Some(
+                            "Search provider did not return results. Check endpoint and service availability",
+                        )),
+                        _ => None,
+                    };
+                    assert_eq!(response["error"], json!(error), "{case}: {result}");
+                }
+
+                assert_eq!(approved(&runtime), approved_before + 1, "{case}: {result}");
+                let expected_path = format!("/search?q={query}");
+                {
+                    let sent = server.requests.lock().unwrap();
+                    assert_eq!(sent.len(), sent_before + 1, "{case}: {sent:?}");
+                    assert_eq!(sent[sent_before]["path"], expected_path, "{case}");
+                }
+                if let Some(error) = stop_reason {
+                    if same_command_retry {
+                        let blocked = &result["network_requests"][1];
+                        assert_eq!(blocked["status"], "not_run", "{case}: {result}");
+                        assert!(
+                            blocked["error"].as_str().unwrap().contains(error),
+                            "{case}: {result}"
+                        );
+                    }
+                    for retry_path in PATHS {
+                        let retry = get(&mut runtime, retry_path, "retry");
+                        let blocked = if retry_path == "brokered GET" {
+                            let request = &retry["network_requests"][0];
+                            assert_eq!(request["status"], "not_run", "{case}: {retry}");
+                            request
+                        } else {
+                            assert_eq!(retry["executed"], false, "{case}: {retry}");
+                            &retry
+                        };
+                        let message = blocked["error"].as_str().unwrap();
+                        assert!(
+                            message.contains("this task") && message.contains(error),
+                            "{case}: {retry}"
+                        );
+                    }
+                    assert_eq!(approved(&runtime), approved_before + 1, "{case}");
+                    assert_eq!(
+                        server.requests.lock().unwrap().len(),
+                        sent_before + 1,
+                        "{case}"
+                    );
+                } else {
+                    let retry = get(&mut runtime, "web_search", "retry");
+                    assert_eq!(retry["results"][0]["title"], RESULT, "{case}: {retry}");
+                    assert_eq!(approved(&runtime), approved_before + 2, "{case}");
+                    assert_eq!(
+                        server.requests.lock().unwrap().len(),
+                        sent_before + 2,
+                        "{case}"
+                    );
+                }
             }
-            assert_eq!(approved(&runtime), approved_before + 1, "{first}: {result}");
-            let sent = server.requests.lock().unwrap();
-            assert_eq!(sent.len(), sent_before + 1, "{first}: {sent:?}");
-            assert_eq!(sent[sent_before]["path"], format!("/search?q={query}"));
         }
 
+        let approved_before = approved(&runtime);
+        let sent_before = server.requests.lock().unwrap().len();
         for brokered in [false, true] {
             let url = format!("{}/reference", server.url);
             let args = if brokered {
@@ -663,6 +735,14 @@ fn search_body_boundary_is_shared_by_all_get_paths() {
                 "{docs}"
             );
         }
+        assert_eq!(approved(&runtime), approved_before + 2);
+        let sent = server.requests.lock().unwrap();
+        assert_eq!(sent.len(), sent_before + 2);
+        assert!(
+            sent[sent_before..]
+                .iter()
+                .all(|request| request["path"] == "/reference")
+        );
     }
 }
 

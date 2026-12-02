@@ -765,6 +765,7 @@ impl Runtime {
                 .insert(endpoint.to_owned(), reason);
             if classification.as_ref().err() == Some(&AccessRestriction::Challenge)
                 && let Some(location) = response.and_then(|response| response.location.as_ref())
+                && engine.is_challenge_redirect(fetch, location)
             {
                 self.stopped_network_endpoints
                     .insert(location.endpoint().to_owned(), reason);
@@ -808,7 +809,7 @@ impl Runtime {
                     limit,
                     Some((&socket, &requests)),
                     false,
-                    |_, _, _| {},
+                    |_, _, _| None,
                 );
                 requests.cancel();
                 result
@@ -964,7 +965,6 @@ impl Runtime {
                 let search =
                     fetch.is_some_and(|fetch| self.search_endpoint(fetch.endpoint()).is_some());
                 self.charge_search_request(fetch);
-                let mut restriction = None;
                 let cancel = self.cancel.clone();
                 let mut result = commands::run_command(
                     &command,
@@ -974,23 +974,13 @@ impl Runtime {
                     None,
                     search,
                     |response, body, body_overflow| {
-                        if let Some(fetch) = fetch {
-                            restriction = self
-                                .classify_search_response(fetch, response, body, body_overflow)
-                                .err();
-                        }
+                        self.classify_search_response(fetch?, response, body, body_overflow)
+                            .err()
+                            .filter(|restriction| *restriction == AccessRestriction::Challenge)
+                            .map(AccessRestriction::message)
                     },
                 )?;
-                if restriction == Some(AccessRestriction::Challenge) {
-                    let fields = result.as_object_mut().unwrap();
-                    fields.remove("redirect_location");
-                    fields.remove("output");
-                    fields.remove("content_format");
-                    if result["status"] == "passed" {
-                        result["status"] = json!("failed");
-                    }
-                    result["error"] = json!(AccessRestriction::Challenge.message());
-                } else if result["status"] == "limit_reached" && search {
+                if result["status"] == "limit_reached" && search {
                     let fields = result.as_object_mut().unwrap();
                     fields.remove("output");
                     fields.remove("content_format");
