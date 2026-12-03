@@ -868,7 +868,7 @@ impl Runtime {
                 let commands::CapturedGet {
                     mut outcome,
                     reply,
-                    incomplete_redirect,
+                    incomplete,
                 } = commands::capture_get(command, &self.cancel, self.timeout)?;
                 if self.cancel.is_canceled() {
                     outcome["status"] = json!("canceled");
@@ -885,16 +885,21 @@ impl Runtime {
                     }
                     return Ok(result);
                 }
-                let stop_reason = outcome["http_status"]
-                    .as_u64()
-                    .and_then(|status| u16::try_from(status).ok())
-                    .and_then(|status| {
-                        engine.response_restriction(status, incomplete_redirect.as_ref())
-                    });
+                let stop_reason = incomplete.and_then(|response| {
+                    engine.incomplete_response_restriction(
+                        response.status,
+                        response.location.as_ref(),
+                        &response.body_prefix,
+                    )
+                });
                 if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
                     outcome["status"] = json!("failed");
                     outcome["error"] = json!(reason);
                     self.stopped_google_search = Some((endpoint, reason));
+                }
+                if self.cancel.is_canceled() {
+                    outcome["status"] = json!("canceled");
+                    return Ok(outcome);
                 }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(

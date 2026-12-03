@@ -7,6 +7,16 @@ use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://www.google.com/search";
 
+const MARKUP: Markup = Markup {
+    cards: "#search :is(.g, .tF2Cxc)",
+    link: "a:has(h3)",
+    title: "a h3",
+    snippet: ".VwiC3b, .IsZvec",
+    challenge: "#captcha-form, form[action^='/sorry/'], form[action^='https://consent.google.com/']",
+    empty: "#topstuff",
+    empty_text: "did not match any documents",
+};
+
 pub(super) fn is_challenge_redirect(location: &Fetch) -> bool {
     Url::parse(location.url()).is_ok_and(|url| is_challenge_url(&url))
 }
@@ -26,6 +36,24 @@ fn is_challenge_url(url: &Url) -> bool {
 }
 
 pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, SearchError> {
+    let page = parse_page(search_html(body)?);
+    if has_challenge(&page) {
+        return Err(SearchError::Stop(ACCESS_CHALLENGE));
+    }
+    MARKUP.parse_results(&page, |href| match href.split(['?', '#']).next()? {
+        "/url" | "//www.google.com/url" | "https://www.google.com/url" => query_value(href, "url")
+            .or_else(|| query_value(href, "q"))
+            .map(Cow::Owned),
+        _ => Some(Cow::Borrowed(href)),
+    })
+}
+
+pub(super) fn prefix_has_challenge(body: &[u8]) -> bool {
+    // The capture limit can split a UTF-8 character after an intact marker.
+    has_challenge(&parse_page(&String::from_utf8_lossy(body)))
+}
+
+fn parse_page(body: &str) -> Html {
     // Google puts the refresh inside noscript. Parse it as markup for a
     // client without scripting so comments and quoted text remain inert.
     let options = ParseOpts {
@@ -35,32 +63,17 @@ pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, SearchError> {
         },
         ..Default::default()
     };
-    let page =
-        parse_document(HtmlTreeSink::new(Html::new_document()), options).one(search_html(body)?);
+    parse_document(HtmlTreeSink::new(Html::new_document()), options).one(body)
+}
+
+fn has_challenge(page: &Html) -> bool {
     let refresh = Selector::parse("meta[http-equiv='refresh' i]:not(template *)")
         .expect("fixed refresh selector");
-    if page
-        .select(&refresh)
-        .filter_map(|meta| meta.attr("content"))
-        .any(is_challenge_refresh)
-    {
-        return Err(SearchError::Stop(ACCESS_CHALLENGE));
-    }
-    Markup {
-        cards: "#search :is(.g, .tF2Cxc)",
-        link: "a:has(h3)",
-        title: "a h3",
-        snippet: ".VwiC3b, .IsZvec",
-        challenge: "#captcha-form, form[action^='/sorry/'], form[action^='https://consent.google.com/']",
-        empty: "#topstuff",
-        empty_text: "did not match any documents",
-    }
-    .parse_page(&page, |href| match href.split(['?', '#']).next()? {
-        "/url" | "//www.google.com/url" | "https://www.google.com/url" => {
-            query_value(href, "url").or_else(|| query_value(href, "q")).map(Cow::Owned)
-        }
-        _ => Some(Cow::Borrowed(href)),
-    })
+    MARKUP.has_challenge(page)
+        || page
+            .select(&refresh)
+            .filter_map(|meta| meta.attr("content"))
+            .any(is_challenge_refresh)
 }
 
 fn is_challenge_refresh(content: &str) -> bool {

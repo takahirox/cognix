@@ -242,14 +242,16 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         }
     }
 
-    for (status, body, repeats, location, reason) in [
-        (403, "Provider text", 1, None, "denied access"),
-        (429, "Provider text", 1, None, "rate limit"),
-        (403, "x", MAX_BROKER_BODY + 1, None, "denied access"),
-        (429, "x", MAX_BROKER_BODY + 1, None, "rate limit"),
+    const INTERSTITIAL: &str = "<noscript><meta http-equiv='refresh' \
+        content='0;url=/httpservice/retry/enablejs?sei=fixture'></noscript>";
+    for (status, prefix, padding, location, reason) in [
+        (403, "Provider text", 0, None, "denied access"),
+        (429, "Provider text", 0, None, "rate limit"),
+        (403, "", MAX_BROKER_BODY + 1, None, "denied access"),
+        (429, "", MAX_BROKER_BODY + 1, None, "rate limit"),
         (
             429,
-            "x",
+            "",
             crate::network::MAX_BROKER_OUTPUT + 1,
             None,
             "rate limit",
@@ -257,13 +259,27 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         (
             200,
             "<form id='captcha-form'>Provider text</form>",
-            1,
+            0,
+            None,
+            "access challenge",
+        ),
+        (
+            200,
+            INTERSTITIAL,
+            MAX_BROKER_BODY + 1,
+            None,
+            "access challenge",
+        ),
+        (
+            200,
+            INTERSTITIAL,
+            crate::network::MAX_BROKER_OUTPUT + 1,
             None,
             "access challenge",
         ),
         (
             302,
-            "x",
+            "",
             crate::network::MAX_BROKER_OUTPUT + 1,
             Some("https://www.google.com/sorry/index?continue=fixture"),
             "access challenge",
@@ -282,7 +298,7 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
             _ => (
                 Reply {
                     status,
-                    body: body.repeat(repeats),
+                    body: format!("{prefix}{}", "x".repeat(padding)),
                     delay: Duration::ZERO,
                 },
                 location,
@@ -327,6 +343,7 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         assert_eq!(events[0]["result"]["status"], "failed");
         assert_eq!(events[0]["result"]["http_status"], status);
         assert!(events[0]["result"].get("results").is_none());
+        assert!(events[0]["result"].get("output").is_none());
         assert!(events[0]["result"].get("redirect_location").is_none());
         assert!(
             events[0]["result"]["error"]
@@ -358,7 +375,12 @@ fn google_search_rejects_a_body_over_the_transport_limit() {
     let project = tempfile::tempdir().unwrap();
     let search = Server::html(|_, _| Reply {
         status: 200,
-        body: "x".repeat(MAX_BROKER_BODY + 1),
+        body: format!(
+            "<div id='search'><div class='g'>\
+             <a href='https://docs.example.invalid/reference'><h3>Widget API</h3></a>\
+             </div></div>{}<form id='captcha-form'></form>",
+            "x".repeat(MAX_BROKER_BODY + 1)
+        ),
         delay: Duration::ZERO,
     });
     let mut runtime = Runtime::new(
