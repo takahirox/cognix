@@ -96,11 +96,8 @@ fn search_engine_selection_controls_cli_tool_availability() {
         (Some("bing"), true, None),
         (Some("searxng"), true, None),
         (Some("searxng"), false, Some("Set COGNIX_SEARXNG_URL")),
-        (
-            Some("google"),
-            true,
-            Some("Direct Google search is disabled"),
-        ),
+        (Some("google"), false, None),
+        (Some("google"), true, None),
         (
             Some("duckduckgo"),
             true,

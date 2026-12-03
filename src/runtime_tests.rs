@@ -5,7 +5,7 @@ use super::*;
 mod http_fixture;
 
 #[test]
-fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() {
+fn search_engine_selection_prefers_explicit_engines_then_configured_searxng_then_bing() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
@@ -23,6 +23,8 @@ fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() 
     );
     runtime.set_search_engine("bing").unwrap();
     assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
+    runtime.set_search_engine("google").unwrap();
+    assert_eq!(runtime.search_route(), Ok((Engine::Google, None)));
     runtime.set_search_engine("searxng").unwrap();
     assert_eq!(
         runtime.search_route(),
@@ -33,7 +35,7 @@ fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() 
 }
 
 #[test]
-fn disabled_direct_search_engines_never_fall_back_to_searxng() {
+fn disabled_duckduckgo_search_does_not_fall_back_to_searxng() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
@@ -45,14 +47,12 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
     assert!(runtime.set_search_engine("unknown").is_err());
     assert!(runtime.search_unavailability().is_none());
 
-    for name in ["google", "duckduckgo"] {
-        runtime.set_search_engine(name).unwrap();
-        let reason = runtime.search_unavailability().unwrap();
-        assert!(reason.contains("disabled"));
-        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
-        assert_eq!(result["error"], reason);
-        assert_eq!(result["executed"], false);
-    }
+    runtime.set_search_engine("duckduckgo").unwrap();
+    let reason = runtime.search_unavailability().unwrap();
+    assert!(reason.contains("disabled"));
+    let result = runtime.execute("web_search", json!({"query":"Widget API"}));
+    assert_eq!(result["error"], reason);
+    assert_eq!(result["executed"], false);
 }
 
 #[cfg(target_os = "macos")]
@@ -227,6 +227,34 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             assert!(approvals[1].contains(&page_url));
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn google_search_rejects_a_body_over_the_transport_limit() {
+    use http_fixture::{Reply, Server};
+
+    let project = tempfile::tempdir().unwrap();
+    let search = Server::html(|_, _| Reply {
+        status: 200,
+        body: "x".repeat(MAX_BROKER_BODY + 1),
+        delay: Duration::ZERO,
+    });
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.set_search_engine("google").unwrap();
+    runtime.search_fixture_endpoint = Some(format!("{}/search", search.url));
+
+    let result = runtime.execute("web_search", json!({"query":"Widget API"}));
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["executed"], true);
+    assert_eq!(result["error"], "Invalid upstream response");
+    assert!(result.get("results").is_none());
+    assert_eq!(search.requests.lock().unwrap().len(), 1);
 }
 
 #[test]

@@ -266,6 +266,13 @@ searches Bing directly using `web_search`. Direct Bing search requires no
 search server, account, or API key. Set `COGNIX_SEARCH_ENGINE=bing` to use
 Bing even when a SearXNG endpoint is configured.
 
+Set `COGNIX_SEARCH_ENGINE=google` to use Google directly. Cognix sends an
+approved HTTPS GET to `www.google.com/search` and parses organic links from
+the results page. Use this route where Google has authorized direct access.
+Cognix reports access denials, verification challenges (including JavaScript
+interstitials), and rate limits as distinct errors. Stop the trial if Google
+returns any of those responses.
+
 To use SearXNG, set `COGNIX_SEARXNG_URL` to the full, credential-free search
 endpoint of a trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
 Setting that URL selects SearXNG when `COGNIX_SEARCH_ENGINE` is unset.
@@ -275,8 +282,8 @@ with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
 Many public instances disable JSON or rate-limit API requests. If your SearXNG
 engines require credentials, configure them on the SearXNG server. Selecting
-`google` or `duckduckgo` prints the availability reason and disables
-`web_search` for the session.
+`duckduckgo` prints the availability reason and disables `web_search` for the
+session.
 
 With `qwen3-coder:30b` installed locally, use the installed CLI to find and
 retrieve the official Git installation instructions.
@@ -288,6 +295,18 @@ env -u COGNIX_SEARCH_ENGINE -u COGNIX_SEARXNG_URL cognix \
 ```
 
 Review and approve the Bing search and the documentation GET separately.
+
+To verify the Google route, install from this checkout and give local Ollama
+the documentation topic. Review and approve the Google search. If it returns
+the official Git documentation, review and approve the GET for the URL the
+agent discovered. Record the query, discovered URL, and GET HTTP status.
+
+```sh
+cargo install --locked --path . --bin cognix
+COGNIX_SEARCH_ENGINE=google cognix \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --task 'Search Google once for the official Git installation documentation. If you find it, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
+```
 
 Each `web_search` call sends one request with a `query` of up to 256 characters
 and returns up to five results with titles, URLs, and short snippets. Long
