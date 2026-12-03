@@ -1,10 +1,31 @@
-use super::{Markup, query_value};
+use super::{ACCESS_CHALLENGE, Fetch, Markup, query_value};
+use reqwest::Url;
 use serde_json::Value;
 use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://www.google.com/search";
 
+pub(super) fn is_challenge_redirect(location: &Fetch) -> bool {
+    let Ok(url) = Url::parse(location.url()) else {
+        return false;
+    };
+    match url.host_str() {
+        Some("consent.google.com" | "sorry.google.com") => true,
+        Some("www.google.com") => {
+            matches!(url.path(), "/sorry" | "/httpservice/retry/enablejs")
+                || url.path().starts_with("/sorry/")
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, &'static str> {
+    // The interstitial puts a meta refresh inside noscript, where the HTML
+    // parser treats it as text. Recognize the refresh without visiting its URL.
+    let refresh = b"content=\"0;url=/httpservice/retry/enablejs?";
+    if body.windows(refresh.len()).any(|part| part == refresh) {
+        return Err(ACCESS_CHALLENGE);
+    }
     Markup {
         cards: "#search :is(.g, .tF2Cxc)",
         link: "a:has(h3)",

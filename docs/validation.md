@@ -460,3 +460,34 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #46 Google CLI verification
+
+The maintainer confirmed permission to use the direct Google Search HTML
+endpoint. Before implementation, a GET to `www.google.com/search` for
+`git installation documentation` returned HTTP 200 with a JavaScript
+interstitial and no organic results. The interstitial contained a meta refresh
+to `/httpservice/retry/enablejs`.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | Blocked by Google. The installed CLI exposed `web_search` and sent one manually approved GET for `Git official installation documentation`. Google returned HTTP 200 and Cognix reported an access challenge. The CLI exited 1. |
+| AC2 | Blocked by the same challenge. Local Ollama 0.34.4 with `qwen3-coder:30b` chose the search query from the topic. The search yielded no documentation URL, so a documentation GET was never proposed. |
+| AC3 | Passed. The all-target Cargo suite passed 169 tests, with the opt-in local reviewer evaluation skipped. It covered Google selection, organic result parsing, result and response limits, provider failures and challenges, and the Bing, SearXNG, and approval regressions. The README documents Google selection and verification. |
+
+Reproduce the installed CLI trial from this checkout with `qwen3-coder:30b`
+available locally. Approve the search and review any proposed documentation GET
+separately.
+
+```sh
+trial=$(mktemp -d)
+mkdir "$trial/project"
+cargo install --locked --offline --path . --bin cognix --root "$trial/install"
+env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If you find the official documentation, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
+```
+
+AC1 and AC2 can be verified once the authorized Google route returns organic
+HTML results to the CLI's GET.
