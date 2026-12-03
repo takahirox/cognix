@@ -1,10 +1,10 @@
-use super::{Markup, query_value};
+use super::{Markup, SearchError, query_value};
 use serde_json::Value;
 use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://html.duckduckgo.com/html/";
 
-pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, &'static str> {
+pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, SearchError> {
     Markup {
         cards: "#links .result:not(.result--ad, .result--no-result)",
         link: "a.result__a",
