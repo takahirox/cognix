@@ -658,32 +658,50 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+    capture_get(prepared, cancel, timeout)?
+        .reply
+        .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+}
+
+pub(crate) struct CapturedGet {
+    pub outcome: Value,
+    pub reply: Option<BrokerResponse>,
+    pub incomplete_redirect: Option<Fetch>,
 }
 
 pub(crate) fn capture_get(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<(Value, Option<BrokerResponse>), String> {
+) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    if result["status"] == "passed" {
+    let (mut outcome, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    if outcome["status"] == "passed" {
         match fetch.broker_response(&bytes) {
-            Ok(reply) => return Ok((result, Some(reply))),
+            Ok(reply) => {
+                return Ok(CapturedGet {
+                    outcome,
+                    reply: Some(reply),
+                    incomplete_redirect: None,
+                });
+            }
             Err(error) => {
-                result["status"] = json!("failed");
-                result["error"] = json!(error);
+                outcome["status"] = json!("failed");
+                outcome["error"] = json!(error);
             }
         }
     }
     // The response head can be complete even when the body exceeded its limit.
     let header = &bytes[..bytes.len().min(MAX_BROKER_HEADERS)];
-    if let Some(head) = response_head(header) {
-        result["http_status"] = json!(head.status);
-    }
-    Ok((result, None))
+    let incomplete_redirect = response_head(header).and_then(|head| {
+        outcome["http_status"] = json!(head.status);
+        fetch.redirect(&head)
+    });
+    Ok(CapturedGet {
+        outcome,
+        reply: None,
+        incomplete_redirect,
+    })
 }
 
 fn capture(
