@@ -460,3 +460,155 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #46 Google CLI verification
+
+The maintainer confirmed permission to use the direct Google Search HTML
+endpoint. Before implementation, a GET to `www.google.com/search` for
+`git installation documentation` returned HTTP 200 with a JavaScript
+interstitial and no organic results. The interstitial contained a meta refresh
+to `/httpservice/retry/enablejs`.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | Blocked by Google. The installed CLI exposed `web_search` and sent one manually approved GET for `Git official installation documentation`. Google returned HTTP 200 and Cognix reported an access challenge. The CLI exited 1. |
+| AC2 | Blocked by the same challenge. Local Ollama 0.34.4 with `qwen3-coder:30b` chose the search query from the topic. The search yielded no documentation URL, so a documentation GET was never proposed. |
+| AC3 | Passed. The all-target Cargo suite passed 169 tests, with the opt-in local reviewer evaluation skipped. It covered Google selection, organic result parsing, result and response limits, provider failures and challenges, and the Bing, SearXNG, and approval regressions. The README documents Google selection and verification. |
+
+Reproduce the installed CLI trial from this checkout with `qwen3-coder:30b`
+available locally. Approve the search and review any proposed documentation GET
+separately.
+
+```sh
+trial=$(mktemp -d)
+mkdir "$trial/project"
+cargo install --locked --offline --path . --bin cognix --root "$trial/install"
+env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If you find the official documentation, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
+```
+
+AC1 and AC2 can be verified once the authorized Google route returns organic
+HTML results to the CLI's GET.
+
+### December 3, 2026 follow-up on Draft PR #47
+
+SearXNG's `google_request` sets `q`, `hl`, `ie` and `oe` when building the
+first-page search URL. Cognix already set `q` and `hl=en` and now explicitly
+requests UTF-8 input and output. The trial used Cognix's existing brokered GET
+and client identity. [Maintainer direction](https://github.com/takahirox/cognix/issues/46#issuecomment-7371642513) ·
+[Pinned SearXNG Google engine](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/engines/google.py)
+
+SearXNG's `response_dom` checks for provider challenges and handles an
+optional XML declaration before parsing. Cognix's existing HTML5 parser
+already accepts the declaration, and challenge classification still happens
+before result extraction. SearXNG's `response` reads result cards from
+`div.zMzFAb`, with `a.fuLhoc` links, `span.CVA68e` titles, and snippets in
+`span.FrIlee > span.fYyStc` excluding `YVIcad` labels. Cognix now recognizes
+that structure alongside its existing `#search` heading-based cards and uses
+its existing destination validation and result bounds. Live organic HTML
+was unavailable in the trial below, so the test uses a synthetic fixture
+that represents the markup described by the pinned engine.
+[Organic card fixture](../tests/fixtures/web_search/google-organic-cards.html)
+
+Ran one installed CLI trial on macOS (Apple M4 Max) with local Ollama 0.34.4
+and the installed `qwen3-coder:30b` model. The task gave Ollama the topic and
+it chose `Git official installation documentation`. The one manually approved
+GET used the following URL.
+
+```text
+https://www.google.com/search?q=Git+official+installation+documentation&hl=en&ie=utf8&oe=utf8
+```
+
+Google returned HTTP 200. The CLI exited 1 with the following tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"http_status":200,"status":"failed"}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | Blocked by the access challenge. The installed CLI exposed `web_search` and executed the approved query. It returned zero organic results. |
+| AC2 | Not run. The challenge yielded no documentation URL, so Ollama proposed no documentation GET and there is no documentation HTTP status. The trial ended after the challenge. |
+| AC3 | Passed. `cargo test --locked --offline --all-targets` passed 172 tests with one opt-in local reviewer evaluation ignored. Coverage includes the encoded Google query, both result layouts, request and result bounds, Google denial, throttling and challenge paths, Bing default, configured SearXNG, and separate approvals. |
+
+Rustfmt, Clippy with warnings denied, the documentation checker, and the Git
+whitespace check also passed.
+
+Commands used, with the temporary directory generated by `mktemp`. At the
+CLI prompt, approve the one public search query. Review any documentation
+GET separately if the search returns the official result.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+trial=$(mktemp -d /tmp/cognix-google-46.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir "$trial/target"
+timeout 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If an organic result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the search query, result URL, and GET HTTP status. If search fails, is challenged, is denied, is throttled, or has no official documentation result, report the outcome and stop.'
+```
+
+### December 3, 2026 isolated SearXNG comparison
+
+Ran one Google web search on the same macOS arm64 development machine for
+`Git official installation documentation`. The restored Cognix tree matched
+Draft PR #47 head `4ad9a816338e26cc1fadcc865241a6f551a268de`. Upstream SearXNG
+`master` resolved to `21ec6283bd8708c3a8c732a6e3d2bcc232957bba`.
+[Maintainer direction](https://github.com/takahirox/cognix/pull/47#issuecomment-7372911836)
+
+| Trial | HTTP status | Content type | Classification | Organic results |
+| --- | --- | --- | --- | --- |
+| Prior approved Cognix GET | 200 | Unrecorded | JavaScript/access challenge | 0 |
+| SearXNG Google web | 403 | `text/html; charset=UTF-8` | Explicit access denial | 0 |
+
+The diagnostic read status and content type before result extraction. SearXNG
+received 1,769 body bytes over HTTP/2. The 403 ended the probe before the engine
+result parser ran. The probe sent one request and followed zero redirects.
+
+The temporary checkout used CPython 3.13.13 and the upstream
+`requirements.txt`, including `curl_cffi==0.17.0`. The setup commands were
+run from the upstream checkout. The settings file inherited upstream settings
+with only Google enabled and set a 15-second request timeout and zero retries.
+
+```sh
+uv --no-cache venv --python 3.13 ../venv
+UV_HTTP_RETRIES=0 timeout 45 uv --no-cache pip install --python ../venv/bin/python -r requirements.txt
+SEARXNG_SETTINGS_PATH=../settings.yml PYTHONPATH=. timeout 25 ../venv/bin/python ../probe.py --live
+```
+
+The temporary `probe.py` loaded only the Google engine and initialized its
+network directly using bundled engine traits. It called
+`OnlineProcessor.get_params` for an English first-page search, then the engine's
+`request` and `OnlineProcessor._send_http_request`. This avoided web-server
+startup and unrelated engine or traits fetches. The probe disabled the default
+Chrome impersonation, required a direct connection, retained HTTP error
+responses for classification, capped the download at 4 MiB, and guarded the
+transport against a second request.
+[Google engine](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/engines/google.py) ·
+[Online processor](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/search/processors/online.py) ·
+[HTTP client](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/network/client.py)
+
+Both used a direct HTTPS GET to `www.google.com/search` with the same
+`q`, `hl=en`, `ie=utf8`, and `oe=utf8`. The full SearXNG request URL was
+
+```text
+https://www.google.com/search?q=Git+official+installation+documentation&sca_esv=1&hl=en&lr=lang_en&cr=&ie=utf8&oe=utf8&adtest=on&adtest-useragent=SAMSUNG-GT-S5230&adtest=preview
+```
+
+The stock SearXNG builder added the locale and ad-test query fields and set
+`FORBID_REUSE`. It passed empty request header and cookie maps to its
+`curl_cffi` transport (bundled libcurl 8.23.0 and BoringSSL). The
+`adtest-useragent` value was a query field. Cognix's approved GET used macOS
+`/usr/bin/curl` (8.7.1, SecureTransport and LibreSSL), with its fixed broker
+arguments and no custom headers or cookies. The comparison establishes a
+retrieval failure on each path and leaves the effect of individual request
+differences undetermined.
+
+AC1 remains blocked. The maintainer needs a Google-authorized endpoint and
+access configuration that actually serves organic HTML through an ordinary
+GET from the development machine. AC2 was not run because neither trial
+yielded a documentation URL for a separately approved GET.

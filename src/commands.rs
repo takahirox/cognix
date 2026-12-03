@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, MAX_BROKER_BODY, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -658,28 +661,68 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+    capture_get(prepared, cancel, timeout)?
+        .reply
+        .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+}
+
+pub(crate) struct CapturedGet {
+    pub outcome: Value,
+    pub reply: Option<BrokerResponse>,
+    pub incomplete: Option<IncompleteGet>,
+}
+
+pub(crate) struct IncompleteGet {
+    pub status: u16,
+    pub location: Option<Fetch>,
+    pub body_prefix: Vec<u8>,
 }
 
 pub(crate) fn capture_get(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<(Value, Option<BrokerResponse>), String> {
+) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    let (mut outcome, mut bytes) =
+        capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    if outcome["status"] == "passed" {
+        match fetch.broker_response(&bytes) {
+            Ok(reply) => {
+                return Ok(CapturedGet {
+                    outcome,
+                    reply: Some(reply),
+                    incomplete: None,
+                });
+            }
+            Err(error) => {
+                outcome["status"] = json!("failed");
+                outcome["error"] = json!(error);
+            }
         }
     }
+    // Incomplete responses can still supply status, redirect, and challenge evidence.
+    let header = &bytes[..bytes.len().min(MAX_BROKER_HEADERS)];
+    let incomplete = if let Some(head) = response_head(header) {
+        let status = head.status;
+        let location = fetch.redirect(&head);
+        let body_start = head.body_start;
+        outcome["http_status"] = json!(status);
+        bytes.truncate(body_start + MAX_BROKER_BODY);
+        bytes.drain(..body_start);
+        Some(IncompleteGet {
+            status,
+            location,
+            body_prefix: bytes,
+        })
+    } else {
+        None
+    };
+    Ok(CapturedGet {
+        outcome,
+        reply: None,
+        incomplete,
+    })
 }
 
 fn capture(

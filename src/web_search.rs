@@ -12,6 +12,14 @@ const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
 // Leave room in the default session context for the selected page and a reply.
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
+const ACCESS_CHALLENGE: &str = "Search provider returned an access challenge";
+const UNRECOGNIZED_RESULTS: SearchError =
+    SearchError::Invalid("Search provider returned an unrecognized results page");
+
+enum SearchError {
+    Stop(&'static str),
+    Invalid(&'static str),
+}
 
 pub(crate) const SEARXNG_UNCONFIGURED: &str =
     "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
@@ -41,10 +49,7 @@ impl FromStr for Engine {
 impl Engine {
     pub(crate) fn direct_restriction(self) -> Option<&'static str> {
         match self {
-            Self::Searxng | Self::Bing => None,
-            Self::Google => Some(
-                "Direct Google search is disabled. Automated access to its results page requires permission",
-            ),
+            Self::Searxng | Self::Google | Self::Bing => None,
             Self::DuckDuckGo => Some(
                 "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
             ),
@@ -52,11 +57,11 @@ impl Engine {
     }
 
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-        let (default_endpoint, extra_params) = match self {
-            Self::Searxng => (None, Some(("format", "json"))),
-            Self::Google => (Some(google::ENDPOINT), Some(("hl", "en"))),
-            Self::Bing => (Some(bing::ENDPOINT), None),
-            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), None),
+        let (default_endpoint, extra_params): (_, &[(&str, &str)]) = match self {
+            Self::Searxng => (None, &[("format", "json")]),
+            Self::Google => (Some(google::ENDPOINT), google::QUERY_PARAMS),
+            Self::Bing => (Some(bing::ENDPOINT), &[]),
+            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), &[]),
         };
         let endpoint = endpoint.or(default_endpoint).ok_or(SEARXNG_UNCONFIGURED)?;
         let fetch = Fetch::parse(endpoint).map_err(|error| match self {
@@ -73,21 +78,53 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> Value {
+    fn response_restriction(self, status: u16, location: Option<&Fetch>) -> Option<&'static str> {
+        match status {
+            401 | 403 | 451 => Some("Search provider denied access"),
+            429 => Some("Search provider rate limit reached"),
+            300..=399
+                if self == Self::Google && location.is_some_and(google::is_challenge_redirect) =>
+            {
+                Some(ACCESS_CHALLENGE)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn incomplete_response_restriction(
+        self,
+        status: u16,
+        location: Option<&Fetch>,
+        body_prefix: &[u8],
+    ) -> Option<&'static str> {
+        self.response_restriction(status, location).or_else(|| {
+            (self == Self::Google
+                && (200..300).contains(&status)
+                && google::prefix_has_challenge(body_prefix))
+            .then_some(ACCESS_CHALLENGE)
+        })
+    }
+
+    pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
         let parse = || {
+            if let Some(reason) = self.response_restriction(reply.status, reply.location.as_ref()) {
+                return Err(SearchError::Stop(reason));
+            }
             match reply.status {
                 200..=299 => (),
-                401 | 403 | 451 => return Err("Search provider denied access"),
-                429 => return Err("Search provider rate limit reached"),
-                300..=399 => return Err("Search provider returned an unexpected redirect"),
+                300..=399 => {
+                    return Err(SearchError::Invalid(
+                        "Search provider returned an unexpected redirect",
+                    ));
+                }
                 _ => {
-                    return Err(
+                    return Err(SearchError::Invalid(
                         "Search provider did not return results. Check endpoint and service availability",
-                    );
+                    ));
                 }
             }
             let (results, engines_unavailable) = match self {
-                Self::Searxng => parse_searxng(&reply.body)?,
+                Self::Searxng => parse_searxng(&reply.body).map_err(SearchError::Invalid)?,
                 Self::Google => (google::parse(&reply.body)?, false),
                 Self::Bing => (bing::parse(&reply.body)?, false),
                 Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
@@ -97,9 +134,12 @@ impl Engine {
                 "results":results,"engines_unavailable":engines_unavailable}),
             )
         };
-        parse().unwrap_or_else(|error| {
-            json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
-        })
+        let failed = |error| json!({"status":"failed","executed":true,"http_status":reply.status,"error":error});
+        match parse() {
+            Ok(result) => (result, None),
+            Err(SearchError::Stop(reason)) => (failed(reason), Some(reason)),
+            Err(SearchError::Invalid(error)) => (failed(error), None),
+        }
     }
 }
 
@@ -178,18 +218,34 @@ struct Markup {
     empty_text: &'static str,
 }
 
+fn search_html(body: &[u8]) -> Result<&str, SearchError> {
+    std::str::from_utf8(body).map_err(|_| UNRECOGNIZED_RESULTS)
+}
+
 impl Markup {
+    fn has_challenge(&self, page: &Html) -> bool {
+        let challenge = Selector::parse(self.challenge).expect("fixed challenge selector");
+        page.select(&challenge).next().is_some()
+    }
+
     fn parse(
         &self,
         body: &[u8],
         destination: impl Fn(&str) -> Option<Cow<'_, str>>,
-    ) -> Result<Vec<Value>, &'static str> {
-        let malformed = "Search provider returned an unrecognized results page";
-        let page = Html::parse_document(std::str::from_utf8(body).map_err(|_| malformed)?);
-        let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
-        if page.select(&selector(self.challenge)).next().is_some() {
-            return Err("Search provider returned an access challenge");
+    ) -> Result<Vec<Value>, SearchError> {
+        let page = Html::parse_document(search_html(body)?);
+        if self.has_challenge(&page) {
+            return Err(SearchError::Stop(ACCESS_CHALLENGE));
         }
+        self.parse_results(&page, destination)
+    }
+
+    fn parse_results(
+        &self,
+        page: &Html,
+        destination: impl Fn(&str) -> Option<Cow<'_, str>>,
+    ) -> Result<Vec<Value>, SearchError> {
+        let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
         let cards = selector(self.cards);
         let link = selector(self.link);
         let title = selector(self.title);
@@ -219,7 +275,7 @@ impl Markup {
                 .unwrap_or_default();
             Some((title, url, snippet))
         }))
-        .ok_or(malformed)
+        .ok_or(UNRECOGNIZED_RESULTS)
     }
 }
 
@@ -275,17 +331,19 @@ mod tests {
     use super::*;
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
-        engine.result(BrokerResponse {
-            status,
-            body: body.as_bytes().to_vec(),
-            location: None,
-        })
+        engine
+            .result(BrokerResponse {
+                status,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            })
+            .0
     }
 
     #[test]
     fn direct_search_encodes_the_query_for_one_fixed_destination() {
         for (engine, endpoint, extra) in [
-            (Engine::Google, google::ENDPOINT, "&hl=en"),
+            (Engine::Google, google::ENDPOINT, "&hl=en&ie=utf8&oe=utf8"),
             (Engine::Bing, bing::ENDPOINT, ""),
             (Engine::DuckDuckGo, duckduckgo::ENDPOINT, ""),
         ] {
@@ -314,6 +372,20 @@ mod tests {
     }
 
     #[test]
+    fn google_parses_current_organic_card_markup() {
+        let body = include_str!("../tests/fixtures/web_search/google-organic-cards.html");
+        let result = response(Engine::Google, 200, body);
+        assert_eq!(result["untrusted"], true);
+        assert_eq!(
+            result["results"],
+            json!([
+                {"title":"Widget API & examples","url":"https://docs.example.invalid/reference","snippet":"Read the public reference."},
+                {"title":"Widget guide","url":"https://docs.example.invalid/guide?lang=en&mode=cli","snippet":""},
+            ])
+        );
+    }
+
+    #[test]
     fn direct_search_bounds_escaped_results_in_model_history() {
         let mut body = String::from("<ol id='b_results'>");
         let title = "&quot;".repeat(200);
@@ -324,6 +396,28 @@ mod tests {
         let result = response(Engine::Bing, 200, &body);
         let results = result["results"].as_array().unwrap();
         // Escaping these titles and snippets twice leaves room for one entry.
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["title"].as_str().unwrap().len(), 160);
+        assert_eq!(results[0]["snippet"].as_str().unwrap().len(), 320);
+        assert!(
+            serde_json::to_string(&result["results"].to_string())
+                .unwrap()
+                .len()
+                - 2
+                <= MAX_SERIALIZED_RESULTS_BYTES
+        );
+    }
+
+    #[test]
+    fn google_bounds_results_in_model_history() {
+        let mut body = String::from("<div id='search'>");
+        let title = "&quot;".repeat(200);
+        let snippet = "\\".repeat(400);
+        for n in 0..10 {
+            body.push_str(&format!("<div class='g'><a href='https://docs.example.invalid/{n}'><h3>{title}</h3></a><div class='VwiC3b'>{snippet}</div></div>"));
+        }
+        let result = response(Engine::Google, 200, &body);
+        let results = result["results"].as_array().unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0]["title"].as_str().unwrap().len(), 160);
         assert_eq!(results[0]["snippet"].as_str().unwrap().len(), 320);
@@ -433,6 +527,73 @@ mod tests {
     }
 
     #[test]
+    fn google_recognizes_the_javascript_interstitial() {
+        for body in [
+            r#"<!doctype html><head><title>Google Search</title><noscript>
+            <meta content="0;url=/httpservice/retry/enablejs?sei=fixture" http-equiv="refresh">
+            </noscript></head><body>Provider text</body>"#,
+            "<body><noscript><META http-equiv='Refresh' content='0; URL = /httpservice/retry/enablejs?sei=fixture'></noscript></body>",
+        ] {
+            assert_eq!(
+                response(Engine::Google, 200, body),
+                json!({"status":"failed","executed":true,"http_status":200,"error":ACCESS_CHALLENGE})
+            );
+            let prefix = [body.as_bytes(), b"\xc3"].concat();
+            assert_eq!(
+                Engine::Google.incomplete_response_restriction(200, None, &prefix),
+                Some(ACCESS_CHALLENGE)
+            );
+        }
+    }
+
+    #[test]
+    fn google_ignores_commented_out_refresh_markup() {
+        let body = r#"<head><noscript>
+            <!-- <meta content="0;url=/httpservice/retry/enablejs?sei=fixture" http-equiv="refresh"> -->
+            </noscript></head><body><div id='search'><div class='g'>
+            <a href='https://docs.example.invalid/reference'><h3>Widget API</h3></a>
+            </div></div></body>"#;
+        assert_eq!(
+            response(Engine::Google, 200, body)["results"],
+            json!([{"url":"https://docs.example.invalid/reference","title":"Widget API","snippet":""}])
+        );
+    }
+
+    #[test]
+    fn google_distinguishes_challenge_redirects_without_exposing_the_location() {
+        for (url, error) in [
+            (
+                "https://www.google.com/sorry/index?continue=fixture",
+                ACCESS_CHALLENGE,
+            ),
+            (
+                "https://www.google.com/httpservice/retry/enablejs?sei=fixture",
+                ACCESS_CHALLENGE,
+            ),
+            (
+                "https://consent.google.com/m?continue=fixture",
+                ACCESS_CHALLENGE,
+            ),
+            (
+                "https://example.invalid/sorry/index",
+                "Search provider returned an unexpected redirect",
+            ),
+        ] {
+            let (result, stop_reason) = Engine::Google.result(BrokerResponse {
+                status: 302,
+                body: b"Provider text".to_vec(),
+                location: Some(Fetch::parse(url).unwrap()),
+            });
+            assert_eq!(
+                result,
+                json!({"status":"failed","executed":true,"http_status":302,"error":error}),
+                "{url}"
+            );
+            assert_eq!(stop_reason, (error == ACCESS_CHALLENGE).then_some(error));
+        }
+    }
+
+    #[test]
     fn returns_only_bounded_deduplicated_http_results() {
         let mut items = vec![
             json!({"url":"file:///etc/hosts","title":"bad"}),
@@ -446,7 +607,7 @@ mod tests {
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
         let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let res = Engine::Searxng.result(BrokerResponse {
+        let (res, _) = Engine::Searxng.result(BrokerResponse {
             status: 200,
             body: body.into_bytes(),
             location: None,
@@ -471,7 +632,7 @@ mod tests {
             (403, b"secret"),
             (302, b"secret"),
         ] {
-            let res = Engine::Searxng.result(BrokerResponse {
+            let (res, _) = Engine::Searxng.result(BrokerResponse {
                 status,
                 body: body.to_vec(),
                 location: Some(Fetch::parse("https://docs.test/secret").unwrap()),

@@ -5,7 +5,7 @@ use super::*;
 mod http_fixture;
 
 #[test]
-fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() {
+fn search_engine_selection_prefers_explicit_engines_then_configured_searxng_then_bing() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
@@ -23,6 +23,8 @@ fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() 
     );
     runtime.set_search_engine("bing").unwrap();
     assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
+    runtime.set_search_engine("google").unwrap();
+    assert_eq!(runtime.search_route(), Ok((Engine::Google, None)));
     runtime.set_search_engine("searxng").unwrap();
     assert_eq!(
         runtime.search_route(),
@@ -33,7 +35,7 @@ fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() 
 }
 
 #[test]
-fn disabled_direct_search_engines_never_fall_back_to_searxng() {
+fn disabled_duckduckgo_search_does_not_fall_back_to_searxng() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
@@ -45,14 +47,12 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
     assert!(runtime.set_search_engine("unknown").is_err());
     assert!(runtime.search_unavailability().is_none());
 
-    for name in ["google", "duckduckgo"] {
-        runtime.set_search_engine(name).unwrap();
-        let reason = runtime.search_unavailability().unwrap();
-        assert!(reason.contains("disabled"));
-        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
-        assert_eq!(result["error"], reason);
-        assert_eq!(result["executed"], false);
-    }
+    runtime.set_search_engine("duckduckgo").unwrap();
+    let reason = runtime.search_unavailability().unwrap();
+    assert!(reason.contains("disabled"));
+    let result = runtime.execute("web_search", json!({"query":"Widget API"}));
+    assert_eq!(result["error"], reason);
+    assert_eq!(result["executed"], false);
 }
 
 #[cfg(target_os = "macos")]
@@ -227,6 +227,180 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             assert!(approvals[1].contains(&page_url));
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn google_provider_restrictions_stop_queued_and_later_searches() {
+    use crate::{Error, agent::Agent, provider::Provider};
+    use http_fixture::{Reply, Server};
+
+    struct Script(std::vec::IntoIter<Value>);
+    impl Provider for Script {
+        async fn chat(&mut self, _: &[Value], _: &Value, _: &Cancellation) -> Result<Value, Error> {
+            Ok(self.0.next().expect("Unexpected model request"))
+        }
+    }
+
+    const INTERSTITIAL: &str = "<noscript><meta http-equiv='refresh' \
+        content='0;url=/httpservice/retry/enablejs?sei=fixture'></noscript>";
+    for (status, prefix, padding, location, reason) in [
+        (403, "Provider text", 0, None, "denied access"),
+        (429, "Provider text", 0, None, "rate limit"),
+        (403, "", MAX_BROKER_BODY + 1, None, "denied access"),
+        (429, "", MAX_BROKER_BODY + 1, None, "rate limit"),
+        (
+            429,
+            "",
+            crate::network::MAX_BROKER_OUTPUT + 1,
+            None,
+            "rate limit",
+        ),
+        (
+            200,
+            "<form id='captcha-form'>Provider text</form>",
+            0,
+            None,
+            "access challenge",
+        ),
+        (
+            200,
+            INTERSTITIAL,
+            MAX_BROKER_BODY + 1,
+            None,
+            "access challenge",
+        ),
+        (
+            200,
+            INTERSTITIAL,
+            crate::network::MAX_BROKER_OUTPUT + 1,
+            None,
+            "access challenge",
+        ),
+        (
+            302,
+            "",
+            crate::network::MAX_BROKER_OUTPUT + 1,
+            Some("https://www.google.com/sorry/index?continue=fixture"),
+            "access challenge",
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let search = Server::html_with_location(move |path, _| match path {
+            "/docs" => (
+                Reply {
+                    status: 200,
+                    body: "<main>Widget documentation</main>".into(),
+                    delay: Duration::ZERO,
+                },
+                None,
+            ),
+            _ => (
+                Reply {
+                    status,
+                    body: format!("{prefix}{}", "x".repeat(padding)),
+                    delay: Duration::ZERO,
+                },
+                location,
+            ),
+        });
+        let endpoint = format!("{}/search", search.url);
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(|kind, preview| {
+                match kind {
+                    "web search" => assert!(
+                        preview.contains("Initial query"),
+                        "Unexpected approval: {preview}"
+                    ),
+                    _ => assert!(preview.contains("/docs"), "Unexpected approval: {preview}"),
+                }
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.set_search_engine("google").unwrap();
+        runtime.search_fixture_endpoint = Some(endpoint.clone());
+        let script = vec![
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"web_search","arguments":{"query":"Initial query"}}},
+                {"function":{"name":"web_search","arguments":{"query":"Queued query"}}},
+                {"function":{"name":"run_command","arguments":{"argv":["curl",format!("{endpoint}?q=queued+GET")]}}}
+            ]}),
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"web_search","arguments":{"query":"Later query"}}},
+                {"function":{"name":"run_command","arguments":{"argv":["curl",format!("{}/docs", search.url)]}}}
+            ]}),
+            json!({"role":"assistant","content":"Search stopped."}),
+        ];
+        let mut agent = Agent::new(Script(script.into_iter()), runtime);
+        let report = agent.run("Find Widget documentation").await;
+        assert_eq!(report["status"], "final_answer", "{report}");
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["result"]["executed"], true);
+        assert_eq!(events[0]["result"]["status"], "failed");
+        assert_eq!(events[0]["result"]["http_status"], status);
+        assert!(events[0]["result"].get("results").is_none());
+        assert!(events[0]["result"].get("output").is_none());
+        assert!(events[0]["result"].get("redirect_location").is_none());
+        assert!(
+            events[0]["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(reason)
+        );
+        for event in &events[1..4] {
+            let result = &event["result"];
+            assert_eq!(result["executed"], false, "{result}");
+            assert!(
+                result["error"].as_str().unwrap().contains(reason),
+                "{result}"
+            );
+        }
+        assert_eq!(events[4]["result"]["status"], "passed", "{report}");
+        let requests = search.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0]["path"],
+            "/search?q=Initial+query&hl=en&ie=utf8&oe=utf8"
+        );
+        assert_eq!(requests[1]["path"], "/docs");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn google_search_rejects_a_body_over_the_transport_limit() {
+    use http_fixture::{Reply, Server};
+
+    let project = tempfile::tempdir().unwrap();
+    let search = Server::html(|_, _| Reply {
+        status: 200,
+        body: format!(
+            "<div id='search'><div class='g'>\
+             <a href='https://docs.example.invalid/reference'><h3>Widget API</h3></a>\
+             </div></div>{}<form id='captcha-form'></form>",
+            "x".repeat(MAX_BROKER_BODY + 1)
+        ),
+        delay: Duration::ZERO,
+    });
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.set_search_engine("google").unwrap();
+    runtime.search_fixture_endpoint = Some(format!("{}/search", search.url));
+
+    let result = runtime.execute("web_search", json!({"query":"Widget API"}));
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["executed"], true);
+    assert_eq!(result["error"], "Invalid upstream response");
+    assert!(result.get("results").is_none());
+    assert_eq!(search.requests.lock().unwrap().len(), 1);
 }
 
 #[test]

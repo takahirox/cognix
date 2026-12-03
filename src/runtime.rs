@@ -46,6 +46,7 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
     search_engine: Option<Engine>,
+    stopped_google_search: Option<(String, &'static str)>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -259,6 +260,7 @@ impl Runtime {
             denied_network_origins: vec![],
             searxng_url: None,
             search_engine: None,
+            stopped_google_search: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -698,6 +700,13 @@ impl Runtime {
         if self.denied_gets.contains(fetch.url()) {
             return Err("This HTTP(S) GET was previously refused in this session".into());
         }
+        if let Some((_, reason)) = self
+            .stopped_google_search
+            .as_ref()
+            .filter(|(endpoint, _)| endpoint == fetch.endpoint())
+        {
+            return Err(format!("Google search stopped for this session. {reason}"));
+        }
         Ok(())
     }
 
@@ -851,19 +860,46 @@ impl Runtime {
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
-                let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                let google_endpoint = command
+                    .fetch
+                    .as_ref()
+                    .filter(|_| engine == Engine::Google)
+                    .map(|fetch| fetch.endpoint().to_owned());
+                let commands::CapturedGet {
+                    mut outcome,
+                    reply,
+                    incomplete,
+                } = commands::capture_get(command, &self.cancel, self.timeout)?;
+                if self.cancel.is_canceled() {
+                    outcome["status"] = json!("canceled");
+                    return Ok(outcome);
+                }
                 if let Some(reply) = reply {
-                    if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
+                    let (result, stop_reason) = engine.result(reply);
+                    if let Some(stopped) = google_endpoint.zip(stop_reason) {
+                        self.stopped_google_search = Some(stopped);
                     }
-                    let result = engine.result(reply);
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
                     return Ok(result);
+                }
+                let stop_reason = incomplete.and_then(|response| {
+                    engine.incomplete_response_restriction(
+                        response.status,
+                        response.location.as_ref(),
+                        &response.body_prefix,
+                    )
+                });
+                if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
+                    outcome["status"] = json!("failed");
+                    outcome["error"] = json!(reason);
+                    self.stopped_google_search = Some((endpoint, reason));
+                }
+                if self.cancel.is_canceled() {
+                    outcome["status"] = json!("canceled");
+                    return Ok(outcome);
                 }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(
