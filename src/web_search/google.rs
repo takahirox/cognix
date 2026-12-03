@@ -6,12 +6,13 @@ use serde_json::Value;
 use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://www.google.com/search";
+pub(super) const QUERY_PARAMS: &[(&str, &str)] = &[("hl", "en"), ("ie", "utf8"), ("oe", "utf8")];
 
 const MARKUP: Markup = Markup {
-    cards: "#search :is(.g, .tF2Cxc)",
-    link: "a:has(h3)",
-    title: "a h3",
-    snippet: ".VwiC3b, .IsZvec",
+    cards: "#search :is(.g, .tF2Cxc), div.zMzFAb:has(a.fuLhoc[href])",
+    link: ":scope.zMzFAb a.fuLhoc[href], :scope:not(.zMzFAb) a[href]:has(h3)",
+    title: ":scope.zMzFAb span.CVA68e, :scope:not(.zMzFAb) a[href] h3",
+    snippet: ":scope.zMzFAb span.FrIlee > span.fYyStc:not(.YVIcad), :scope:not(.zMzFAb) :is(.VwiC3b, .IsZvec)",
     challenge: "#captcha-form, form[action^='/sorry/'], form[action^='https://consent.google.com/']",
     empty: "#topstuff",
     empty_text: "did not match any documents",
