@@ -57,11 +57,11 @@ impl Engine {
     }
 
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-        let (default_endpoint, extra_params) = match self {
-            Self::Searxng => (None, Some(("format", "json"))),
-            Self::Google => (Some(google::ENDPOINT), Some(("hl", "en"))),
-            Self::Bing => (Some(bing::ENDPOINT), None),
-            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), None),
+        let (default_endpoint, extra_params): (_, &[(&str, &str)]) = match self {
+            Self::Searxng => (None, &[("format", "json")]),
+            Self::Google => (Some(google::ENDPOINT), google::QUERY_PARAMS),
+            Self::Bing => (Some(bing::ENDPOINT), &[]),
+            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), &[]),
         };
         let endpoint = endpoint.or(default_endpoint).ok_or(SEARXNG_UNCONFIGURED)?;
         let fetch = Fetch::parse(endpoint).map_err(|error| match self {
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn direct_search_encodes_the_query_for_one_fixed_destination() {
         for (engine, endpoint, extra) in [
-            (Engine::Google, google::ENDPOINT, "&hl=en"),
+            (Engine::Google, google::ENDPOINT, "&hl=en&ie=utf8&oe=utf8"),
             (Engine::Bing, bing::ENDPOINT, ""),
             (Engine::DuckDuckGo, duckduckgo::ENDPOINT, ""),
         ] {
@@ -369,6 +369,20 @@ mod tests {
                 "{engine:?}"
             );
         }
+    }
+
+    #[test]
+    fn google_parses_current_organic_card_markup() {
+        let body = include_str!("../tests/fixtures/web_search/google-organic-cards.html");
+        let result = response(Engine::Google, 200, body);
+        assert_eq!(result["untrusted"], true);
+        assert_eq!(
+            result["results"],
+            json!([
+                {"title":"Widget API & examples","url":"https://docs.example.invalid/reference","snippet":"Read the public reference."},
+                {"title":"Widget guide","url":"https://docs.example.invalid/guide?lang=en&mode=cli","snippet":""},
+            ])
+        );
     }
 
     #[test]

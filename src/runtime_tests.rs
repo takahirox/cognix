@@ -362,7 +362,10 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         assert_eq!(events[4]["result"]["status"], "passed", "{report}");
         let requests = search.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0]["path"], "/search?q=Initial+query&hl=en");
+        assert_eq!(
+            requests[0]["path"],
+            "/search?q=Initial+query&hl=en&ie=utf8&oe=utf8"
+        );
         assert_eq!(requests[1]["path"], "/docs");
     }
 }
