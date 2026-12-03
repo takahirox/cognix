@@ -78,30 +78,30 @@ impl Engine {
         })
     }
 
-    pub(crate) fn status_restriction(status: u16) -> Option<&'static str> {
+    pub(crate) fn response_restriction(
+        self,
+        status: u16,
+        location: Option<&Fetch>,
+    ) -> Option<&'static str> {
         match status {
             401 | 403 | 451 => Some("Search provider denied access"),
             429 => Some("Search provider rate limit reached"),
+            300..=399
+                if self == Self::Google && location.is_some_and(google::is_challenge_redirect) =>
+            {
+                Some(ACCESS_CHALLENGE)
+            }
             _ => None,
         }
     }
 
     pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
         let parse = || {
-            if let Some(reason) = Self::status_restriction(reply.status) {
+            if let Some(reason) = self.response_restriction(reply.status, reply.location.as_ref()) {
                 return Err(SearchError::Stop(reason));
             }
             match reply.status {
                 200..=299 => (),
-                300..=399
-                    if self == Self::Google
-                        && reply
-                            .location
-                            .as_ref()
-                            .is_some_and(google::is_challenge_redirect) =>
-                {
-                    return Err(SearchError::Stop(ACCESS_CHALLENGE));
-                }
                 300..=399 => {
                     return Err(SearchError::Invalid(
                         "Search provider returned an unexpected redirect",

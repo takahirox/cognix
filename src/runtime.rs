@@ -865,8 +865,11 @@ impl Runtime {
                     .as_ref()
                     .filter(|_| engine == Engine::Google)
                     .map(|fetch| fetch.endpoint().to_owned());
-                let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                let commands::CapturedGet {
+                    mut outcome,
+                    reply,
+                    incomplete_redirect,
+                } = commands::capture_get(command, &self.cancel, self.timeout)?;
                 if self.cancel.is_canceled() {
                     outcome["status"] = json!("canceled");
                     return Ok(outcome);
@@ -885,7 +888,9 @@ impl Runtime {
                 let stop_reason = outcome["http_status"]
                     .as_u64()
                     .and_then(|status| u16::try_from(status).ok())
-                    .and_then(Engine::status_restriction);
+                    .and_then(|status| {
+                        engine.response_restriction(status, incomplete_redirect.as_ref())
+                    });
                 if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
                     outcome["status"] = json!("failed");
                     outcome["error"] = json!(reason);
