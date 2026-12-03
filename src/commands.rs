@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, MAX_BROKER_BODY, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -666,7 +669,13 @@ pub(crate) fn broker_get(
 pub(crate) struct CapturedGet {
     pub outcome: Value,
     pub reply: Option<BrokerResponse>,
-    pub incomplete_redirect: Option<Fetch>,
+    pub incomplete: Option<IncompleteGet>,
+}
+
+pub(crate) struct IncompleteGet {
+    pub status: u16,
+    pub location: Option<Fetch>,
+    pub body_prefix: Vec<u8>,
 }
 
 pub(crate) fn capture_get(
@@ -675,14 +684,15 @@ pub(crate) fn capture_get(
     timeout: Duration,
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut outcome, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut outcome, mut bytes) =
+        capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
     if outcome["status"] == "passed" {
         match fetch.broker_response(&bytes) {
             Ok(reply) => {
                 return Ok(CapturedGet {
                     outcome,
                     reply: Some(reply),
-                    incomplete_redirect: None,
+                    incomplete: None,
                 });
             }
             Err(error) => {
@@ -691,16 +701,27 @@ pub(crate) fn capture_get(
             }
         }
     }
-    // The response head can be complete even when the body exceeded its limit.
+    // Incomplete responses can still supply status, redirect, and challenge evidence.
     let header = &bytes[..bytes.len().min(MAX_BROKER_HEADERS)];
-    let incomplete_redirect = response_head(header).and_then(|head| {
-        outcome["http_status"] = json!(head.status);
-        fetch.redirect(&head)
-    });
+    let incomplete = if let Some(head) = response_head(header) {
+        let status = head.status;
+        let location = fetch.redirect(&head);
+        let body_start = head.body_start;
+        outcome["http_status"] = json!(status);
+        bytes.truncate(body_start + MAX_BROKER_BODY);
+        bytes.drain(..body_start);
+        Some(IncompleteGet {
+            status,
+            location,
+            body_prefix: bytes,
+        })
+    } else {
+        None
+    };
     Ok(CapturedGet {
         outcome,
         reply: None,
-        incomplete_redirect,
+        incomplete,
     })
 }
 

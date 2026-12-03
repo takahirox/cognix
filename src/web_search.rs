@@ -78,11 +78,7 @@ impl Engine {
         })
     }
 
-    pub(crate) fn response_restriction(
-        self,
-        status: u16,
-        location: Option<&Fetch>,
-    ) -> Option<&'static str> {
+    fn response_restriction(self, status: u16, location: Option<&Fetch>) -> Option<&'static str> {
         match status {
             401 | 403 | 451 => Some("Search provider denied access"),
             429 => Some("Search provider rate limit reached"),
@@ -93,6 +89,20 @@ impl Engine {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn incomplete_response_restriction(
+        self,
+        status: u16,
+        location: Option<&Fetch>,
+        body_prefix: &[u8],
+    ) -> Option<&'static str> {
+        self.response_restriction(status, location).or_else(|| {
+            (self == Self::Google
+                && (200..300).contains(&status)
+                && google::prefix_has_challenge(body_prefix))
+            .then_some(ACCESS_CHALLENGE)
+        })
     }
 
     pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
@@ -213,23 +223,29 @@ fn search_html(body: &[u8]) -> Result<&str, SearchError> {
 }
 
 impl Markup {
+    fn has_challenge(&self, page: &Html) -> bool {
+        let challenge = Selector::parse(self.challenge).expect("fixed challenge selector");
+        page.select(&challenge).next().is_some()
+    }
+
     fn parse(
         &self,
         body: &[u8],
         destination: impl Fn(&str) -> Option<Cow<'_, str>>,
     ) -> Result<Vec<Value>, SearchError> {
-        self.parse_page(&Html::parse_document(search_html(body)?), destination)
+        let page = Html::parse_document(search_html(body)?);
+        if self.has_challenge(&page) {
+            return Err(SearchError::Stop(ACCESS_CHALLENGE));
+        }
+        self.parse_results(&page, destination)
     }
 
-    fn parse_page(
+    fn parse_results(
         &self,
         page: &Html,
         destination: impl Fn(&str) -> Option<Cow<'_, str>>,
     ) -> Result<Vec<Value>, SearchError> {
         let selector = |pattern| Selector::parse(pattern).expect("fixed search selector");
-        if page.select(&selector(self.challenge)).next().is_some() {
-            return Err(SearchError::Stop(ACCESS_CHALLENGE));
-        }
         let cards = selector(self.cards);
         let link = selector(self.link);
         let title = selector(self.title);
@@ -507,6 +523,11 @@ mod tests {
             assert_eq!(
                 response(Engine::Google, 200, body),
                 json!({"status":"failed","executed":true,"http_status":200,"error":ACCESS_CHALLENGE})
+            );
+            let prefix = [body.as_bytes(), b"\xc3"].concat();
+            assert_eq!(
+                Engine::Google.incomplete_response_restriction(200, None, &prefix),
+                Some(ACCESS_CHALLENGE)
             );
         }
     }
