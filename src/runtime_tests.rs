@@ -230,6 +230,100 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
 }
 
 #[cfg(target_os = "macos")]
+#[tokio::test]
+async fn google_provider_restrictions_stop_queued_and_later_searches() {
+    use crate::{Error, agent::Agent, provider::Provider};
+    use http_fixture::{Reply, Server};
+
+    struct Script(std::vec::IntoIter<Value>);
+    impl Provider for Script {
+        async fn chat(&mut self, _: &[Value], _: &Value, _: &Cancellation) -> Result<Value, Error> {
+            Ok(self.0.next().expect("Unexpected model request"))
+        }
+    }
+
+    for (status, body, reason) in [
+        (403, "Provider text", "denied access"),
+        (429, "Provider text", "rate limit"),
+        (
+            200,
+            "<form id='captcha-form'>Provider text</form>",
+            "access challenge",
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let search = Server::html(move |path, _| match path {
+            "/docs" => Reply {
+                status: 200,
+                body: "<main>Widget documentation</main>".into(),
+                delay: Duration::ZERO,
+            },
+            _ => Reply {
+                status,
+                body: body.into(),
+                delay: Duration::ZERO,
+            },
+        });
+        let endpoint = format!("{}/search", search.url);
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(|kind, preview| {
+                match kind {
+                    "web search" => assert!(
+                        preview.contains("Initial query"),
+                        "Unexpected approval: {preview}"
+                    ),
+                    _ => assert!(preview.contains("/docs"), "Unexpected approval: {preview}"),
+                }
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.set_search_engine("google").unwrap();
+        runtime.search_fixture_endpoint = Some(endpoint.clone());
+        let script = vec![
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"web_search","arguments":{"query":"Initial query"}}},
+                {"function":{"name":"web_search","arguments":{"query":"Queued query"}}},
+                {"function":{"name":"run_command","arguments":{"argv":["curl",format!("{endpoint}?q=queued+GET")]}}}
+            ]}),
+            json!({"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"web_search","arguments":{"query":"Later query"}}},
+                {"function":{"name":"run_command","arguments":{"argv":["curl",format!("{}/docs", search.url)]}}}
+            ]}),
+            json!({"role":"assistant","content":"Search stopped."}),
+        ];
+        let mut agent = Agent::new(Script(script.into_iter()), runtime);
+        let report = agent.run("Find Widget documentation").await;
+        assert_eq!(report["status"], "final_answer", "{report}");
+        let events = report["events"].as_array().unwrap();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0]["result"]["executed"], true);
+        assert_eq!(events[0]["result"]["http_status"], status);
+        assert!(
+            events[0]["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(reason)
+        );
+        for event in &events[1..4] {
+            let result = &event["result"];
+            assert_eq!(result["executed"], false, "{result}");
+            assert!(
+                result["error"].as_str().unwrap().contains(reason),
+                "{result}"
+            );
+        }
+        assert_eq!(events[4]["result"]["status"], "passed", "{report}");
+        let requests = search.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["path"], "/search?q=Initial+query&hl=en");
+        assert_eq!(requests[1]["path"], "/docs");
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn google_search_rejects_a_body_over_the_transport_limit() {
     use http_fixture::{Reply, Server};

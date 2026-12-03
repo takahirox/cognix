@@ -1,4 +1,4 @@
-use super::{Markup, query_value};
+use super::{Markup, SearchError, query_value};
 use base64::{
     Engine as _,
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 pub(super) const ENDPOINT: &str = "https://www.bing.com/search";
 
-pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, &'static str> {
+pub(super) fn parse(body: &[u8]) -> Result<Vec<Value>, SearchError> {
     Markup {
         cards: "#b_results > li.b_algo",
         link: "h2 a",
