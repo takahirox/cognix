@@ -669,17 +669,21 @@ pub(crate) fn capture_get(
 ) -> Result<(Value, Option<BrokerResponse>), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
     let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    if result["status"] == "passed" {
+        match fetch.broker_response(&bytes) {
+            Ok(reply) => return Ok((result, Some(reply))),
+            Err(error) => {
+                result["status"] = json!("failed");
+                result["error"] = json!(error);
+            }
         }
     }
+    // The response head can be complete even when the body exceeded its limit.
+    let header = &bytes[..bytes.len().min(MAX_BROKER_HEADERS)];
+    if let Some(head) = response_head(header) {
+        result["http_status"] = json!(head.status);
+    }
+    Ok((result, None))
 }
 
 fn capture(

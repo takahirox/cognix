@@ -327,8 +327,9 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-Bing receives the query for direct searches. For SearXNG searches, the
-configured instance and its upstream engines receive the query.
+The selected direct provider (Bing or Google) receives the approved query.
+For SearXNG searches, the configured instance and its upstream engines receive
+the query.
 The selected site receives the requested URL. Use HTTPS for remote instances
 and review queries for secrets and private project details before approving.
 Queries and URLs are visible in the local approval and execution history.

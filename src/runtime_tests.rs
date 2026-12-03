@@ -242,12 +242,21 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         }
     }
 
-    for (status, body, reason) in [
-        (403, "Provider text", "denied access"),
-        (429, "Provider text", "rate limit"),
+    for (status, body, repeats, reason) in [
+        (403, "Provider text", 1, "denied access"),
+        (429, "Provider text", 1, "rate limit"),
+        (403, "x", MAX_BROKER_BODY + 1, "denied access"),
+        (429, "x", MAX_BROKER_BODY + 1, "rate limit"),
+        (
+            429,
+            "x",
+            crate::network::MAX_BROKER_OUTPUT + 1,
+            "rate limit",
+        ),
         (
             200,
             "<form id='captcha-form'>Provider text</form>",
+            1,
             "access challenge",
         ),
     ] {
@@ -260,7 +269,7 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
             },
             _ => Reply {
                 status,
-                body: body.into(),
+                body: body.repeat(repeats),
                 delay: Duration::ZERO,
             },
         });
@@ -300,7 +309,9 @@ async fn google_provider_restrictions_stop_queued_and_later_searches() {
         let events = report["events"].as_array().unwrap();
         assert_eq!(events.len(), 5);
         assert_eq!(events[0]["result"]["executed"], true);
+        assert_eq!(events[0]["result"]["status"], "failed");
         assert_eq!(events[0]["result"]["http_status"], status);
+        assert!(events[0]["result"].get("results").is_none());
         assert!(
             events[0]["result"]["error"]
                 .as_str()

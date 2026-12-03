@@ -78,12 +78,21 @@ impl Engine {
         })
     }
 
+    pub(crate) fn status_restriction(status: u16) -> Option<&'static str> {
+        match status {
+            401 | 403 | 451 => Some("Search provider denied access"),
+            429 => Some("Search provider rate limit reached"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
         let parse = || {
+            if let Some(reason) = Self::status_restriction(reply.status) {
+                return Err(SearchError::Stop(reason));
+            }
             match reply.status {
                 200..=299 => (),
-                401 | 403 | 451 => return Err(SearchError::Stop("Search provider denied access")),
-                429 => return Err(SearchError::Stop("Search provider rate limit reached")),
                 300..=399
                     if self == Self::Google
                         && reply
