@@ -867,11 +867,11 @@ impl Runtime {
                     .map(|fetch| fetch.endpoint().to_owned());
                 let (mut outcome, reply) =
                     commands::capture_get(command, &self.cancel, self.timeout)?;
+                if self.cancel.is_canceled() {
+                    outcome["status"] = json!("canceled");
+                    return Ok(outcome);
+                }
                 if let Some(reply) = reply {
-                    if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
-                    }
                     let (result, stop_reason) = engine.result(reply);
                     if let Some(stopped) = google_endpoint.zip(stop_reason) {
                         self.stopped_google_search = Some(stopped);
@@ -881,6 +881,15 @@ impl Runtime {
                         return Ok(outcome);
                     }
                     return Ok(result);
+                }
+                let stop_reason = outcome["http_status"]
+                    .as_u64()
+                    .and_then(|status| u16::try_from(status).ok())
+                    .and_then(Engine::status_restriction);
+                if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
+                    outcome["status"] = json!("failed");
+                    outcome["error"] = json!(reason);
+                    self.stopped_google_search = Some((endpoint, reason));
                 }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(
