@@ -877,3 +877,32 @@ approve that exact Google URL. Verify the reported HTTPS `Location` belongs
 to the official documentation before asking for the final `["curl", URL]`.
 Review the final GET separately and record its HTTP status. Keep the evidence
 local and omit opaque query data from shared records.
+
+### December 8, 2026 installed CLI trial with transcript capture
+
+The installed CLI was built from `c7f9dbfa49136c1a775a2bc71e27f803c6eaae32`
+using the interactive command above on macOS arm64, with Ollama 0.34.4,
+`qwen3-coder:30b`, and Lightpanda `1.1.0-nightly.12985+4a7461030`.
+Before the live trial, a synthetic interactive child verified that the
+recorder saved stdout and stderr as they arrived. It captured plain terminal
+lines, structured success and error events, prompts split across writes,
+and a final stderr line without a newline. The recorder also stopped a
+synthetic output burst at 128 KiB. The live transcript stayed in a private
+local file. It captured the approval prompt and plain failure status on the
+same line, followed by the CLI's detailed tool report.
+
+The agent proposed one search for `Git official installation documentation`.
+Manual approval covered `www.google.com:443` for that search with the
+displayed bounds of 16 GETs, 16 connections, 4 MiB of tunnel traffic, and
+30 seconds. Lightpanda sent one HTTPS GET through one tunnel connection.
+The CLI recorded 56,096 bytes of tunnel traffic and HTTP 200. It classified
+the response as a verification page with zero organic cards, a retry marker
+in `noscript`, and no active verification marker. Cognix reported an access
+challenge, paused the Google route, and offered a separate Bing search. The
+trial ended at that point.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Blocked by Google verification.** The installed CLI exposed `web_search` and executed the approved query, but the response yielded zero organic cards. |
+| AC2 | **Blocked before result selection.** The challenge left the agent without an official result to resolve or retrieve. |
+| AC3 | **Pass locally.** `cargo test --locked --offline --all-targets` passed 185 tests with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately, including one approval for multiple requests and rejection of unapproved destinations. Rustfmt, Clippy with warnings denied, the documentation checker, and Git whitespace checks also passed. |
