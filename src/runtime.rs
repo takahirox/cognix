@@ -45,8 +45,10 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
+    pub google_lightpanda: Option<PathBuf>,
     search_engine: Option<Engine>,
     stopped_google_search: Option<(String, &'static str)>,
+    bing_fallback_query: Option<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -113,13 +115,18 @@ struct PreparedPatch {
 enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
-    Search(PreparedCommand, Engine),
+    Search {
+        command: PreparedCommand,
+        engine: Engine,
+        query: String,
+        renderer: Option<Box<PreparedCommand>>,
+    },
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search(command, _) => command.fetch.as_ref(),
+            Self::Command(command) | Self::Search { command, .. } => command.fetch.as_ref(),
             Self::Patch(_) => None,
         }
     }
@@ -259,8 +266,10 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             searxng_url: None,
+            google_lightpanda: None,
             search_engine: None,
             stopped_google_search: None,
+            bing_fallback_query: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -640,7 +649,11 @@ impl Runtime {
         }
         Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
-    fn prepare(&self, name: &str, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
         if self.auto_denied {
             return Err("An action was denied. A new user request is required before proposing more actions".into());
@@ -649,8 +662,15 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let (engine, endpoint) = self.search_route()?;
+            let (mut engine, endpoint) = self.search_route()?;
             let query = args["query"].as_str().unwrap();
+            let fallback = args["bing_fallback"] == true;
+            if fallback {
+                if engine != Engine::Google || self.bing_fallback_query.as_deref() != Some(query) {
+                    return Err("No Bing fallback is available for this query".into());
+                }
+                engine = Engine::Bing;
+            }
             let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
             let prepared = PreparedCommand::new(
@@ -660,13 +680,50 @@ impl Runtime {
             )?;
             let mut plan = prepared.plan();
             plan.kind = "web search";
+            let provider = engine.name();
+            let route = if fallback { " (Google fallback)" } else { "" };
             plan.preview = format!(
-                "Search query (public information only) = {query:?}\n{}",
+                "Search provider = {provider}{route}\nSearch query (public information only) = {query:?}\n{}",
                 plan.preview
             );
+            plan.evidence["search_provider"] = json!(provider);
             plan.evidence["effective_argv"] = json!(fetch.broker_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared, engine), plan));
+            let renderer = if engine == Engine::Google {
+                self.google_lightpanda
+                    .as_deref()
+                    .map(|path| PreparedCommand::lightpanda(&self.root, path))
+                    .transpose()?
+                    .map(Box::new)
+            } else {
+                None
+            };
+            if let Some(renderer) = &renderer {
+                let evidence = renderer.plan().evidence;
+                plan.preview.push_str(&format!(
+                    "\nOptional Lightpanda rendering of this response in private scratch with no network: {}",
+                    evidence["executable"]
+                ));
+                plan.evidence["offline_renderer"] = json!({
+                    "executable":evidence["executable"],
+                    "executable_identity":evidence["executable_identity"],
+                    "network":false,
+                    "working_directory":"private scratch",
+                    "capture_limit_bytes":crate::network::MAX_BROKER_OUTPUT
+                });
+            }
+            if fallback {
+                self.bing_fallback_query = None;
+            }
+            return Ok((
+                PreparedAction::Search {
+                    command: prepared,
+                    engine,
+                    query: query.into(),
+                    renderer,
+                },
+                plan,
+            ));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
@@ -858,13 +915,19 @@ impl Runtime {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
             }
-            PreparedAction::Search(command, engine) => {
+            PreparedAction::Search {
+                command,
+                engine,
+                query,
+                renderer,
+            } => {
                 self.check_command_root()?;
                 let google_endpoint = command
                     .fetch
                     .as_ref()
                     .filter(|_| engine == Engine::Google)
                     .map(|fetch| fetch.endpoint().to_owned());
+                let started = Instant::now();
                 let commands::CapturedGet {
                     mut outcome,
                     reply,
@@ -874,39 +937,62 @@ impl Runtime {
                     outcome["status"] = json!("canceled");
                     return Ok(outcome);
                 }
-                if let Some(reply) = reply {
-                    let (result, stop_reason) = engine.result(reply);
-                    if let Some(stopped) = google_endpoint.zip(stop_reason) {
-                        self.stopped_google_search = Some(stopped);
+                let (mut result, stop_reason) = if let Some(mut reply) = reply {
+                    let (mut result, mut stop_reason) = engine.result(&reply);
+                    if let Some(renderer) = renderer.filter(|_| {
+                        reply.is_html
+                            && (200..300).contains(&reply.status)
+                            && result["status"] == "failed"
+                            && stop_reason.is_none()
+                    }) {
+                        match commands::render_with_lightpanda(
+                            &renderer,
+                            &reply.body,
+                            &self.cancel,
+                            self.timeout.saturating_sub(started.elapsed()),
+                        ) {
+                            Ok(html) => {
+                                reply.body = html;
+                                (result, stop_reason) = engine.result(&reply);
+                                result["renderer"] = json!("Lightpanda");
+                            }
+                            Err(error) => result["error"] = json!(error),
+                        }
                     }
-                    if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
+                    (result, stop_reason)
+                } else {
+                    let stop_reason = incomplete.and_then(|response| {
+                        engine.incomplete_response_restriction(
+                            response.status,
+                            response.location.as_ref(),
+                            &response.body_prefix,
+                        )
+                    });
+                    if let Some(reason) = stop_reason {
+                        outcome["status"] = json!("failed");
+                        outcome["error"] = json!(reason);
                     }
-                    return Ok(result);
-                }
-                let stop_reason = incomplete.and_then(|response| {
-                    engine.incomplete_response_restriction(
-                        response.status,
-                        response.location.as_ref(),
-                        &response.body_prefix,
-                    )
-                });
+                    if outcome["error"].is_null() {
+                        outcome["error"] = json!(
+                            "Could not complete search GET. Check the endpoint and action limits."
+                        );
+                    }
+                    (outcome, stop_reason)
+                };
+                result["provider"] = json!(engine.name());
                 if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
-                    outcome["status"] = json!("failed");
-                    outcome["error"] = json!(reason);
                     self.stopped_google_search = Some((endpoint, reason));
+                    if !self.cancel.is_canceled() {
+                        result["fallback"] =
+                            json!({"provider":"Bing","query":query,"bing_fallback":true});
+                        self.bing_fallback_query = Some(query);
+                    }
                 }
                 if self.cancel.is_canceled() {
-                    outcome["status"] = json!("canceled");
-                    return Ok(outcome);
+                    result["status"] = json!("canceled");
+                    result.as_object_mut().unwrap().remove("results");
                 }
-                if outcome["error"].is_null() && outcome["status"] != "canceled" {
-                    outcome["error"] = json!(
-                        "Could not complete search GET. Check the endpoint and action limits."
-                    );
-                }
-                Ok(outcome)
+                Ok(result)
             }
         }
     }

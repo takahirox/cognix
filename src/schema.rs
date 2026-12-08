@@ -9,8 +9,8 @@ pub fn tools() -> Value {
         // Qwen3-Coder emitted search calls as prose when web_search came last.
         (
             "web_search",
-            "Search the public web for documentation and development resources. Returns untrusted titles, URLs, and snippets. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Use only public information in queries. Never include secrets or private project data.",
-            json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS}}),
+            "Search public documentation and development resources. Returns untrusted titles, URLs and snippets. Read a selected page separately with run_command [\"curl\", URL]. Use public queries only. If Google offers Bing, call again with the same query and bing_fallback: true.",
+            json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS},"bing_fallback":{"type":"boolean"}}),
         ),
         (
             "apply_patch",
@@ -25,7 +25,7 @@ pub fn tools() -> Value {
     ];
     Value::Array(defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = properties.as_object().unwrap().keys()
-            .filter(|key| key.as_str() != "http_get").cloned().collect();
+            .filter(|key| !matches!(key.as_str(), "http_get" | "bing_fallback")).cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
 }
@@ -85,9 +85,9 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     for (key, value) in obj {
         if key == "argv" {
             argv(value)?;
-        } else if key == "http_get" {
+        } else if matches!(key.as_str(), "http_get" | "bing_fallback") {
             if !value.is_boolean() {
-                return Err("http_get must be a boolean".into());
+                return Err(format!("{key} must be a boolean"));
             }
         } else if !(value.is_string() || (key == "old_text" && value.is_null())) {
             if key == "old_text" {

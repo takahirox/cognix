@@ -12,6 +12,7 @@ use cognix::{
     terminal::{input, render, show, submitted_input},
 };
 use std::{
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
@@ -101,6 +102,9 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
     runtime.searxng_url = std::env::var("COGNIX_SEARXNG_URL")
         .ok()
         .filter(|url| !url.is_empty());
+    runtime.google_lightpanda = std::env::var_os("COGNIX_GOOGLE_LIGHTPANDA")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
     if let Some(engine) = std::env::var_os("COGNIX_SEARCH_ENGINE") {
         runtime.set_search_engine(
             engine

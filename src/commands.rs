@@ -9,6 +9,7 @@ use crate::{
     },
     schema,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -61,6 +62,8 @@ const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 // macOS system Ruby loads Rake, Minitest and other runtime gems from here.
 const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
+const SYSTEM_CA_BUNDLE: &str = "/private/etc/ssl/cert.pem";
+const RENDER_BOOTSTRAP: &str = "data:text/html,%3C!doctype%20html%3E%3Chead%3E%3C%2Fhead%3E";
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -123,6 +126,7 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    offline_renderer: bool,
 }
 
 impl PreparedCommand {
@@ -162,7 +166,45 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            offline_renderer: false,
         })
+    }
+
+    pub(crate) fn lightpanda(root: &Path, path: &Path) -> Result<Self, String> {
+        sandbox_available()?;
+        let (invocation, executable, metadata) = Self::resolve_renderer(root, path)?;
+        Ok(Self {
+            argv: vec![path.to_str().ok_or("Lightpanda path must be UTF-8")?.into()],
+            invocation,
+            executable,
+            metadata,
+            root: root.to_owned(),
+            policy: ExecutionPolicy::Sandbox(SandboxMode::ReadOnly),
+            developer_dir: None,
+            fetch: None,
+            broker: false,
+            offline_renderer: true,
+        })
+    }
+
+    fn resolve_renderer(
+        root: &Path,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf, fs::Metadata), String> {
+        let error = "COGNIX_GOOGLE_LIGHTPANDA must be an absolute path to an executable outside the project";
+        if !path.is_absolute() || path.starts_with(root) {
+            return Err(error.into());
+        }
+        let executable = path.canonicalize().map_err(|_| error)?;
+        let metadata = executable.symlink_metadata().map_err(|_| error)?;
+        if executable.starts_with(root)
+            || executable.to_str().is_none()
+            || !metadata.is_file()
+            || metadata.permissions().mode() & 0o111 == 0
+        {
+            return Err(error.into());
+        }
+        Ok((path.to_owned(), executable, metadata))
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), String> {
@@ -262,9 +304,12 @@ impl PreparedCommand {
 
     fn check_executable(&self) -> Result<(), String> {
         let changed = "Command executable changed after preview; command not run";
-        let (invocation, resolved, current) =
+        let (invocation, resolved, current) = if self.offline_renderer {
+            Self::resolve_renderer(&self.root, Path::new(&self.argv[0]))
+        } else {
             Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
-                .map_err(|_| changed)?;
+        }
+        .map_err(|_| changed)?;
         if invocation != self.invocation
             || resolved != self.executable
             || current.dev() != self.metadata.dev()
@@ -289,7 +334,7 @@ fn sandbox_available() -> Result<(), String> {
 }
 
 pub fn sandbox_argv(root: &Path, scratch: &Path, argv: &[String]) -> Result<Vec<String>, String> {
-    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None)
+    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None)
 }
 
 fn wrap_sandbox(
@@ -298,6 +343,7 @@ fn wrap_sandbox(
     argv: &[String],
     mode: SandboxMode,
     socket: Option<&Path>,
+    renderer: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -306,7 +352,10 @@ fn wrap_sandbox(
         path.to_str().ok_or("Sandbox paths must be UTF-8")?;
     }
     let workspace_runtime = (mode == SandboxMode::WorkspaceWrite).then_some(SYSTEM_RUBY_GEMS);
-    let readable: Vec<PathBuf> = std::iter::once(root.to_owned())
+    let readable: Vec<PathBuf> = renderer
+        .is_none()
+        .then(|| root.to_owned())
+        .into_iter()
         .chain(std::iter::once(scratch.to_owned()))
         .chain(
             RUNTIME_DIRS
@@ -343,8 +392,18 @@ fn wrap_sandbox(
     } else {
         ""
     };
+    let renderer = renderer.map_or_else(String::new, |executable| {
+        // Lightpanda loads a CA bundle at startup even for a data document.
+        // Keep the renderer's filesystem access independent of the project.
+        format!(
+            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {}))",
+            quote(executable),
+            quote(Path::new(SYSTEM_CA_BUNDLE)),
+            quote(root),
+        )
+    });
     let profile = format!(
-        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {tls_config} {renderer} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
         quote(scratch)
     );
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
@@ -590,7 +649,7 @@ pub(crate) fn run_command(
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
+    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false, None)?;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
@@ -684,8 +743,15 @@ pub(crate) fn capture_get(
     timeout: Duration,
 ) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut outcome, mut bytes) =
-        capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut outcome, mut bytes) = capture(
+        &prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        true,
+        None,
+    )?;
     if outcome["status"] == "passed" {
         match fetch.broker_response(&bytes) {
             Ok(reply) => {
@@ -725,6 +791,53 @@ pub(crate) fn capture_get(
     })
 }
 
+pub(crate) fn render_with_lightpanda(
+    prepared: &PreparedCommand,
+    html: &[u8],
+    cancel: &Cancellation,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let error = "Lightpanda could not render the approved Google response within the action limits";
+    if html.len() > MAX_BROKER_BODY || std::str::from_utf8(html).is_err() {
+        return Err(error.into());
+    }
+    let deadline = Instant::now().checked_add(timeout).ok_or(error)?;
+    let document = format!(
+        "data:text/html;charset=utf-8;base64,{}",
+        STANDARD.encode(html)
+    );
+    // Use a private input file because a bounded HTTP body can still exceed
+    // the process argv limit. The provider bytes are encoded as data, not code.
+    let bootstrap = format!(
+        "if (location.href === {}) location.replace({});",
+        json!(RENDER_BOOTSTRAP),
+        json!(document)
+    );
+    let (outcome, output) = capture(
+        prepared,
+        cancel,
+        deadline.saturating_duration_since(Instant::now()),
+        MAX_BROKER_OUTPUT,
+        None,
+        false,
+        Some(bootstrap.as_bytes()),
+    )
+    .map_err(|_| error)?;
+    let page: Value = serde_json::from_slice(&output).map_err(|_| error)?;
+    let content = page["content"].as_str().ok_or(error)?;
+    if outcome["status"] != "passed"
+        || page["url"] != document
+        || page["http_status"] != 200
+        || page["terminated"] != false
+        || !page["error"].is_null()
+        || content.len() > MAX_BROKER_BODY
+        || content.ends_with("[truncated]")
+    {
+        return Err(error.into());
+    }
+    Ok(content.as_bytes().to_vec())
+}
+
 fn capture(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
@@ -732,6 +845,7 @@ fn capture(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     broker_reply: bool,
+    render_input: Option<&[u8]>,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -758,7 +872,53 @@ fn capture(
             .map_err(|e| e.to_string())?;
         let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
         let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
-        if let Some(fetch) = &prepared.fetch {
+        if let Some(input) = render_input {
+            let script = scratch.join("render.js");
+            fs::write(&script, input).map_err(|e| e.to_string())?;
+            let terminate = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .max(1);
+            let argv = [
+                prepared
+                    .executable
+                    .to_str()
+                    .ok_or("Non-UTF8 Lightpanda path")?,
+                "fetch",
+                "--json",
+                "--log-level",
+                "fatal",
+                "--dump",
+                "html",
+                "--dump-max-bytes",
+                &MAX_BROKER_BODY.to_string(),
+                "--terminate-ms",
+                &terminate.to_string(),
+                "--wait-ms",
+                "500",
+                "--ca-cert",
+                SYSTEM_CA_BUNDLE,
+                "--load-resources",
+                "none",
+                "--inject-script-file",
+                script.to_str().ok_or("Non-UTF8 renderer input path")?,
+                RENDER_BOOTSTRAP,
+            ]
+            .map(str::to_owned);
+            let wrapped = wrap_sandbox(
+                root,
+                &scratch,
+                &argv,
+                SandboxMode::ReadOnly,
+                None,
+                Some(&prepared.executable),
+            )?;
+            command = Command::new(&wrapped[0]);
+            command
+                .current_dir(&scratch)
+                .stdin(Stdio::null())
+                .args(&wrapped[1..]);
+        } else if let Some(fetch) = &prepared.fetch {
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
             // this boundary. The reviewed URL is the only outbound request.
@@ -792,6 +952,7 @@ fn capture(
                 &argv,
                 mode,
                 broker.map(|(socket, _)| socket),
+                None,
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -814,6 +975,9 @@ fn capture(
         ]);
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
+        }
+        if render_input.is_some() {
+            command.env("LIGHTPANDA_DISABLE_TELEMETRY", "true");
         }
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);

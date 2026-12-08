@@ -47,6 +47,15 @@ impl FromStr for Engine {
 }
 
 impl Engine {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Searxng => "SearXNG",
+            Self::Google => "Google",
+            Self::Bing => "Bing",
+            Self::DuckDuckGo => "DuckDuckGo",
+        }
+    }
+
     pub(crate) fn direct_restriction(self) -> Option<&'static str> {
         match self {
             Self::Searxng | Self::Google | Self::Bing => None,
@@ -105,7 +114,7 @@ impl Engine {
         })
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> (Value, Option<&'static str>) {
+    pub(crate) fn result(self, reply: &BrokerResponse) -> (Value, Option<&'static str>) {
         let parse = || {
             if let Some(reason) = self.response_restriction(reply.status, reply.location.as_ref()) {
                 return Err(SearchError::Stop(reason));
@@ -332,8 +341,9 @@ mod tests {
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
         engine
-            .result(BrokerResponse {
+            .result(&BrokerResponse {
                 status,
+                is_html: true,
                 body: body.as_bytes().to_vec(),
                 location: None,
             })
@@ -383,6 +393,37 @@ mod tests {
                 {"title":"Widget guide","url":"https://docs.example.invalid/guide?lang=en&mode=cli","snippet":""},
             ])
         );
+    }
+
+    #[test]
+    fn google_rendered_results_ignore_stale_noscript_and_skip_opaque_links() {
+        let body = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
+        let result = response(Engine::Google, 200, body);
+        assert_eq!(
+            result["results"],
+            json!([{"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""}]),
+            "{result}"
+        );
+        assert!(!result.to_string().contains("opaque-token"));
+        assert!(!result.to_string().contains("/install"));
+    }
+
+    #[test]
+    fn google_rendered_verification_stops_the_route() {
+        let verification =
+            include_str!("../tests/fixtures/web_search/google-rendered-verification.html");
+        let results = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
+        for body in [verification.to_owned(), format!("{verification}{results}")] {
+            let (result, stop) = Engine::Google.result(&BrokerResponse {
+                status: 200,
+                is_html: true,
+                body: body.into_bytes(),
+                location: None,
+            });
+            assert_eq!(stop, Some(ACCESS_CHALLENGE), "{result}");
+            assert_eq!(result["error"], ACCESS_CHALLENGE);
+            assert!(result.get("results").is_none());
+        }
     }
 
     #[test]
@@ -579,8 +620,9 @@ mod tests {
                 "Search provider returned an unexpected redirect",
             ),
         ] {
-            let (result, stop_reason) = Engine::Google.result(BrokerResponse {
+            let (result, stop_reason) = Engine::Google.result(&BrokerResponse {
                 status: 302,
+                is_html: true,
                 body: b"Provider text".to_vec(),
                 location: Some(Fetch::parse(url).unwrap()),
             });
@@ -607,8 +649,9 @@ mod tests {
                    "title":"é".repeat(200),"content":"文".repeat(200)})
         }));
         let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let (res, _) = Engine::Searxng.result(BrokerResponse {
+        let (res, _) = Engine::Searxng.result(&BrokerResponse {
             status: 200,
+            is_html: true,
             body: body.into_bytes(),
             location: None,
         });
@@ -632,8 +675,9 @@ mod tests {
             (403, b"secret"),
             (302, b"secret"),
         ] {
-            let (res, _) = Engine::Searxng.result(BrokerResponse {
+            let (res, _) = Engine::Searxng.result(&BrokerResponse {
                 status,
+                is_html: true,
                 body: body.to_vec(),
                 location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
             });

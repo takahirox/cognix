@@ -269,9 +269,22 @@ Bing even when a SearXNG endpoint is configured.
 Set `COGNIX_SEARCH_ENGINE=google` to use Google directly. Cognix sends an
 approved HTTPS GET to `www.google.com/search` and parses organic links from
 the results page. Use this route where Google has authorized direct access.
-Cognix reports access denials, verification challenges (including JavaScript
-interstitials), and rate limits as distinct errors. Stop the trial if Google
-returns any of those responses.
+
+On macOS, set `COGNIX_GOOGLE_LIGHTPANDA` to the absolute path of a locally
+installed [Lightpanda executable](https://lightpanda.io/docs/reference/cli/fetch)
+outside the project to enable optional rendering. When a successful HTML
+response has neither recognizable results nor verification markers, Cognix can
+render that response in a private, network-disabled sandbox within the same
+action timeout. Pages that need additional network resources may still yield no
+results. Cognix returns direct HTTP(S) destinations and explicit URLs in
+recognized result links. It skips opaque Google links and displayed breadcrumbs.
+
+Cognix reports access denials, verification pages (including JavaScript
+interstitials), and rate limits distinctly and stops Google search for the
+session. It then offers one Bing fallback for the same query. The fallback is a
+separate `web_search` call with `bing_fallback: true` and goes through the
+session approval policy. Manual approval shows Bing and the query before any
+request. Search results identify the provider.
 
 To use SearXNG, set `COGNIX_SEARXNG_URL` to the full, credential-free search
 endpoint of a trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
@@ -307,6 +320,12 @@ COGNIX_SEARCH_ENGINE=google cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
   --task 'Search Google once for the official Git installation documentation. If you find it, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
 ```
+
+To include the optional renderer in this verification, set
+`COGNIX_GOOGLE_LIGHTPANDA=/absolute/path/to/lightpanda` alongside
+`COGNIX_SEARCH_ENGINE`. A Bing fallback can help complete the user's task
+after a Google failure. Google verification requires a result supplied by
+Google.
 
 Each `web_search` call sends one request with a `query` of up to 256 characters
 and returns up to five results with titles, URLs, and short snippets. Long
