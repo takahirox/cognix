@@ -403,6 +403,150 @@ fn google_search_rejects_a_body_over_the_transport_limit() {
     assert_eq!(search.requests.lock().unwrap().len(), 1);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn google_offers_one_separately_approved_bing_fallback_for_the_same_query() {
+    use http_fixture::{Reply, Server};
+    use std::{cell::RefCell, rc::Rc};
+
+    let query = "Widget API & examples";
+    let google = Server::html(|_, _| Reply {
+        status: 200,
+        body: include_str!("../tests/fixtures/web_search/google-rendered-verification.html").into(),
+        delay: Duration::ZERO,
+    });
+    let bing = Server::html(|_, _| Reply {
+        status: 200,
+        body: include_str!("../tests/fixtures/web_search/bing.html").into(),
+        delay: Duration::ZERO,
+    });
+
+    for allow_bing in [false, true] {
+        let project = tempfile::tempdir().unwrap();
+        let approvals = Rc::new(RefCell::new(Vec::new()));
+        let previews = approvals.clone();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(move |kind, preview| {
+                assert_eq!(kind, "web search");
+                assert!(preview.contains(query), "{preview}");
+                previews.borrow_mut().push(preview.to_owned());
+                preview.contains("Search provider = Google") || allow_bing
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.set_search_engine("google").unwrap();
+        runtime.search_fixture_endpoint = Some(format!("{}/search", google.url));
+        let search = json!({"query":query});
+        let fallback = json!({"query":query,"bing_fallback":true});
+        assert_eq!(
+            runtime.execute("web_search", fallback.clone())["executed"],
+            false
+        );
+        let result = runtime.execute("web_search", search.clone());
+        assert_eq!(result["provider"], "Google");
+        assert_eq!(
+            result["fallback"],
+            json!({"provider":"Bing","query":query,"bing_fallback":true})
+        );
+        assert_eq!(approvals.borrow().len(), 1);
+        assert!(bing.requests.lock().unwrap().is_empty());
+        assert_eq!(runtime.execute("web_search", search)["executed"], false);
+
+        runtime.search_fixture_endpoint = Some(format!("{}/search", bing.url));
+        let mismatch = runtime.execute(
+            "web_search",
+            json!({"query":"Another query","bing_fallback":true}),
+        );
+        assert_eq!(mismatch["executed"], false);
+        let result = runtime.execute("web_search", fallback.clone());
+        assert_eq!(approvals.borrow().len(), 2);
+        assert!(approvals.borrow()[1].contains("Search provider = Bing (Google fallback)"));
+        if allow_bing {
+            assert_eq!(result["provider"], "Bing");
+            assert_eq!(result["untrusted"], true);
+            assert_eq!(
+                result["results"][0]["url"],
+                "https://docs.example.invalid/reference"
+            );
+            let requests = bing.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0]["path"], "/search?q=Widget+API+%26+examples");
+        } else {
+            assert_eq!(result["status"], "denied");
+            assert!(bing.requests.lock().unwrap().is_empty());
+        }
+        let repeated = runtime.execute("web_search", fallback);
+        assert_eq!(repeated["executed"], false);
+        assert!(
+            repeated["error"]
+                .as_str()
+                .unwrap()
+                .contains("No Bing fallback")
+        );
+        assert_eq!(approvals.borrow().len(), 2);
+    }
+    assert_eq!(google.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a local Lightpanda executable configured by COGNIX_GOOGLE_LIGHTPANDA"]
+fn lightpanda_renders_only_the_approved_google_response() {
+    use http_fixture::{Reply, Server};
+
+    let project = tempfile::tempdir().unwrap();
+    let subresource = Server::html(|_, _| Reply {
+        status: 200,
+        body: String::new(),
+        delay: Duration::ZERO,
+    });
+    let url = format!("{}/unapproved", subresource.url);
+    let html = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
+    let search = Server::html(move |_, _| Reply {
+        status: 200,
+        body: format!(
+            "<body><script>addEventListener('DOMContentLoaded', () => {{ fetch({}, {{mode:'no-cors'}}).catch(() => {{}}); document.body.innerHTML = {}; }});</script>",
+            json!(url),
+            json!(html)
+        ),
+        delay: Duration::ZERO,
+    });
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|kind, preview| {
+            assert_eq!(kind, "web search");
+            assert!(preview.contains("Search provider = Google"), "{preview}");
+            assert!(
+                preview.contains("Lightpanda") && preview.contains("no network"),
+                "{preview}"
+            );
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.set_search_engine("google").unwrap();
+    runtime.google_lightpanda = Some(std::env::var_os("COGNIX_GOOGLE_LIGHTPANDA").unwrap().into());
+    runtime.search_fixture_endpoint = Some(format!("{}/search", search.url));
+    let result = runtime.execute("web_search", json!({"query":"Widget guide"}));
+    assert_eq!(result["provider"], "Google");
+    assert_eq!(result["renderer"], "Lightpanda", "{result}");
+    assert_eq!(result["http_status"], 200);
+    assert_eq!(
+        result["results"].as_array().map(Vec::len),
+        Some(1),
+        "{result}"
+    );
+    assert_eq!(
+        result["results"][0]["url"],
+        "https://docs.example.invalid/guide"
+    );
+    assert_eq!(search.requests.lock().unwrap().len(), 1);
+    assert!(subresource.requests.lock().unwrap().is_empty());
+}
+
 #[test]
 fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
     for phase in [

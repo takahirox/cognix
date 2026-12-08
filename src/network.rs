@@ -20,6 +20,7 @@ pub(crate) struct BrokerResponse {
     pub status: u16,
     pub body: Vec<u8>,
     pub location: Option<Fetch>,
+    pub is_html: bool,
 }
 
 pub(crate) struct ResponseHead<'a> {
@@ -212,6 +213,7 @@ impl Fetch {
             status: head.status,
             body: bytes[head.body_start..head.body_start + body_size].to_vec(),
             location: self.redirect(&head),
+            is_html: head.has_html_content_type(),
         })
     }
 

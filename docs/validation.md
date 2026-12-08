@@ -612,3 +612,84 @@ AC1 remains blocked. The maintainer needs a Google-authorized endpoint and
 access configuration that actually serves organic HTML through an ordinary
 GET from the development machine. AC2 was not run because neither trial
 yielded a documentation URL for a separately approved GET.
+
+### December 8, 2026 Lightpanda and Bing fallback follow-up
+
+The restored GitWeave commit had the same tree as Draft PR #47 head
+`96d072d0e19ddcbdccb66e801e5671412a460530`. This follow-up keeps network
+access on the existing one-request HTTPS GET path. Optional Lightpanda
+rendering runs only on an approved HTML response that has neither
+recognized results nor a verification response. The renderer uses the
+remaining action timeout, a private scratch directory, a bounded capture,
+and a sandbox with network access disabled.
+[Issue direction](https://github.com/takahirox/cognix/issues/46#issuecomment-7511257958) ·
+[Earlier browser comparison](https://github.com/takahirox/cognix/pull/47#issuecomment-7511266208)
+
+Original synthetic fixtures reproduce the two observed response shapes.
+The [results fixture](../tests/fixtures/web_search/google-rendered-results.html)
+passes with a stale `noscript` retry marker and an explicit destination in a
+Google link. The opaque token, its displayed breadcrumb and a nested Google
+wrapper yield no destination. The
+[verification fixture](../tests/fixtures/web_search/google-rendered-verification.html)
+stops the Google route even if result markup is also present. The opt-in
+macOS test used Lightpanda `1.1.0-nightly.12985+4a7461030` to execute inline
+JavaScript from the approved loopback response. It extracted the fixture
+destination, and the unapproved loopback URL received zero requests.
+
+The installed CLI trial ran on macOS 27.2.1 arm64 with Rust 1.94.0,
+Ollama 0.34.4 and the installed `qwen3-coder:30b` model. Ollama chose
+`official Git installation documentation`. The single approved Google GET
+used this URL.
+
+```text
+https://www.google.com/search?q=official+Git+installation+documentation&hl=en&ie=utf8&oe=utf8
+```
+
+The trial exited 1 and recorded the following Google tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"fallback":{"bing_fallback":true,"provider":"Bing","query":"official Git installation documentation"},"http_status":200,"provider":"Google","status":"failed"}
+```
+
+Cognix classified the original GET response before rendering. Ollama
+proposed the Bing fallback for the same query despite the trial's stop
+instruction. Cognix displayed Bing and the query at a separate approval
+prompt, and the declined action recorded `{"executed":false,"status":"denied"}`.
+An initial launch without foreground timeout handling canceled at the
+approval prompt and recorded no executed search.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Fail.** The installed CLI exposed `web_search` and made the approved request. Google returned an HTTP 200 access challenge and zero organic results. Resume once the approved GET returns organic content or HTML the isolated renderer can process without a challenge. |
+| AC2 | **Not run.** Ollama chose a query from the topic. The challenge yielded no documentation URL, so there was no separately approved documentation GET or documentation HTTP status. |
+| AC3 | **Pass.** The parser fixtures, Google session-stop checks and separate Bing fallback approval and denial passed. The suite also exercises Bing default, configured SearXNG, request bounds and existing approvals. The README describes the optional renderer. |
+
+`cargo test --locked --offline --all-targets` passed 175 tests with two
+opt-in tests skipped. The Lightpanda fixture passed in a separate run.
+The local reviewer evaluation was not run. Rustfmt, Clippy with warnings
+denied, the documentation checker and the Git whitespace check passed.
+
+To reproduce, use a locally installed Lightpanda build and Ollama model.
+Set `lightpanda` to the renderer's absolute path outside the project. Review
+the Google query and any proposed documentation GET as separate actions.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /tmp/cognix-46-live.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the search query, result URL, and GET HTTP status. If Google search fails, is challenged, is denied, is throttled, or has no official documentation result, report the outcome and stop.'
+```
+
+The separate renderer fixture can be run without live Google access.
+
+```sh
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_renders_only_the_approved_google_response -- --ignored --exact
+```

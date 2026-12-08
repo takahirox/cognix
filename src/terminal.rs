@@ -153,7 +153,8 @@ pub fn render(report: &Value) -> String {
             out.push_str(&format!("{}: {}\n", e["tool"], result));
         } else if e["tool"] == "web_search" {
             let count = result["results"].as_array().map_or(0, Vec::len);
-            out.push_str(&format!("Web search returned {count} results\n"));
+            let provider = result["provider"].as_str().unwrap_or("Web search");
+            out.push_str(&format!("{provider} returned {count} search results\n"));
             if result["engines_unavailable"] == true {
                 out.push_str("  Some SearXNG engines were unavailable.\n");
             }
