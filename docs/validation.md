@@ -693,3 +693,63 @@ The separate renderer fixture can be run without live Google access.
 COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
   runtime::tests::lightpanda_renders_only_the_approved_google_response -- --ignored --exact
 ```
+
+### December 8, 2026 search-scoped Google renderer
+
+The initial approval shows the query, Google, and the exact HTTPS destination.
+Cognix runs Lightpanda under Seatbelt with a private Unix socket for browser
+control. Cognix handles each permitted HTTPS GET through the existing curl
+transport and checks the destination again before another GET. The trial used
+Lightpanda `1.1.0-nightly.12985+4a7461030` on macOS arm64.
+[Maintainer clarification](https://github.com/takahirox/cognix/issues/46#issuecomment-7512937539)
+
+The synthetic HTTPS fixture recorded five requests on its approved origin after
+one manual approval. It included a same-origin redirect and its target. The
+unapproved origin received zero requests from a direct subresource or a redirect.
+A second denied search left the fixture log unchanged. The request-cap fixture
+recorded exactly 16 GETs. An HTTP 429 on a subresource stopped Google for the
+session and offered Bing. An unsupported renderer issued zero GETs. The
+Seatbelt test separately confirmed that direct TCP and unrelated Unix sockets
+received no connections.
+
+The installed CLI displayed the search tool and asked for approval of
+`official Git installation documentation`, chosen by `qwen3-coder:30b`
+through Ollama 0.34.4. The approved destination was
+`https://www.google.com:443`. The CLI exited 1 and recorded this tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"fallback":{"bing_fallback":true,"provider":"Bing","query":"official Git installation documentation"},"http_status":200,"provider":"Google","renderer":"Lightpanda","requests":1,"status":"failed"}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Fail.** The installed CLI exposed `web_search` and sent one request for the approved query. Google returned an HTTP 200 access challenge and zero organic results. |
+| AC2 | **Blocked.** The local model chose the query. The search supplied no official URL, so no documentation GET was proposed or sent and there is no documentation HTTP status. No Bing request was sent. |
+| AC3 | **Pass.** The 176 default tests passed with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately. The regression suite covered Bing default, configured SearXNG, Google challenge and organic result discrimination, and approval behavior. |
+
+To reproduce the live trial, use an installed model, a Lightpanda executable
+with Unix-socket CDP support, and a local Ollama server. Approve the Google
+search once. If Google returns an official result, review the proposed
+documentation GET separately.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /private/tmp/cognix-46-scoped.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Use web_search once to find the official Git installation documentation. Choose the search query yourself. Only if an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the query, URL, and GET HTTP status. If Google is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop. Do not call the Bing fallback.'
+```
+
+To run the local HTTPS fixture without contacting Google, use the same
+Lightpanda executable and ensure Python 3 is on the path.
+
+```sh
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_search_grant_enforces_https_scope_and_lifetime -- --ignored --exact
+```

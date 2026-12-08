@@ -5,7 +5,7 @@ use crate::{
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED},
+    web_search::{Engine, SEARXNG_UNCONFIGURED, renderer},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -51,6 +51,8 @@ pub struct Runtime {
     bing_fallback_query: Option<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
+    #[cfg(test)]
+    search_fixture_ca: Option<PathBuf>,
     human_decisions: Vec<Value>,
     denied_gets: BTreeSet<String>,
     auto_denied: bool,
@@ -272,6 +274,8 @@ impl Runtime {
             bing_fallback_query: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
+            #[cfg(test)]
+            search_fixture_ca: None,
             human_decisions: vec![],
             denied_gets: BTreeSet::new(),
             auto_denied: false,
@@ -699,15 +703,33 @@ impl Runtime {
                 None
             };
             if let Some(renderer) = &renderer {
+                if !fetch.is_https() {
+                    return Err("The Google renderer requires an HTTPS search destination".into());
+                }
                 let evidence = renderer.plan().evidence;
-                plan.preview.push_str(&format!(
-                    "\nOptional Lightpanda rendering of this response in private scratch with no network: {}",
-                    evidence["executable"]
-                ));
-                plan.evidence["offline_renderer"] = json!({
+                let destination = fetch.destination();
+                plan.preview = format!(
+                    "Search provider = {provider}\nSearch query (public information only) = {query:?}\n\
+                     Initial request = {}\nAllowed destination = {destination}\n\
+                     This approval covers up to {} HTTPS GETs to this destination for this search.\n\
+                     Lightpanda runs in private scratch with no direct network access.\n\
+                     Renderer executable = {}",
+                    fetch.url(),
+                    renderer::MAX_REQUESTS,
+                    evidence["executable"],
+                );
+                plan.evidence["restrictions"] = json!(
+                    "HTTPS GETs to the approved origin for this search. Lightpanda has no direct network access."
+                );
+                plan.evidence["requested_network"] = json!({
+                    "scope":"one search", "initial_request":fetch.scope(),
+                    "destinations":[destination], "method":"GET",
+                    "max_requests":renderer::MAX_REQUESTS,
+                });
+                plan.evidence["renderer"] = json!({
                     "executable":evidence["executable"],
                     "executable_identity":evidence["executable_identity"],
-                    "network":false,
+                    "direct_network":false,
                     "working_directory":"private scratch",
                     "capture_limit_bytes":crate::network::MAX_BROKER_OUTPUT
                 });
@@ -927,57 +949,31 @@ impl Runtime {
                     .as_ref()
                     .filter(|_| engine == Engine::Google)
                     .map(|fetch| fetch.endpoint().to_owned());
-                let started = Instant::now();
-                let commands::CapturedGet {
-                    mut outcome,
-                    reply,
-                    incomplete,
-                } = commands::capture_get(command, &self.cancel, self.timeout)?;
-                if self.cancel.is_canceled() {
-                    outcome["status"] = json!("canceled");
-                    return Ok(outcome);
-                }
-                let (mut result, stop_reason) = if let Some(mut reply) = reply {
-                    let (mut result, mut stop_reason) = engine.result(&reply);
-                    if let Some(renderer) = renderer.filter(|_| {
-                        reply.is_html
-                            && (200..300).contains(&reply.status)
-                            && result["status"] == "failed"
-                            && stop_reason.is_none()
-                    }) {
-                        match commands::render_with_lightpanda(
-                            &renderer,
-                            &reply.body,
-                            &self.cancel,
-                            self.timeout.saturating_sub(started.elapsed()),
-                        ) {
-                            Ok(html) => {
-                                reply.body = html;
-                                (result, stop_reason) = engine.result(&reply);
-                                result["renderer"] = json!("Lightpanda");
-                            }
-                            Err(error) => result["error"] = json!(error),
-                        }
-                    }
-                    (result, stop_reason)
+                let (mut result, stop_reason) = if let Some(renderer) = renderer {
+                    let initial = command.fetch.as_ref().expect("prepared search GET");
+                    renderer::run(
+                        &renderer,
+                        initial,
+                        &self.cancel,
+                        self.timeout,
+                        |fetch, cancel, timeout| {
+                            self.check_network_request(fetch)?;
+                            let command = PreparedCommand::new(
+                                &self.root,
+                                vec!["curl".into(), fetch.url().into()],
+                                ExecutionPolicy::Sandbox(self.sandbox_mode),
+                            )?;
+                            #[cfg(test)]
+                            let command = {
+                                let mut command = command;
+                                command.fixture_ca = self.search_fixture_ca.clone();
+                                command
+                            };
+                            commands::capture_get(command, cancel, timeout)
+                        },
+                    )
                 } else {
-                    let stop_reason = incomplete.and_then(|response| {
-                        engine.incomplete_response_restriction(
-                            response.status,
-                            response.location.as_ref(),
-                            &response.body_prefix,
-                        )
-                    });
-                    if let Some(reason) = stop_reason {
-                        outcome["status"] = json!("failed");
-                        outcome["error"] = json!(reason);
-                    }
-                    if outcome["error"].is_null() {
-                        outcome["error"] = json!(
-                            "Could not complete search GET. Check the endpoint and action limits."
-                        );
-                    }
-                    (outcome, stop_reason)
+                    self.search_get(command, engine)?
                 };
                 result["provider"] = json!(engine.name());
                 if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
@@ -995,6 +991,40 @@ impl Runtime {
                 Ok(result)
             }
         }
+    }
+
+    fn search_get(
+        &self,
+        command: PreparedCommand,
+        engine: Engine,
+    ) -> Result<(Value, Option<&'static str>), String> {
+        let commands::CapturedGet {
+            mut outcome,
+            reply,
+            incomplete,
+        } = commands::capture_get(command, &self.cancel, self.timeout)?;
+        if self.cancel.is_canceled() {
+            return Ok((outcome, None));
+        }
+        if let Some(reply) = reply {
+            return Ok(engine.result(&reply));
+        }
+        let stop_reason = incomplete.and_then(|response| {
+            engine.incomplete_response_restriction(
+                response.status,
+                response.location.as_ref(),
+                &response.body_prefix,
+            )
+        });
+        if let Some(reason) = stop_reason {
+            outcome["status"] = json!("failed");
+            outcome["error"] = json!(reason);
+        }
+        if outcome["error"].is_null() {
+            outcome["error"] =
+                json!("Could not complete search GET. Check the endpoint and action limits.");
+        }
+        Ok((outcome, stop_reason))
     }
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
@@ -1017,6 +1047,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.evidence["requested_network"]["scope"] == "one search" { "This search can send multiple HTTPS GETs to its approved destination during this action" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) GET transmits request data to a new destination for this action" }
                 else { "This command is outside the fixed inspection exemption and can execute project code" }})
     }

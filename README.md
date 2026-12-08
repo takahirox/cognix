@@ -270,14 +270,17 @@ Set `COGNIX_SEARCH_ENGINE=google` to use Google directly. Cognix sends an
 approved HTTPS GET to `www.google.com/search` and parses organic links from
 the results page. Use this route where Google has authorized direct access.
 
-On macOS, set `COGNIX_GOOGLE_LIGHTPANDA` to the absolute path of a locally
-installed [Lightpanda executable](https://lightpanda.io/docs/reference/cli/fetch)
-outside the project to enable optional rendering. When a successful HTML
-response has neither recognizable results nor verification markers, Cognix can
-render that response in a private, network-disabled sandbox within the same
-action timeout. Pages that need additional network resources may still yield no
-results. Cognix returns direct HTTP(S) destinations and explicit URLs in
-recognized result links. It skips opaque Google links and displayed breadcrumbs.
+On macOS, set `COGNIX_GOOGLE_LIGHTPANDA` to the absolute path of a trusted
+[Lightpanda executable](https://lightpanda.io/docs/reference/cli/serve)
+outside the project. The build must support Unix-socket CDP and request
+interception. Manual approval shows the query, Google, and the exact destination
+`https://www.google.com:443`. One approval covers up to 16 HTTPS GETs to that
+destination and expires when the search ends. Cognix sends each request through
+its existing HTTP client. The renderer runs in private scratch with direct
+network access blocked. Requests and redirects to other destinations are blocked.
+If Cognix cannot establish isolated interception, the search fails before
+sending a request. Cognix returns validated HTTP(S) destinations from recognized
+organic links and skips opaque Google links and displayed breadcrumbs.
 
 Cognix reports access denials, verification pages (including JavaScript
 interstitials), and rate limits distinctly and stops Google search for the
@@ -327,14 +330,15 @@ To include the optional renderer in this verification, set
 after a Google failure. Google verification requires a result supplied by
 Google.
 
-Each `web_search` call sends one request with a `query` of up to 256 characters
-and returns up to five results with titles, URLs, and short snippets. Long
+Each `web_search` call accepts a `query` of up to 256 characters and returns up
+to five results with titles, URLs, and short snippets. Bing, SearXNG, and Google
+without a configured renderer each use one GET. Long
 results can reduce the number returned to leave room for the page excerpt.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
 destination, then reviews each proposed page URL separately. An explicit
 `deny_network` origin blocks either request. Redirects require a separate GET
-to the reviewed destination.
+to the reviewed destination when using a single-URL GET.
 In full-access mode, explicit origin denials still apply to `web_search`,
 and ordinary commands use full-access permissions.
 
