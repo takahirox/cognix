@@ -125,8 +125,6 @@ pub(crate) struct PreparedCommand {
     pub fetch: Option<Fetch>,
     pub broker: bool,
     renderer: bool,
-    #[cfg(test)]
-    pub fixture_ca: Option<PathBuf>,
 }
 
 impl PreparedCommand {
@@ -167,8 +165,6 @@ impl PreparedCommand {
             fetch,
             broker: false,
             renderer: false,
-            #[cfg(test)]
-            fixture_ca: None,
         })
     }
 
@@ -186,8 +182,6 @@ impl PreparedCommand {
             fetch: None,
             broker: false,
             renderer: true,
-            #[cfg(test)]
-            fixture_ca: None,
         })
     }
 
@@ -347,7 +341,7 @@ fn wrap_sandbox(
     argv: &[String],
     mode: SandboxMode,
     socket: Option<&Path>,
-    renderer: Option<(&Path, &Path)>,
+    renderer: Option<(&Path, &RendererControl<'_>)>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -397,16 +391,14 @@ fn wrap_sandbox(
         } else {
             ""
         };
-    let renderer = renderer.map_or_else(String::new, |(executable, control_socket)| {
-        // The renderer accepts CDP on one private socket and has no outbound
-        // network entitlement, including to other local services.
+    let renderer = renderer.map_or_else(String::new, |(executable, control)| {
+        // Match the IPv4 listener only. A different service can own the same
+        // port on ::1.
+        let ca = control.ca.unwrap_or(Path::new(SYSTEM_CA_BUNDLE));
         format!(
-            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {})) (allow file-write* (literal {})) (allow network-bind network-inbound (local unix-socket (path {})))",
-            quote(executable),
-            quote(Path::new(SYSTEM_CA_BUNDLE)),
-            quote(root),
-            quote(control_socket),
-            quote(control_socket)
+            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {})) (allow file-write* (literal {})) (allow network-bind network-inbound (local unix-socket (path {}))) (allow network-outbound (remote tcp4 \"localhost:{}\"))",
+            quote(executable), quote(ca), quote(root), quote(control.socket),
+            quote(control.socket), control.proxy_port,
         )
     });
     let profile = format!(
@@ -798,23 +790,36 @@ pub(crate) fn capture_get(
     })
 }
 
+pub(crate) struct RendererControl<'a> {
+    pub socket: &'a Path,
+    pub message_limit: usize,
+    pub proxy_port: u16,
+    pub proxy_url: &'a str,
+    pub ca: Option<&'a Path>,
+}
+
 pub(crate) fn run_lightpanda(
     prepared: &PreparedCommand,
-    socket: &Path,
+    control: RendererControl<'_>,
     cancel: &Cancellation,
     timeout: Duration,
-    message_limit: usize,
 ) -> Result<(), String> {
-    capture(
+    let (outcome, _) = capture(
         prepared,
         cancel,
         timeout,
         MAX_BROKER_OUTPUT,
         None,
         false,
-        Some((socket, message_limit)),
-    )
-    .map(|_| ())
+        Some(control),
+    )?;
+    if let Some(error) = outcome["error"].as_str() {
+        return Err(error.into());
+    }
+    if outcome["status"] == "limit_reached" {
+        return Err("Lightpanda reached its runtime or output limit".into());
+    }
+    Ok(())
 }
 
 fn capture(
@@ -824,7 +829,7 @@ fn capture(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     broker_reply: bool,
-    renderer_control: Option<(&Path, usize)>,
+    renderer_control: Option<RendererControl<'_>>,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -851,7 +856,7 @@ fn capture(
             .map_err(|e| e.to_string())?;
         let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
         let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
-        if let Some((socket, message_limit)) = renderer_control {
+        if let Some(control) = &renderer_control {
             let argv = [
                 prepared
                     .executable
@@ -859,15 +864,26 @@ fn capture(
                     .ok_or("Non-UTF8 Lightpanda path")?,
                 "serve",
                 "--unix-socket",
-                socket.to_str().ok_or("Non-UTF8 renderer control socket")?,
+                control
+                    .socket
+                    .to_str()
+                    .ok_or("Non-UTF8 renderer control socket")?,
                 "--cdp-max-message-size",
-                &message_limit.to_string(),
+                &control.message_limit.to_string(),
                 "--cdp-max-connections",
                 "1",
                 "--log-level",
                 "fatal",
                 "--ca-cert",
-                SYSTEM_CA_BUNDLE,
+                control
+                    .ca
+                    .unwrap_or(Path::new(SYSTEM_CA_BUNDLE))
+                    .to_str()
+                    .ok_or("Non-UTF8 renderer CA path")?,
+                "--http-proxy",
+                control.proxy_url,
+                "--http-max-response-size",
+                &MAX_BROKER_BODY.to_string(),
             ]
             .map(str::to_owned);
             let wrapped = wrap_sandbox(
@@ -876,7 +892,7 @@ fn capture(
                 &argv,
                 SandboxMode::ReadOnly,
                 None,
-                Some((&prepared.executable, socket)),
+                Some((&prepared.executable, control)),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -892,10 +908,6 @@ fn capture(
             } else {
                 fetch.args()
             });
-            #[cfg(test)]
-            if let Some(ca) = &prepared.fixture_ca {
-                command.arg("--cacert").arg(ca);
-            }
         } else {
             #[cfg(target_os = "macos")]
             if mode == SandboxMode::WorkspaceWrite {
@@ -1201,15 +1213,30 @@ mod descriptor_tests {
 
         let scratch = tempfile::tempdir_in("/private/tmp").unwrap();
         let project = tempfile::tempdir().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let control = RendererControl {
+            socket: &scratch.path().join("cdp"),
+            message_limit: 0,
+            proxy_port: proxy.local_addr().unwrap().port(),
+            proxy_url: "",
+            ca: None,
+        };
+        let ipv6 = TcpListener::bind(("::1", control.proxy_port)).unwrap();
+        ipv6.set_nonblocking(true).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         tcp.set_nonblocking(true).unwrap();
         let other_socket = scratch.path().join("other");
         let unix = UnixListener::bind(&other_socket).unwrap();
         unix.set_nonblocking(true).unwrap();
-        let address = format!("http://{}/", tcp.local_addr().unwrap());
-        for (url, socket) in [
-            (&address[..], None),
-            ("http://localhost/", Some(&other_socket)),
+        let address = format!("https://{}/", tcp.local_addr().unwrap());
+        let ipv6_address = format!("https://{}/", ipv6.local_addr().unwrap());
+        let proxy_address = format!("http://{}/", proxy.local_addr().unwrap());
+        for (url, socket, expected) in [
+            (&address[..], None, 7),
+            (&ipv6_address[..], None, 7),
+            ("http://localhost/", Some(&other_socket), 7),
+            (&proxy_address[..], None, 28),
         ] {
             let mut argv = vec![
                 CURL.into(),
@@ -1217,7 +1244,7 @@ mod descriptor_tests {
                 "--noproxy".into(),
                 "*".into(),
                 "--max-time".into(),
-                "2".into(),
+                "0.2".into(),
                 "--silent".into(),
                 "--show-error".into(),
             ];
@@ -1231,7 +1258,7 @@ mod descriptor_tests {
                 &argv,
                 SandboxMode::ReadOnly,
                 None,
-                Some((Path::new(CURL), &scratch.path().join("cdp"))),
+                Some((Path::new(CURL), &control)),
             )
             .unwrap();
             let output = Command::new(&wrapped[0])
@@ -1241,11 +1268,16 @@ mod descriptor_tests {
                 .unwrap();
             assert_eq!(
                 output.status.code(),
-                Some(7),
+                Some(expected),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+        assert!(proxy.accept().is_ok());
+        assert_eq!(
+            ipv6.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert_eq!(
             tcp.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
