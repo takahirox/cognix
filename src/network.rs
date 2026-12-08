@@ -21,6 +21,7 @@ pub(crate) struct BrokerResponse {
     pub body: Vec<u8>,
     pub location: Option<Fetch>,
     pub is_html: bool,
+    pub headers: Vec<(String, String)>,
 }
 
 pub(crate) struct ResponseHead<'a> {
@@ -32,6 +33,32 @@ pub(crate) struct ResponseHead<'a> {
 impl ResponseHead<'_> {
     fn lines(&self) -> impl Iterator<Item = &[u8]> {
         self.fields.split(|&byte| byte == b'\n')
+    }
+
+    fn renderer_headers(&self) -> Vec<(String, String)> {
+        self.lines()
+            .filter_map(|line| {
+                let (name, value) = std::str::from_utf8(line).ok()?.split_once(':')?;
+                let name = name.to_ascii_lowercase();
+                let value = value.trim();
+                // Curl has already removed transfer framing. Relay content
+                // metadata and security headers, without cookies or hop headers.
+                (matches!(
+                    name.as_str(),
+                    "content-type"
+                        | "content-encoding"
+                        | "content-security-policy"
+                        | "content-security-policy-report-only"
+                        | "x-content-type-options"
+                        | "x-frame-options"
+                        | "referrer-policy"
+                        | "cross-origin-opener-policy"
+                        | "cross-origin-embedder-policy"
+                        | "cross-origin-resource-policy"
+                ) && !value.chars().any(char::is_control))
+                .then(|| (name, value.to_owned()))
+            })
+            .collect()
     }
 
     pub(crate) fn is_successful_html(&self) -> bool {
@@ -156,6 +183,14 @@ impl Fetch {
             .map_or(self.url(), |(endpoint, _)| endpoint)
     }
 
+    pub(crate) fn destination(&self) -> Value {
+        json!({"protocol":self.0.scheme(),"host":self.0.host_str(),"port":self.0.port_or_known_default()})
+    }
+
+    pub(crate) fn is_https(&self) -> bool {
+        self.0.scheme() == "https"
+    }
+
     pub(crate) fn scope(&self) -> Value {
         json!({"url":self.0.as_str(),"protocol":self.0.scheme(),"host":self.0.host_str(),
                "port":self.0.port_or_known_default(),"method":"GET","redirects":false})
@@ -214,6 +249,7 @@ impl Fetch {
             body: bytes[head.body_start..head.body_start + body_size].to_vec(),
             location: self.redirect(&head),
             is_html: head.has_html_content_type(),
+            headers: head.renderer_headers(),
         })
     }
 

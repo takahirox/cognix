@@ -492,48 +492,95 @@ fn google_offers_one_separately_approved_bing_fallback_for_the_same_query() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires a local Lightpanda executable configured by COGNIX_GOOGLE_LIGHTPANDA"]
-fn lightpanda_renders_only_the_approved_google_response() {
-    use http_fixture::{Reply, Server};
+#[ignore = "requires Lightpanda with Unix CDP support and the local Python 3 HTTPS fixture"]
+fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        rc::Rc,
+    };
+
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let lightpanda = std::env::var_os("COGNIX_GOOGLE_LIGHTPANDA").unwrap();
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let ca = fixture_dir.path().join("cert.pem");
+    let status = Command::new("/usr/bin/openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ])
+        .current_dir(fixture_dir.path())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut fixture = Fixture(
+        Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/web_search/renderer_https.py"
+            ))
+            .arg(fixture_dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut handshake = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap())
+        .read_line(&mut handshake)
+        .unwrap();
+    let urls: Value = serde_json::from_str(&handshake).unwrap();
+    let allowed = urls["allowed"].as_str().unwrap();
+    let denied = urls["denied"].as_str().unwrap();
+    let requests =
+        || std::fs::read_to_string(fixture_dir.path().join("allowed.log")).unwrap_or_default();
+    let denied_requests =
+        || std::fs::read_to_string(fixture_dir.path().join("denied.log")).unwrap_or_default();
 
     let project = tempfile::tempdir().unwrap();
-    let subresource = Server::html(|_, _| Reply {
-        status: 200,
-        body: String::new(),
-        delay: Duration::ZERO,
-    });
-    let url = format!("{}/unapproved", subresource.url);
-    let html = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
-    let search = Server::html(move |_, _| Reply {
-        status: 200,
-        body: format!(
-            "<body><script>addEventListener('DOMContentLoaded', () => {{ fetch({}, {{mode:'no-cors'}}).catch(() => {{}}); document.body.innerHTML = {}; }});</script>",
-            json!(url),
-            json!(html)
-        ),
-        delay: Duration::ZERO,
-    });
+    let approvals = Rc::new(RefCell::new(Vec::new()));
+    let previews = approvals.clone();
     let mut runtime = Runtime::new(
         project.path(),
-        Box::new(|kind, preview| {
+        Box::new(move |kind, preview| {
             assert_eq!(kind, "web search");
-            assert!(preview.contains("Search provider = Google"), "{preview}");
-            assert!(
-                preview.contains("Lightpanda") && preview.contains("no network"),
-                "{preview}"
-            );
-            true
+            previews.borrow_mut().push(preview.to_owned());
+            !preview.contains("Second query")
         }),
         Cancellation::default(),
     )
     .unwrap();
+    runtime.timeout = Duration::from_secs(8);
     runtime.set_search_engine("google").unwrap();
-    runtime.google_lightpanda = Some(std::env::var_os("COGNIX_GOOGLE_LIGHTPANDA").unwrap().into());
-    runtime.search_fixture_endpoint = Some(format!("{}/search", search.url));
+    runtime.google_lightpanda = Some(lightpanda.into());
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/search"));
+    runtime.search_fixture_ca = Some(ca);
+
     let result = runtime.execute("web_search", json!({"query":"Widget guide"}));
     assert_eq!(result["provider"], "Google");
     assert_eq!(result["renderer"], "Lightpanda", "{result}");
-    assert_eq!(result["http_status"], 200);
+    assert_eq!(result["http_status"], 200, "{result}");
     assert_eq!(
         result["results"].as_array().map(Vec::len),
         Some(1),
@@ -543,8 +590,70 @@ fn lightpanda_renders_only_the_approved_google_response() {
         result["results"][0]["url"],
         "https://docs.example.invalid/guide"
     );
-    assert_eq!(search.requests.lock().unwrap().len(), 1);
-    assert!(subresource.requests.lock().unwrap().is_empty());
+    assert_eq!(approvals.borrow().len(), 1);
+    let preview = approvals.borrow()[0].clone();
+    assert!(preview.contains("Search provider = Google"), "{preview}");
+    assert!(preview.contains("Widget guide"), "{preview}");
+    assert!(
+        preview.contains(&Fetch::parse(allowed).unwrap().destination().to_string()),
+        "{preview}"
+    );
+    assert!(!preview.contains(denied), "{preview}");
+    assert_eq!(result["requests"], 5, "{result}");
+    let log = requests();
+    for path in [
+        "/search?q=Widget+guide",
+        "/allowed.js",
+        "/redirect.js",
+        "/same-redirect.js",
+        "/same-target.js",
+    ] {
+        assert!(
+            log.lines().any(|line| line.starts_with(path)),
+            "{path} was missing: {log}"
+        );
+    }
+    assert_eq!(log.lines().count(), 5, "{log}");
+    assert!(denied_requests().is_empty());
+
+    let second = runtime.execute("web_search", json!({"query":"Second query"}));
+    assert_eq!(second["status"], "denied", "{second}");
+    assert_eq!(approvals.borrow().len(), 2);
+    assert_eq!(requests(), log);
+
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/budget"));
+    let limited = runtime.execute("web_search", json!({"query":"Request budget"}));
+    assert_eq!(limited["requests"], renderer::MAX_REQUESTS, "{limited}");
+    assert_eq!(limited["status"], "failed", "{limited}");
+    assert_eq!(requests().lines().count(), 5 + renderer::MAX_REQUESTS);
+
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/restricted"));
+    let restricted = runtime.execute("web_search", json!({"query":"Restricted query"}));
+    assert_eq!(restricted["http_status"], 429, "{restricted}");
+    assert_eq!(restricted["fallback"]["provider"], "Bing");
+    assert_eq!(restricted["fallback"]["query"], "Restricted query");
+    let log = requests();
+    assert_eq!(
+        runtime.execute("web_search", json!({"query":"Another query"}))["executed"],
+        false
+    );
+    assert_eq!(requests(), log);
+    assert!(denied_requests().is_empty());
+
+    let mut unsupported = Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    unsupported.set_search_engine("google").unwrap();
+    unsupported.google_lightpanda = Some("/usr/bin/false".into());
+    unsupported.search_fixture_endpoint = Some(format!("{allowed}/search"));
+    let result = unsupported.execute("web_search", json!({"query":"Unsupported renderer"}));
+    assert_eq!(result["executed"], false, "{result}");
+    assert_eq!(result["requests"], 0, "{result}");
+    assert_eq!(requests(), log);
+    assert!(denied_requests().is_empty());
 }
 
 #[test]

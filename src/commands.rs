@@ -9,7 +9,6 @@ use crate::{
     },
     schema,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -63,7 +62,6 @@ const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 // macOS system Ruby loads Rake, Minitest and other runtime gems from here.
 const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
 const SYSTEM_CA_BUNDLE: &str = "/private/etc/ssl/cert.pem";
-const RENDER_BOOTSTRAP: &str = "data:text/html,%3C!doctype%20html%3E%3Chead%3E%3C%2Fhead%3E";
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -126,7 +124,9 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
-    offline_renderer: bool,
+    renderer: bool,
+    #[cfg(test)]
+    pub fixture_ca: Option<PathBuf>,
 }
 
 impl PreparedCommand {
@@ -166,7 +166,9 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
-            offline_renderer: false,
+            renderer: false,
+            #[cfg(test)]
+            fixture_ca: None,
         })
     }
 
@@ -183,7 +185,9 @@ impl PreparedCommand {
             developer_dir: None,
             fetch: None,
             broker: false,
-            offline_renderer: true,
+            renderer: true,
+            #[cfg(test)]
+            fixture_ca: None,
         })
     }
 
@@ -304,7 +308,7 @@ impl PreparedCommand {
 
     fn check_executable(&self) -> Result<(), String> {
         let changed = "Command executable changed after preview; command not run";
-        let (invocation, resolved, current) = if self.offline_renderer {
+        let (invocation, resolved, current) = if self.renderer {
             Self::resolve_renderer(&self.root, Path::new(&self.argv[0]))
         } else {
             Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
@@ -343,7 +347,7 @@ fn wrap_sandbox(
     argv: &[String],
     mode: SandboxMode,
     socket: Option<&Path>,
-    renderer: Option<&Path>,
+    renderer: Option<(&Path, &Path)>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -386,20 +390,23 @@ fn wrap_sandbox(
         )
     });
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
-    // absent for workspace builds and the broker's sandboxed curl client.
-    let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
-        r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#
-    } else {
-        ""
-    };
-    let renderer = renderer.map_or_else(String::new, |executable| {
-        // Lightpanda loads a CA bundle at startup even for a data document.
-        // Keep the renderer's filesystem access independent of the project.
+    // absent for workspace builds and the sandboxed network clients.
+    let tls_config =
+        if mode == SandboxMode::WorkspaceWrite || socket.is_some() || renderer.is_some() {
+            r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#
+        } else {
+            ""
+        };
+    let renderer = renderer.map_or_else(String::new, |(executable, control_socket)| {
+        // The renderer accepts CDP on one private socket and has no outbound
+        // network entitlement, including to other local services.
         format!(
-            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {}))",
+            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {})) (allow file-write* (literal {})) (allow network-bind network-inbound (local unix-socket (path {})))",
             quote(executable),
             quote(Path::new(SYSTEM_CA_BUNDLE)),
             quote(root),
+            quote(control_socket),
+            quote(control_socket)
         )
     });
     let profile = format!(
@@ -791,51 +798,23 @@ pub(crate) fn capture_get(
     })
 }
 
-pub(crate) fn render_with_lightpanda(
+pub(crate) fn run_lightpanda(
     prepared: &PreparedCommand,
-    html: &[u8],
+    socket: &Path,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
-    let error = "Lightpanda could not render the approved Google response within the action limits";
-    if html.len() > MAX_BROKER_BODY || std::str::from_utf8(html).is_err() {
-        return Err(error.into());
-    }
-    let deadline = Instant::now().checked_add(timeout).ok_or(error)?;
-    let document = format!(
-        "data:text/html;charset=utf-8;base64,{}",
-        STANDARD.encode(html)
-    );
-    // Use a private input file because a bounded HTTP body can still exceed
-    // the process argv limit. The provider bytes are encoded as data, not code.
-    let bootstrap = format!(
-        "if (location.href === {}) location.replace({});",
-        json!(RENDER_BOOTSTRAP),
-        json!(document)
-    );
-    let (outcome, output) = capture(
+    message_limit: usize,
+) -> Result<(), String> {
+    capture(
         prepared,
         cancel,
-        deadline.saturating_duration_since(Instant::now()),
+        timeout,
         MAX_BROKER_OUTPUT,
         None,
         false,
-        Some(bootstrap.as_bytes()),
+        Some((socket, message_limit)),
     )
-    .map_err(|_| error)?;
-    let page: Value = serde_json::from_slice(&output).map_err(|_| error)?;
-    let content = page["content"].as_str().ok_or(error)?;
-    if outcome["status"] != "passed"
-        || page["url"] != document
-        || page["http_status"] != 200
-        || page["terminated"] != false
-        || !page["error"].is_null()
-        || content.len() > MAX_BROKER_BODY
-        || content.ends_with("[truncated]")
-    {
-        return Err(error.into());
-    }
-    Ok(content.as_bytes().to_vec())
+    .map(|_| ())
 }
 
 fn capture(
@@ -845,7 +824,7 @@ fn capture(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     broker_reply: bool,
-    render_input: Option<&[u8]>,
+    renderer_control: Option<(&Path, usize)>,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -872,37 +851,23 @@ fn capture(
             .map_err(|e| e.to_string())?;
         let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
         let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
-        if let Some(input) = render_input {
-            let script = scratch.join("render.js");
-            fs::write(&script, input).map_err(|e| e.to_string())?;
-            let terminate = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .max(1);
+        if let Some((socket, message_limit)) = renderer_control {
             let argv = [
                 prepared
                     .executable
                     .to_str()
                     .ok_or("Non-UTF8 Lightpanda path")?,
-                "fetch",
-                "--json",
+                "serve",
+                "--unix-socket",
+                socket.to_str().ok_or("Non-UTF8 renderer control socket")?,
+                "--cdp-max-message-size",
+                &message_limit.to_string(),
+                "--cdp-max-connections",
+                "1",
                 "--log-level",
                 "fatal",
-                "--dump",
-                "html",
-                "--dump-max-bytes",
-                &MAX_BROKER_BODY.to_string(),
-                "--terminate-ms",
-                &terminate.to_string(),
-                "--wait-ms",
-                "500",
                 "--ca-cert",
                 SYSTEM_CA_BUNDLE,
-                "--load-resources",
-                "none",
-                "--inject-script-file",
-                script.to_str().ok_or("Non-UTF8 renderer input path")?,
-                RENDER_BOOTSTRAP,
             ]
             .map(str::to_owned);
             let wrapped = wrap_sandbox(
@@ -911,7 +876,7 @@ fn capture(
                 &argv,
                 SandboxMode::ReadOnly,
                 None,
-                Some(&prepared.executable),
+                Some((&prepared.executable, socket)),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -927,6 +892,10 @@ fn capture(
             } else {
                 fetch.args()
             });
+            #[cfg(test)]
+            if let Some(ca) = &prepared.fixture_ca {
+                command.arg("--cacert").arg(ca);
+            }
         } else {
             #[cfg(target_os = "macos")]
             if mode == SandboxMode::WorkspaceWrite {
@@ -976,7 +945,7 @@ fn capture(
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
         }
-        if render_input.is_some() {
+        if renderer_control.is_some() {
             command.env("LIGHTPANDA_DISABLE_TELEMETRY", "true");
         }
         if let Some(developer_dir) = prepared.developer_dir {
@@ -1225,6 +1194,67 @@ fn capture(
 #[cfg(all(test, target_os = "macos"))]
 mod descriptor_tests {
     use super::*;
+
+    #[test]
+    fn renderer_sandbox_blocks_direct_tcp_and_other_unix_sockets() {
+        use std::{net::TcpListener, os::unix::net::UnixListener};
+
+        let scratch = tempfile::tempdir_in("/private/tmp").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let other_socket = scratch.path().join("other");
+        let unix = UnixListener::bind(&other_socket).unwrap();
+        unix.set_nonblocking(true).unwrap();
+        let address = format!("http://{}/", tcp.local_addr().unwrap());
+        for (url, socket) in [
+            (&address[..], None),
+            ("http://localhost/", Some(&other_socket)),
+        ] {
+            let mut argv = vec![
+                CURL.into(),
+                "--disable".into(),
+                "--noproxy".into(),
+                "*".into(),
+                "--max-time".into(),
+                "2".into(),
+                "--silent".into(),
+                "--show-error".into(),
+            ];
+            if let Some(socket) = socket {
+                argv.extend(["--unix-socket".into(), socket.to_str().unwrap().into()]);
+            }
+            argv.push(url.into());
+            let wrapped = wrap_sandbox(
+                project.path(),
+                scratch.path(),
+                &argv,
+                SandboxMode::ReadOnly,
+                None,
+                Some((Path::new(CURL), &scratch.path().join("cdp"))),
+            )
+            .unwrap();
+            let output = Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(7),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(
+            tcp.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            unix.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn descriptor_sanitization_fails_closed_and_preserves_spawn_errors() {
