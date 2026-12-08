@@ -753,3 +753,64 @@ Lightpanda executable and ensure Python 3 is on the path.
 COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
   runtime::tests::lightpanda_search_grant_enforces_https_scope_and_lifetime -- --ignored --exact
 ```
+
+### December 8, 2026 Lightpanda HTTPS client
+
+The installed CLI ran once on macOS arm64 with Ollama 0.34.4,
+`qwen3-coder:30b`, and Lightpanda `1.1.0-nightly.12985+4a7461030`.
+The manual approval showed `Git official installation documentation` and
+`https://www.google.com:443`. Lightpanda made one approved HTTPS GET through
+Cognix's local CONNECT proxy. Google returned HTTP 200 and Cognix reported an
+unrecognized results page. The search yielded zero usable links, and the CLI
+exited 1. This response did not establish whether the page was a verification
+challenge. The trial ended after that search. [Maintainer clarification](https://github.com/takahirox/cognix/issues/46#issuecomment-7518395520)
+
+```json
+{"connections":1,"error":"Search provider returned an unrecognized results page","executed":true,"http_status":200,"https_client":"Lightpanda","provider":"Google","renderer":"Lightpanda","requests":1,"status":"failed","tunnel_bytes":55989}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Open.** The installed CLI exposed `web_search` and completed the approved Lightpanda request. Google supplied no usable organic links. |
+| AC2 | **Blocked by AC1.** There was no discovered official URL and no documentation GET. Bing is a separate option and was not sent in this trial. |
+| AC3 | **Pass.** The 180 default tests passed with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately. Rustfmt, Clippy, the documentation checker, and whitespace checks passed. |
+
+The local HTTPS fixture recorded five TLS GETs to its approved origin after one
+approval, including a same-origin redirect and its target. An unapproved
+origin accepted zero TCP connections from a subresource or either redirect.
+The Seatbelt probe allowed the proxy port on IPv4 and blocked direct
+connections to another IPv4 port, to the same port on IPv6, and to an unrelated
+Unix socket. The final IPv4-only Seatbelt rule and preservation of earlier
+URL refusals were verified locally after the single live trial. Proxy tests
+independently rejected other authorities and invalid CONNECT requests, exercised
+the connection and combined transfer caps, and confirmed that expiry closed the
+listener and both ends of an active tunnel. The browser fixture also covered the
+GET and rendered-output limits, expiry, a denied approval, HTTP 429, and a
+verification page whose script never loaded.
+
+Run the local checks with Python 3 on the path and an installed Lightpanda build
+that supports Unix-socket CDP, Fetch request and response interception, and
+HTTP proxies.
+
+```sh
+lightpanda=/absolute/path/to/lightpanda
+cargo test --locked --offline --all-targets
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_search_grant_enforces_https_scope_and_lifetime -- --ignored --exact
+```
+
+For an authorized installed-CLI trial, use a compatible local Ollama server and
+installed model. Review the displayed Google query and destination before
+approving. Review any proposed documentation GET separately.
+
+```sh
+trial=$(mktemp -d /private/tmp/cognix-46-connect.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once with the exact query "Git official installation documentation". If an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the query, discovered URL and GET HTTP status. If the search is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop. If Cognix offers Bing, mention it as a separately approved option without calling it.'
+```

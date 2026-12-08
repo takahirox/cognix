@@ -344,8 +344,6 @@ mod tests {
         engine
             .result(&BrokerResponse {
                 status,
-                headers: Vec::new(),
-                is_html: true,
                 body: body.as_bytes().to_vec(),
                 location: None,
             })
@@ -418,8 +416,6 @@ mod tests {
         for body in [verification.to_owned(), format!("{verification}{results}")] {
             let (result, stop) = Engine::Google.result(&BrokerResponse {
                 status: 200,
-                headers: Vec::new(),
-                is_html: true,
                 body: body.into_bytes(),
                 location: None,
             });
@@ -625,8 +621,6 @@ mod tests {
         ] {
             let (result, stop_reason) = Engine::Google.result(&BrokerResponse {
                 status: 302,
-                headers: Vec::new(),
-                is_html: true,
                 body: b"Provider text".to_vec(),
                 location: Some(Fetch::parse(url).unwrap()),
             });
@@ -655,8 +649,6 @@ mod tests {
         let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
         let (res, _) = Engine::Searxng.result(&BrokerResponse {
             status: 200,
-            headers: Vec::new(),
-            is_html: true,
             body: body.into_bytes(),
             location: None,
         });
@@ -682,8 +674,6 @@ mod tests {
         ] {
             let (res, _) = Engine::Searxng.result(&BrokerResponse {
                 status,
-                headers: Vec::new(),
-                is_html: true,
                 body: body.to_vec(),
                 location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
             });

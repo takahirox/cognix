@@ -1,26 +1,30 @@
-//! Lightpanda has only a private CDP listener. Cognix performs each permitted
-//! GET itself, without forwarding browser headers or opening a TLS tunnel.
+//! Lightpanda navigates through the grant proxy and reports responses over private CDP.
 use super::{ACCESS_CHALLENGE, Engine, google};
 use crate::{
     Cancellation,
-    commands::{self, CapturedGet, PreparedCommand},
-    network::{Fetch, MAX_BROKER_BODY, MAX_BROKER_OUTPUT},
+    commands::{self, PreparedCommand, RendererControl},
+    network::{BrokerResponse, Fetch, MAX_BROKER_BODY, MAX_BROKER_OUTPUT},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
+    path::Path,
+    sync::{Arc, atomic::Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
 };
 use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebSocketConfig};
 
+mod proxy;
+
+pub(crate) use proxy::{MAX_CONNECTIONS, MAX_TUNNEL_BYTES};
 pub(crate) const MAX_REQUESTS: usize = 16;
 const MAX_CDP_INPUT: usize = MAX_BROKER_OUTPUT * 4 / 3 + 4096;
 const CONTROL_TICK: Duration = Duration::from_millis(20);
 const SETTLE_TIME: Duration = Duration::from_millis(500);
-const UNSUPPORTED: &str = "Lightpanda could not establish isolated request interception";
+const UNSUPPORTED: &str = "Lightpanda could not establish isolated HTTPS rendering";
 const CONTROL_ERROR: &str =
     "Lightpanda could not render the Google search within the action limits";
 
@@ -118,31 +122,39 @@ impl Cdp {
 }
 
 type SearchResult = (Value, Option<&'static str>);
+const OUT_OF_SCOPE: &str = "Google redirected the search outside its approved destination";
+const LIMIT: &str = "Google search reached its request, connection, or transfer limit";
 
 struct Search<'a> {
     initial: &'a Fetch,
-    origin: String,
-    deadline: Instant,
-    sent: usize,
-    remaining_bytes: usize,
+    check_request: &'a dyn Fn(&Fetch) -> Result<(), String>,
+    authority: String,
+    requests: usize,
     document_status: Option<u16>,
     next_document: Option<String>,
 }
 
 impl Search<'_> {
-    fn failure(&self, reason: &str, status: Option<u16>) -> Value {
-        let mut result = json!({"status":"failed","executed":self.sent != 0,"error":reason});
-        if let Some(status) = status.or(self.document_status) {
+    fn failure(&self, reason: &str) -> Value {
+        let mut result = json!({"status":"failed","error":reason});
+        if let Some(status) = self.document_status {
             result["http_status"] = json!(status);
         }
         result
+    }
+
+    fn stop(&self, reason: &'static str, status: Option<u16>) -> SearchResult {
+        let mut result = self.failure(reason);
+        if let Some(status) = status {
+            result["http_status"] = json!(status);
+        }
+        (result, Some(reason))
     }
 
     fn respond(
         &mut self,
         cdp: &mut Cdp,
         event: &Value,
-        get: &mut impl FnMut(&Fetch, &Cancellation, Duration) -> Result<CapturedGet, String>,
     ) -> Result<Option<SearchResult>, &'static str> {
         if event["sessionId"].as_str() != cdp.session.as_deref() {
             return Err(CONTROL_ERROR);
@@ -157,121 +169,100 @@ impl Search<'_> {
             cdp.block(request_id)?;
             return Ok(None);
         };
-        if google::is_challenge_redirect(&fetch) {
-            return Ok(Some((
-                self.failure(ACCESS_CHALLENGE, None),
-                Some(ACCESS_CHALLENGE),
-            )));
-        }
         let document = params["resourceType"] == "Document";
-        if !fetch.is_https()
-            || fetch.origin() != self.origin
-            || request["method"] != "GET"
-            || request["hasPostData"] == true
-            || request.get("postData").is_some()
-            || (self.sent == 0 && !document)
-            || (document && self.next_document.as_deref() != Some(fetch.url()))
-        {
-            cdp.block(request_id)?;
-            return Ok(None);
-        }
-        if self.sent == MAX_REQUESTS || self.remaining_bytes == 0 {
-            return Ok(Some((
-                self.failure("Google search reached its request or response limit", None),
-                None,
-            )));
-        }
-        cdp.socket.get_ref().active().map_err(|_| CONTROL_ERROR)?;
-        self.sent += 1;
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let captured = match get(&fetch, &cdp.socket.get_ref().cancel, remaining) {
-            Ok(captured) => captured,
-            Err(error) => return Ok(Some((self.failure(&error, None), None))),
-        };
-        let Some(reply) = captured.reply else {
-            let result = if let Some(response) = captured.incomplete
-                && let Some(reason) = Engine::Google.incomplete_response_restriction(
-                    response.status,
-                    response.location.as_ref(),
-                    &response.body_prefix,
-                ) {
-                (self.failure(reason, Some(response.status)), Some(reason))
-            } else {
-                (
-                    self.failure(
-                        "Could not complete the scoped Google GET within the action limits",
-                        None,
-                    ),
-                    None,
-                )
-            };
-            return Ok(Some(result));
-        };
-        let is_document = self.next_document.as_deref() == Some(fetch.url()) && document;
-        let restriction =
-            Engine::Google.response_restriction(reply.status, reply.location.as_ref());
-        if let Some(reason) = restriction {
-            return Ok(Some((
-                self.failure(reason, Some(reply.status)),
-                Some(reason),
-            )));
-        }
-        let parsed = reply.is_html.then(|| Engine::Google.result(&reply));
-        if let Some((_, Some(_))) = &parsed {
-            return Ok(parsed);
-        }
-        self.remaining_bytes = match self.remaining_bytes.checked_sub(reply.body.len()) {
-            Some(remaining) => remaining,
-            None => {
-                return Ok(Some((
-                    self.failure("Google search reached its response limit", None),
-                    None,
-                )));
+        if let Some(status) = params["responseStatusCode"].as_u64() {
+            let status = u16::try_from(status).map_err(|_| CONTROL_ERROR)?;
+            let location = params["responseHeaders"].as_array().and_then(|headers| {
+                let mut locations = headers.iter().filter(|header| {
+                    header["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("location"))
+                });
+                let location = locations.next()?["value"].as_str()?;
+                if locations.next().is_some() {
+                    return None;
+                }
+                fetch.resolve_redirect(location)
+            });
+            if let Some(reason) = Engine::Google.response_restriction(status, location.as_ref()) {
+                return Ok(Some(self.stop(reason, Some(status))));
             }
-        };
-        let mut headers: Vec<_> = reply
-            .headers
-            .iter()
-            .map(|(name, value)| json!({"name":name,"value":value}))
-            .collect();
-        if (300..400).contains(&reply.status) {
-            let approved = reply
-                .location
-                .as_ref()
-                .filter(|location| location.origin() == self.origin);
-            let Some(location) = approved else {
+            if (300..400).contains(&status) {
+                if location
+                    .as_ref()
+                    .and_then(Fetch::https_authority)
+                    .as_deref()
+                    != Some(&self.authority)
+                {
+                    if document {
+                        return Ok(Some(self.stop(OUT_OF_SCOPE, Some(status))));
+                    }
+                    cdp.block(request_id)?;
+                    return Ok(None);
+                }
+                if document {
+                    self.next_document = location.map(|target| target.url().to_owned());
+                }
+            } else if document {
+                self.document_status = Some(status);
+                self.next_document = None;
+                if !(200..300).contains(&status) {
+                    return Ok(Some(self.result(&[])));
+                }
+                // This document is still paused, before any of its scripts run.
+                let body = cdp
+                    .setup("Fetch.getResponseBody", json!({"requestId":request_id}))
+                    .map_err(|_| CONTROL_ERROR)?;
+                let bytes = STANDARD
+                    .decode(body["body"].as_str().ok_or(CONTROL_ERROR)?)
+                    .map_err(|_| CONTROL_ERROR)?;
+                if bytes.len() > MAX_BROKER_BODY {
+                    return Err(CONTROL_ERROR);
+                }
+                if google::has_active_challenge(&bytes) {
+                    return Ok(Some(self.stop(ACCESS_CHALLENGE, Some(status))));
+                }
+            }
+            cdp.send("Fetch.continueResponse", json!({"requestId":request_id}))?;
+        } else if params["responseErrorReason"].is_string() {
+            if document {
+                return Err("Lightpanda could not complete the approved HTTPS navigation");
+            }
+            cdp.send("Fetch.continueResponse", json!({"requestId":request_id}))?;
+        } else {
+            if google::is_challenge_redirect(&fetch) {
+                return Ok(Some(self.stop(ACCESS_CHALLENGE, None)));
+            }
+            if fetch.https_authority().as_deref() != Some(&self.authority)
+                || request["method"] != "GET"
+                || request["hasPostData"] == true
+                || request.get("postData").is_some()
+                || (document && self.next_document.as_deref() != Some(fetch.url()))
+            {
                 cdp.block(request_id)?;
-                return Ok(is_document.then(|| Engine::Google.result(&reply)));
-            };
-            if is_document {
-                self.next_document = Some(location.url().to_owned());
+                return Ok(None);
             }
-            headers.push(json!({"name":"location","value":location.url()}));
-        } else if is_document {
-            let Some((result, stop)) = parsed else {
-                return Ok(Some(Engine::Google.result(&reply)));
-            };
-            if !(200..300).contains(&reply.status) || result.get("results").is_some() {
-                return Ok(Some((result, stop)));
+            if let Err(reason) = (self.check_request)(&fetch) {
+                return Ok(Some((self.failure(&reason), None)));
             }
-            self.next_document = None;
-            self.document_status = Some(reply.status);
+            if self.requests == MAX_REQUESTS {
+                return Ok(Some((self.failure(LIMIT), None)));
+            }
+            self.requests += 1;
+            cdp.send("Fetch.continueRequest", json!({"requestId":request_id}))?;
         }
-        cdp.send(
-            "Fetch.fulfillRequest",
-            json!({
-                "requestId":request_id, "responseCode":reply.status,
-                "responseHeaders":headers, "body":STANDARD.encode(reply.body),
-            }),
-        )?;
         Ok(None)
     }
 
-    fn render(
-        &mut self,
-        cdp: &mut Cdp,
-        mut get: impl FnMut(&Fetch, &Cancellation, Duration) -> Result<CapturedGet, String>,
-    ) -> Result<SearchResult, &'static str> {
+    fn result(&self, bytes: &[u8]) -> SearchResult {
+        Engine::Google.result(&BrokerResponse {
+            status: self.document_status.expect("document response observed"),
+            body: bytes.to_vec(),
+            location: None,
+        })
+    }
+
+    fn render(&mut self, cdp: &mut Cdp) -> Result<SearchResult, &'static str> {
         let target = cdp.setup("Target.createTarget", json!({"url":"about:blank"}))?;
         let target_id = target["targetId"].as_str().ok_or(UNSUPPORTED)?;
         let session = cdp.setup(
@@ -282,7 +273,10 @@ impl Search<'_> {
         cdp.setup("Page.enable", json!({}))?;
         cdp.setup(
             "Fetch.enable",
-            json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
+            json!({"patterns":[
+                {"urlPattern":"*","requestStage":"Request"},
+                {"urlPattern":"*","requestStage":"Response"}
+            ]}),
         )?;
         let nav = cdp.send("Page.navigate", json!({"url":self.initial.url()}))?;
         let mut inspect_at = None;
@@ -302,29 +296,26 @@ impl Search<'_> {
             }
             let Some(message) = cdp.read()? else { continue };
             if message["method"] == "Fetch.requestPaused" {
-                if let Some(outcome) = self.respond(cdp, &message, &mut get)? {
+                if let Some(outcome) = self.respond(cdp, &message)? {
                     return Ok(outcome);
                 }
-            } else if message["method"] == "Page.loadEventFired" && self.document_status.is_some() {
+            } else if message["method"] == "Page.loadEventFired"
+                && message["sessionId"].as_str() == cdp.session.as_deref()
+                && self.document_status.is_some()
+            {
                 inspect_at.get_or_insert_with(|| Instant::now() + SETTLE_TIME);
             } else if message["id"].as_u64() == inspect_id.map(u64::from) && inspect_id.is_some() {
                 let html = message["result"]["result"]["value"]
                     .as_str()
                     .ok_or(CONTROL_ERROR)?;
                 if html.len() > MAX_BROKER_BODY {
-                    return Err(CONTROL_ERROR);
+                    return Err("Google search exceeded its rendered output limit");
                 }
-                return Ok(Engine::Google.result(&crate::network::BrokerResponse {
-                    status: self.document_status.ok_or(CONTROL_ERROR)?,
-                    body: html.as_bytes().to_vec(),
-                    is_html: true,
-                    location: None,
-                    headers: Vec::new(),
-                }));
-            } else if message.get("error").is_some()
-                || (message["id"] == nav && message["result"].get("errorText").is_some())
-            {
+                return Ok(self.result(html.as_bytes()));
+            } else if message.get("error").is_some() {
                 return Err(CONTROL_ERROR);
+            } else if message["id"] == nav && message["result"].get("errorText").is_some() {
+                return Err("Lightpanda could not complete the approved HTTPS navigation");
             }
         }
     }
@@ -335,23 +326,30 @@ pub(crate) fn run(
     initial: &Fetch,
     cancel: &Cancellation,
     timeout: Duration,
-    get: impl FnMut(&Fetch, &Cancellation, Duration) -> Result<CapturedGet, String>,
+    fixture_ca: Option<&Path>,
+    check_request: impl Fn(&Fetch) -> Result<(), String>,
 ) -> SearchResult {
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
-        return (
-            json!({"status":"failed","executed":false,"error":CONTROL_ERROR}),
+    let unavailable = || {
+        (
+            json!({"status":"failed","executed":false,"error":UNSUPPORTED}),
             None,
-        );
+        )
+    };
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
+        return unavailable();
+    };
+    let Some(authority) = initial.https_authority() else {
+        return unavailable();
     };
     let mut search = Search {
         initial,
-        origin: initial.origin(),
-        deadline,
-        sent: 0,
-        remaining_bytes: MAX_BROKER_BODY,
+        check_request: &check_request,
+        authority: authority.clone(),
+        requests: 0,
         document_status: None,
         next_document: Some(initial.url().to_owned()),
     };
+    let usage = Arc::new(proxy::Usage::default());
     let result = (|| {
         let directory = tempfile::Builder::new()
             .prefix("cognix-cdp-")
@@ -359,10 +357,30 @@ pub(crate) fn run(
             .map_err(|_| UNSUPPORTED)?;
         let path = directory.path().join("cdp");
         let stop = cancel.child();
+        let proxy = proxy::Proxy::bind(authority).map_err(|_| UNSUPPORTED)?;
+        let port = proxy.port().map_err(|_| UNSUPPORTED)?;
+        let proxy_url = proxy.url().to_owned();
         thread::scope(|scope| {
+            let tunnel_usage = usage.clone();
+            let proxy_stop = &stop;
+            let tunnel = scope.spawn(move || {
+                let result = proxy.serve(deadline, proxy_stop, tunnel_usage);
+                proxy_stop.cancel();
+                result
+            });
             let job = scope.spawn(|| {
-                let result =
-                    commands::run_lightpanda(renderer, &path, &stop, timeout, MAX_CDP_INPUT);
+                let result = commands::run_lightpanda(
+                    renderer,
+                    RendererControl {
+                        socket: &path,
+                        message_limit: MAX_CDP_INPUT,
+                        proxy_port: port,
+                        proxy_url: &proxy_url,
+                        ca: fixture_ca,
+                    },
+                    &stop,
+                    deadline.saturating_duration_since(Instant::now()),
+                );
                 stop.cancel();
                 result
             });
@@ -388,8 +406,8 @@ pub(crate) fn run(
                     cancel: stop.clone(),
                 };
                 let config = WebSocketConfig::default()
-                    .max_message_size(Some(MAX_BROKER_OUTPUT))
-                    .max_frame_size(Some(MAX_BROKER_OUTPUT))
+                    .max_message_size(Some(MAX_CDP_INPUT))
+                    .max_frame_size(Some(MAX_CDP_INPUT))
                     .max_write_buffer_size(MAX_CDP_INPUT);
                 let (socket, _) = client_with_config("ws://localhost/", stream, Some(config))
                     .map_err(|_| UNSUPPORTED)?;
@@ -398,17 +416,30 @@ pub(crate) fn run(
                     next_id: 1,
                     session: None,
                 };
-                search.render(&mut cdp, get)
+                search.render(&mut cdp)
             })();
             stop.cancel();
             job.join()
                 .map_err(|_| CONTROL_ERROR)?
                 .map_err(|_| UNSUPPORTED)?;
+            tunnel
+                .join()
+                .map_err(|_| CONTROL_ERROR)?
+                .map_err(|_| UNSUPPORTED)?;
             result
         })
     })();
-    let (mut outcome, stop) = result.unwrap_or_else(|error| (search.failure(error, None), None));
+    let (mut outcome, stop) = if usage.limited.load(Relaxed) {
+        (search.failure(LIMIT), None)
+    } else {
+        result.unwrap_or_else(|error| (search.failure(error), None))
+    };
+    let connections = usage.connections.load(Relaxed);
+    outcome["executed"] = json!(connections > 0);
     outcome["renderer"] = json!("Lightpanda");
-    outcome["requests"] = json!(search.sent);
+    outcome["https_client"] = json!("Lightpanda");
+    outcome["requests"] = json!(search.requests);
+    outcome["connections"] = json!(connections);
+    outcome["tunnel_bytes"] = json!(usage.bytes.load(Relaxed));
     (outcome, stop)
 }

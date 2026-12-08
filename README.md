@@ -272,14 +272,17 @@ the results page. Use this route where Google has authorized direct access.
 
 On macOS, set `COGNIX_GOOGLE_LIGHTPANDA` to the absolute path of a trusted
 [Lightpanda executable](https://lightpanda.io/docs/reference/cli/serve)
-outside the project. The build must support Unix-socket CDP and request
-interception. Manual approval shows the query, Google, and the exact destination
-`https://www.google.com:443`. One approval covers up to 16 HTTPS GETs to that
-destination and expires when the search ends. Cognix sends each request through
-its existing HTTP client. The renderer runs in private scratch with direct
-network access blocked. Requests and redirects to other destinations are blocked.
-If Cognix cannot establish isolated interception, the search fails before
-sending a request. Cognix returns validated HTTP(S) destinations from recognized
+outside the project. The build must support Unix-socket CDP, Fetch request
+and response interception, and HTTP proxies. Manual approval shows the query,
+Google, and the exact destination `https://www.google.com:443`. Lightpanda
+establishes its own HTTPS session through Cognix's local CONNECT proxy.
+Seatbelt confines the browser to private scratch, a private CDP socket, and
+the proxy's IPv4 loopback port. The proxy accepts connections only to the
+approved host and port. The search allows up to 16 GETs and 16 proxy
+connections, with a 4 MiB combined encrypted transfer limit and bounded
+rendered output. The browser and proxy stop when the search ends or the
+command timeout expires. If the required controls cannot start, the renderer
+fails closed. Cognix returns validated HTTP(S) destinations from recognized
 organic links and skips opaque Google links and displayed breadcrumbs.
 
 Cognix reports access denials, verification pages (including JavaScript
@@ -319,16 +322,14 @@ agent discovered. Record the query, discovered URL, and GET HTTP status.
 
 ```sh
 cargo install --locked --path . --bin cognix
-COGNIX_SEARCH_ENGINE=google cognix \
+COGNIX_SEARCH_ENGINE=google COGNIX_GOOGLE_LIGHTPANDA=/absolute/path/to/lightpanda cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
-  --task 'Search Google once for the official Git installation documentation. If you find it, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
+  --task 'Call web_search once with the exact query "Git official installation documentation". If Google returns the official documentation, use run_command with ["curl", URL] to read that result. Report the query, result URL, and GET HTTP status. If the search is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop.'
 ```
 
-To include the optional renderer in this verification, set
-`COGNIX_GOOGLE_LIGHTPANDA=/absolute/path/to/lightpanda` alongside
-`COGNIX_SEARCH_ENGINE`. A Bing fallback can help complete the user's task
-after a Google failure. Google verification requires a result supplied by
-Google.
+The documentation GET uses the ordinary single-URL approval for
+`run_command`. Review any offered Bing search separately. Google verification
+requires a result supplied by Google.
 
 Each `web_search` call accepts a `query` of up to 256 characters and returns up
 to five results with titles, URLs, and short snippets. Bing, SearXNG, and Google

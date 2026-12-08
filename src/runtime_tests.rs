@@ -510,7 +510,7 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
     }
 
     let lightpanda = std::env::var_os("COGNIX_GOOGLE_LIGHTPANDA").unwrap();
-    let fixture_dir = tempfile::tempdir().unwrap();
+    let fixture_dir = tempfile::tempdir_in("/private/tmp").unwrap();
     let ca = fixture_dir.path().join("cert.pem");
     let status = Command::new("/usr/bin/openssl")
         .args([
@@ -555,8 +555,9 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
     let denied = urls["denied"].as_str().unwrap();
     let requests =
         || std::fs::read_to_string(fixture_dir.path().join("allowed.log")).unwrap_or_default();
-    let denied_requests =
-        || std::fs::read_to_string(fixture_dir.path().join("denied.log")).unwrap_or_default();
+    let denied_connections = || {
+        std::fs::read_to_string(fixture_dir.path().join("denied.connections")).unwrap_or_default()
+    };
 
     let project = tempfile::tempdir().unwrap();
     let approvals = Rc::new(RefCell::new(Vec::new()));
@@ -580,6 +581,9 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
     let result = runtime.execute("web_search", json!({"query":"Widget guide"}));
     assert_eq!(result["provider"], "Google");
     assert_eq!(result["renderer"], "Lightpanda", "{result}");
+    assert_eq!(result["https_client"], "Lightpanda", "{result}");
+    assert!(result["connections"].as_u64().unwrap() > 0, "{result}");
+    assert!(result["tunnel_bytes"].as_u64().unwrap() > 0, "{result}");
     assert_eq!(result["http_status"], 200, "{result}");
     assert_eq!(
         result["results"].as_array().map(Vec::len),
@@ -595,7 +599,7 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
     assert!(preview.contains("Search provider = Google"), "{preview}");
     assert!(preview.contains("Widget guide"), "{preview}");
     assert!(
-        preview.contains(&Fetch::parse(allowed).unwrap().destination().to_string()),
+        preview.contains(&format!("Allowed destination = {allowed}")),
         "{preview}"
     );
     assert!(!preview.contains(denied), "{preview}");
@@ -614,18 +618,73 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
         );
     }
     assert_eq!(log.lines().count(), 5, "{log}");
-    assert!(denied_requests().is_empty());
+    assert!(
+        log.lines()
+            .all(|line| line.contains(" TLSv") && line.ends_with(" -")),
+        "{log}"
+    );
+    assert!(!log.contains("curl/"), "{log}");
+    assert!(denied_connections().is_empty());
 
     let second = runtime.execute("web_search", json!({"query":"Second query"}));
     assert_eq!(second["status"], "denied", "{second}");
     assert_eq!(approvals.borrow().len(), 2);
     assert_eq!(requests(), log);
 
+    let refused = format!("{allowed}/allowed.js");
+    runtime.denied_gets.insert(refused.clone());
+    let result = runtime.execute("web_search", json!({"query":"Previously refused GET"}));
+    assert_eq!(
+        result["error"],
+        "This HTTP(S) GET was previously refused in this session"
+    );
+    assert_eq!(requests().matches("/allowed.js ").count(), 1);
+    runtime.denied_gets.remove(&refused);
+    let before_budget = requests().lines().count();
+
     runtime.search_fixture_endpoint = Some(format!("{allowed}/budget"));
     let limited = runtime.execute("web_search", json!({"query":"Request budget"}));
     assert_eq!(limited["requests"], renderer::MAX_REQUESTS, "{limited}");
     assert_eq!(limited["status"], "failed", "{limited}");
-    assert_eq!(requests().lines().count(), 5 + renderer::MAX_REQUESTS);
+    assert!(
+        limited["error"].as_str().unwrap().contains("limit"),
+        "{limited}"
+    );
+    assert!(requests().lines().count() <= before_budget + renderer::MAX_REQUESTS);
+
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/large-dom"));
+    let large = runtime.execute("web_search", json!({"query":"Rendered output"}));
+    assert_eq!(large["http_status"], 200, "{large}");
+    assert_eq!(
+        large["error"], "Google search exceeded its rendered output limit",
+        "{large}"
+    );
+
+    runtime.timeout = Duration::from_secs(1);
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/slow"));
+    let start = std::time::Instant::now();
+    let slow = runtime.execute("web_search", json!({"query":"Grant expiry"}));
+    assert_eq!(slow["status"], "failed", "{slow}");
+    assert_eq!(slow["connections"], 1, "{slow}");
+    assert!(start.elapsed() < Duration::from_secs(2), "{slow}");
+    assert!(!requests().contains("/after-expiry"));
+    runtime.timeout = Duration::from_secs(8);
+
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/challenge"));
+    let challenge = runtime.execute("web_search", json!({"query":"Provider verification"}));
+    assert_eq!(challenge["http_status"], 200, "{challenge}");
+    assert_eq!(
+        challenge["error"], "Search provider returned an access challenge",
+        "{challenge}"
+    );
+    assert_eq!(challenge["fallback"]["provider"], "Bing", "{challenge}");
+    assert!(!requests().contains("/verification-script"));
+
+    runtime.search_fixture_endpoint = Some(format!("{allowed}/navigation-redirect"));
+    let redirect = runtime.execute("web_search", json!({"query":"Outside grant"}));
+    assert_eq!(redirect["http_status"], 302, "{redirect}");
+    assert_eq!(redirect["fallback"]["provider"], "Bing", "{redirect}");
+    assert!(denied_connections().is_empty());
 
     runtime.search_fixture_endpoint = Some(format!("{allowed}/restricted"));
     let restricted = runtime.execute("web_search", json!({"query":"Restricted query"}));
@@ -638,7 +697,7 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
         false
     );
     assert_eq!(requests(), log);
-    assert!(denied_requests().is_empty());
+    assert!(denied_connections().is_empty());
 
     let mut unsupported = Runtime::new(
         project.path(),
@@ -653,7 +712,7 @@ fn lightpanda_search_grant_enforces_https_scope_and_lifetime() {
     assert_eq!(result["executed"], false, "{result}");
     assert_eq!(result["requests"], 0, "{result}");
     assert_eq!(requests(), log);
-    assert!(denied_requests().is_empty());
+    assert!(denied_connections().is_empty());
 }
 
 #[test]

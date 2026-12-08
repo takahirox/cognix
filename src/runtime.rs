@@ -119,16 +119,18 @@ enum PreparedAction {
     Command(PreparedCommand),
     Search {
         command: PreparedCommand,
+        fetch: Fetch,
         engine: Engine,
         query: String,
-        renderer: Option<Box<PreparedCommand>>,
+        browser: bool,
     },
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search { command, .. } => command.fetch.as_ref(),
+            Self::Command(command) => command.fetch.as_ref(),
+            Self::Search { fetch, .. } => Some(fetch),
             Self::Patch(_) => None,
         }
     }
@@ -677,11 +679,22 @@ impl Runtime {
             }
             let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
-            let prepared = PreparedCommand::new(
-                &self.root,
-                vec!["curl".into(), fetch.url().into()],
-                ExecutionPolicy::Sandbox(self.sandbox_mode),
-            )?;
+            let renderer = self
+                .google_lightpanda
+                .as_deref()
+                .filter(|_| engine == Engine::Google);
+            let prepared = if let Some(path) = renderer {
+                if !fetch.is_https() {
+                    return Err("The Google renderer requires an HTTPS search destination".into());
+                }
+                PreparedCommand::lightpanda(&self.root, path)?
+            } else {
+                PreparedCommand::new(
+                    &self.root,
+                    vec!["curl".into(), fetch.url().into()],
+                    ExecutionPolicy::Sandbox(self.sandbox_mode),
+                )?
+            };
             let mut plan = prepared.plan();
             plan.kind = "web search";
             let provider = engine.name();
@@ -691,48 +704,35 @@ impl Runtime {
                 plan.preview
             );
             plan.evidence["search_provider"] = json!(provider);
-            plan.evidence["effective_argv"] = json!(fetch.broker_args());
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            let renderer = if engine == Engine::Google {
-                self.google_lightpanda
-                    .as_deref()
-                    .map(|path| PreparedCommand::lightpanda(&self.root, path))
-                    .transpose()?
-                    .map(Box::new)
-            } else {
-                None
-            };
-            if let Some(renderer) = &renderer {
-                if !fetch.is_https() {
-                    return Err("The Google renderer requires an HTTPS search destination".into());
-                }
-                let evidence = renderer.plan().evidence;
+            if renderer.is_some() {
                 let destination = fetch.destination();
+                let authority = fetch.https_authority().expect("validated HTTPS");
                 plan.preview = format!(
                     "Search provider = {provider}\nSearch query (public information only) = {query:?}\n\
-                     Initial request = {}\nAllowed destination = {destination}\n\
-                     This approval covers up to {} HTTPS GETs to this destination for this search.\n\
-                     Lightpanda runs in private scratch with no direct network access.\n\
+                     Initial request = {}\nAllowed destination = https://{authority}\n\
+                     Lightpanda connects through a local proxy for this search only.\n\
+                     Limits = {} GETs, {} connections, {} tunnel bytes, {} seconds\n\
                      Renderer executable = {}",
                     fetch.url(),
                     renderer::MAX_REQUESTS,
-                    evidence["executable"],
+                    renderer::MAX_CONNECTIONS,
+                    renderer::MAX_TUNNEL_BYTES,
+                    self.timeout.as_secs_f64(),
+                    plan.evidence["executable"],
                 );
                 plan.evidence["restrictions"] = json!(
-                    "HTTPS GETs to the approved origin for this search. Lightpanda has no direct network access."
+                    "Seatbelt permits outbound access to the per-search local CONNECT proxy only."
                 );
+                plan.evidence["working_directory"] = json!("private scratch");
                 plan.evidence["requested_network"] = json!({
-                    "scope":"one search", "initial_request":fetch.scope(),
-                    "destinations":[destination], "method":"GET",
-                    "max_requests":renderer::MAX_REQUESTS,
+                    "scope":"one search", "initial_url":fetch.url(),
+                    "destinations":[destination], "https_client":"Lightpanda",
+                    "max_requests":renderer::MAX_REQUESTS, "max_connections":renderer::MAX_CONNECTIONS,
+                    "max_tunnel_bytes":renderer::MAX_TUNNEL_BYTES, "timeout_ms":self.timeout.as_millis(),
                 });
-                plan.evidence["renderer"] = json!({
-                    "executable":evidence["executable"],
-                    "executable_identity":evidence["executable_identity"],
-                    "direct_network":false,
-                    "working_directory":"private scratch",
-                    "capture_limit_bytes":crate::network::MAX_BROKER_OUTPUT
-                });
+            } else {
+                plan.evidence["effective_argv"] = json!(fetch.broker_args());
             }
             if fallback {
                 self.bing_fallback_query = None;
@@ -740,9 +740,10 @@ impl Runtime {
             return Ok((
                 PreparedAction::Search {
                     command: prepared,
+                    fetch,
                     engine,
                     query: query.into(),
-                    renderer,
+                    browser: renderer.is_some(),
                 },
                 plan,
             ));
@@ -939,45 +940,33 @@ impl Runtime {
             }
             PreparedAction::Search {
                 command,
+                fetch,
                 engine,
                 query,
-                renderer,
+                browser,
             } => {
                 self.check_command_root()?;
-                let google_endpoint = command
-                    .fetch
-                    .as_ref()
-                    .filter(|_| engine == Engine::Google)
-                    .map(|fetch| fetch.endpoint().to_owned());
-                let (mut result, stop_reason) = if let Some(renderer) = renderer {
-                    let initial = command.fetch.as_ref().expect("prepared search GET");
+                let (mut result, stop_reason) = if browser {
+                    #[cfg(test)]
+                    let ca = self.search_fixture_ca.as_deref();
+                    #[cfg(not(test))]
+                    let ca = None;
                     renderer::run(
-                        &renderer,
-                        initial,
+                        &command,
+                        &fetch,
                         &self.cancel,
                         self.timeout,
-                        |fetch, cancel, timeout| {
-                            self.check_network_request(fetch)?;
-                            let command = PreparedCommand::new(
-                                &self.root,
-                                vec!["curl".into(), fetch.url().into()],
-                                ExecutionPolicy::Sandbox(self.sandbox_mode),
-                            )?;
-                            #[cfg(test)]
-                            let command = {
-                                let mut command = command;
-                                command.fixture_ca = self.search_fixture_ca.clone();
-                                command
-                            };
-                            commands::capture_get(command, cancel, timeout)
-                        },
+                        ca,
+                        |request| self.check_network_request(request),
                     )
                 } else {
                     self.search_get(command, engine)?
                 };
                 result["provider"] = json!(engine.name());
-                if let Some((endpoint, reason)) = google_endpoint.zip(stop_reason) {
-                    self.stopped_google_search = Some((endpoint, reason));
+                if engine == Engine::Google
+                    && let Some(reason) = stop_reason
+                {
+                    self.stopped_google_search = Some((fetch.endpoint().into(), reason));
                     if !self.cancel.is_canceled() {
                         result["fallback"] =
                             json!({"provider":"Bing","query":query,"bing_fallback":true});

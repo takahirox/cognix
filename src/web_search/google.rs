@@ -73,6 +73,10 @@ fn destination(href: &str) -> Option<Cow<'_, str>> {
     Some(candidate)
 }
 
+pub(super) fn has_active_challenge(body: &[u8]) -> bool {
+    challenge(&parse_page(&String::from_utf8_lossy(body))) == Some(Challenge::Active)
+}
+
 pub(super) fn prefix_has_challenge(body: &[u8]) -> bool {
     // The capture limit can split a UTF-8 character after an intact marker.
     challenge(&parse_page(&String::from_utf8_lossy(body))).is_some()
