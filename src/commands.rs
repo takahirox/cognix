@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, MAX_BROKER_BODY, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -58,6 +61,7 @@ const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 // macOS system Ruby loads Rake, Minitest and other runtime gems from here.
 const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
+const SYSTEM_CA_BUNDLE: &str = "/private/etc/ssl/cert.pem";
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -120,6 +124,7 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    renderer: bool,
 }
 
 impl PreparedCommand {
@@ -159,7 +164,45 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            renderer: false,
         })
+    }
+
+    pub(crate) fn lightpanda(root: &Path, path: &Path) -> Result<Self, String> {
+        sandbox_available()?;
+        let (invocation, executable, metadata) = Self::resolve_renderer(root, path)?;
+        Ok(Self {
+            argv: vec![path.to_str().ok_or("Lightpanda path must be UTF-8")?.into()],
+            invocation,
+            executable,
+            metadata,
+            root: root.to_owned(),
+            policy: ExecutionPolicy::Sandbox(SandboxMode::ReadOnly),
+            developer_dir: None,
+            fetch: None,
+            broker: false,
+            renderer: true,
+        })
+    }
+
+    fn resolve_renderer(
+        root: &Path,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf, fs::Metadata), String> {
+        let error = "COGNIX_GOOGLE_LIGHTPANDA must be an absolute path to an executable outside the project";
+        if !path.is_absolute() || path.starts_with(root) {
+            return Err(error.into());
+        }
+        let executable = path.canonicalize().map_err(|_| error)?;
+        let metadata = executable.symlink_metadata().map_err(|_| error)?;
+        if executable.starts_with(root)
+            || executable.to_str().is_none()
+            || !metadata.is_file()
+            || metadata.permissions().mode() & 0o111 == 0
+        {
+            return Err(error.into());
+        }
+        Ok((path.to_owned(), executable, metadata))
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), String> {
@@ -259,9 +302,12 @@ impl PreparedCommand {
 
     fn check_executable(&self) -> Result<(), String> {
         let changed = "Command executable changed after preview; command not run";
-        let (invocation, resolved, current) =
+        let (invocation, resolved, current) = if self.renderer {
+            Self::resolve_renderer(&self.root, Path::new(&self.argv[0]))
+        } else {
             Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
-                .map_err(|_| changed)?;
+        }
+        .map_err(|_| changed)?;
         if invocation != self.invocation
             || resolved != self.executable
             || current.dev() != self.metadata.dev()
@@ -286,7 +332,7 @@ fn sandbox_available() -> Result<(), String> {
 }
 
 pub fn sandbox_argv(root: &Path, scratch: &Path, argv: &[String]) -> Result<Vec<String>, String> {
-    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None)
+    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None)
 }
 
 fn wrap_sandbox(
@@ -295,6 +341,7 @@ fn wrap_sandbox(
     argv: &[String],
     mode: SandboxMode,
     socket: Option<&Path>,
+    renderer: Option<(&Path, &RendererControl<'_>)>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -303,7 +350,10 @@ fn wrap_sandbox(
         path.to_str().ok_or("Sandbox paths must be UTF-8")?;
     }
     let workspace_runtime = (mode == SandboxMode::WorkspaceWrite).then_some(SYSTEM_RUBY_GEMS);
-    let readable: Vec<PathBuf> = std::iter::once(root.to_owned())
+    let readable: Vec<PathBuf> = renderer
+        .is_none()
+        .then(|| root.to_owned())
+        .into_iter()
         .chain(std::iter::once(scratch.to_owned()))
         .chain(
             RUNTIME_DIRS
@@ -334,14 +384,25 @@ fn wrap_sandbox(
         )
     });
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
-    // absent for workspace builds and the broker's sandboxed curl client.
-    let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
-        r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#
-    } else {
-        ""
-    };
+    // absent for workspace builds and the sandboxed network clients.
+    let tls_config =
+        if mode == SandboxMode::WorkspaceWrite || socket.is_some() || renderer.is_some() {
+            r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#
+        } else {
+            ""
+        };
+    let renderer = renderer.map_or_else(String::new, |(executable, control)| {
+        // Match the IPv4 listener only. A different service can own the same
+        // port on ::1.
+        let ca = control.ca.unwrap_or(Path::new(SYSTEM_CA_BUNDLE));
+        format!(
+            "(allow file-read* (literal {}) (literal {})) (deny file-read* file-write* (subpath {})) (allow file-write* (literal {})) (allow network-bind network-inbound (local unix-socket (path {}))) (allow network-outbound (remote tcp4 \"localhost:{}\"))",
+            quote(executable), quote(ca), quote(root), quote(control.socket),
+            quote(control.socket), control.proxy_port,
+        )
+    });
     let profile = format!(
-        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {tls_config} {renderer} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
         quote(scratch)
     );
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
@@ -587,7 +648,7 @@ pub(crate) fn run_command(
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
+    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false, None)?;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
@@ -658,28 +719,107 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+    capture_get(prepared, cancel, timeout)?
+        .reply
+        .ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
+}
+
+pub(crate) struct CapturedGet {
+    pub outcome: Value,
+    pub reply: Option<BrokerResponse>,
+    pub incomplete: Option<IncompleteGet>,
+}
+
+pub(crate) struct IncompleteGet {
+    pub status: u16,
+    pub location: Option<Fetch>,
+    pub body_prefix: Vec<u8>,
 }
 
 pub(crate) fn capture_get(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
-) -> Result<(Value, Option<BrokerResponse>), String> {
+) -> Result<CapturedGet, String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    let (mut outcome, mut bytes) = capture(
+        &prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        true,
+        None,
+    )?;
+    if outcome["status"] == "passed" {
+        match fetch.broker_response(&bytes) {
+            Ok(reply) => {
+                return Ok(CapturedGet {
+                    outcome,
+                    reply: Some(reply),
+                    incomplete: None,
+                });
+            }
+            Err(error) => {
+                outcome["status"] = json!("failed");
+                outcome["error"] = json!(error);
+            }
         }
     }
+    // Incomplete responses can still supply status, redirect, and challenge evidence.
+    let header = &bytes[..bytes.len().min(MAX_BROKER_HEADERS)];
+    let incomplete = if let Some(head) = response_head(header) {
+        let status = head.status;
+        let location = fetch.redirect(&head);
+        let body_start = head.body_start;
+        outcome["http_status"] = json!(status);
+        bytes.truncate(body_start + MAX_BROKER_BODY);
+        bytes.drain(..body_start);
+        Some(IncompleteGet {
+            status,
+            location,
+            body_prefix: bytes,
+        })
+    } else {
+        None
+    };
+    Ok(CapturedGet {
+        outcome,
+        reply: None,
+        incomplete,
+    })
+}
+
+pub(crate) struct RendererControl<'a> {
+    pub socket: &'a Path,
+    pub message_limit: usize,
+    pub proxy_port: u16,
+    pub proxy_url: &'a str,
+    pub ca: Option<&'a Path>,
+}
+
+pub(crate) fn run_lightpanda(
+    prepared: &PreparedCommand,
+    control: RendererControl<'_>,
+    cancel: &Cancellation,
+    timeout: Duration,
+) -> Result<(), String> {
+    let (outcome, _) = capture(
+        prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        false,
+        Some(control),
+    )?;
+    if let Some(error) = outcome["error"].as_str() {
+        return Err(error.into());
+    }
+    if outcome["status"] == "limit_reached" {
+        return Err("Lightpanda reached its runtime or output limit".into());
+    }
+    Ok(())
 }
 
 fn capture(
@@ -689,6 +829,7 @@ fn capture(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     broker_reply: bool,
+    renderer_control: Option<RendererControl<'_>>,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -715,7 +856,50 @@ fn capture(
             .map_err(|e| e.to_string())?;
         let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
         let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
-        if let Some(fetch) = &prepared.fetch {
+        if let Some(control) = &renderer_control {
+            let argv = [
+                prepared
+                    .executable
+                    .to_str()
+                    .ok_or("Non-UTF8 Lightpanda path")?,
+                "serve",
+                "--unix-socket",
+                control
+                    .socket
+                    .to_str()
+                    .ok_or("Non-UTF8 renderer control socket")?,
+                "--cdp-max-message-size",
+                &control.message_limit.to_string(),
+                "--cdp-max-connections",
+                "1",
+                "--log-level",
+                "fatal",
+                "--ca-cert",
+                control
+                    .ca
+                    .unwrap_or(Path::new(SYSTEM_CA_BUNDLE))
+                    .to_str()
+                    .ok_or("Non-UTF8 renderer CA path")?,
+                "--http-proxy",
+                control.proxy_url,
+                "--http-max-response-size",
+                &MAX_BROKER_BODY.to_string(),
+            ]
+            .map(str::to_owned);
+            let wrapped = wrap_sandbox(
+                root,
+                &scratch,
+                &argv,
+                SandboxMode::ReadOnly,
+                None,
+                Some((&prepared.executable, control)),
+            )?;
+            command = Command::new(&wrapped[0]);
+            command
+                .current_dir(&scratch)
+                .stdin(Stdio::null())
+                .args(&wrapped[1..]);
+        } else if let Some(fetch) = &prepared.fetch {
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
             // this boundary. The reviewed URL is the only outbound request.
@@ -749,6 +933,7 @@ fn capture(
                 &argv,
                 mode,
                 broker.map(|(socket, _)| socket),
+                None,
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -771,6 +956,9 @@ fn capture(
         ]);
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
+        }
+        if renderer_control.is_some() {
+            command.env("LIGHTPANDA_DISABLE_TELEMETRY", "true");
         }
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
@@ -1018,6 +1206,87 @@ fn capture(
 #[cfg(all(test, target_os = "macos"))]
 mod descriptor_tests {
     use super::*;
+
+    #[test]
+    fn renderer_sandbox_blocks_direct_tcp_and_other_unix_sockets() {
+        use std::{net::TcpListener, os::unix::net::UnixListener};
+
+        let scratch = tempfile::tempdir_in("/private/tmp").unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let control = RendererControl {
+            socket: &scratch.path().join("cdp"),
+            message_limit: 0,
+            proxy_port: proxy.local_addr().unwrap().port(),
+            proxy_url: "",
+            ca: None,
+        };
+        let ipv6 = TcpListener::bind(("::1", control.proxy_port)).unwrap();
+        ipv6.set_nonblocking(true).unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let other_socket = scratch.path().join("other");
+        let unix = UnixListener::bind(&other_socket).unwrap();
+        unix.set_nonblocking(true).unwrap();
+        let address = format!("https://{}/", tcp.local_addr().unwrap());
+        let ipv6_address = format!("https://{}/", ipv6.local_addr().unwrap());
+        let proxy_address = format!("http://{}/", proxy.local_addr().unwrap());
+        for (url, socket, expected) in [
+            (&address[..], None, 7),
+            (&ipv6_address[..], None, 7),
+            ("http://localhost/", Some(&other_socket), 7),
+            (&proxy_address[..], None, 28),
+        ] {
+            let mut argv = vec![
+                CURL.into(),
+                "--disable".into(),
+                "--noproxy".into(),
+                "*".into(),
+                "--max-time".into(),
+                "0.2".into(),
+                "--silent".into(),
+                "--show-error".into(),
+            ];
+            if let Some(socket) = socket {
+                argv.extend(["--unix-socket".into(), socket.to_str().unwrap().into()]);
+            }
+            argv.push(url.into());
+            let wrapped = wrap_sandbox(
+                project.path(),
+                scratch.path(),
+                &argv,
+                SandboxMode::ReadOnly,
+                None,
+                Some((Path::new(CURL), &control)),
+            )
+            .unwrap();
+            let output = Command::new(&wrapped[0])
+                .args(&wrapped[1..])
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(proxy.accept().is_ok());
+        assert_eq!(
+            ipv6.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            tcp.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            unix.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn descriptor_sanitization_fails_closed_and_preserves_spawn_errors() {

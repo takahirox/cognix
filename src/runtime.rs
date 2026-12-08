@@ -5,7 +5,7 @@ use crate::{
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED},
+    web_search::{Engine, SEARXNG_UNCONFIGURED, renderer},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,9 +45,14 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub searxng_url: Option<String>,
+    pub google_lightpanda: Option<PathBuf>,
     search_engine: Option<Engine>,
+    stopped_google_search: Option<(String, &'static str)>,
+    bing_fallback_query: Option<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
+    #[cfg(test)]
+    search_fixture_ca: Option<PathBuf>,
     human_decisions: Vec<Value>,
     denied_gets: BTreeSet<String>,
     auto_denied: bool,
@@ -112,13 +117,20 @@ struct PreparedPatch {
 enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
-    Search(PreparedCommand, Engine),
+    Search {
+        command: PreparedCommand,
+        fetch: Fetch,
+        engine: Engine,
+        query: String,
+        browser: bool,
+    },
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search(command, _) => command.fetch.as_ref(),
+            Self::Command(command) => command.fetch.as_ref(),
+            Self::Search { fetch, .. } => Some(fetch),
             Self::Patch(_) => None,
         }
     }
@@ -258,9 +270,14 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             searxng_url: None,
+            google_lightpanda: None,
             search_engine: None,
+            stopped_google_search: None,
+            bing_fallback_query: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
+            #[cfg(test)]
+            search_fixture_ca: None,
             human_decisions: vec![],
             denied_gets: BTreeSet::new(),
             auto_denied: false,
@@ -638,7 +655,11 @@ impl Runtime {
         }
         Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
-    fn prepare(&self, name: &str, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
         if self.auto_denied {
             return Err("An action was denied. A new user request is required before proposing more actions".into());
@@ -647,24 +668,85 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let (engine, endpoint) = self.search_route()?;
+            let (mut engine, endpoint) = self.search_route()?;
             let query = args["query"].as_str().unwrap();
+            let fallback = args["bing_fallback"] == true;
+            if fallback {
+                if engine != Engine::Google || self.bing_fallback_query.as_deref() != Some(query) {
+                    return Err("No Bing fallback is available for this query".into());
+                }
+                engine = Engine::Bing;
+            }
             let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
-            let prepared = PreparedCommand::new(
-                &self.root,
-                vec!["curl".into(), fetch.url().into()],
-                ExecutionPolicy::Sandbox(self.sandbox_mode),
-            )?;
+            let renderer = self
+                .google_lightpanda
+                .as_deref()
+                .filter(|_| engine == Engine::Google);
+            let prepared = if let Some(path) = renderer {
+                if !fetch.is_https() {
+                    return Err("The Google renderer requires an HTTPS search destination".into());
+                }
+                PreparedCommand::lightpanda(&self.root, path)?
+            } else {
+                PreparedCommand::new(
+                    &self.root,
+                    vec!["curl".into(), fetch.url().into()],
+                    ExecutionPolicy::Sandbox(self.sandbox_mode),
+                )?
+            };
             let mut plan = prepared.plan();
             plan.kind = "web search";
+            let provider = engine.name();
+            let route = if fallback { " (Google fallback)" } else { "" };
             plan.preview = format!(
-                "Search query (public information only) = {query:?}\n{}",
+                "Search provider = {provider}{route}\nSearch query (public information only) = {query:?}\n{}",
                 plan.preview
             );
-            plan.evidence["effective_argv"] = json!(fetch.broker_args());
+            plan.evidence["search_provider"] = json!(provider);
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared, engine), plan));
+            if renderer.is_some() {
+                let destination = fetch.destination();
+                let authority = fetch.https_authority().expect("validated HTTPS");
+                plan.preview = format!(
+                    "Search provider = {provider}\nSearch query (public information only) = {query:?}\n\
+                     Initial request = {}\nAllowed destination = https://{authority}\n\
+                     Lightpanda connects through a local proxy for this search only.\n\
+                     Limits = {} GETs, {} connections, {} tunnel bytes, {} seconds\n\
+                     Renderer executable = {}",
+                    fetch.url(),
+                    renderer::MAX_REQUESTS,
+                    renderer::MAX_CONNECTIONS,
+                    renderer::MAX_TUNNEL_BYTES,
+                    self.timeout.as_secs_f64(),
+                    plan.evidence["executable"],
+                );
+                plan.evidence["restrictions"] = json!(
+                    "Seatbelt permits outbound access to the per-search local CONNECT proxy only."
+                );
+                plan.evidence["working_directory"] = json!("private scratch");
+                plan.evidence["requested_network"] = json!({
+                    "scope":"one search", "initial_url":fetch.url(),
+                    "destinations":[destination], "https_client":"Lightpanda",
+                    "max_requests":renderer::MAX_REQUESTS, "max_connections":renderer::MAX_CONNECTIONS,
+                    "max_tunnel_bytes":renderer::MAX_TUNNEL_BYTES, "timeout_ms":self.timeout.as_millis(),
+                });
+            } else {
+                plan.evidence["effective_argv"] = json!(fetch.broker_args());
+            }
+            if fallback {
+                self.bing_fallback_query = None;
+            }
+            return Ok((
+                PreparedAction::Search {
+                    command: prepared,
+                    fetch,
+                    engine,
+                    query: query.into(),
+                    browser: renderer.is_some(),
+                },
+                plan,
+            ));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
@@ -697,6 +779,13 @@ impl Runtime {
         }
         if self.denied_gets.contains(fetch.url()) {
             return Err("This HTTP(S) GET was previously refused in this session".into());
+        }
+        if let Some((_, reason)) = self
+            .stopped_google_search
+            .as_ref()
+            .filter(|(endpoint, _)| endpoint == fetch.endpoint())
+        {
+            return Err(format!("Google search stopped for this session. {reason}"));
         }
         Ok(())
     }
@@ -849,30 +938,82 @@ impl Runtime {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
             }
-            PreparedAction::Search(command, engine) => {
+            PreparedAction::Search {
+                command,
+                fetch,
+                engine,
+                query,
+                browser,
+            } => {
                 self.check_command_root()?;
-                let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
-                if let Some(reply) = reply {
-                    if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
+                let (mut result, stop_reason) = if browser {
+                    #[cfg(test)]
+                    let ca = self.search_fixture_ca.as_deref();
+                    #[cfg(not(test))]
+                    let ca = None;
+                    renderer::run(
+                        &command,
+                        &fetch,
+                        &self.cancel,
+                        self.timeout,
+                        ca,
+                        |request| self.check_network_request(request),
+                    )
+                } else {
+                    self.search_get(command, engine)?
+                };
+                result["provider"] = json!(engine.name());
+                if engine == Engine::Google
+                    && let Some(reason) = stop_reason
+                {
+                    self.stopped_google_search = Some((fetch.endpoint().into(), reason));
+                    if !self.cancel.is_canceled() {
+                        result["fallback"] =
+                            json!({"provider":"Bing","query":query,"bing_fallback":true});
+                        self.bing_fallback_query = Some(query);
                     }
-                    let result = engine.result(reply);
-                    if self.cancel.is_canceled() {
-                        outcome["status"] = json!("canceled");
-                        return Ok(outcome);
-                    }
-                    return Ok(result);
                 }
-                if outcome["error"].is_null() && outcome["status"] != "canceled" {
-                    outcome["error"] = json!(
-                        "Could not complete search GET. Check the endpoint and action limits."
-                    );
+                if self.cancel.is_canceled() {
+                    result["status"] = json!("canceled");
+                    result.as_object_mut().unwrap().remove("results");
                 }
-                Ok(outcome)
+                Ok(result)
             }
         }
+    }
+
+    fn search_get(
+        &self,
+        command: PreparedCommand,
+        engine: Engine,
+    ) -> Result<(Value, Option<&'static str>), String> {
+        let commands::CapturedGet {
+            mut outcome,
+            reply,
+            incomplete,
+        } = commands::capture_get(command, &self.cancel, self.timeout)?;
+        if self.cancel.is_canceled() {
+            return Ok((outcome, None));
+        }
+        if let Some(reply) = reply {
+            return Ok(engine.result(&reply));
+        }
+        let stop_reason = incomplete.and_then(|response| {
+            engine.incomplete_response_restriction(
+                response.status,
+                response.location.as_ref(),
+                &response.body_prefix,
+            )
+        });
+        if let Some(reason) = stop_reason {
+            outcome["status"] = json!("failed");
+            outcome["error"] = json!(reason);
+        }
+        if outcome["error"].is_null() {
+            outcome["error"] =
+                json!("Could not complete search GET. Check the endpoint and action limits.");
+        }
+        Ok((outcome, stop_reason))
     }
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
@@ -895,6 +1036,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.evidence["requested_network"]["scope"] == "one search" { "This search can send multiple HTTPS GETs to its approved destination during this action" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) GET transmits request data to a new destination for this action" }
                 else { "This command is outside the fixed inspection exemption and can execute project code" }})
     }

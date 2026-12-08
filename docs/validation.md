@@ -460,3 +460,449 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #46 Google CLI verification
+
+The maintainer confirmed permission to use the direct Google Search HTML
+endpoint. Before implementation, a GET to `www.google.com/search` for
+`git installation documentation` returned HTTP 200 with a JavaScript
+interstitial and no organic results. The interstitial contained a meta refresh
+to `/httpservice/retry/enablejs`.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | Blocked by Google. The installed CLI exposed `web_search` and sent one manually approved GET for `Git official installation documentation`. Google returned HTTP 200 and Cognix reported an access challenge. The CLI exited 1. |
+| AC2 | Blocked by the same challenge. Local Ollama 0.34.4 with `qwen3-coder:30b` chose the search query from the topic. The search yielded no documentation URL, so a documentation GET was never proposed. |
+| AC3 | Passed. The all-target Cargo suite passed 169 tests, with the opt-in local reviewer evaluation skipped. It covered Google selection, organic result parsing, result and response limits, provider failures and challenges, and the Bing, SearXNG, and approval regressions. The README documents Google selection and verification. |
+
+Reproduce the installed CLI trial from this checkout with `qwen3-coder:30b`
+available locally. Approve the search and review any proposed documentation GET
+separately.
+
+```sh
+trial=$(mktemp -d)
+mkdir "$trial/project"
+cargo install --locked --offline --path . --bin cognix --root "$trial/install"
+env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If you find the official documentation, use run_command with ["curl", URL] to read the result you selected. Report the search query, result URL, and GET HTTP status. If the search fails or the official documentation is absent, report the outcome and stop.'
+```
+
+AC1 and AC2 can be verified once the authorized Google route returns organic
+HTML results to the CLI's GET.
+
+### December 3, 2026 follow-up on Draft PR #47
+
+SearXNG's `google_request` sets `q`, `hl`, `ie` and `oe` when building the
+first-page search URL. Cognix already set `q` and `hl=en` and now explicitly
+requests UTF-8 input and output. The trial used Cognix's existing brokered GET
+and client identity. [Maintainer direction](https://github.com/takahirox/cognix/issues/46#issuecomment-7371642513) ·
+[Pinned SearXNG Google engine](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/engines/google.py)
+
+SearXNG's `response_dom` checks for provider challenges and handles an
+optional XML declaration before parsing. Cognix's existing HTML5 parser
+already accepts the declaration, and challenge classification still happens
+before result extraction. SearXNG's `response` reads result cards from
+`div.zMzFAb`, with `a.fuLhoc` links, `span.CVA68e` titles, and snippets in
+`span.FrIlee > span.fYyStc` excluding `YVIcad` labels. Cognix now recognizes
+that structure alongside its existing `#search` heading-based cards and uses
+its existing destination validation and result bounds. Live organic HTML
+was unavailable in the trial below, so the test uses a synthetic fixture
+that represents the markup described by the pinned engine.
+[Organic card fixture](../tests/fixtures/web_search/google-organic-cards.html)
+
+Ran one installed CLI trial on macOS (Apple M4 Max) with local Ollama 0.34.4
+and the installed `qwen3-coder:30b` model. The task gave Ollama the topic and
+it chose `Git official installation documentation`. The one manually approved
+GET used the following URL.
+
+```text
+https://www.google.com/search?q=Git+official+installation+documentation&hl=en&ie=utf8&oe=utf8
+```
+
+Google returned HTTP 200. The CLI exited 1 with the following tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"http_status":200,"status":"failed"}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | Blocked by the access challenge. The installed CLI exposed `web_search` and executed the approved query. It returned zero organic results. |
+| AC2 | Not run. The challenge yielded no documentation URL, so Ollama proposed no documentation GET and there is no documentation HTTP status. The trial ended after the challenge. |
+| AC3 | Passed. `cargo test --locked --offline --all-targets` passed 172 tests with one opt-in local reviewer evaluation ignored. Coverage includes the encoded Google query, both result layouts, request and result bounds, Google denial, throttling and challenge paths, Bing default, configured SearXNG, and separate approvals. |
+
+Rustfmt, Clippy with warnings denied, the documentation checker, and the Git
+whitespace check also passed.
+
+Commands used, with the temporary directory generated by `mktemp`. At the
+CLI prompt, approve the one public search query. Review any documentation
+GET separately if the search returns the official result.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+trial=$(mktemp -d /tmp/cognix-google-46.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir "$trial/target"
+timeout 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If an organic result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the search query, result URL, and GET HTTP status. If search fails, is challenged, is denied, is throttled, or has no official documentation result, report the outcome and stop.'
+```
+
+### December 3, 2026 isolated SearXNG comparison
+
+Ran one Google web search on the same macOS arm64 development machine for
+`Git official installation documentation`. The restored Cognix tree matched
+Draft PR #47 head `4ad9a816338e26cc1fadcc865241a6f551a268de`. Upstream SearXNG
+`master` resolved to `21ec6283bd8708c3a8c732a6e3d2bcc232957bba`.
+[Maintainer direction](https://github.com/takahirox/cognix/pull/47#issuecomment-7372911836)
+
+| Trial | HTTP status | Content type | Classification | Organic results |
+| --- | --- | --- | --- | --- |
+| Prior approved Cognix GET | 200 | Unrecorded | JavaScript/access challenge | 0 |
+| SearXNG Google web | 403 | `text/html; charset=UTF-8` | Explicit access denial | 0 |
+
+The diagnostic read status and content type before result extraction. SearXNG
+received 1,769 body bytes over HTTP/2. The 403 ended the probe before the engine
+result parser ran. The probe sent one request and followed zero redirects.
+
+The temporary checkout used CPython 3.13.13 and the upstream
+`requirements.txt`, including `curl_cffi==0.17.0`. The setup commands were
+run from the upstream checkout. The settings file inherited upstream settings
+with only Google enabled and set a 15-second request timeout and zero retries.
+
+```sh
+uv --no-cache venv --python 3.13 ../venv
+UV_HTTP_RETRIES=0 timeout 45 uv --no-cache pip install --python ../venv/bin/python -r requirements.txt
+SEARXNG_SETTINGS_PATH=../settings.yml PYTHONPATH=. timeout 25 ../venv/bin/python ../probe.py --live
+```
+
+The temporary `probe.py` loaded only the Google engine and initialized its
+network directly using bundled engine traits. It called
+`OnlineProcessor.get_params` for an English first-page search, then the engine's
+`request` and `OnlineProcessor._send_http_request`. This avoided web-server
+startup and unrelated engine or traits fetches. The probe disabled the default
+Chrome impersonation, required a direct connection, retained HTTP error
+responses for classification, capped the download at 4 MiB, and guarded the
+transport against a second request.
+[Google engine](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/engines/google.py) ·
+[Online processor](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/search/processors/online.py) ·
+[HTTP client](https://github.com/searxng/searxng/blob/21ec6283bd8708c3a8c732a6e3d2bcc232957bba/searx/network/client.py)
+
+Both used a direct HTTPS GET to `www.google.com/search` with the same
+`q`, `hl=en`, `ie=utf8`, and `oe=utf8`. The full SearXNG request URL was
+
+```text
+https://www.google.com/search?q=Git+official+installation+documentation&sca_esv=1&hl=en&lr=lang_en&cr=&ie=utf8&oe=utf8&adtest=on&adtest-useragent=SAMSUNG-GT-S5230&adtest=preview
+```
+
+The stock SearXNG builder added the locale and ad-test query fields and set
+`FORBID_REUSE`. It passed empty request header and cookie maps to its
+`curl_cffi` transport (bundled libcurl 8.23.0 and BoringSSL). The
+`adtest-useragent` value was a query field. Cognix's approved GET used macOS
+`/usr/bin/curl` (8.7.1, SecureTransport and LibreSSL), with its fixed broker
+arguments and no custom headers or cookies. The comparison establishes a
+retrieval failure on each path and leaves the effect of individual request
+differences undetermined.
+
+AC1 remains blocked. The maintainer needs a Google-authorized endpoint and
+access configuration that actually serves organic HTML through an ordinary
+GET from the development machine. AC2 was not run because neither trial
+yielded a documentation URL for a separately approved GET.
+
+### December 8, 2026 Lightpanda and Bing fallback follow-up
+
+The restored GitWeave commit had the same tree as Draft PR #47 head
+`96d072d0e19ddcbdccb66e801e5671412a460530`. This follow-up keeps network
+access on the existing one-request HTTPS GET path. Optional Lightpanda
+rendering runs only on an approved HTML response that has neither
+recognized results nor a verification response. The renderer uses the
+remaining action timeout, a private scratch directory, a bounded capture,
+and a sandbox with network access disabled.
+[Issue direction](https://github.com/takahirox/cognix/issues/46#issuecomment-7511257958) ·
+[Earlier browser comparison](https://github.com/takahirox/cognix/pull/47#issuecomment-7511266208)
+
+Original synthetic fixtures reproduce the two observed response shapes.
+The [results fixture](../tests/fixtures/web_search/google-rendered-results.html)
+passes with a stale `noscript` retry marker and an explicit destination in a
+Google link. The opaque token, its displayed breadcrumb and a nested Google
+wrapper yield no destination. The
+[verification fixture](../tests/fixtures/web_search/google-rendered-verification.html)
+stops the Google route even if result markup is also present. The opt-in
+macOS test used Lightpanda `1.1.0-nightly.12985+4a7461030` to execute inline
+JavaScript from the approved loopback response. It extracted the fixture
+destination, and the unapproved loopback URL received zero requests.
+
+The installed CLI trial ran on macOS 27.2.1 arm64 with Rust 1.94.0,
+Ollama 0.34.4 and the installed `qwen3-coder:30b` model. Ollama chose
+`official Git installation documentation`. The single approved Google GET
+used this URL.
+
+```text
+https://www.google.com/search?q=official+Git+installation+documentation&hl=en&ie=utf8&oe=utf8
+```
+
+The trial exited 1 and recorded the following Google tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"fallback":{"bing_fallback":true,"provider":"Bing","query":"official Git installation documentation"},"http_status":200,"provider":"Google","status":"failed"}
+```
+
+Cognix classified the original GET response before rendering. Ollama
+proposed the Bing fallback for the same query despite the trial's stop
+instruction. Cognix displayed Bing and the query at a separate approval
+prompt, and the declined action recorded `{"executed":false,"status":"denied"}`.
+An initial launch without foreground timeout handling canceled at the
+approval prompt and recorded no executed search.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Fail.** The installed CLI exposed `web_search` and made the approved request. Google returned an HTTP 200 access challenge and zero organic results. Resume once the approved GET returns organic content or HTML the isolated renderer can process without a challenge. |
+| AC2 | **Not run.** Ollama chose a query from the topic. The challenge yielded no documentation URL, so there was no separately approved documentation GET or documentation HTTP status. |
+| AC3 | **Pass.** The parser fixtures, Google session-stop checks and separate Bing fallback approval and denial passed. The suite also exercises Bing default, configured SearXNG, request bounds and existing approvals. The README describes the optional renderer. |
+
+`cargo test --locked --offline --all-targets` passed 175 tests with two
+opt-in tests skipped. The Lightpanda fixture passed in a separate run.
+The local reviewer evaluation was not run. Rustfmt, Clippy with warnings
+denied, the documentation checker and the Git whitespace check passed.
+
+To reproduce, use a locally installed Lightpanda build and Ollama model.
+Set `lightpanda` to the renderer's absolute path outside the project. Review
+the Google query and any proposed documentation GET as separate actions.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /tmp/cognix-46-live.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once to find the official Git installation documentation. Choose the search query yourself. If an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the search query, result URL, and GET HTTP status. If Google search fails, is challenged, is denied, is throttled, or has no official documentation result, report the outcome and stop.'
+```
+
+The separate renderer fixture can be run without live Google access.
+
+```sh
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_renders_only_the_approved_google_response -- --ignored --exact
+```
+
+### December 8, 2026 search-scoped Google renderer
+
+The initial approval shows the query, Google, and the exact HTTPS destination.
+Cognix runs Lightpanda under Seatbelt with a private Unix socket for browser
+control. Cognix handles each permitted HTTPS GET through the existing curl
+transport and checks the destination again before another GET. The trial used
+Lightpanda `1.1.0-nightly.12985+4a7461030` on macOS arm64.
+[Maintainer clarification](https://github.com/takahirox/cognix/issues/46#issuecomment-7512937539)
+
+The synthetic HTTPS fixture recorded five requests on its approved origin after
+one manual approval. It included a same-origin redirect and its target. The
+unapproved origin received zero requests from a direct subresource or a redirect.
+A second denied search left the fixture log unchanged. The request-cap fixture
+recorded exactly 16 GETs. An HTTP 429 on a subresource stopped Google for the
+session and offered Bing. An unsupported renderer issued zero GETs. The
+Seatbelt test separately confirmed that direct TCP and unrelated Unix sockets
+received no connections.
+
+The installed CLI displayed the search tool and asked for approval of
+`official Git installation documentation`, chosen by `qwen3-coder:30b`
+through Ollama 0.34.4. The approved destination was
+`https://www.google.com:443`. The CLI exited 1 and recorded this tool result.
+
+```json
+{"error":"Search provider returned an access challenge","executed":true,"fallback":{"bing_fallback":true,"provider":"Bing","query":"official Git installation documentation"},"http_status":200,"provider":"Google","renderer":"Lightpanda","requests":1,"status":"failed"}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Fail.** The installed CLI exposed `web_search` and sent one request for the approved query. Google returned an HTTP 200 access challenge and zero organic results. |
+| AC2 | **Blocked.** The local model chose the query. The search supplied no official URL, so no documentation GET was proposed or sent and there is no documentation HTTP status. No Bing request was sent. |
+| AC3 | **Pass.** The 176 default tests passed with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately. The regression suite covered Bing default, configured SearXNG, Google challenge and organic result discrimination, and approval behavior. |
+
+To reproduce the live trial, use an installed model, a Lightpanda executable
+with Unix-socket CDP support, and a local Ollama server. Approve the Google
+search once. If Google returns an official result, review the proposed
+documentation GET separately.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /private/tmp/cognix-46-scoped.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Use web_search once to find the official Git installation documentation. Choose the search query yourself. Only if an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the query, URL, and GET HTTP status. If Google is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop. Do not call the Bing fallback.'
+```
+
+To run the local HTTPS fixture without contacting Google, use the same
+Lightpanda executable and ensure Python 3 is on the path.
+
+```sh
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_search_grant_enforces_https_scope_and_lifetime -- --ignored --exact
+```
+
+### December 8, 2026 Lightpanda HTTPS client
+
+The installed CLI ran once on macOS arm64 with Ollama 0.34.4,
+`qwen3-coder:30b`, and Lightpanda `1.1.0-nightly.12985+4a7461030`.
+The manual approval showed `Git official installation documentation` and
+`https://www.google.com:443`. Lightpanda made one approved HTTPS GET through
+Cognix's local CONNECT proxy. Google returned HTTP 200 and Cognix reported an
+unrecognized results page. The search yielded zero usable links, and the CLI
+exited 1. This response did not establish whether the page was a verification
+challenge. The trial ended after that search. [Maintainer clarification](https://github.com/takahirox/cognix/issues/46#issuecomment-7518395520)
+
+```json
+{"connections":1,"error":"Search provider returned an unrecognized results page","executed":true,"http_status":200,"https_client":"Lightpanda","provider":"Google","renderer":"Lightpanda","requests":1,"status":"failed","tunnel_bytes":55989}
+```
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Open.** The installed CLI exposed `web_search` and completed the approved Lightpanda request. Google supplied no usable organic links. |
+| AC2 | **Blocked by AC1.** There was no discovered official URL and no documentation GET. Bing is a separate option and was not sent in this trial. |
+| AC3 | **Pass.** The 180 default tests passed with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately. Rustfmt, Clippy, the documentation checker, and whitespace checks passed. |
+
+The local HTTPS fixture recorded five TLS GETs to its approved origin after one
+approval, including a same-origin redirect and its target. An unapproved
+origin accepted zero TCP connections from a subresource or either redirect.
+The Seatbelt probe allowed the proxy port on IPv4 and blocked direct
+connections to another IPv4 port, to the same port on IPv6, and to an unrelated
+Unix socket. The final IPv4-only Seatbelt rule and preservation of earlier
+URL refusals were verified locally after the single live trial. Proxy tests
+independently rejected other authorities and invalid CONNECT requests, exercised
+the connection and combined transfer caps, and confirmed that expiry closed the
+listener and both ends of an active tunnel. The browser fixture also covered the
+GET and rendered-output limits, expiry, a denied approval, HTTP 429, and a
+verification page whose script never loaded.
+
+Run the local checks with Python 3 on the path and an installed Lightpanda build
+that supports Unix-socket CDP, Fetch request and response interception, and
+HTTP proxies.
+
+```sh
+lightpanda=/absolute/path/to/lightpanda
+cargo test --locked --offline --all-targets
+COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" cargo test --locked --offline --lib \
+  runtime::tests::lightpanda_search_grant_enforces_https_scope_and_lifetime -- --ignored --exact
+```
+
+For an authorized installed-CLI trial, use a compatible local Ollama server and
+installed model. Review the displayed Google query and destination before
+approving. Review any proposed documentation GET separately.
+
+```sh
+trial=$(mktemp -d /private/tmp/cognix-46-connect.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30 \
+  --task 'Call web_search once with the exact query "Git official installation documentation". If an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the query, discovered URL and GET HTTP status. If the search is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop. If Cognix offers Bing, mention it as a separately approved option without calling it.'
+```
+
+### December 8, 2026 organic headings and Google redirect links
+
+The [revised Issue #46](https://github.com/takahirox/cognix/issues/46) accepts
+a valid Google HTTPS result redirect when extraction cannot determine its final
+URL. The earlier standalone Lightpanda page, inspected offline, had ten organic
+cards and a retained `noscript` retry marker. The parser identified all ten
+cards and returned five results under the existing result cap. The first was
+“Install - Git.” All five returned links pointed to the Google HTTPS redirect
+endpoint. The [synthetic fixture](../tests/fixtures/web_search/google-lightpanda-organic.html)
+reproduces the card layout and redirect shape.
+
+The one installed-CLI trial used macOS arm64, Lightpanda
+`1.1.0-nightly.12985+4a7461030`, local Ollama `0.34.4`, and the installed
+`qwen3-coder:30b` model. The CLI exposed `web_search` and requested approval
+for `Git official installation documentation` at `www.google.com:443`, with
+caps of 16 GETs, 16 connections, 4 MiB of tunnel traffic and 30 seconds.
+The search was approved. The local observer expected a JSON event and lost
+the terminal report, so the saved evidence establishes the approval but
+cannot establish the HTTP status, page type, result count, or whether Google
+restricted access. The session ended via `/exit` with exit code 0. That exit
+status reports the interactive exit and does not establish search success.
+The final code prints the structural summary in successful CLI reports as
+well as in Google page failures.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Unverified.** The installed CLI exposed `web_search` and the query was approved. The live search outcome is unavailable because the observer lost the report. The standalone saved page passed the offline parser check. |
+| AC2 | **Not run.** The observer stopped before it could establish the selected result. There was no approved redirect resolution, validated final URL, documentation GET or documentation HTTP status. |
+| AC3 | **Pass locally.** The synthetic fixtures cover the new and existing layouts, direct and opaque result links, genuine verification, denial, throttling, malformed input and inert retry markup. The default suites cover Bing selection, configured SearXNG, separate Bing and documentation approvals, and scoped redirect handling. The opt-in Lightpanda HTTPS fixture passed with the existing destination, lifetime and transfer controls. |
+
+`cargo test --locked --offline --all-targets` passed 185 tests with two opt-in
+tests skipped. The Lightpanda HTTPS fixture passed separately. Rustfmt, Clippy
+with warnings denied, the documentation checker, and Git whitespace checks
+passed.
+
+Use the interactive CLI to review the evidence after each action. Run Ollama on
+loopback with the model already installed and use a Lightpanda build with
+Unix-socket CDP, Fetch interception and HTTP CONNECT support.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /private/tmp/cognix-46-organic.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30
+```
+
+Ask the agent to call `web_search` once with
+`Git official installation documentation`, report the official result's
+title and URL, and wait. Review the Google query, destination and limits before
+approval. Record the HTTP status, result count and page structure from the
+CLI report. Stop on verification, denial or throttling. If the selected result
+is a Google redirect, ask for one `run_command` with `["curl", URL]` and
+approve that exact Google URL. Verify the reported HTTPS `Location` belongs
+to the official documentation before asking for the final `["curl", URL]`.
+Review the final GET separately and record its HTTP status. Keep the evidence
+local and omit opaque query data from shared records.
+
+### December 8, 2026 installed CLI trial with transcript capture
+
+The installed CLI was built from `c7f9dbfa49136c1a775a2bc71e27f803c6eaae32`
+using the interactive command above on macOS arm64, with Ollama 0.34.4,
+`qwen3-coder:30b`, and Lightpanda `1.1.0-nightly.12985+4a7461030`.
+Before the live trial, a synthetic interactive child verified that the
+recorder saved stdout and stderr as they arrived. It captured plain terminal
+lines, structured success and error events, prompts split across writes,
+and a final stderr line without a newline. The recorder also stopped a
+synthetic output burst at 128 KiB. The live transcript stayed in a private
+local file. It captured the approval prompt and plain failure status on the
+same line, followed by the CLI's detailed tool report.
+
+The agent proposed one search for `Git official installation documentation`.
+Manual approval covered `www.google.com:443` for that search with the
+displayed bounds of 16 GETs, 16 connections, 4 MiB of tunnel traffic, and
+30 seconds. Lightpanda sent one HTTPS GET through one tunnel connection.
+The CLI recorded 56,096 bytes of tunnel traffic and HTTP 200. It classified
+the response as a verification page with zero organic cards, a retry marker
+in `noscript`, and no active verification marker. Cognix reported an access
+challenge, paused the Google route, and offered a separate Bing search. The
+trial ended at that point.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Blocked by Google verification.** The installed CLI exposed `web_search` and executed the approved query, but the response yielded zero organic cards. |
+| AC2 | **Blocked before result selection.** The challenge left the agent without an official result to resolve or retrieve. |
+| AC3 | **Pass locally.** `cargo test --locked --offline --all-targets` passed 185 tests with two opt-in tests skipped. The opt-in Lightpanda HTTPS fixture passed separately, including one approval for multiple requests and rejection of unapproved destinations. Rustfmt, Clippy with warnings denied, the documentation checker, and Git whitespace checks also passed. |

@@ -266,6 +266,35 @@ searches Bing directly using `web_search`. Direct Bing search requires no
 search server, account, or API key. Set `COGNIX_SEARCH_ENGINE=bing` to use
 Bing even when a SearXNG endpoint is configured.
 
+Set `COGNIX_SEARCH_ENGINE=google` to use Google directly. Cognix sends an
+approved HTTPS GET to `www.google.com/search` and parses organic links from
+the results page. Use this route where Google has authorized direct access.
+
+On macOS, set `COGNIX_GOOGLE_LIGHTPANDA` to the absolute path of a trusted
+[Lightpanda executable](https://lightpanda.io/docs/reference/cli/serve)
+outside the project. The build must support Unix-socket CDP, Fetch request
+and response interception, and HTTP proxies. Manual approval shows the query,
+Google, and the exact destination `https://www.google.com:443`. Lightpanda
+establishes its own HTTPS session through Cognix's local CONNECT proxy.
+Seatbelt confines the browser to private scratch, a private CDP socket, and
+the proxy's IPv4 loopback port. The proxy accepts connections only to the
+approved host and port. The search allows up to 16 GETs and 16 proxy
+connections, with a 4 MiB combined encrypted transfer limit and bounded
+rendered output. The browser and proxy stop when the search ends or the
+command timeout expires. If the required controls cannot start, the renderer
+fails closed. Cognix returns the title and URL from recognized organic
+results. It preserves a well-formed Google HTTPS result redirect when the
+link has no explicit destination. Displayed breadcrumbs are untrusted text.
+The search report includes a structural summary with the page classification,
+recognized card count, and verification markers.
+
+Cognix reports access denials, verification pages (including JavaScript
+interstitials), and rate limits distinctly and stops Google search for the
+session. It then offers one Bing fallback for the same query. The fallback is a
+separate `web_search` call with `bing_fallback: true` and goes through the
+session approval policy. Manual approval shows Bing and the query before any
+request. Search results identify the provider.
+
 To use SearXNG, set `COGNIX_SEARXNG_URL` to the full, credential-free search
 endpoint of a trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
 Setting that URL selects SearXNG when `COGNIX_SEARCH_ENGINE` is unset.
@@ -275,8 +304,8 @@ with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
 Many public instances disable JSON or rate-limit API requests. If your SearXNG
 engines require credentials, configure them on the SearXNG server. Selecting
-`google` or `duckduckgo` prints the availability reason and disables
-`web_search` for the session.
+`duckduckgo` prints the availability reason and disables `web_search` for the
+session.
 
 With `qwen3-coder:30b` installed locally, use the installed CLI to find and
 retrieve the official Git installation instructions.
@@ -289,14 +318,35 @@ env -u COGNIX_SEARCH_ENGINE -u COGNIX_SEARXNG_URL cognix \
 
 Review and approve the Bing search and the documentation GET separately.
 
-Each `web_search` call sends one request with a `query` of up to 256 characters
-and returns up to five results with titles, URLs, and short snippets. Long
+To verify the Google route, install from this checkout and give local Ollama
+the documentation topic. Review and approve the Google search. Use the exact
+URL for the selected official result. If it is a Google redirect, review one
+GET for that URL. Cognix validates and reports the HTTP `Location` when
+present. Confirm that the destination belongs to the official documentation,
+then approve a separate GET for that exact URL. Record the query, selected
+title, final URL, and documentation HTTP status.
+
+```sh
+cargo install --locked --path . --bin cognix
+COGNIX_SEARCH_ENGINE=google COGNIX_GOOGLE_LIGHTPANDA=/absolute/path/to/lightpanda cognix \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 4 \
+  --task 'Call web_search once with the exact query "Git official installation documentation". Select the official Git installation result. If it is a Google HTTPS redirect, propose one run_command with ["curl", exact result URL] and use only a validated HTTPS redirect_location for git-scm.com. Propose a separate run_command with ["curl", exact final URL] to read the documentation. Report the query, selected title, final URL, and documentation HTTP status. Stop if a request is challenged, denied, throttled, restricted, fails, or if there is no official result or valid destination.'
+```
+
+The documentation GET uses the ordinary single-URL approval for
+`run_command`. Review any offered Bing search separately. Google verification
+requires a result supplied by Google.
+
+Each `web_search` call accepts a `query` of up to 256 characters and returns up
+to five results with titles, URLs, and short snippets. Bing, SearXNG, and Google
+without a configured renderer each use one GET. Long
 results can reduce the number returned to leave room for the page excerpt.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
 destination, then reviews each proposed page URL separately. An explicit
 `deny_network` origin blocks either request. Redirects require a separate GET
-to the reviewed destination.
+to the reviewed destination when using a single-URL GET.
 In full-access mode, explicit origin denials still apply to `web_search`,
 and ordinary commands use full-access permissions.
 
@@ -308,8 +358,9 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-Bing receives the query for direct searches. For SearXNG searches, the
-configured instance and its upstream engines receive the query.
+The selected direct provider (Bing or Google) receives the approved query.
+For SearXNG searches, the configured instance and its upstream engines receive
+the query.
 The selected site receives the requested URL. Use HTTPS for remote instances
 and review queries for secrets and private project details before approving.
 Queries and URLs are visible in the local approval and execution history.

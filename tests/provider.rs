@@ -48,7 +48,8 @@ async fn readiness_and_native_roundtrip() {
     assert_eq!(names, ["web_search", "apply_patch", "run_command"]);
     assert_eq!(
         body["tools"][0]["function"]["parameters"],
-        json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256}},
+        json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},
+                                            "bing_fallback":{"type":"boolean"}},
                "required":["query"],"additionalProperties":false})
     );
 }
@@ -64,6 +65,7 @@ fn web_search_rejects_invalid_arguments() {
         json!({"query":"docs\nnew line"}),
         json!({"query":"é".repeat(257)}),
         json!({"query":"Rust docs","url":"https://example.test"}),
+        json!({"query":"Rust docs","bing_fallback":"yes"}),
     ] {
         assert!(validate("web_search", &args).is_err(), "{args}");
     }

@@ -38,10 +38,18 @@ impl Server {
         listener: TcpListener,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
-        Self::listen_with_content_type(listener, "application/json", handler)
+        Self::listen_with_content_type(listener, "application/json", move |path, body| {
+            (handler(path, body), None)
+        })
     }
 
     pub fn html(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
+        Self::html_with_location(move |path, body| (handler(path, body), None))
+    }
+
+    pub fn html_with_location(
+        handler: impl Fn(&str, &Value) -> (Reply, Option<&'static str>) + Send + 'static,
+    ) -> Self {
         Self::listen_with_content_type(
             TcpListener::bind("127.0.0.1:0").unwrap(),
             "text/html",
@@ -52,7 +60,7 @@ impl Server {
     fn listen_with_content_type(
         listener: TcpListener,
         content_type: &'static str,
-        handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
+        handler: impl Fn(&str, &Value) -> (Reply, Option<&'static str>) + Send + 'static,
     ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -78,11 +86,13 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push(json!({"path":path,"body":body}));
-                    let reply = handler(&path, &body);
+                    let (reply, location) = handler(&path, &body);
+                    let location =
+                        location.map_or_else(String::new, |url| format!("Location: {url}\r\n"));
                     std::thread::sleep(reply.delay);
                     let _ = write!(
                         stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         reply.status,
                         reply.body.len(),
                         reply.body
