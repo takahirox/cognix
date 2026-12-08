@@ -814,3 +814,66 @@ timeout --foreground 300 env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
   --max-steps 3 --model-timeout 120 --command-timeout 30 \
   --task 'Call web_search once with the exact query "Git official installation documentation". If an organic Google result is the official documentation, call run_command once with ["curl", URL] using that exact result URL. Report the query, discovered URL and GET HTTP status. If the search is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop. If Cognix offers Bing, mention it as a separately approved option without calling it.'
 ```
+
+### December 8, 2026 organic headings and Google redirect links
+
+The [revised Issue #46](https://github.com/takahirox/cognix/issues/46) accepts
+a valid Google HTTPS result redirect when extraction cannot determine its final
+URL. The earlier standalone Lightpanda page, inspected offline, had ten organic
+cards and a retained `noscript` retry marker. The parser identified all ten
+cards and returned five results under the existing result cap. The first was
+“Install - Git.” All five returned links pointed to the Google HTTPS redirect
+endpoint. The [synthetic fixture](../tests/fixtures/web_search/google-lightpanda-organic.html)
+reproduces the card layout and redirect shape.
+
+The one installed-CLI trial used macOS arm64, Lightpanda
+`1.1.0-nightly.12985+4a7461030`, local Ollama `0.34.4`, and the installed
+`qwen3-coder:30b` model. The CLI exposed `web_search` and requested approval
+for `Git official installation documentation` at `www.google.com:443`, with
+caps of 16 GETs, 16 connections, 4 MiB of tunnel traffic and 30 seconds.
+The search was approved. The local observer expected a JSON event and lost
+the terminal report, so the saved evidence establishes the approval but
+cannot establish the HTTP status, page type, result count, or whether Google
+restricted access. The session ended via `/exit` with exit code 0. That exit
+status reports the interactive exit and does not establish search success.
+The final code prints the structural summary in successful CLI reports as
+well as in Google page failures.
+
+| Criterion | Outcome |
+| --- | --- |
+| AC1 | **Unverified.** The installed CLI exposed `web_search` and the query was approved. The live search outcome is unavailable because the observer lost the report. The standalone saved page passed the offline parser check. |
+| AC2 | **Not run.** The observer stopped before it could establish the selected result. There was no approved redirect resolution, validated final URL, documentation GET or documentation HTTP status. |
+| AC3 | **Pass locally.** The synthetic fixtures cover the new and existing layouts, direct and opaque result links, genuine verification, denial, throttling, malformed input and inert retry markup. The default suites cover Bing selection, configured SearXNG, separate Bing and documentation approvals, and scoped redirect handling. The opt-in Lightpanda HTTPS fixture passed with the existing destination, lifetime and transfer controls. |
+
+`cargo test --locked --offline --all-targets` passed 185 tests with two opt-in
+tests skipped. The Lightpanda HTTPS fixture passed separately. Rustfmt, Clippy
+with warnings denied, the documentation checker, and Git whitespace checks
+passed.
+
+Use the interactive CLI to review the evidence after each action. Run Ollama on
+loopback with the model already installed and use a Lightpanda build with
+Unix-socket CDP, Fetch interception and HTTP CONNECT support.
+
+```sh
+OLLAMA_HOST=127.0.0.1:11434 ollama serve  # in a separate terminal
+lightpanda=/absolute/path/to/lightpanda
+trial=$(mktemp -d /private/tmp/cognix-46-organic.XXXXXX)
+mkdir "$trial/project"
+cargo install --debug --locked --offline --path . --bin cognix --root "$trial/install" --target-dir target
+env -u COGNIX_SEARXNG_URL COGNIX_SEARCH_ENGINE=google \
+  COGNIX_GOOGLE_LIGHTPANDA="$lightpanda" "$trial/install/bin/cognix" \
+  --root "$trial/project" --ollama-url http://127.0.0.1:11434 \
+  --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
+  --max-steps 3 --model-timeout 120 --command-timeout 30
+```
+
+Ask the agent to call `web_search` once with
+`Git official installation documentation`, report the official result's
+title and URL, and wait. Review the Google query, destination and limits before
+approval. Record the HTTP status, result count and page structure from the
+CLI report. Stop on verification, denial or throttling. If the selected result
+is a Google redirect, ask for one `run_command` with `["curl", URL]` and
+approve that exact Google URL. Verify the reported HTTPS `Location` belongs
+to the official documentation before asking for the final `["curl", URL]`.
+Review the final GET separately and record its HTTP status. Keep the evidence
+local and omit opaque query data from shared records.

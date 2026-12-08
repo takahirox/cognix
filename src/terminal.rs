@@ -155,6 +155,13 @@ pub fn render(report: &Value) -> String {
             let count = result["results"].as_array().map_or(0, Vec::len);
             let provider = result["provider"].as_str().unwrap_or("Web search");
             out.push_str(&format!("{provider} returned {count} search results\n"));
+            let structure = &result["page_structure"];
+            if structure.is_object() {
+                if let Some(status) = result["http_status"].as_u64() {
+                    out.push_str(&format!("  HTTP {status}\n"));
+                }
+                out.push_str(&format!("  Google page structure = {structure}\n"));
+            }
             if result["engines_unavailable"] == true {
                 out.push_str("  Some SearXNG engines were unavailable.\n");
             }
@@ -173,5 +180,39 @@ fn render_review(out: &mut String, result: &Value) {
     if let (Some(decision), Some(reason)) = (review["decision"].as_str(), review["reason"].as_str())
     {
         out.push_str(&format!("  Automatic review {decision}: {reason}\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use serde_json::json;
+
+    #[test]
+    fn renders_successful_google_structure_without_result_tokens() {
+        let summary = json!({
+            "classification": "organic_results",
+            "organic_cards": 10,
+            "active_verification": false,
+            "noscript_retry": true,
+        });
+        let output = render(&json!({
+            "status": "final_answer",
+            "checks": [],
+            "events": [{
+                "tool": "web_search",
+                "result": {
+                    "status": "ok",
+                    "provider": "Google",
+                    "http_status": 200,
+                    "page_structure": summary,
+                    "results": [{"title": "Widget", "url": "https://www.google.com/url?q=synthetic-target"}],
+                },
+            }],
+        }));
+        assert!(output.contains("Google returned 1 search results"));
+        assert!(output.contains("HTTP 200"));
+        assert!(output.contains(&format!("Google page structure = {summary}")));
+        assert!(!output.contains("synthetic-target"));
     }
 }

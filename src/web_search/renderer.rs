@@ -219,8 +219,10 @@ impl Search<'_> {
                 if bytes.len() > MAX_BROKER_BODY {
                     return Err(CONTROL_ERROR);
                 }
-                if google::has_active_challenge(&bytes) {
-                    return Ok(Some(self.stop(ACCESS_CHALLENGE, Some(status))));
+                if let Some(summary) = google::verification_summary(&bytes) {
+                    let (mut outcome, stop) = self.stop(ACCESS_CHALLENGE, Some(status));
+                    outcome["page_structure"] = summary;
+                    return Ok(Some((outcome, stop)));
                 }
             }
             cdp.send("Fetch.continueResponse", json!({"requestId":request_id}))?;

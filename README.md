@@ -282,8 +282,11 @@ approved host and port. The search allows up to 16 GETs and 16 proxy
 connections, with a 4 MiB combined encrypted transfer limit and bounded
 rendered output. The browser and proxy stop when the search ends or the
 command timeout expires. If the required controls cannot start, the renderer
-fails closed. Cognix returns validated HTTP(S) destinations from recognized
-organic links and skips opaque Google links and displayed breadcrumbs.
+fails closed. Cognix returns the title and URL from recognized organic
+results. It preserves a well-formed Google HTTPS result redirect when the
+link has no explicit destination. Displayed breadcrumbs are untrusted text.
+The search report includes a structural summary with the page classification,
+recognized card count, and verification markers.
 
 Cognix reports access denials, verification pages (including JavaScript
 interstitials), and rate limits distinctly and stops Google search for the
@@ -316,15 +319,19 @@ env -u COGNIX_SEARCH_ENGINE -u COGNIX_SEARXNG_URL cognix \
 Review and approve the Bing search and the documentation GET separately.
 
 To verify the Google route, install from this checkout and give local Ollama
-the documentation topic. Review and approve the Google search. If it returns
-the official Git documentation, review and approve the GET for the URL the
-agent discovered. Record the query, discovered URL, and GET HTTP status.
+the documentation topic. Review and approve the Google search. Use the exact
+URL for the selected official result. If it is a Google redirect, review one
+GET for that URL. Cognix validates and reports the HTTP `Location` when
+present. Confirm that the destination belongs to the official documentation,
+then approve a separate GET for that exact URL. Record the query, selected
+title, final URL, and documentation HTTP status.
 
 ```sh
 cargo install --locked --path . --bin cognix
 COGNIX_SEARCH_ENGINE=google COGNIX_GOOGLE_LIGHTPANDA=/absolute/path/to/lightpanda cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
-  --task 'Call web_search once with the exact query "Git official installation documentation". If Google returns the official documentation, use run_command with ["curl", URL] to read that result. Report the query, result URL, and GET HTTP status. If the search is challenged, denied, throttled, restricted, fails, or has no official result, report the outcome and stop.'
+  --max-steps 4 \
+  --task 'Call web_search once with the exact query "Git official installation documentation". Select the official Git installation result. If it is a Google HTTPS redirect, propose one run_command with ["curl", exact result URL] and use only a validated HTTPS redirect_location for git-scm.com. Propose a separate run_command with ["curl", exact final URL] to read the documentation. Report the query, selected title, final URL, and documentation HTTP status. Stop if a request is challenged, denied, throttled, restricted, fails, or if there is no official result or valid destination.'
 ```
 
 The documentation GET uses the ordinary single-URL approval for

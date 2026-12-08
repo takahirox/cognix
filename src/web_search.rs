@@ -116,7 +116,8 @@ impl Engine {
     }
 
     pub(crate) fn result(self, reply: &BrokerResponse) -> (Value, Option<&'static str>) {
-        let parse = || {
+        let mut page_structure = None;
+        let mut parse = || {
             if let Some(reason) = self.response_restriction(reply.status, reply.location.as_ref()) {
                 return Err(SearchError::Stop(reason));
             }
@@ -135,7 +136,11 @@ impl Engine {
             }
             let (results, engines_unavailable) = match self {
                 Self::Searxng => parse_searxng(&reply.body).map_err(SearchError::Invalid)?,
-                Self::Google => (google::parse(&reply.body)?, false),
+                Self::Google => {
+                    let (results, summary) = google::parse(&reply.body);
+                    page_structure = Some(summary);
+                    (results?, false)
+                }
                 Self::Bing => (bing::parse(&reply.body)?, false),
                 Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
             };
@@ -145,11 +150,15 @@ impl Engine {
             )
         };
         let failed = |error| json!({"status":"failed","executed":true,"http_status":reply.status,"error":error});
-        match parse() {
+        let (mut outcome, stop) = match parse() {
             Ok(result) => (result, None),
             Err(SearchError::Stop(reason)) => (failed(reason), Some(reason)),
             Err(SearchError::Invalid(error)) => (failed(error), None),
+        };
+        if let Some(summary) = page_structure {
+            outcome["page_structure"] = summary;
         }
+        (outcome, stop)
     }
 }
 
@@ -396,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn google_rendered_results_ignore_stale_noscript_and_skip_opaque_links() {
+    fn google_rendered_results_skip_incomplete_and_nested_wrappers() {
         let body = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
         let result = response(Engine::Google, 200, body);
         assert_eq!(
@@ -409,11 +418,75 @@ mod tests {
     }
 
     #[test]
+    fn google_lightpanda_layout_preserves_organic_redirects_and_direct_links() {
+        let body = include_str!("../tests/fixtures/web_search/google-lightpanda-organic.html");
+        let result = response(Engine::Google, 200, body);
+        assert_eq!(result["untrusted"], true);
+        assert_eq!(
+            result["page_structure"]["classification"],
+            "organic_results"
+        );
+        assert_eq!(result["page_structure"]["organic_cards"], 2);
+        assert_eq!(result["page_structure"]["noscript_retry"], true);
+        assert_eq!(
+            result["results"],
+            json!([
+                {"title":"Install Widget","url":"https://www.google.com/url?opi=1&q=synthetic-target_1&sa=U&uoh=1&ved=synthetic-result&usg=synthetic-signature","snippet":""},
+                {"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""},
+            ])
+        );
+    }
+
+    #[test]
+    fn google_inert_retry_is_independent_of_extractable_links() {
+        let body = include_str!("../tests/fixtures/web_search/google-lightpanda-organic.html")
+            .replace("href=", "data-disabled-link=");
+        let reply = BrokerResponse {
+            status: 200,
+            body: body.into_bytes(),
+            location: None,
+        };
+        let (result, stop) = Engine::Google.result(&reply);
+        assert_eq!(
+            result["error"],
+            "Search provider returned an unrecognized results page"
+        );
+        assert_eq!(
+            result["page_structure"]["classification"],
+            "organic_results"
+        );
+        assert_eq!(stop, None);
+        assert_eq!(
+            Engine::Google.incomplete_response_restriction(200, None, &reply.body),
+            None
+        );
+    }
+
+    #[test]
+    fn google_malformed_input_is_not_verification() {
+        let reply = BrokerResponse {
+            status: 200,
+            body: b"<body><div>\xff".to_vec(),
+            location: None,
+        };
+        let (result, stop) = Engine::Google.result(&reply);
+        assert_eq!(
+            result["error"],
+            "Search provider returned an unrecognized results page"
+        );
+        assert_eq!(result["page_structure"]["classification"], "unknown");
+        assert_eq!(stop, None);
+    }
+
+    #[test]
     fn google_rendered_verification_stops_the_route() {
         let verification =
             include_str!("../tests/fixtures/web_search/google-rendered-verification.html");
-        let results = include_str!("../tests/fixtures/web_search/google-rendered-results.html");
-        for body in [verification.to_owned(), format!("{verification}{results}")] {
+        let results = include_str!("../tests/fixtures/web_search/google-lightpanda-organic.html");
+        for (body, cards) in [
+            (verification.to_owned(), 0),
+            (format!("{verification}{results}"), 2),
+        ] {
             let (result, stop) = Engine::Google.result(&BrokerResponse {
                 status: 200,
                 body: body.into_bytes(),
@@ -421,6 +494,9 @@ mod tests {
             });
             assert_eq!(stop, Some(ACCESS_CHALLENGE), "{result}");
             assert_eq!(result["error"], ACCESS_CHALLENGE);
+            assert_eq!(result["page_structure"]["classification"], "verification");
+            assert_eq!(result["page_structure"]["active_verification"], true);
+            assert_eq!(result["page_structure"]["organic_cards"], cards);
             assert!(result.get("results").is_none());
         }
     }
@@ -558,11 +634,16 @@ mod tests {
             (429, "rate limit"),
             (503, "service availability"),
         ] {
-            let result = response(Engine::Google, status, "Provider text");
+            let (result, stop) = Engine::Google.result(&BrokerResponse {
+                status,
+                body: b"Provider text".to_vec(),
+                location: None,
+            });
             assert_eq!(result["status"], "failed");
             assert_eq!(result["http_status"], status);
             assert!(result["error"].as_str().unwrap().contains(reason));
             assert!(!result.to_string().contains("Provider text"));
+            assert_eq!(stop.is_some(), matches!(status, 403 | 429));
         }
     }
 
@@ -574,10 +655,10 @@ mod tests {
             </noscript></head><body>Provider text</body>"#,
             "<body><noscript><META http-equiv='Refresh' content='0; URL = /httpservice/retry/enablejs?sei=fixture'></noscript></body>",
         ] {
-            assert_eq!(
-                response(Engine::Google, 200, body),
-                json!({"status":"failed","executed":true,"http_status":200,"error":ACCESS_CHALLENGE})
-            );
+            let result = response(Engine::Google, 200, body);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["error"], ACCESS_CHALLENGE);
+            assert_eq!(result["page_structure"]["classification"], "verification");
             let prefix = [body.as_bytes(), b"\xc3"].concat();
             assert_eq!(
                 Engine::Google.incomplete_response_restriction(200, None, &prefix),
