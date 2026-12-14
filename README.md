@@ -261,16 +261,11 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-By default, `web_search` queries Bing directly. No search server,
-account or key is required. With an optional Brave Search API key, Cognix
-tries Brave once if Bing fails or returns no usable results. A successful
-Bing search stops there. Without a key, Cognix reports the Bing outcome.
-A denial, policy block or cancellation stops the search. Each provider needs
-its own approval in manual or auto mode, and the result names the provider.
-
-Set `COGNIX_SEARCH_ENGINE=bing` for the default behavior or
-`COGNIX_SEARCH_ENGINE=brave` to query Brave directly. Selecting Brave without
-a key disables search for the session. You can still work locally.
+`web_search` uses only the Brave Search API. With a valid key, Cognix sends
+each approved query directly to Brave. If the search fails or returns no
+results, Cognix reports that outcome. Without a key, Cognix disables
+`web_search`. You can still work locally and request an approved GET of a
+known documentation URL with `run_command` using `["curl", URL]`.
 
 To enable Brave, create a [Brave Search API account](https://api-dashboard.search.brave.com/),
 register a card, activate the prepaid Search plan, then create and copy a key
@@ -290,9 +285,10 @@ Use a narrower `--root` or remove the saved key and use the environment override
 brave_api_key = "replace-with-your-key"
 ```
 
-`BRAVE_SEARCH_API_KEY` overrides the file setting. An empty override turns
-Brave off. Cognix sends the key only in the `X-Subscription-Token` header to
-the [Brave web search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
+`BRAVE_SEARCH_API_KEY` overrides the file setting. An empty override disables
+`web_search` for the session. Cognix sends the key only in the
+`X-Subscription-Token` header to the
+[Brave web search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
 at `https://api.search.brave.com/res/v1/web/search`. It never follows a search
 redirect. Cognix removes the environment override from child commands and
 any Ollama server it starts. Keep keys out of prompts and queries. Full-access
@@ -302,14 +298,14 @@ With a Brave key configured and `qwen3-coder:30b` installed locally, use the
 installed CLI to verify search and retrieval of official Git documentation.
 
 ```sh
-COGNIX_SEARCH_ENGINE=brave cognix \
+cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
   --task 'Call web_search once with query "git installation documentation". If the results contain the official Git installation instructions, use its exact result URL in run_command with ["curl", URL]. Report the provider, result title, URL, and GET HTTP status. If the search fails or the official instructions are absent, report that and stop.'
 ```
 
 Review and approve the Brave search and the documentation GET separately.
 
-Each approved provider receives the same `query` of up to 256 characters.
+Brave receives the approved `query` of up to 256 characters.
 `web_search` returns up to five titles, URLs, and short snippets. Long
 results can reduce the number returned to leave room for the page excerpt.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
@@ -361,7 +357,7 @@ for details on approval, limits, and sandbox policy.
 
 The proposed v2 patch contract has an
 [internal parser and read-only preview planner](docs/patch-planning.md).
-V2 is an internal design experiment. The CLI uses the two tool contracts above.
+V2 is an internal design experiment. The CLI uses the tool contracts above.
 
 ```sh
 cargo fmt --all -- --check

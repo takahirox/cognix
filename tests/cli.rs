@@ -15,7 +15,6 @@ fn cli(home: &Path) -> Command {
     c.env("HOME", home)
         .env_remove("COGNIX_MODEL")
         .env_remove("COGNIX_OLLAMA_URL")
-        .env_remove("COGNIX_SEARCH_ENGINE")
         .env_remove("BRAVE_SEARCH_API_KEY");
     c
 }
@@ -81,7 +80,7 @@ fn final_answer() -> Reply {
 }
 
 #[test]
-fn search_engine_selection_controls_cli_tool_availability() {
+fn brave_key_and_override_control_cli_search_availability() {
     let project = tempfile::tempdir().unwrap();
     let ollama = Server::new(|path, request| {
         if path == "/api/chat" && request["messages"].as_array().unwrap().len() > 1 {
@@ -92,40 +91,38 @@ fn search_engine_selection_controls_cli_tool_availability() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join(".cognix")).unwrap();
     let config = home.path().join(".cognix/config.toml");
-    for (engine, saved, override_key, unavailable) in [
-        (None, "", None, None),
-        (None, "saved-token", None, None),
-        (Some("bing"), "", Some("invalid token"), None),
-        (Some("brave"), "saved-token", None, None),
-        (Some("brave"), "invalid token", Some("override-token"), None),
+    for (saved, override_key, enabled, warning) in [
+        (None, None, false, None),
+        (Some("saved-token"), None, true, None),
+        (None, Some("override-token"), true, None),
+        (Some("invalid token"), Some("override-token"), true, None),
         (
-            Some("brave"),
-            "saved-token",
+            Some("saved-token"),
             Some("invalid token"),
+            false,
             Some("Invalid or inactive"),
         ),
-        (Some("brave"), "", None, Some("Set brave_api_key")),
         (
-            Some("brave"),
-            "saved-token",
+            Some("saved-token"),
             Some(""),
+            false,
             Some("Set brave_api_key"),
         ),
     ] {
-        fs::write(&config, format!("brave_api_key = '{saved}'")).unwrap();
+        let contents = saved
+            .map(|key| format!("brave_api_key = '{key}'"))
+            .unwrap_or_default();
+        fs::write(&config, contents).unwrap();
         let mut cli = command(project.path(), &ollama.url);
         cli.env("HOME", home.path())
             .args(["--task", "Describe Widget API"]);
         if let Some(key) = override_key {
             cli.env("BRAVE_SEARCH_API_KEY", key);
         }
-        if let Some(engine) = engine {
-            cli.env("COGNIX_SEARCH_ENGINE", engine);
-        }
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout}");
-        if let Some(reason) = unavailable {
+        if let Some(reason) = warning {
             assert!(stdout.contains(reason), "{stdout}");
         }
         let requests = ollama.requests.lock().unwrap();
@@ -135,26 +132,22 @@ fn search_engine_selection_controls_cli_tool_availability() {
             );
             assert!(!json!(*requests).to_string().contains(key));
         }
-        let tools = requests.last().unwrap()["body"]["tools"]
-            .as_array()
-            .unwrap();
+        let request = &requests.last().unwrap()["body"];
+        let tools = request["tools"].as_array().unwrap();
         assert_eq!(
             tools
                 .iter()
                 .any(|tool| tool["function"]["name"] == "web_search"),
-            unavailable.is_none(),
-            "{engine:?}"
+            enabled
+        );
+        assert_eq!(
+            request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("web_search"),
+            enabled
         );
     }
-    let output = run(
-        command(project.path(), &ollama.url).env("COGNIX_SEARCH_ENGINE", "other"),
-        "",
-    );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("COGNIX_SEARCH_ENGINE must be bing or brave")
-    );
 }
 
 #[test]
