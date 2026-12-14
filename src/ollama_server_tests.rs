@@ -12,6 +12,7 @@ fn serve_fixture() {
         return;
     };
     assert!(std::env::var_os("BRAVE_SEARCH_API_KEY").is_none());
+    assert!(std::env::var_os("EXA_API_KEY").is_none());
     let directory = Path::new(&directory);
     fs::write(directory.join("server.pid"), std::process::id().to_string()).unwrap();
     let mode = std::env::var("COGNIX_TEST_OLLAMA_MODE").unwrap();
@@ -82,6 +83,7 @@ impl Fixture {
         .env("COGNIX_TEST_OLLAMA", self.0.path())
         .env("COGNIX_TEST_OLLAMA_MODE", mode)
         .env("BRAVE_SEARCH_API_KEY", "fixture-key")
+        .env("EXA_API_KEY", "fixture-exa")
         .env("OLLAMA_HOST", "bad-address");
         cmd
     }

@@ -48,7 +48,7 @@ async fn readiness_and_native_roundtrip() {
     assert_eq!(names, ["web_search", "apply_patch", "run_command"]);
     assert_eq!(
         body["tools"][0]["function"]["parameters"],
-        json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256}},
+        json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},"provider":{"type":"string","enum":["exa","brave","both"]}},
                "required":["query"],"additionalProperties":false})
     );
 }
@@ -60,6 +60,8 @@ fn web_search_rejects_invalid_arguments() {
     for args in [
         json!({}),
         json!({"query":9}),
+        json!({"query":"docs","provider":"unknown"}),
+        json!({"query":"docs","provider":null}),
         json!({"query":"  "}),
         json!({"query":"docs\nnew line"}),
         json!({"query":"é".repeat(257)}),

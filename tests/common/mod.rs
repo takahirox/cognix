@@ -170,13 +170,24 @@ pub fn expect_get(
     response: String,
     token: Option<&'static str>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    expect_request(path, response, token, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn expect_request(
+    path: &str,
+    response: String,
+    token: Option<&'static str>,
+    exa_body: Option<Value>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let request_line = format!("GET {path} HTTP/1.1\r\n");
+    let method = if exa_body.is_some() { "POST" } else { "GET" };
+    let request_line = format!("{method} {path} HTTP/1.1\r\n");
     let worker = std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
@@ -200,21 +211,35 @@ pub fn expect_get(
         reader.read_line(&mut line).unwrap();
         assert_eq!(line, request_line);
         let mut seen = false;
+        let mut length = 0;
+        let mut json_type = false;
         loop {
             line.clear();
             reader.read_line(&mut line).unwrap();
             if line.is_empty() || line == "\r\n" {
                 break;
             }
-            if let Some(value) = line.strip_prefix("X-Subscription-Token: ") {
-                assert!(
-                    !seen && token == Some(value.trim_end()),
-                    "unexpected subscription token"
-                );
-                seen = true;
+            let (name, value) = line.trim_end().split_once(": ").unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.parse::<usize>().unwrap(),
+                "content-type" => json_type = value == "application/json",
+                "x-subscription-token" | "x-api-key" => {
+                    assert_eq!(name.eq_ignore_ascii_case("x-api-key"), exa_body.is_some());
+                    assert!(!seen && token == Some(value), "unexpected search token");
+                    seen = true;
+                }
+                _ => (),
             }
         }
         assert_eq!(seen, token.is_some());
+        if let Some(body) = exa_body {
+            assert!(json_type && length <= 2048);
+            let mut data = vec![0; length];
+            reader.read_exact(&mut data).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), body);
+        } else {
+            assert_eq!(length, 0);
+        }
         stream.write_all(response.as_bytes()).unwrap();
     });
     (addr, worker)

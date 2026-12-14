@@ -40,6 +40,7 @@ fn context(n: usize) -> Result<usize, String> {
 struct Config {
     model: Option<String>,
     brave_api_key: Option<String>,
+    exa_api_key: Option<String>,
     review_model: Option<String>,
     approval_mode: Option<ApprovalMode>,
     sandbox_mode: Option<SandboxMode>,
@@ -116,10 +117,10 @@ impl Config {
             };
             error(&format!("TOML parse error near line {line}: {detail}"))
         })?;
-        if config
-            .brave_api_key
-            .as_ref()
-            .is_some_and(|key| !key.is_empty())
+        if [&config.brave_api_key, &config.exa_api_key]
+            .into_iter()
+            .flatten()
+            .any(|key| !key.is_empty())
         {
             // Project reads (including patch previews) must never expose the settings file.
             let file = path.canonicalize().map_err(|e| error(&e.to_string()))?;
@@ -132,7 +133,7 @@ impl Config {
                 .any(|dir| file.starts_with(dir));
             if file.starts_with(root) || in_runtime {
                 return Err(error(
-                    "Store brave_api_key outside the project and runtime directories. Select a narrower --root or remove the saved key and use BRAVE_SEARCH_API_KEY",
+                    "Store search API keys outside the project and runtime directories. Select a narrower --root or remove saved keys and use environment overrides",
                 ));
             }
         }
@@ -190,6 +191,10 @@ pub struct Args {
     pub brave_api_key: Option<String>,
     #[arg(skip)]
     pub overridden_brave_api_key: Option<String>,
+    #[arg(skip)]
+    pub exa_api_key: Option<String>,
+    #[arg(skip)]
+    pub overridden_exa_api_key: Option<String>,
     #[arg(long, env = "COGNIX_OLLAMA_URL", default_value = DEFAULT_OLLAMA_URL)]
     pub ollama_url: String,
     #[arg(long, hide = true, alias = "dev-provision-model")]
@@ -221,11 +226,16 @@ impl Args {
         let config = Config::load(&args.root)?;
         args.brave_api_key = config.brave_api_key;
         // A full-access command can still read the saved key, even when
-        // an empty override disables Brave for this session.
+        // an empty override disables that provider for this session.
         if let Some(key) = std::env::var_os("BRAVE_SEARCH_API_KEY") {
             args.overridden_brave_api_key = args
                 .brave_api_key
                 .replace(key.to_string_lossy().into_owned());
+        }
+        args.exa_api_key = config.exa_api_key;
+        if let Some(key) = std::env::var_os("EXA_API_KEY") {
+            args.overridden_exa_api_key =
+                args.exa_api_key.replace(key.to_string_lossy().into_owned());
         }
         let use_config = |key| matches.value_source(key) == Some(ValueSource::DefaultValue);
         if use_config("model") {

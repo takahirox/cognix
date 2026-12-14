@@ -12,102 +12,173 @@ const MAX_URL_BYTES: usize = 1024;
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
 
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
-const MISSING_KEY: &str =
-    "Brave Search is disabled. Set brave_api_key in ~/.cognix/config.toml or BRAVE_SEARCH_API_KEY";
-const INVALID_KEY: &str =
-    "Invalid or inactive Brave Search API key. Check brave_api_key or BRAVE_SEARCH_API_KEY";
+pub(crate) const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
 
-// Keep credentials out of argv, the environment and action plans. Bound the
-// entire header below PIPE_BUF so the write cannot wait on the child.
-pub(crate) fn brave_header(fetch: &Fetch, key: Option<&str>) -> Result<PipeReader, String> {
-    let key = validate_key(key)?;
-    let endpoint = fetch.url().split_once('?').map(|(url, _)| url);
-    let official = endpoint == Some(BRAVE_ENDPOINT);
-    #[cfg(test)]
-    let official = official || fetch.url().starts_with("http://127.0.0.1:");
-    if !official {
-        return Err("Refusing to send a Brave key to a different endpoint".into());
-    }
-    let (reader, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
-    writeln!(writer, "X-Subscription-Token: {key}").map_err(|e| e.to_string())?;
-    Ok(reader)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Brave,
+    Exa,
 }
 
-pub(crate) fn validate_key(key: Option<&str>) -> Result<&str, &'static str> {
-    match key {
-        None | Some("") => Err(MISSING_KEY),
-        Some(key) if key.len() <= 480 && key.bytes().all(|b| b.is_ascii_graphic()) => Ok(key),
-        _ => Err(INVALID_KEY),
-    }
-}
-
-pub(crate) fn request(endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-    Fetch::parse(endpoint.unwrap_or(BRAVE_ENDPOINT))?
-        .with_query_pairs(&[("q", query), ("text_decorations", "false")])
-        .ok_or_else(|| "Search endpoint must not contain query parameters".into())
-}
-
-pub(crate) fn result(reply: BrokerResponse, key: Option<&str>) -> Value {
-    match parse_response(&reply, key) {
-        Ok(results) => json!({"executed":true,"untrusted":true,"http_status":reply.status,
-            "results":results}),
-        Err(error) => {
-            json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
+impl Engine {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Brave => "Brave",
+            Self::Exa => "Exa",
         }
     }
-}
 
-fn parse_response(reply: &BrokerResponse, key: Option<&str>) -> Result<Vec<Value>, &'static str> {
-    match reply.status {
-        200..=299 => parse_brave(&reply.body, key.ok_or(MISSING_KEY)?),
-        401 | 403 => Err(INVALID_KEY),
-        422 => {
-            let error = serde_json::from_slice::<Value>(&reply.body).unwrap_or_default();
-            if error["error"]["code"] == "SUBSCRIPTION_TOKEN_INVALID" {
-                return Err(INVALID_KEY);
+    fn invalid_key(self) -> &'static str {
+        match self {
+            Self::Brave => {
+                "Invalid or inactive Brave Search API key. Check brave_api_key or BRAVE_SEARCH_API_KEY"
             }
-            Err("Brave rejected the request. Check your Brave API key and query")
+            Self::Exa => "Invalid or inactive Exa API key. Check exa_api_key or EXA_API_KEY",
         }
-        451 => Err("Search provider denied access"),
-        429 => Err("Search provider rate limit reached"),
-        300..=399 => Err("Search provider returned an unexpected redirect"),
-        _ => Err("Search provider did not return results. Check endpoint and service availability"),
     }
-}
 
-fn parse_brave(body: &[u8], key: &str) -> Result<Vec<Value>, &'static str> {
-    let payload: Value =
-        serde_json::from_slice(body).map_err(|_| "Brave Search did not return valid JSON")?;
-    let items = payload["web"]["results"]
-        .as_array()
-        .ok_or("Brave Search response is missing web.results")?;
-    let mut seen = HashSet::new();
-    let mut results = Vec::new();
-    let mut serialized_bytes = 2; // Array brackets.
-    for item in items {
-        let Some(raw_url) = item["url"].as_str() else {
-            continue;
+    pub(crate) fn validate_key(self, key: Option<&str>) -> Result<&str, &'static str> {
+        match key {
+            None | Some("") => Err(match self {
+                Self::Brave => {
+                    "Brave Search is disabled. Set brave_api_key in ~/.cognix/config.toml or BRAVE_SEARCH_API_KEY"
+                }
+                Self::Exa => {
+                    "Exa Search is disabled. Set exa_api_key in ~/.cognix/config.toml or EXA_API_KEY"
+                }
+            }),
+            Some(key) if key.len() <= 480 && key.bytes().all(|b| b.is_ascii_graphic()) => Ok(key),
+            _ => Err(self.invalid_key()),
+        }
+    }
+
+    pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
+        match self {
+            Self::Exa => Fetch::parse(endpoint.unwrap_or(EXA_ENDPOINT))?.with_exa_query(query),
+            Self::Brave => Fetch::parse(endpoint.unwrap_or(BRAVE_ENDPOINT))?
+                .with_query_pairs(&[("q", query), ("text_decorations", "false")])
+                .ok_or_else(|| "Search endpoint must not contain query parameters".into()),
+        }
+    }
+
+    // Keep credentials out of argv, the environment and action plans. Bound the
+    // entire header below PIPE_BUF so the write cannot wait on the child.
+    pub(crate) fn header(self, fetch: &Fetch, key: Option<&str>) -> Result<PipeReader, String> {
+        let key = self.validate_key(key)?;
+        let (header, official) = match self {
+            Self::Brave => (
+                "X-Subscription-Token",
+                fetch
+                    .url()
+                    .split_once('?')
+                    .is_some_and(|(url, _)| url == BRAVE_ENDPOINT),
+            ),
+            Self::Exa => ("x-api-key", fetch.url() == EXA_ENDPOINT),
         };
+        #[cfg(test)]
+        let official = official || fetch.url().starts_with("http://127.0.0.1:");
+        if !official || fetch.is_exa_search() != (self == Self::Exa) {
+            return Err("Refusing to send a search key to a different endpoint or method".into());
+        }
+        let (reader, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        writeln!(writer, "{header}: {key}").map_err(|e| e.to_string())?;
+        Ok(reader)
+    }
+
+    pub(crate) fn result(self, reply: BrokerResponse, keys: &[Option<&str>]) -> Value {
+        match self.parse_response(&reply, keys) {
+            Ok(results) => json!({"executed":true,"untrusted":true,"http_status":reply.status,
+                "results":results}),
+            Err(error) => {
+                json!({"status":"failed","executed":true,"http_status":reply.status,"error":error})
+            }
+        }
+    }
+
+    fn parse_response(
+        self,
+        reply: &BrokerResponse,
+        keys: &[Option<&str>],
+    ) -> Result<Vec<Value>, &'static str> {
+        match reply.status {
+            200..=299 => (),
+            401 | 403 => return Err(self.invalid_key()),
+            422 if self == Self::Brave => {
+                let error = serde_json::from_slice::<Value>(&reply.body).unwrap_or_default();
+                if error["error"]["code"] == "SUBSCRIPTION_TOKEN_INVALID" {
+                    return Err(self.invalid_key());
+                }
+                return Err("Brave rejected the request. Check your Brave API key and query");
+            }
+            451 => return Err("Search provider denied access"),
+            429 => return Err("Search provider rate limit reached"),
+            300..=399 => return Err("Search provider returned an unexpected redirect"),
+            _ => {
+                return Err(
+                    "Search provider did not return results. Check endpoint and service availability",
+                );
+            }
+        }
+
+        let payload: Value = serde_json::from_slice(&reply.body)
+            .map_err(|_| "Search provider did not return valid JSON")?;
+        let items = match self {
+            Self::Brave => payload["web"]["results"]
+                .as_array()
+                .ok_or("Brave Search response is missing web.results")?,
+            Self::Exa => payload["results"]
+                .as_array()
+                .ok_or("Exa Search response is missing results")?,
+        };
+        let entries = items.iter().filter_map(|item| self.normalize(item, keys));
+        Ok(bounded(entries))
+    }
+
+    fn normalize(self, item: &Value, keys: &[Option<&str>]) -> Option<Value> {
+        let raw_url = item["url"].as_str()?;
         let title = item["title"].as_str().unwrap_or_default();
-        let snippet = item["description"].as_str().unwrap_or_default();
+        let snippet = match self {
+            Self::Brave => item["description"].as_str(),
+            Self::Exa => item["highlights"]
+                .as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .find(|s| !s.trim().is_empty())
+                })
+                .or_else(|| item["text"].as_str()),
+        }
+        .unwrap_or_default();
         // Discard reflected credentials before truncating or canonicalizing any field.
         if raw_url.len() > MAX_URL_BYTES
-            || [title, raw_url, snippet].iter().any(|s| s.contains(key))
+            || keys
+                .iter()
+                .flatten()
+                .any(|key| [title, raw_url, snippet].iter().any(|s| s.contains(key)))
         {
-            continue;
+            return None;
         }
         // Fragments are local to browsers and the GET broker rejects them.
         let url = raw_url.split_once('#').map_or(raw_url, |(url, _)| url);
-        let Ok(fetch) = Fetch::parse(url) else {
-            continue;
-        };
+        let fetch = Fetch::parse(url).ok()?;
         let url = fetch.url();
-        if url.len() > MAX_URL_BYTES || seen.contains(url) {
+        if url.len() > MAX_URL_BYTES {
+            return None;
+        }
+        Some(json!({"provider":self.name(), "title":excerpt(title, 160),
+                "url":url, "snippet":excerpt(snippet, 320)}))
+    }
+}
+
+fn bounded(entries: impl Iterator<Item = Value>) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut results = Vec::new();
+    let mut serialized_bytes = 2; // Array brackets.
+    for entry in entries {
+        let url = entry["url"].as_str().unwrap();
+        if seen.contains(url) {
             continue;
         }
-        let title = excerpt(title, 160);
-        let snippet = excerpt(snippet, 320);
-        let entry = json!({"title":title,"url":url,"snippet":snippet});
         // Tool results are serialized as JSON strings within the message history.
         let encoded = serde_json::to_string(&entry.to_string()).unwrap();
         let entry_bytes = encoded.len() - 2 + usize::from(!results.is_empty());
@@ -121,7 +192,37 @@ fn parse_brave(body: &[u8], key: &str) -> Result<Vec<Value>, &'static str> {
             break;
         }
     }
-    Ok(results)
+    results
+}
+
+// Retain both decisions and HTTP outcomes, but only one shared result budget.
+pub(crate) fn combine(mut first: Value, mut second: Value, both: bool) -> Value {
+    first["provider"] = json!("Exa");
+    second["provider"] = json!("Brave");
+    let left = first
+        .as_object_mut()
+        .unwrap()
+        .remove("results")
+        .unwrap_or_default();
+    let right = second
+        .as_object_mut()
+        .unwrap()
+        .remove("results")
+        .unwrap_or_default();
+    let left = left.as_array().map_or(&[][..], Vec::as_slice);
+    let right = right.as_array().map_or(&[][..], Vec::as_slice);
+    // Interleave so a full first page does not crowd out the other source.
+    let merged = (0..left.len().max(right.len()))
+        .flat_map(|i| [left.get(i), right.get(i)])
+        .flatten()
+        .cloned();
+    let status = if both && second["status"] == "ok" {
+        &first["status"]
+    } else {
+        &second["status"]
+    };
+    json!({"provider":if both {"Exa + Brave"} else {"Brave"}, "executed":true,
+        "status":status, "untrusted":true, "results":bounded(merged), "attempts":[first,second]})
 }
 
 fn excerpt(text: &str, limit: usize) -> String {
@@ -148,22 +249,91 @@ mod tests {
     use super::*;
 
     fn response(status: u16, body: &str) -> Value {
-        result(
+        Engine::Brave.result(
             BrokerResponse {
                 status,
                 body: body.as_bytes().to_vec(),
                 location: None,
             },
-            Some("fixture-key"),
+            &[Some("fixture-key")],
         )
     }
 
     #[test]
     fn direct_search_encodes_the_query_for_one_fixed_destination() {
         assert_eq!(
-            request(None, "Rust & C++ #réf").unwrap().url(),
+            Engine::Brave
+                .request(None, "Rust & C++ #réf")
+                .unwrap()
+                .url(),
             format!("{BRAVE_ENDPOINT}?q=Rust+%26+C%2B%2B+%23r%C3%A9f&text_decorations=false")
         );
+    }
+
+    #[test]
+    fn exa_search_binds_post_and_key_to_one_endpoint() {
+        let fetch = Engine::Exa.request(None, "Rust & C++ #réf").unwrap();
+        assert_eq!(fetch.url(), "https://api.exa.ai/search");
+        assert_eq!(fetch.scope()["method"], "POST");
+        assert!(Engine::Exa.header(&fetch, Some("fixture-key")).is_ok());
+        assert!(Engine::Brave.header(&fetch, Some("brave-key")).is_err());
+        let get = Fetch::parse(EXA_ENDPOINT).unwrap();
+        assert!(Engine::Exa.header(&get, Some("fixture-key")).is_err());
+        assert_eq!(get.scope()["method"], "GET");
+        assert!(
+            !get.broker_args(false)
+                .iter()
+                .any(|arg| arg.starts_with("--data"))
+        );
+        for key in [None, Some(""), Some("key\r\nInjected: 1")] {
+            assert!(Engine::Exa.header(&fetch, key).is_err());
+        }
+        for endpoint in [
+            "http://api.exa.ai/search",
+            "https://api.exa.ai/search?x=1",
+            "https://api.exa.ai.test/search",
+            BRAVE_ENDPOINT,
+        ] {
+            assert!(Engine::Exa.request(Some(endpoint), "docs").is_err());
+        }
+        assert!(Engine::Exa.request(None, &"a".repeat(2048)).is_err());
+    }
+
+    #[test]
+    fn exa_search_bounds_results_and_filters_reflected_keys_and_errors() {
+        let parse = |status, body: Value| {
+            Engine::Exa.result(
+                BrokerResponse {
+                    status,
+                    body: body.to_string().into_bytes(),
+                    location: None,
+                },
+                &[
+                    Some("exa-secret"),
+                    Some("brave-secret"),
+                    Some("saved-secret"),
+                ],
+            )
+        };
+        let result = parse(
+            200,
+            json!({"results":[
+                {"url":"https://docs.test/saved-secret"},
+                {"url":"https://docs.test/","title":"brave-secret"},
+                {"url":"https://docs.test/","highlights":["exa-secret"]},
+                {"url":"https://docs.test/#section","title":"Title","highlights":[" ", "文".repeat(150)]},
+                {"url":"https://docs.test/text","text":"backup text"}
+            ]}),
+        );
+        assert_eq!(result["results"].as_array().unwrap().len(), 2);
+        assert_eq!(result["results"][0]["snippet"], "文".repeat(106));
+        assert_eq!(result["results"][1]["snippet"], "backup text");
+        assert!(!result.to_string().contains("secret"));
+        for code in [200, 302, 401, 429, 503] {
+            let failure = parse(code, json!({"error":"exa-secret"}));
+            assert_eq!(failure["status"], "failed");
+            assert!(!failure.to_string().contains("secret"));
+        }
     }
 
     #[test]
@@ -213,24 +383,24 @@ mod tests {
         let result = response(200, &body);
         assert_eq!(
             result["results"],
-            json!([{"title":"Widget guide","url":url,"snippet":""}])
+            json!([{"provider":"Brave","title":"Widget guide","url":url,"snippet":""}])
         );
     }
 
     #[test]
     fn brave_search_rejects_unsafe_headers_and_non_api_destinations() {
-        let fetch = request(None, "public docs").unwrap();
-        assert!(brave_header(&fetch, Some("fixture-key")).is_ok());
+        let fetch = Engine::Brave.request(None, "public docs").unwrap();
+        assert!(Engine::Brave.header(&fetch, Some("fixture-key")).is_ok());
         for key in ["", "bad\r\nHeader: value", &"a".repeat(500)] {
-            assert!(brave_header(&fetch, Some(key)).is_err());
+            assert!(Engine::Brave.header(&fetch, Some(key)).is_err());
         }
         for endpoint in [
             "http://api.search.brave.com/res/v1/web/search",
             "https://api.search.brave.com/other",
             "https://api.search.brave.com.test/res/v1/web/search",
         ] {
-            let fetch = request(Some(endpoint), "q").unwrap();
-            assert!(brave_header(&fetch, Some("fixture-key")).is_err());
+            let fetch = Engine::Brave.request(Some(endpoint), "q").unwrap();
+            assert!(Engine::Brave.header(&fetch, Some("fixture-key")).is_err());
         }
     }
 
@@ -254,7 +424,7 @@ mod tests {
         assert_eq!(results.len(), MAX_RESULTS);
         assert_eq!(
             results[0],
-            json!({"title":"Official docs","url":"https://docs.test/","snippet":"Read the API"})
+            json!({"provider":"Brave","title":"Official docs","url":"https://docs.test/","snippet":"Read the API"})
         );
         assert_eq!(results[1]["title"].as_str().unwrap().len(), 160);
         assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 318);
@@ -286,13 +456,13 @@ mod tests {
             (429, "secret", "rate limit"),
             (302, "secret", "redirect"),
         ] {
-            let res = result(
+            let res = Engine::Brave.result(
                 BrokerResponse {
                     status,
                     body: body.as_bytes().to_vec(),
                     location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
                 },
-                Some("fixture-key"),
+                &[Some("fixture-key")],
             );
             assert_eq!(res["status"], "failed");
             assert_eq!(res["http_status"], status);

@@ -32,6 +32,7 @@ impl OwnedServer {
         let child = command
             .arg("serve")
             .env_remove("BRAVE_SEARCH_API_KEY")
+            .env_remove("EXA_API_KEY")
             .env("OLLAMA_HOST", endpoint.trim_start_matches("http://"))
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(log_error)?)

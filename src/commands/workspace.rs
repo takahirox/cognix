@@ -290,7 +290,10 @@ fn open_fifo(path: &Path, writable: bool) -> io::Result<File> {
 }
 
 fn checked(command: &mut Command) -> io::Result<()> {
-    let output = command.output()?;
+    let output = command
+        .env_remove("BRAVE_SEARCH_API_KEY")
+        .env_remove("EXA_API_KEY")
+        .output()?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "{}: {}",
