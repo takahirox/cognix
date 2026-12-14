@@ -684,17 +684,20 @@ pub(crate) fn capture_response(
         true,
         header,
     )?;
-    if result["status"] != "passed" {
-        return Ok((result, None));
-    }
-    match fetch.broker_response(bytes) {
-        Ok(reply) => Ok((result, Some(reply))),
-        Err(error) => {
-            result["status"] = json!("failed");
-            result["error"] = json!(error);
-            Ok((result, None))
+    if result["status"] == "passed" {
+        match fetch.broker_response(&bytes) {
+            Ok(reply) => return Ok((result, Some(reply))),
+            Err(error) => {
+                result["status"] = json!("failed");
+                result["error"] = json!(error);
+            }
         }
     }
+    // A failed transfer or invalid body can still have a valid final status.
+    if let Some(head) = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]) {
+        result["http_status"] = json!(head.status);
+    }
+    Ok((result, None))
 }
 
 fn capture(

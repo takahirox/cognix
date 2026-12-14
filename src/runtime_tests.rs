@@ -386,6 +386,47 @@ fn search_stops_on_denial_policy_and_cancellation_with_both_keys() {
 }
 
 #[cfg(target_os = "macos")]
+fn assert_search_refusal_stops_fallback(status: u16, declared_length: usize, body: &str) {
+    use http_fixture::{Reply, Server, expect_request};
+
+    let root = tempfile::tempdir().unwrap();
+    let (addr, exa) = expect_request(
+        "/search",
+        format!("HTTP/1.1 {status} Denied\r\nContent-Length: {declared_length}\r\n\r\n{body}"),
+        Some("exa-secret"),
+        Some(json!({"query":"docs","type":"lite","numResults":5,"contents":{"highlights":true}})),
+    );
+    let brave = Server::new(|_, _| Reply::json(json!({"web":{"results":[]}})));
+    let mut rt = Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    rt.set_exa_api_keys(Some("exa-secret".into()), None);
+    rt.set_brave_api_key(Some("brave-secret".into()));
+    rt.exa_fixture_endpoint = Some(format!("http://{addr}/search"));
+    rt.brave_fixture_endpoint = Some(format!("{}/search", brave.url));
+
+    let result = rt.execute("web_search", json!({"query":"docs"}));
+    exa.join().unwrap();
+    assert!(brave.requests.lock().unwrap().is_empty());
+    assert_eq!(rt.human_decisions.len(), 1);
+    assert_eq!(result["status"], "denied");
+    assert_eq!(result["http_status"], status);
+    assert_eq!(result["provider"], "Exa");
+    assert!(!result.to_string().contains("secret"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_refusal_with_truncated_body_stops_fallback() {
+    assert_search_refusal_stops_fallback(403, 100, "secret");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_refusal_with_oversized_body_stops_fallback() {
+    let size = MAX_BROKER_BODY + 1;
+    assert_search_refusal_stops_fallback(451, size, &"x".repeat(size));
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn brave_search_respects_refusal_and_origin_policy() {
     use http_fixture::Server;

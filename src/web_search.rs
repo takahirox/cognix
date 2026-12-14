@@ -20,6 +20,14 @@ pub(crate) enum Engine {
     Exa,
 }
 
+// A 403 can enforce regional restrictions. Neither refusal permits fallback.
+pub(crate) fn refusal(status: u64) -> Option<Value> {
+    matches!(status, 403 | 451).then(|| {
+        json!({"status":"denied","executed":true,"http_status":status,
+            "error":"Search provider denied access"})
+    })
+}
+
 impl Engine {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -86,10 +94,8 @@ impl Engine {
     }
 
     pub(crate) fn result(self, reply: BrokerResponse, keys: &[Option<&str>]) -> Value {
-        // A 403 can enforce regional restrictions. Neither refusal permits fallback.
-        if matches!(reply.status, 403 | 451) {
-            return json!({"status":"denied","executed":true,"http_status":reply.status,
-                "error":"Search provider denied access"});
+        if let Some(denied) = refusal(reply.status.into()) {
+            return denied;
         }
         match self.parse_response(&reply, keys) {
             Ok(results) => json!({"executed":true,"untrusted":true,"http_status":reply.status,

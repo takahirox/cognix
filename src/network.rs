@@ -219,7 +219,10 @@ impl Fetch {
 
     pub(crate) fn broker_args(&self, header_from_stdin: bool) -> Vec<String> {
         let mut args = self.args();
-        args.retain(|arg| arg != "--fail");
+        args.retain(|arg| {
+            arg != "--fail"
+                && !(header_from_stdin && matches!(arg.as_str(), "--show-error" | "--include"))
+        });
         if let Some(body) = &self.exa_body {
             args.extend([
                 "--header".into(),
@@ -229,13 +232,20 @@ impl Fetch {
             ]);
         }
         if header_from_stdin {
-            args.extend(["--header".into(), "@-".into()]);
+            // Flush search headers even if the body stalls. Keep diagnostics
+            // out of the shared stdout/stderr pipe on partial transfers.
+            args.extend([
+                "--dump-header".into(),
+                "-".into(),
+                "--header".into(),
+                "@-".into(),
+            ]);
         }
         args.extend(["--write-out".into(), "\\n%{size_download}".into()]);
         args
     }
 
-    pub(crate) fn broker_response(&self, mut bytes: Vec<u8>) -> Result<BrokerResponse, String> {
+    pub(crate) fn broker_response(&self, bytes: &[u8]) -> Result<BrokerResponse, String> {
         let malformed = "Invalid upstream response";
         let footer = bytes.iter().rposition(|&b| b == b'\n').ok_or(malformed)?;
         let body_size = std::str::from_utf8(&bytes[footer + 1..])
@@ -243,7 +253,7 @@ impl Fetch {
             .and_then(|text| text.parse::<usize>().ok())
             .filter(|&size| size <= MAX_BROKER_BODY && size <= footer)
             .ok_or(malformed)?;
-        // With --include, curl can write informational headers before the final
+        // Curl can write informational headers before the final
         // headers and chunked trailers after the body. Only relay the body bytes
         // and consult the final response block for Location.
         let extra = footer - body_size;
@@ -251,14 +261,10 @@ impl Fetch {
             return Err("Upstream response exceeded its header limit".into());
         }
         let head = response_head(&bytes[..extra]).ok_or(malformed)?;
-        let status = head.status;
-        let location = self.redirect(&head);
-        let body_start = head.body_start;
-        bytes.truncate(body_start + body_size);
         Ok(BrokerResponse {
-            status,
-            body: bytes.split_off(body_start),
-            location,
+            status: head.status,
+            body: bytes[head.body_start..head.body_start + body_size].to_vec(),
+            location: self.redirect(&head),
         })
     }
 
@@ -447,7 +453,7 @@ mod tests {
             ("Location: /target\r\n\t/folded", None),
         ] {
             let response = format!("HTTP/1.1 302 Found\r\n{headers}\r\n\r\nbody\n4");
-            let reply = fetch.broker_response(response.into_bytes()).unwrap();
+            let reply = fetch.broker_response(response.as_bytes()).unwrap();
             assert_eq!(reply.status, 302);
             assert_eq!(reply.body, b"body");
             assert_eq!(
