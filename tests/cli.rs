@@ -111,18 +111,6 @@ fn search_engine_selection_controls_cli_tool_availability() {
             Some(""),
             Some("Set brave_api_key"),
         ),
-        (
-            Some("google"),
-            "saved-token",
-            None,
-            Some("Direct Google search is disabled"),
-        ),
-        (
-            Some("duckduckgo"),
-            "saved-token",
-            None,
-            Some("Direct DuckDuckGo search is disabled"),
-        ),
     ] {
         fs::write(&config, format!("brave_api_key = '{saved}'")).unwrap();
         let mut cli = command(project.path(), &ollama.url);
@@ -163,7 +151,10 @@ fn search_engine_selection_controls_cli_tool_availability() {
         "",
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("COGNIX_SEARCH_ENGINE must be"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("COGNIX_SEARCH_ENGINE must be bing or brave")
+    );
 }
 
 #[test]
