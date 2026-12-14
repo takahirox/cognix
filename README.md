@@ -274,8 +274,11 @@ Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_ap
 with `q` and `format=json`. For a self-hosted instance, enable `json` in
 `search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
 Many public instances disable JSON or rate-limit API requests. If your SearXNG
-engines require credentials, configure them on the SearXNG server. Selecting
-`google` or `duckduckgo` prints the availability reason and disables
+engines require credentials, configure them on the SearXNG server.
+
+Cognix does not support direct Google search. Development of this feature
+has stopped for now. Setting `COGNIX_SEARCH_ENGINE` to `google` or
+`duckduckgo` prints the reason the engine is unavailable and disables
 `web_search` for the session.
 
 With `qwen3-coder:30b` installed locally, use the installed CLI to find and
