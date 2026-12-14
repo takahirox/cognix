@@ -399,26 +399,13 @@ relative, unsupported, and ambiguous locations.
 invoked real Ollama trial was not rerun in this revision. Formatting, Clippy
 with warnings denied, the documentation checker, and `git diff --check` passed.
 
-## Issue #38 Bing search evaluation
+## Issue #38 documentation retrieval checks
 
-On December 1, 2026 (JST), the evaluation found no confirmed route to
-retrieve and reuse organic Bing results without an account, API key or
-separate service.
-
-| Engine | Provider evidence | Live documentation search |
-| --- | --- | --- |
-| Bing | `www.bing.com` disallows crawling `/search`. Microsoft's terms limit Bing materials to personal, noncommercial use and restrict other uses. The Bing Search APIs retired August 11, 2025. Grounding with Bing Search requires an Azure subscription and does not expose raw results to developers. [Terms](https://www.microsoft.com/en-us/servicesagreement) · [Robots](https://www.bing.com/robots.txt) · [Retirement](https://learn.microsoft.com/en-us/lifecycle/announcements/bing-search-api-retirement) · [Grounding](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/bing-tools) | Not run. The results page disallows crawling and the programmatic route does not qualify. |
-
-The Bing adapter uses the existing GET transport and HTML parser. Its
-fixture uses original synthetic markup and contains no captured provider
-content.
-
-On Apple Silicon macOS 27.2.1 with Homebrew Cargo 1.94.0, a loopback fixture
-exercised Bing through `web_search`. A scripted model selected the reference
-URL from the results and read an example through the existing GET path.
-Tests verified separate review of the search and page requests, hard origin
-denials, query encoding, result bounds, deduplication, malformed and blocked
-pages, provider failures, untrusted text and CLI tool availability.
+On Apple Silicon macOS 27.2.1 with Homebrew Cargo 1.94.0, a scripted model
+selected a reference URL from synthetic search results and read an example
+through the existing GET path. Tests verified separate review of the search
+and page requests, hard origin denials, query encoding, result bounds,
+deduplication, untrusted text and CLI tool availability.
 
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
@@ -429,12 +416,12 @@ documentation checker, the release build, and the staged whitespace check passed
 On macOS, `cargo test --locked --all-targets` passed 169 tests. The opt-in
 local Ollama reviewer evaluation was ignored. Formatting, Clippy with warnings
 denied, the documentation checker and the release build passed. Synthetic
-HTTP fixtures checked Bing success, separate manual and automatic approval
-for fallback, header isolation, redirects, denials, cancellation and bounded
-results. The sandbox and Ollama startup tests used synthetic keys.
+HTTP fixtures checked manual and automatic approval, header isolation,
+redirects, denials, cancellation and bounded results. The sandbox and Ollama
+startup tests used synthetic keys.
 
 Live Brave search and retrieval were not run because no maintainer test key
 was available. The [manual verification command](../README.md#search-the-web-and-read-documentation)
-uses explicit Brave selection. Check that the search names Brave and that
-the separately approved GET returns the official documentation. Loopback
-fixtures exercise this flow with synthetic data only.
+requires a Brave API key. Check that the search names Brave and that the
+separately approved GET returns the official documentation. Loopback fixtures
+exercise this flow with synthetic data only.
