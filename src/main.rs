@@ -98,7 +98,10 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }));
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
-    runtime.set_brave_api_key(args.brave_api_key.take());
+    runtime.set_brave_api_keys(
+        args.brave_api_key.take(),
+        args.overridden_brave_api_key.take(),
+    );
     if let Some(engine) = std::env::var_os("COGNIX_SEARCH_ENGINE") {
         runtime.set_search_engine(
             engine

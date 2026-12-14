@@ -188,6 +188,8 @@ pub struct Args {
     pub deny_network: Vec<String>,
     #[arg(skip)]
     pub brave_api_key: Option<String>,
+    #[arg(skip)]
+    pub overridden_brave_api_key: Option<String>,
     #[arg(long, env = "COGNIX_OLLAMA_URL", default_value = DEFAULT_OLLAMA_URL)]
     pub ollama_url: String,
     #[arg(long, hide = true, alias = "dev-provision-model")]
@@ -217,9 +219,14 @@ impl Args {
         let matches = Self::command().try_get_matches_from(args)?;
         let mut args = Self::from_arg_matches(&matches)?;
         let config = Config::load(&args.root)?;
-        args.brave_api_key = std::env::var_os("BRAVE_SEARCH_API_KEY")
-            .map(|key| key.to_string_lossy().into_owned())
-            .or(config.brave_api_key);
+        args.brave_api_key = config.brave_api_key;
+        // A full-access command can still read the saved key, even when
+        // an empty override disables Brave for this session.
+        if let Some(key) = std::env::var_os("BRAVE_SEARCH_API_KEY") {
+            args.overridden_brave_api_key = args
+                .brave_api_key
+                .replace(key.to_string_lossy().into_owned());
+        }
         let use_config = |key| matches.value_source(key) == Some(ValueSource::DefaultValue);
         if use_config("model") {
             args.model = config.model.unwrap_or(args.model);

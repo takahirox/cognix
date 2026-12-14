@@ -45,6 +45,7 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     brave_api_key: Option<String>,
+    overridden_brave_api_key: Option<String>,
     search_engine: Engine,
     #[cfg(test)]
     brave_fixture_endpoint: Option<String>,
@@ -260,6 +261,7 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             brave_api_key: None,
+            overridden_brave_api_key: None,
             search_engine: Engine::Bing,
             #[cfg(test)]
             brave_fixture_endpoint: None,
@@ -293,7 +295,12 @@ impl Runtime {
     }
 
     pub fn set_brave_api_key(&mut self, key: Option<String>) {
-        self.brave_api_key = key.filter(|key| !key.is_empty());
+        self.set_brave_api_keys(key, None);
+    }
+
+    pub fn set_brave_api_keys(&mut self, active: Option<String>, overridden: Option<String>) {
+        self.brave_api_key = active.filter(|key| !key.is_empty());
+        self.overridden_brave_api_key = overridden.filter(|key| !key.is_empty());
     }
 
     pub fn search_unavailability(&self) -> Option<&'static str> {
@@ -1197,9 +1204,49 @@ impl Runtime {
         result
     }
 
-    pub(crate) fn record_result(&mut self, name: &str, args: Value, result: Value) -> Value {
+    fn redact_command_output(&self, result: &mut Value) {
+        const MASK: &str = "[REDACTED]";
+        let incomplete = result["truncated"] == true
+            || matches!(
+                result["status"].as_str(),
+                Some("limit_reached" | "canceled" | "cleanup_failed")
+            );
+        let Some(Value::String(output)) = result.get_mut("output") else {
+            return;
+        };
+        let mut keys = [
+            self.brave_api_key.as_deref(),
+            self.overridden_brave_api_key.as_deref(),
+        ];
+        // A replacement key may contain the saved one. Mask longer matches first.
+        keys.sort_by_key(|key| std::cmp::Reverse(key.map_or(0, str::len)));
+        for key in keys.into_iter().flatten() {
+            if output.contains(key) {
+                // Even short credentials must not expand the bounded output.
+                let mask = if key.len() >= MASK.len() { MASK } else { "*" };
+                *output = output.replace(key, mask);
+            }
+            // Capture may stop partway through a credential.
+            if incomplete {
+                if let Some((n, _)) = key
+                    .char_indices()
+                    .rev()
+                    .find(|&(n, _)| n > 0 && output.ends_with(&key[..n]))
+                {
+                    output.truncate(output.len() - n);
+                    output.push('*');
+                }
+            }
+        }
+    }
+
+    pub(crate) fn record_result(&mut self, name: &str, args: Value, mut result: Value) -> Value {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
+        }
+        // Filter combined stdout/stderr before the ledger or the model receives a copy.
+        if name == "run_command" {
+            self.redact_command_output(&mut result);
         }
         self.events
             .push(json!({"tool":name,"arguments":args,"result":result}));
