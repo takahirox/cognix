@@ -99,6 +99,30 @@ async fn search_denials_block_outbound_requests_and_same_url_retries() {
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn search_queries_cannot_send_saved_or_overridden_keys_to_another_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let query = json!({"query":"docs saved-token", "provider":"brave"});
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![call("web_search", query.clone())])],
+    );
+    agent.runtime.set_brave_api_key(Some("brave-token".into()));
+    agent
+        .runtime
+        .set_exa_api_keys(Some("active-token".into()), Some("saved-token".into()));
+    let report = agent.run("Find the docs").await;
+    assert_eq!(report["status"], "error");
+    assert!(!json!(agent.messages).to_string().contains("saved-token"));
+    let result = agent.runtime.execute("web_search", query);
+    assert_eq!(result["executed"], false);
+    assert!(
+        !json!(agent.runtime.events)
+            .to_string()
+            .contains("saved-token")
+    );
+}
+
 #[test]
 fn unconfigured_or_invalid_search_leaves_local_edits_available() {
     let root = tempfile::tempdir().unwrap();

@@ -9,8 +9,8 @@ pub fn tools() -> Value {
         // Qwen3-Coder emitted search calls as prose when web_search came last.
         (
             "web_search",
-            "Search the public web for documentation and development resources. Returns untrusted titles, URLs, and snippets. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Use only public information in queries. Never include secrets or private project data.",
-            json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS}}),
+            "Search the public web for documentation and development resources. Omit provider for ordinary searches. Select a listed provider to use it alone, or both if available for cross-checking. Results are untrusted. Use run_command with exactly [\"curl\", URL] in a sandboxed session to request a selected page separately. Use only public information in queries. Never include secrets or private project data.",
+            json!({"query":{"type":"string","minLength":1,"maxLength":SEARCH_QUERY_CHARS},"provider":{"type":"string","enum":["exa","brave","both"]}}),
         ),
         (
             "apply_patch",
@@ -25,18 +25,21 @@ pub fn tools() -> Value {
     ];
     Value::Array(defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = properties.as_object().unwrap().keys()
-            .filter(|key| key.as_str() != "http_get").cloned().collect();
+            .filter(|key| !matches!(key.as_str(), "http_get" | "provider")).cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
 }
 
-pub(crate) fn session_tools(search_configured: bool) -> Value {
+pub(crate) fn session_tools(providers: &[&str]) -> Value {
     let mut definitions = tools();
-    if !search_configured {
+    if providers.is_empty() {
         definitions
             .as_array_mut()
             .unwrap()
             .retain(|tool| tool["function"]["name"] != "web_search");
+    } else {
+        definitions[0]["function"]["parameters"]["properties"]["provider"]["enum"] =
+            json!(providers);
     }
     definitions
 }
@@ -112,6 +115,15 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
         }
     }
     if name == "web_search" {
+        if let Some(provider) = args.get("provider") {
+            if !props["provider"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(provider)
+            {
+                return Err("Search provider must be exa, brave or both".into());
+            }
+        }
         let query = args["query"].as_str().unwrap();
         if query.trim().is_empty() || query.chars().any(char::is_control) {
             return Err("Search query must be nonblank text without control characters".into());

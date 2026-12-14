@@ -1,4 +1,4 @@
-//! A fixed HTTP(S) GET transport. Project processes never inherit its sockets.
+//! A fixed HTTP(S) GET transport with one private Exa search POST. Project processes never inherit its sockets.
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,10 @@ pub(crate) const MAX_BROKER_HEADERS: usize = 64 * 1024;
 // Curl appends a newline and the decimal body length.
 pub(crate) const MAX_BROKER_OUTPUT: usize = MAX_BROKER_BODY + MAX_BROKER_HEADERS + 24;
 
-pub(crate) struct Fetch(Url);
+pub(crate) struct Fetch {
+    url: Url,
+    exa_body: Option<String>,
+}
 
 pub(crate) struct BrokerResponse {
     pub status: u16,
@@ -53,17 +56,11 @@ impl ResponseHead<'_> {
     }
 }
 
-/// Curl writes interim response blocks before the final response and body.
-pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
-    let mut body_start = 0;
+/// Skip curl's interim blocks. The final status line is usable even if the
+/// remaining headers are incomplete or exceed the header limit.
+pub(crate) fn final_response(mut bytes: &[u8]) -> Option<(u16, &[u8])> {
     loop {
-        let head = &bytes[body_start..];
-        let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
-        let first_line_end = head[..end].iter().position(|&byte| byte == b'\n');
-        let (status_line, fields) = match first_line_end {
-            Some(index) => (&head[..index], &head[index + 1..end]),
-            None => (&head[..end], &[][..]),
-        };
+        let status_line = &bytes[..bytes.iter().position(|&byte| byte == b'\n')?];
         let code = status_line
             .strip_prefix(b"HTTP/")?
             .split(|&byte| byte == b' ')
@@ -76,15 +73,26 @@ pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
         if !(100..600).contains(&status) {
             return None;
         }
-        body_start += end + 4;
         if status >= 200 {
-            return Some(ResponseHead {
-                status,
-                body_start,
-                fields,
-            });
+            return Some((status, bytes));
         }
+        let end = bytes.windows(4).position(|part| part == b"\r\n\r\n")?;
+        bytes = &bytes[end + 4..];
     }
+}
+
+pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
+    let (status, head) = final_response(bytes)?;
+    let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let fields = head[..end]
+        .splitn(2, |&byte| byte == b'\n')
+        .nth(1)
+        .unwrap_or_default();
+    Some(ResponseHead {
+        status,
+        body_start: bytes.len() - head.len() + end + 4,
+        fields,
+    })
 }
 
 fn valid_url_characters(url: &str) -> bool {
@@ -130,34 +138,69 @@ impl Fetch {
                     .into(),
             );
         }
-        Ok(Self(url))
+        Ok(Self {
+            url,
+            exa_body: None,
+        })
+    }
+
+    // Only the built-in search path can construct a POST. Neither command
+    // arguments nor the private GET broker can supply a body or method.
+    pub(crate) fn with_exa_query(mut self, query: &str) -> Result<Self, String> {
+        let official = self.url() == crate::web_search::EXA_ENDPOINT;
+        #[cfg(test)]
+        let official = official || self.url().starts_with("http://127.0.0.1:");
+        if !official {
+            return Err("Refusing to POST outside the Exa search endpoint".into());
+        }
+        let body = json!({"query":query, "type":"lite", "numResults":5,
+            "contents":{"highlights":true}})
+        .to_string();
+        if body.len() > 2048 {
+            return Err("Exa search body exceeds 2 KiB".into());
+        }
+        self.exa_body = Some(body);
+        Ok(self)
+    }
+
+    pub(crate) fn is_exa_search(&self) -> bool {
+        self.exa_body.is_some()
+    }
+
+    pub(crate) fn request_id(&self) -> String {
+        match &self.exa_body {
+            Some(body) => format!("POST {} {body}", self.url),
+            None => self.url.to_string(),
+        }
     }
 
     pub(crate) fn with_query_pairs(mut self, pairs: &[(&str, &str)]) -> Option<Self> {
-        if self.0.query().is_some() {
+        if self.is_exa_search() || self.url.query().is_some() {
             return None;
         }
-        self.0.query_pairs_mut().extend_pairs(pairs.iter().copied());
+        self.url
+            .query_pairs_mut()
+            .extend_pairs(pairs.iter().copied());
         Some(self)
     }
 
     pub(crate) fn origin(&self) -> String {
-        self.0.origin().ascii_serialization()
+        self.url.origin().ascii_serialization()
     }
 
     pub(crate) fn url(&self) -> &str {
-        self.0.as_str()
+        self.url.as_str()
     }
 
     pub(crate) fn scope(&self) -> Value {
-        json!({"url":self.0.as_str(),"protocol":self.0.scheme(),"host":self.0.host_str(),
-               "port":self.0.port_or_known_default(),"method":"GET","redirects":false})
+        json!({"url":self.url.as_str(),"protocol":self.url.scheme(),"host":self.url.host_str(),
+               "port":self.url.port_or_known_default(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false})
     }
 
     pub(crate) fn args(&self) -> Vec<String> {
         // Use only Cognix-owned flags. --disable must come first. libcurl is
         // prohibited from using proxies, expanding URLs, or following redirects.
-        let protocol = format!("={}", self.0.scheme());
+        let protocol = format!("={}", self.url.scheme());
         [
             "--disable",
             "--noproxy",
@@ -172,7 +215,7 @@ impl Fetch {
             "--include",
             "--fail",
             "--url",
-            self.0.as_str(),
+            self.url.as_str(),
         ]
         .into_iter()
         .map(str::to_owned)
@@ -181,15 +224,33 @@ impl Fetch {
 
     pub(crate) fn broker_args(&self, header_from_stdin: bool) -> Vec<String> {
         let mut args = self.args();
-        args.retain(|arg| arg != "--fail");
+        args.retain(|arg| {
+            arg != "--fail"
+                && !(header_from_stdin && matches!(arg.as_str(), "--show-error" | "--include"))
+        });
+        if let Some(body) = &self.exa_body {
+            args.extend([
+                "--header".into(),
+                "Content-Type: application/json".into(),
+                "--data-binary".into(),
+                body.clone(),
+            ]);
+        }
         if header_from_stdin {
-            args.extend(["--header".into(), "@-".into()]);
+            // Flush search headers even if the body stalls. Keep diagnostics
+            // out of the shared stdout/stderr pipe on partial transfers.
+            args.extend([
+                "--dump-header".into(),
+                "-".into(),
+                "--header".into(),
+                "@-".into(),
+            ]);
         }
         args.extend(["--write-out".into(), "\\n%{size_download}".into()]);
         args
     }
 
-    pub(crate) fn broker_response(&self, mut bytes: Vec<u8>) -> Result<BrokerResponse, String> {
+    pub(crate) fn broker_response(&self, bytes: &[u8]) -> Result<BrokerResponse, String> {
         let malformed = "Invalid upstream response";
         let footer = bytes.iter().rposition(|&b| b == b'\n').ok_or(malformed)?;
         let body_size = std::str::from_utf8(&bytes[footer + 1..])
@@ -197,7 +258,7 @@ impl Fetch {
             .and_then(|text| text.parse::<usize>().ok())
             .filter(|&size| size <= MAX_BROKER_BODY && size <= footer)
             .ok_or(malformed)?;
-        // With --include, curl can write informational headers before the final
+        // Curl can write informational headers before the final
         // headers and chunked trailers after the body. Only relay the body bytes
         // and consult the final response block for Location.
         let extra = footer - body_size;
@@ -205,14 +266,10 @@ impl Fetch {
             return Err("Upstream response exceeded its header limit".into());
         }
         let head = response_head(&bytes[..extra]).ok_or(malformed)?;
-        let status = head.status;
-        let location = self.redirect(&head);
-        let body_start = head.body_start;
-        bytes.truncate(body_start + body_size);
         Ok(BrokerResponse {
-            status,
-            body: bytes.split_off(body_start),
-            location,
+            status: head.status,
+            body: bytes[head.body_start..head.body_start + body_size].to_vec(),
+            location: self.redirect(&head),
         })
     }
 
@@ -247,11 +304,11 @@ impl Fetch {
             return None;
         }
         if location.starts_with("//") {
-            Self::parse(&format!("{}:{location}", self.0.scheme())).ok()
+            Self::parse(&format!("{}:{location}", self.url.scheme())).ok()
         } else if location.split(['/', '?', '#']).next()?.contains(':') {
             Self::parse(location).ok()
         } else {
-            Self::parse(self.0.join(location).ok()?.as_str()).ok()
+            Self::parse(self.url.join(location).ok()?.as_str()).ok()
         }
     }
 }
@@ -259,7 +316,7 @@ impl Fetch {
 pub(crate) fn deny_origin(origin: &str) -> Result<String, String> {
     let argv = ["curl".into(), origin.into()];
     let fetch = Fetch::from_argv(&argv)?.ok_or("Expected a denied HTTP(S) origin")?;
-    if fetch.0.path() != "/" || fetch.0.query().is_some() {
+    if fetch.url.path() != "/" || fetch.url.query().is_some() {
         return Err("deny_network entries must be HTTP(S) origins without paths or queries".into());
     }
     Ok(fetch.origin())
@@ -401,7 +458,7 @@ mod tests {
             ("Location: /target\r\n\t/folded", None),
         ] {
             let response = format!("HTTP/1.1 302 Found\r\n{headers}\r\n\r\nbody\n4");
-            let reply = fetch.broker_response(response.into_bytes()).unwrap();
+            let reply = fetch.broker_response(response.as_bytes()).unwrap();
             assert_eq!(reply.status, 302);
             assert_eq!(reply.body, b"body");
             assert_eq!(

@@ -261,11 +261,27 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-`web_search` uses only the Brave Search API. With a valid key, Cognix sends
-each approved query directly to Brave. If the search fails or returns no
-results, Cognix reports that outcome. Without a key, Cognix disables
-`web_search`. You can still work locally and request an approved GET of a
-known documentation URL with `run_command` using `["curl", URL]`.
+Configure either search service or both. Without a key, Cognix hides
+`web_search`. Local coding and separately approved GET requests for known
+documentation URLs still work.
+
+For ordinary searches, omit `provider`. Cognix uses **Exa Lite first** when
+both keys are configured. With one key, it uses that provider. Lite offers
+low latency and a lower price for finding documentation in the search index.
+If Exa fails or returns no usable URLs, Cognix can try Brave once with the
+same query after a separate approval. A refusal, cancellation or network
+policy block stops the search. Each request has its own command timeout.
+
+To select a source, ask the agent to search with `provider: "exa"` or
+`provider: "brave"`. This uses only that service. To cross-check sources or
+broaden research, ask for `provider: "both"`. This requires both keys and
+requests Exa and Brave in sequence, even if Exa returns useful results.
+Each result names its provider. Cognix interleaves the two lists, removes
+duplicate URLs and returns at most five results in total.
+
+Create an [Exa API key](https://dashboard.exa.ai/). The
+[Exa Starter plan](https://exa.ai/pricing/) includes $10 in monthly credits
+without a payment method, about 2,500 Lite searches at $4 per 1,000.
 
 To enable Brave, create a [Brave Search API account](https://api-dashboard.search.brave.com/),
 register a card, activate the prepaid Search plan, then create and copy a key
@@ -276,45 +292,49 @@ change. To use only included credits, leave the prepay balance at $0 and
 disable auto-reload. Check [Brave's billing guidance](https://api-dashboard.search.brave.com/documentation/resources/help-feedback)
 and manage spending in your dashboard. Cognix does not enforce a quota.
 
-Add this optional top-level setting to `~/.cognix/config.toml` and restrict
+Add one or both top-level settings to `~/.cognix/config.toml` and restrict
 the file to your account. With a saved key, Cognix refuses to start if the
 config file is inside the project or a sandbox-readable runtime directory.
 Use a narrower `--root` or remove the saved key and use the environment override.
 
 ```toml
-brave_api_key = "replace-with-your-key"
+exa_api_key = "replace-with-your-exa-key"
+brave_api_key = "replace-with-your-brave-key"
 ```
 
-`BRAVE_SEARCH_API_KEY` overrides the file setting. An empty override disables
-`web_search` for the session. Cognix sends the key only in the
-`X-Subscription-Token` header to the
-[Brave web search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
-at `https://api.search.brave.com/res/v1/web/search`. It never follows a search
-redirect. Cognix removes the environment override from child commands and
-any Ollama server it starts. Keep keys out of prompts and queries. Full-access
-commands can read files outside the project, including your config.
+`EXA_API_KEY` and `BRAVE_SEARCH_API_KEY` override the corresponding file
+settings. An empty override disables just that provider. Cognix removes
+both variables from child commands and any Ollama server it starts. Keep
+keys out of prompts and queries. Full-access commands can read files
+outside the project, including your config. Manage plans, credits and
+spending with each provider.
 
-With a Brave key configured and `qwen3-coder:30b` installed locally, use the
-installed CLI to verify search and retrieval of official Git documentation.
+Each provider receives the approved public query of up to 256 characters.
+Cognix sends each key only to its own endpoint and follows no search redirects.
+
+- [Exa Search](https://exa.ai/docs/reference/search) receives a Lite JSON
+  POST at `https://api.exa.ai/search` with the `x-api-key` header.
+- [Brave Search](https://api-dashboard.search.brave.com/documentation/services/web-search)
+  receives a GET at `https://api.search.brave.com/res/v1/web/search` with
+  the `X-Subscription-Token` header.
+
+In manual and auto modes, Cognix reviews each provider and query separately,
+then reviews the exact URL of any selected page requested with
+`run_command` using `["curl", URL]`. Redirects require a separate GET.
+An explicit `deny_network` origin blocks either request. In full-access mode,
+origin denials still apply to `web_search`, and ordinary commands use
+full-access permissions.
+
+To verify search and retrieval, configure the provider key and run the
+following with the local model installed. Repeat with `"brave"` in place
+of `"exa"` to check Brave. Approve the named search and the official
+`doc.rust-lang.org` GET separately. Check the provider, URL and HTTP status.
 
 ```sh
 cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
-  --task 'Call web_search once with query "git installation documentation". If the results contain the official Git installation instructions, use its exact result URL in run_command with ["curl", URL]. Report the provider, result title, URL, and GET HTTP status. If the search fails or the official instructions are absent, report that and stop.'
+  --task 'Call web_search once with provider "exa" and query "site:doc.rust-lang.org std vec Vec Rust documentation". If the results include the official Rust Vec documentation, use its exact result URL in run_command with ["curl", URL]. Report provider, title, URL and GET HTTP status. If absent or unsuccessful, report that and stop.'
 ```
-
-Review and approve the Brave search and the documentation GET separately.
-
-Brave receives the approved `query` of up to 256 characters.
-`web_search` returns up to five titles, URLs, and short snippets. Long
-results can reduce the number returned to leave room for the page excerpt.
-The agent opens a selected result with `run_command` using `["curl", URL]`.
-In manual and auto modes, Cognix reviews the actual search query and
-destination, then reviews each proposed page URL separately. An explicit
-`deny_network` origin blocks either request. Redirects require a separate GET
-to the reviewed destination.
-In full-access mode, explicit origin denials still apply to `web_search`,
-and ordinary commands use full-access permissions.
 
 For a successful sandboxed GET with an HTML content type, Cognix returns the
 source URL and up to 3 KiB of readable text, with JSON escaping counted toward

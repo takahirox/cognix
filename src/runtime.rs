@@ -4,7 +4,8 @@ use crate::{
     commands::{self, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
-    schema, web_search,
+    schema,
+    web_search::{self, Engine},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,10 +46,14 @@ pub struct Runtime {
     pub denied_network_origins: Vec<String>,
     brave_api_key: Option<String>,
     overridden_brave_api_key: Option<String>,
+    exa_api_key: Option<String>,
+    overridden_exa_api_key: Option<String>,
+    #[cfg(test)]
+    exa_fixture_endpoint: Option<String>,
     #[cfg(test)]
     brave_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
-    denied_gets: BTreeSet<String>,
+    denied_requests: BTreeSet<String>,
     auto_denied: bool,
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
@@ -111,13 +116,13 @@ struct PreparedPatch {
 enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
-    Search(PreparedCommand),
+    Search(Engine, PreparedCommand),
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search(command) => command.fetch.as_ref(),
+            Self::Command(command) | Self::Search(_, command) => command.fetch.as_ref(),
             Self::Patch(_) => None,
         }
     }
@@ -258,10 +263,14 @@ impl Runtime {
             denied_network_origins: vec![],
             brave_api_key: None,
             overridden_brave_api_key: None,
+            exa_api_key: None,
+            overridden_exa_api_key: None,
+            #[cfg(test)]
+            exa_fixture_endpoint: None,
             #[cfg(test)]
             brave_fixture_endpoint: None,
             human_decisions: vec![],
-            denied_gets: BTreeSet::new(),
+            denied_requests: BTreeSet::new(),
             auto_denied: false,
             cancel,
             allowed_commands: vec![],
@@ -291,8 +300,88 @@ impl Runtime {
         self.overridden_brave_api_key = overridden.filter(|key| !key.is_empty());
     }
 
+    pub fn set_exa_api_keys(&mut self, active: Option<String>, overridden: Option<String>) {
+        self.exa_api_key = active.filter(|key| !key.is_empty());
+        self.overridden_exa_api_key = overridden.filter(|key| !key.is_empty());
+    }
+
+    fn search_keys(&self) -> [Option<&str>; 4] {
+        [
+            self.brave_api_key.as_deref(),
+            self.overridden_brave_api_key.as_deref(),
+            self.exa_api_key.as_deref(),
+            self.overridden_exa_api_key.as_deref(),
+        ]
+    }
+
+    fn search_key(&self, engine: Engine) -> Result<&str, &'static str> {
+        engine.validate_key(match engine {
+            Engine::Brave => self.brave_api_key.as_deref(),
+            Engine::Exa => self.exa_api_key.as_deref(),
+        })
+    }
+
+    pub(crate) fn search_providers(&self) -> &'static [&'static str] {
+        match (self.search_key(Engine::Exa), self.search_key(Engine::Brave)) {
+            (Ok(_), Ok(_)) => &["exa", "brave", "both"],
+            (Ok(_), _) => &["exa"],
+            (_, Ok(_)) => &["brave"],
+            _ => &[],
+        }
+    }
+
     pub fn search_unavailability(&self) -> Option<&'static str> {
-        web_search::validate_key(self.brave_api_key.as_deref()).err()
+        if !self.search_providers().is_empty() {
+            None
+        } else if self.exa_api_key.is_some() {
+            self.search_key(Engine::Exa).err()
+        } else if self.brave_api_key.is_some() {
+            self.search_key(Engine::Brave).err()
+        } else {
+            Some(
+                "Web search is disabled. Set brave_api_key or exa_api_key, or use BRAVE_SEARCH_API_KEY or EXA_API_KEY",
+            )
+        }
+    }
+
+    pub(crate) fn sensitive_query(&self, args: &Value) -> bool {
+        args["query"].as_str().is_some_and(|query| {
+            self.search_keys()
+                .into_iter()
+                .flatten()
+                .any(|key| query.contains(key))
+        })
+    }
+
+    fn search_engine(&self, args: &Value) -> Engine {
+        match args["provider"].as_str() {
+            Some("brave") => Engine::Brave,
+            Some("exa" | "both") => Engine::Exa,
+            _ if self.search_key(Engine::Exa).is_ok() => Engine::Exa,
+            _ => Engine::Brave,
+        }
+    }
+
+    // Only a completed outbound attempt can lead to another request. In particular,
+    // a refusal or policy failure during preparation never authorizes fallback.
+    fn second_search(&self, name: &str, args: &Value, first: &Value) -> Option<Value> {
+        if name != "web_search"
+            || self.cancel.is_canceled()
+            || first["executed"] != true
+            || !self.search_providers().contains(&"both")
+        {
+            return None;
+        }
+        let both = args["provider"] == "both";
+        if !both && args.get("provider").is_some() {
+            return None;
+        }
+        match first["status"].as_str() {
+            Some("failed" | "limit_reached") => (),
+            Some("ok") if both || first["results"].as_array().is_some_and(Vec::is_empty) => (),
+            _ => return None,
+        }
+        Some(json!({"query":args["query"],"provider":"brave"}))
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -629,29 +718,45 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            web_search::validate_key(self.brave_api_key.as_deref())?;
+            if let Some(reason) = self.search_unavailability() {
+                return Err(reason.into());
+            }
+            let engine = self.search_engine(args);
+            self.search_key(engine)?;
+            if args["provider"] == "both" {
+                self.search_key(Engine::Brave)?;
+            }
+            if self.sensitive_query(args) {
+                return Err("Refusing to search for a configured credential".into());
+            }
             let query = args["query"].as_str().unwrap();
             #[cfg(test)]
-            let endpoint = self.brave_fixture_endpoint.as_deref();
+            let endpoint = match engine {
+                Engine::Brave => self.brave_fixture_endpoint.as_deref(),
+                Engine::Exa => self.exa_fixture_endpoint.as_deref(),
+            };
             #[cfg(not(test))]
             let endpoint = None;
-            let fetch = web_search::request(endpoint, query)?;
+            let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
-            let prepared = PreparedCommand::new(
+            let mut prepared = PreparedCommand::new(
                 &self.root,
                 vec!["curl".into(), fetch.url().into()],
                 ExecutionPolicy::Sandbox(self.sandbox_mode),
             )?;
+            let effective_argv = fetch.broker_args(true);
+            prepared.fetch = Some(fetch);
             let mut plan = prepared.plan();
             plan.kind = "web search";
             plan.preview = format!(
-                "Brave search query (public information only) = {query:?}\n{}",
+                "{} search query (public information only) = {query:?}\n{}",
+                engine.name(),
                 plan.preview
             );
-            plan.evidence["provider"] = json!("Brave");
-            plan.evidence["effective_argv"] = json!(fetch.broker_args(true));
+            plan.evidence["provider"] = json!(engine.name());
+            plan.evidence["effective_argv"] = json!(effective_argv);
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
-            return Ok((PreparedAction::Search(prepared), plan));
+            return Ok((PreparedAction::Search(engine, prepared), plan));
         }
         let argv = schema::argv(&args["argv"])?;
         let policy = if self.approval_mode == ApprovalMode::FullAccess {
@@ -682,8 +787,8 @@ impl Runtime {
         {
             return Err(format!("Network destination {origin} is explicitly denied"));
         }
-        if self.denied_gets.contains(fetch.url()) {
-            return Err("This HTTP(S) GET was previously refused in this session".into());
+        if self.denied_requests.contains(&fetch.request_id()) {
+            return Err("This HTTP(S) request was previously refused in this session".into());
         }
         Ok(())
     }
@@ -836,29 +941,37 @@ impl Runtime {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
             }
-            PreparedAction::Search(command) => {
+            PreparedAction::Search(engine, command) => {
                 self.check_command_root()?;
-                let header = web_search::brave_header(
-                    command.fetch.as_ref().ok_or("Missing approved GET")?,
-                    self.brave_api_key.as_deref(),
+                let header = engine.header(
+                    command.fetch.as_ref().ok_or("Missing approved search")?,
+                    Some(self.search_key(engine)?),
                 )?;
                 let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout, Some(header))?;
+                    commands::capture_response(command, &self.cancel, self.timeout, Some(header))?;
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = web_search::result(reply, self.brave_api_key.as_deref());
+                    let result = engine.result(reply, &self.search_keys());
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
                     return Ok(result);
                 }
+                if matches!(outcome["status"].as_str(), Some("failed" | "limit_reached")) {
+                    if let Some(denied) = outcome["http_status"]
+                        .as_u64()
+                        .and_then(web_search::refusal)
+                    {
+                        return Ok(denied);
+                    }
+                }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(
-                        "Could not complete search GET. Check the endpoint and action limits."
+                        "Could not complete search request. Check the endpoint and action limits."
                     );
                 }
                 Ok(outcome)
@@ -886,7 +999,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
-                else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) GET transmits request data to a new destination for this action" }
+                else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else { "This command is outside the fixed inspection exemption and can execute project code" }})
     }
 
@@ -969,9 +1082,9 @@ impl Runtime {
     }
 
     fn record_refusal(&mut self, fetch: Option<&Fetch>) {
-        // Both GET entry points use the canonical URL that the transport sends.
+        // Both GET paths share the canonical URL. Exa requests also bind the query body.
         if let Some(fetch) = fetch {
-            self.denied_gets.insert(fetch.url().to_owned());
+            self.denied_requests.insert(fetch.request_id());
         } else {
             self.auto_denied = self.approval_mode == ApprovalMode::Auto;
         }
@@ -1098,7 +1211,11 @@ impl Runtime {
         {
             return self.execute(name, args);
         }
-        let result = self.execute_reviewed(name, &args, history).await;
+        let mut result = self.execute_reviewed(name, &args, history).await;
+        if let Some(next) = self.second_search(name, &args, &result) {
+            let second = self.execute_reviewed(name, &next, history).await;
+            result = web_search::combine(result, second, args["provider"] == "both");
+        }
         self.record_result(name, args, result)
     }
 
@@ -1143,10 +1260,7 @@ impl Runtime {
         let Some(Value::String(output)) = result.get_mut("output") else {
             return;
         };
-        let mut keys = [
-            self.brave_api_key.as_deref(),
-            self.overridden_brave_api_key.as_deref(),
-        ];
+        let mut keys = self.search_keys();
         // A replacement key may contain the saved one. Mask longer matches first.
         keys.sort_by_key(|key| std::cmp::Reverse(key.map_or(0, str::len)));
         for key in keys.into_iter().flatten() {
@@ -1169,15 +1283,23 @@ impl Runtime {
         }
     }
 
-    pub(crate) fn record_result(&mut self, name: &str, args: Value, mut result: Value) -> Value {
+    pub(crate) fn record_result(
+        &mut self,
+        name: &str,
+        mut args: Value,
+        mut result: Value,
+    ) -> Value {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
         }
         // Filter combined stdout/stderr before the ledger or the model receives a copy.
         if name == "run_command" {
             self.redact_command_output(&mut result);
-        } else if name == "web_search" {
-            result["provider"] = json!("Brave");
+        } else if name == "web_search" && result["provider"].is_null() {
+            result["provider"] = json!(self.search_engine(&args).name());
+            if self.sensitive_query(&args) {
+                args["query"] = json!("[REDACTED]");
+            }
         }
         self.events
             .push(json!({"tool":name,"arguments":args,"result":result}));
@@ -1185,15 +1307,24 @@ impl Runtime {
     }
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
+        let mut result = self.manual_attempt(name, &args);
+        if let Some(next) = self.second_search(name, &args, &result) {
+            let second = self.manual_attempt(name, &next);
+            result = web_search::combine(result, second, args["provider"] == "both");
+        }
+        self.record_result(name, args, result)
+    }
+
+    fn manual_attempt(&mut self, name: &str, args: &Value) -> Value {
         let result = if self.cancel.is_canceled() {
             Ok(unexecuted("canceled"))
         } else {
-            self.prepare(name, &args).and_then(|(action, plan)| {
+            self.prepare(name, args).and_then(|(action, plan)| {
                 if !self.needs_approval(&action) {
                     return self.commit(action);
                 }
                 let digest = hash(
-                    self.action_evidence(name, &args, &plan)
+                    self.action_evidence(name, args, &plan)
                         .to_string()
                         .as_bytes(),
                 );
@@ -1209,13 +1340,12 @@ impl Runtime {
                 }
                 match action {
                     PreparedAction::Command(command) if command.broker => {
-                        self.serve_broker_sync(command, &plan, &args)
+                        self.serve_broker_sync(command, &plan, args)
                     }
                     _ => self.commit(action),
                 }
             })
         };
-        let result = finish_result(name, result, &self.cancel);
-        self.record_result(name, args, result)
+        finish_result(name, result, &self.cancel)
     }
 }

@@ -154,6 +154,16 @@ pub fn render(report: &Value) -> String {
         } else if e["tool"] == "web_search" {
             let count = result["results"].as_array().map_or(0, Vec::len);
             let provider = result["provider"].as_str().unwrap_or("Web");
+            if let Some(attempts) = result["attempts"].as_array() {
+                for attempt in attempts {
+                    out.push_str(&format!(
+                        "{} search: {}\n",
+                        attempt["provider"].as_str().unwrap_or("Web"),
+                        attempt["status"].as_str().unwrap_or("unknown")
+                    ));
+                    render_review(&mut out, attempt);
+                }
+            }
             out.push_str(&format!("{provider} search returned {count} results\n"));
             render_review(&mut out, result);
         } else if result["automatic_review"].is_object() {
