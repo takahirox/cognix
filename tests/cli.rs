@@ -16,7 +16,7 @@ fn cli(home: &Path) -> Command {
         .env_remove("COGNIX_MODEL")
         .env_remove("COGNIX_OLLAMA_URL")
         .env_remove("COGNIX_SEARCH_ENGINE")
-        .env_remove("COGNIX_SEARXNG_URL");
+        .env_remove("BRAVE_SEARCH_API_KEY");
     c
 }
 fn command(root: &Path, url: &str) -> Command {
@@ -89,28 +89,47 @@ fn search_engine_selection_controls_cli_tool_availability() {
         }
         ready(path, request)
     });
-    let search = Server::new(|_, _| panic!("Unexpected search request"));
-    for (engine, has_endpoint, unavailable) in [
-        (None, false, None),
-        (None, true, None),
-        (Some("bing"), true, None),
-        (Some("searxng"), true, None),
-        (Some("searxng"), false, Some("Set COGNIX_SEARXNG_URL")),
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".cognix")).unwrap();
+    let config = home.path().join(".cognix/config.toml");
+    for (engine, saved, override_key, unavailable) in [
+        (None, "", None, None),
+        (None, "saved-token", None, None),
+        (Some("bing"), "", Some("invalid token"), None),
+        (Some("brave"), "saved-token", None, None),
+        (Some("brave"), "invalid token", Some("override-token"), None),
+        (
+            Some("brave"),
+            "saved-token",
+            Some("invalid token"),
+            Some("Invalid or inactive"),
+        ),
+        (Some("brave"), "", None, Some("Set brave_api_key")),
+        (
+            Some("brave"),
+            "saved-token",
+            Some(""),
+            Some("Set brave_api_key"),
+        ),
         (
             Some("google"),
-            true,
+            "saved-token",
+            None,
             Some("Direct Google search is disabled"),
         ),
         (
             Some("duckduckgo"),
-            true,
+            "saved-token",
+            None,
             Some("Direct DuckDuckGo search is disabled"),
         ),
     ] {
+        fs::write(&config, format!("brave_api_key = '{saved}'")).unwrap();
         let mut cli = command(project.path(), &ollama.url);
-        cli.args(["--task", "Describe Widget API"]);
-        if has_endpoint {
-            cli.env("COGNIX_SEARXNG_URL", format!("{}/search", search.url));
+        cli.env("HOME", home.path())
+            .args(["--task", "Describe Widget API"]);
+        if let Some(key) = override_key {
+            cli.env("BRAVE_SEARCH_API_KEY", key);
         }
         if let Some(engine) = engine {
             cli.env("COGNIX_SEARCH_ENGINE", engine);
@@ -122,6 +141,12 @@ fn search_engine_selection_controls_cli_tool_availability() {
             assert!(stdout.contains(reason), "{stdout}");
         }
         let requests = ollama.requests.lock().unwrap();
+        for key in ["override-token", "saved-token", "invalid token"] {
+            assert!(
+                !stdout.contains(key) && !String::from_utf8_lossy(&output.stderr).contains(key)
+            );
+            assert!(!json!(*requests).to_string().contains(key));
+        }
         let tools = requests.last().unwrap()["body"]["tools"]
             .as_array()
             .unwrap();
@@ -130,7 +155,7 @@ fn search_engine_selection_controls_cli_tool_availability() {
                 .iter()
                 .any(|tool| tool["function"]["name"] == "web_search"),
             unavailable.is_none(),
-            "{engine:?}, SearXNG endpoint configured: {has_endpoint}"
+            "{engine:?}"
         );
     }
     let output = run(
@@ -139,10 +164,101 @@ fn search_engine_selection_controls_cli_tool_availability() {
     );
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("COGNIX_SEARCH_ENGINE must be"));
-    assert!(search.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn brave_config_errors_hide_keys_and_reject_project_readable_secrets() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".cognix")).unwrap();
+    for (contents, reason) in [
+        ("brave_api_key = 'fixture-key", "TOML parse error"),
+        ("brave_search_api_key = 'fixture-key'", "unknown field"),
+        ("BRAVE_SEARCH_API_KEY = 'fixture-key'", "unknown field"),
+        ("max_steps = 2\nbrave_key = 'fixture-key", "line 2"),
+        ("command_timeout = 'fixture-key'", "invalid type"),
+        ("approval_mode = 'fixture-key'", "approval_mode"),
+        ("brave_api_key = 'fixture-key'", "outside the project"),
+    ] {
+        fs::write(home.path().join(".cognix/config.toml"), contents).unwrap();
+        let output = run(cli(home.path()).arg("--root").arg(home.path()), "");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("fixture-key"));
+    }
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn brave_environment_key_is_absent_from_sandbox_output_and_model_context() {
+    let project = tempfile::tempdir().unwrap();
+    let server = command_task_server(json!(["/usr/bin/env"]), false);
+    let out = run(
+        command(project.path(), &server.url)
+            .env("BRAVE_SEARCH_API_KEY", "fixture-key")
+            .args(["--task", "Show the sandbox environment"]),
+        "y\n",
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("HOME=") && !stdout.contains("fixture-key"));
+    assert!(
+        !json!(*server.requests.lock().unwrap())
+            .to_string()
+            .contains("fixture-key")
+    );
+}
+
+#[test]
+fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".cognix")).unwrap();
+    let config = home.path().join(".cognix/config.toml");
+    let saved = "saved-fixture-token";
+    fs::write(
+        &config,
+        format!("max_steps = 4\nbrave_api_key = '{saved}'\n"),
+    )
+    .unwrap();
+    let copy = home.path().join("another-file");
+    let server = command_task_server(json!(["/bin/cat", config, copy]), false);
+
+    for override_key in [None, Some("override-fixture-token"), Some("")] {
+        let mut cli = command(project.path(), &server.url);
+        cli.env("HOME", home.path()).args([
+            "--approval-mode",
+            "full-access",
+            "--task",
+            "Read settings",
+        ]);
+        if let Some(key) = override_key {
+            cli.env("BRAVE_SEARCH_API_KEY", key);
+        }
+        // Exercise output filtering independently of child environment isolation.
+        fs::write(&copy, override_key.unwrap_or_default()).unwrap();
+        let out = run(&mut cli, "");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let requests = server.requests.lock().unwrap();
+        let messages = requests.last().unwrap()["body"]["messages"]
+            .as_array()
+            .unwrap();
+        let tool = messages.last().unwrap();
+        assert_eq!(tool["role"], "tool");
+        let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "passed");
+        assert!(result["output"].as_str().unwrap().contains("max_steps = 4"));
+        assert!(stdout.contains("max_steps = 4"));
+        for key in [saved, "override-fixture-token"] {
+            assert!(!json!(*requests).to_string().contains(key));
+            assert!(!stdout.contains(key) && !stderr.contains(key));
+        }
+    }
+}
+
 fn command_task_server(argv: Value, http_get: bool) -> Server {
     Server::new(move |p, b| {
         if p != "/api/chat" || b["messages"].as_array().unwrap().len() == 1 {

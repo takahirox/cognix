@@ -155,3 +155,67 @@ pub fn ready(path: &str, _: &Value) -> Reply {
 // Use the interpreter binary directly for the sandbox probes.
 #[cfg(target_os = "macos")]
 pub const FRAMEWORK_PYTHON: &str = "/opt/homebrew/opt/python@3/Frameworks/Python.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python";
+
+#[cfg(target_os = "macos")]
+pub fn raw_get(
+    path: &str,
+    response: String,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    expect_get(path, response, None)
+}
+
+#[cfg(target_os = "macos")]
+pub fn expect_get(
+    path: &str,
+    response: String,
+    token: Option<&'static str>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let request_line = format!("GET {path} HTTP/1.1\r\n");
+    let worker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("No approved HTTP request: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, request_line);
+        let mut seen = false;
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line.is_empty() || line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("X-Subscription-Token: ") {
+                assert!(
+                    !seen && token == Some(value.trim_end()),
+                    "unexpected subscription token"
+                );
+                seen = true;
+            }
+        }
+        assert_eq!(seen, token.is_some());
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+    (addr, worker)
+}
