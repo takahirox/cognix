@@ -210,7 +210,55 @@ fn brave_environment_key_is_absent_from_sandbox_output_and_model_context() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[test]
+fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".cognix")).unwrap();
+    let config = home.path().join(".cognix/config.toml");
+    let saved = "saved-fixture-token";
+    fs::write(
+        &config,
+        format!("max_steps = 4\nbrave_api_key = '{saved}'\n"),
+    )
+    .unwrap();
+    let copy = home.path().join("another-file");
+    let server = command_task_server(json!(["/bin/cat", config, copy]), false);
+
+    for override_key in [None, Some("override-fixture-token"), Some("")] {
+        let mut cli = command(project.path(), &server.url);
+        cli.env("HOME", home.path()).args([
+            "--approval-mode",
+            "full-access",
+            "--task",
+            "Read settings",
+        ]);
+        if let Some(key) = override_key {
+            cli.env("BRAVE_SEARCH_API_KEY", key);
+        }
+        // Exercise output filtering independently of child environment isolation.
+        fs::write(&copy, override_key.unwrap_or_default()).unwrap();
+        let out = run(&mut cli, "");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let requests = server.requests.lock().unwrap();
+        let messages = requests.last().unwrap()["body"]["messages"]
+            .as_array()
+            .unwrap();
+        let tool = messages.last().unwrap();
+        assert_eq!(tool["role"], "tool");
+        let result: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "passed");
+        assert!(result["output"].as_str().unwrap().contains("max_steps = 4"));
+        assert!(stdout.contains("max_steps = 4"));
+        for key in [saved, "override-fixture-token"] {
+            assert!(!json!(*requests).to_string().contains(key));
+            assert!(!stdout.contains(key) && !stderr.contains(key));
+        }
+    }
+}
+
 fn command_task_server(argv: Value, http_get: bool) -> Server {
     Server::new(move |p, b| {
         if p != "/api/chat" || b["messages"].as_array().unwrap().len() == 1 {

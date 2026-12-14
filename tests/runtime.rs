@@ -13,6 +13,24 @@ fn setup() -> (tempfile::TempDir, Runtime) {
         Runtime::new(temp.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
     (temp, runtime)
 }
+
+#[test]
+fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
+    let (project, mut runtime) = setup();
+    runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    runtime.set_brave_api_keys(Some("token-extended".into()), Some("token".into()));
+    fs::write(
+        project.path().join("keys"),
+        "token token-extended token-extended",
+    )
+    .unwrap();
+    runtime.output_limit = "token token-extended token-ext".len();
+    let result = runtime.execute("run_command", json!({"argv":["/bin/cat","keys"]}));
+    assert_eq!(result["status"], "limit_reached");
+    assert_eq!(result["output"], "* [REDACTED] *");
+    assert_eq!(runtime.events[0]["result"], result);
+}
+
 fn edit(r: &mut Runtime, overrides: Value) -> Value {
     let mut a = json!({"path":"main.py","old_text":"return a / b","new_text":"return a / b if b else None"});
     for (k, v) in overrides.as_object().unwrap() {
