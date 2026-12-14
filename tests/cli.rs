@@ -172,13 +172,20 @@ fn brave_config_errors_hide_keys_and_reject_project_readable_secrets() {
     fs::create_dir(home.path().join(".cognix")).unwrap();
     for (contents, reason) in [
         ("brave_api_key = 'fixture-key", "TOML parse error"),
+        ("brave_search_api_key = 'fixture-key'", "unknown field"),
+        ("BRAVE_SEARCH_API_KEY = 'fixture-key'", "unknown field"),
+        ("max_steps = 2\nbrave_key = 'fixture-key", "line 2"),
+        ("command_timeout = 'fixture-key'", "invalid type"),
+        ("approval_mode = 'fixture-key'", "approval_mode"),
         ("brave_api_key = 'fixture-key'", "outside the project"),
     ] {
         fs::write(home.path().join(".cognix/config.toml"), contents).unwrap();
         let output = run(cli(home.path()).arg("--root").arg(home.path()), "");
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(reason) && !stderr.contains("fixture-key"));
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("fixture-key"));
     }
 }
 
