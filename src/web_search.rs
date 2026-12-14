@@ -10,8 +10,6 @@ use std::{
 };
 
 mod bing;
-mod duckduckgo;
-mod google;
 
 const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 1024;
@@ -50,10 +48,8 @@ pub(crate) fn validate_key(key: Option<&str>) -> Result<&str, &'static str> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Engine {
-    Brave,
-    Google,
     Bing,
-    DuckDuckGo,
+    Brave,
 }
 
 impl FromStr for Engine {
@@ -61,40 +57,24 @@ impl FromStr for Engine {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "brave" => Ok(Self::Brave),
-            "google" => Ok(Self::Google),
             "bing" => Ok(Self::Bing),
-            "duckduckgo" => Ok(Self::DuckDuckGo),
-            _ => Err("COGNIX_SEARCH_ENGINE must be brave, google, bing or duckduckgo"),
+            "brave" => Ok(Self::Brave),
+            _ => Err("COGNIX_SEARCH_ENGINE must be bing or brave"),
         }
     }
 }
 
 impl Engine {
-    pub(crate) fn direct_restriction(self) -> Option<&'static str> {
-        match self {
-            Self::Brave | Self::Bing => None,
-            Self::Google => Some(
-                "Direct Google search is disabled. Automated access to its results page requires permission",
-            ),
-            Self::DuckDuckGo => Some(
-                "Direct DuckDuckGo search is disabled. Permission to extract and reuse its HTML results has not been confirmed",
-            ),
-        }
-    }
-
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-        let (default_endpoint, extra) = match self {
-            Self::Brave => (BRAVE_ENDPOINT, Some(("text_decorations", "false"))),
-            Self::Google => (google::ENDPOINT, Some(("hl", "en"))),
-            Self::Bing => (bing::ENDPOINT, None),
-            Self::DuckDuckGo => (duckduckgo::ENDPOINT, None),
+        let (default_endpoint, pairs): (_, &[_]) = match self {
+            Self::Bing => (bing::ENDPOINT, &[("q", query)]),
+            Self::Brave => (
+                BRAVE_ENDPOINT,
+                &[("q", query), ("text_decorations", "false")],
+            ),
         };
-        let fetch = Fetch::parse(endpoint.unwrap_or(default_endpoint))?;
-        let mut pairs = vec![("q", query)];
-        pairs.extend(extra);
-        fetch
-            .with_query_pairs(&pairs)
+        Fetch::parse(endpoint.unwrap_or(default_endpoint))?
+            .with_query_pairs(pairs)
             .ok_or_else(|| "Search endpoint must not contain query parameters".into())
     }
 
@@ -121,9 +101,7 @@ impl Engine {
             }
             let results = match self {
                 Self::Brave => parse_brave(&reply.body, brave_key.ok_or(MISSING_KEY)?)?,
-                Self::Google => google::parse(&reply.body)?,
                 Self::Bing => bing::parse(&reply.body)?,
-                Self::DuckDuckGo => duckduckgo::parse(&reply.body)?,
             };
             Ok(
                 json!({"executed":true,"untrusted":true,"http_status":reply.status,
@@ -284,23 +262,7 @@ fn excerpt(text: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
-pub(crate) const DIRECT_FIXTURES: [(Engine, &str, &str); 3] = [
-    (
-        Engine::Google,
-        "google",
-        include_str!("../tests/fixtures/web_search/google.html"),
-    ),
-    (
-        Engine::Bing,
-        "bing",
-        include_str!("../tests/fixtures/web_search/bing.html"),
-    ),
-    (
-        Engine::DuckDuckGo,
-        "duckduckgo",
-        include_str!("../tests/fixtures/web_search/duckduckgo.html"),
-    ),
-];
+pub(crate) const BING_FIXTURE: &str = include_str!("../tests/fixtures/web_search/bing.html");
 
 #[cfg(test)]
 mod tests {
@@ -321,9 +283,7 @@ mod tests {
     fn direct_search_encodes_the_query_for_one_fixed_destination() {
         for (engine, endpoint, extra) in [
             (Engine::Brave, BRAVE_ENDPOINT, "&text_decorations=false"),
-            (Engine::Google, google::ENDPOINT, "&hl=en"),
             (Engine::Bing, bing::ENDPOINT, ""),
-            (Engine::DuckDuckGo, duckduckgo::ENDPOINT, ""),
         ] {
             let query = "Rust & C++ #réf";
             assert_eq!(
@@ -334,19 +294,16 @@ mod tests {
     }
 
     #[test]
-    fn direct_search_returns_only_organic_results_with_valid_destinations() {
-        for (engine, _, body) in DIRECT_FIXTURES {
-            let result = response(engine, 200, body);
-            assert_eq!(result["untrusted"], true, "{engine:?}: {result}");
-            assert_eq!(
-                result["results"],
-                json!([
-                    {"title":"Widget API & examples","url":"https://docs.example.invalid/reference","snippet":"Read the public reference."},
-                    {"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""},
-                ]),
-                "{engine:?}"
-            );
-        }
+    fn bing_search_returns_only_organic_results_with_valid_destinations() {
+        let result = response(Engine::Bing, 200, BING_FIXTURE);
+        assert_eq!(result["untrusted"], true, "{result}");
+        assert_eq!(
+            result["results"],
+            json!([
+                {"title":"Widget API & examples","url":"https://docs.example.invalid/reference","snippet":"Read the public reference."},
+                {"title":"Widget guide","url":"https://docs.example.invalid/guide","snippet":""},
+            ])
+        );
     }
 
     #[test]
@@ -414,42 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn direct_search_distinguishes_empty_malformed_and_challenge_responses() {
-        for (engine, empty, malformed, challenge) in [
-            (
-                Engine::Google,
-                "<div id='topstuff'>Your search did not match any documents.</div>",
-                "<div id='search'><div class='g'><h3>Unusable</h3></div></div>",
-                "<form id='captcha-form' action='/sorry/index'>Provider text</form>",
-            ),
-            (
-                Engine::Bing,
-                "<ol id='b_results'><li class='b_no'>There are no results for this query.</li></ol>",
-                "<ol id='b_results'><li class='b_algo'><h2>Unusable</h2></li></ol>",
-                "<div id='b_captcha'>Provider text</div>",
-            ),
-            (
-                Engine::DuckDuckGo,
-                "<div id='links'><div class='result result--no-result'>No results found.</div></div>",
-                "<div id='links'><div class='result'><a class='result__a'>Unusable</a></div></div>",
-                "<form id='challenge-form' action='//duckduckgo.com/anomaly.js'>Provider text</form>",
-            ),
-        ] {
-            let result = response(engine, 200, empty);
-            assert_eq!(result["results"], json!([]), "{engine:?}: {result}");
-            let result = response(engine, 200, malformed);
-            assert_eq!(result["status"], "failed");
-            assert!(result["error"].as_str().unwrap().contains("unrecognized"));
-            let success = DIRECT_FIXTURES
-                .iter()
-                .find(|fixture| fixture.0 == engine)
-                .unwrap()
-                .2;
-            let result = response(engine, 200, &format!("{challenge}{success}"));
-            assert_eq!(result["status"], "failed");
-            assert!(result["error"].as_str().unwrap().contains("challenge"));
-            assert!(!result.to_string().contains("Provider text"));
-        }
+    fn bing_search_distinguishes_empty_malformed_and_challenge_responses() {
+        let empty =
+            "<ol id='b_results'><li class='b_no'>There are no results for this query.</li></ol>";
+        let result = response(Engine::Bing, 200, empty);
+        assert_eq!(result["results"], json!([]), "{result}");
+
+        let malformed = "<ol id='b_results'><li class='b_algo'><h2>Unusable</h2></li></ol>";
+        let result = response(Engine::Bing, 200, malformed);
+        assert_eq!(result["status"], "failed");
+        assert!(result["error"].as_str().unwrap().contains("unrecognized"));
+
+        let challenge = "<div id='b_captcha'>Provider text</div>";
+        let result = response(Engine::Bing, 200, &format!("{challenge}{BING_FIXTURE}"));
+        assert_eq!(result["status"], "failed");
+        assert!(result["error"].as_str().unwrap().contains("challenge"));
+        assert!(!result.to_string().contains("Provider text"));
     }
 
     #[test]
@@ -460,7 +397,7 @@ mod tests {
             (429, "rate limit"),
             (503, "service availability"),
         ] {
-            let result = response(Engine::Google, status, "Provider text");
+            let result = response(Engine::Bing, status, "Provider text");
             assert_eq!(result["status"], "failed");
             assert_eq!(result["http_status"], status);
             assert!(result["error"].as_str().unwrap().contains(reason));

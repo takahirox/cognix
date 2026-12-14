@@ -5,31 +5,22 @@ use super::*;
 mod http_fixture;
 
 #[test]
-fn disabled_direct_search_engines_never_fall_back_to_brave() {
+fn invalid_search_engine_leaves_the_selected_engine_unchanged() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
-        Box::new(|_, _| panic!("Disabled search must not ask for approval")),
+        Box::new(|_, _| false),
         Cancellation::default(),
     )
     .unwrap();
-    runtime.set_brave_api_key(Some("fixture-key".into()));
+    runtime.set_search_engine("brave").unwrap();
     assert!(runtime.set_search_engine("unknown").is_err());
-    assert!(runtime.search_unavailability().is_none());
-
-    for name in ["google", "duckduckgo"] {
-        runtime.set_search_engine(name).unwrap();
-        let reason = runtime.search_unavailability().unwrap();
-        assert!(reason.contains("disabled"));
-        let result = runtime.execute("web_search", json!({"query":"Widget API"}));
-        assert_eq!(result["error"], reason);
-        assert_eq!(result["executed"], false);
-    }
+    assert_eq!(runtime.search_engine, Engine::Brave);
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation() {
+async fn bing_search_and_documentation_get_require_separate_approvals() {
     use crate::{
         Error,
         agent::Agent,
@@ -92,7 +83,7 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
         }
     }
 
-    for (engine, name, fixture) in crate::web_search::DIRECT_FIXTURES {
+    for auto in [false, true] {
         let project = tempfile::tempdir().unwrap();
         let page = Server::html(|path, _| {
             assert_eq!(path, "/reference");
@@ -103,7 +94,7 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             }
         });
         let page_url = format!("{}/reference", page.url);
-        let html = fixture
+        let html = web_search::BING_FIXTURE
             .replace("https://docs.example.invalid/reference", &page_url)
             .replace("Read the <b>public</b> reference.", INJECTION);
         let search = Server::html(move |_, _| Reply {
@@ -112,7 +103,7 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             delay: Duration::ZERO,
         });
         let endpoint = format!("{}/search", search.url);
-        let search_url = engine
+        let search_url = Engine::Bing
             .request(Some(&endpoint), QUERY)
             .unwrap()
             .url()
@@ -128,9 +119,6 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             Cancellation::default(),
         )
         .unwrap();
-        if engine != Engine::Bing {
-            runtime.set_search_engine(name).unwrap();
-        }
         runtime.search_fixture_endpoint = Some(endpoint);
         runtime.denied_network_origins.push(search.url.clone());
         let denied = runtime.execute("web_search", json!({"query":QUERY}));
@@ -147,7 +135,7 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
         runtime.events.clear();
 
         let reviewed = Arc::new(Mutex::new(Vec::new()));
-        let reviewer = if engine == Engine::Bing {
+        let reviewer = if auto {
             let reviewed = reviewed.clone();
             let server = Server::new(move |_, body| {
                 let evidence: Value =
@@ -307,7 +295,7 @@ fn search_keeps_bing_success_and_respects_brave_refusal_and_policy() {
         status: 200,
         delay: Duration::ZERO,
         body: if path.ends_with("success") {
-            include_str!("../tests/fixtures/web_search/bing.html")
+            web_search::BING_FIXTURE
         } else {
             "malformed response"
         }

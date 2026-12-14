@@ -298,11 +298,6 @@ redirect. Cognix removes the environment override from child commands and
 any Ollama server it starts. Keep keys out of prompts and queries. Full-access
 commands can read files outside the project, including your config.
 
-Cognix does not support direct Google search. Development of this feature
-has stopped for now. Setting `COGNIX_SEARCH_ENGINE` to `google` or
-`duckduckgo` prints the reason the engine is unavailable and disables
-`web_search` for the session.
-
 With a Brave key configured and `qwen3-coder:30b` installed locally, use the
 installed CLI to verify search and retrieval of official Git documentation.
 
