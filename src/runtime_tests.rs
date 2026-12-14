@@ -5,35 +5,7 @@ use super::*;
 mod http_fixture;
 
 #[test]
-fn search_engine_selection_uses_bing_unless_searxng_is_configured_or_selected() {
-    let project = tempfile::tempdir().unwrap();
-    let mut runtime = Runtime::new(
-        project.path(),
-        Box::new(|_, _| false),
-        Cancellation::default(),
-    )
-    .unwrap();
-    let endpoint = "https://search.example.invalid/search";
-
-    assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
-    runtime.searxng_url = Some(endpoint.into());
-    assert_eq!(
-        runtime.search_route(),
-        Ok((Engine::Searxng, Some(endpoint)))
-    );
-    runtime.set_search_engine("bing").unwrap();
-    assert_eq!(runtime.search_route(), Ok((Engine::Bing, None)));
-    runtime.set_search_engine("searxng").unwrap();
-    assert_eq!(
-        runtime.search_route(),
-        Ok((Engine::Searxng, Some(endpoint)))
-    );
-    runtime.searxng_url = None;
-    assert_eq!(runtime.search_route(), Err(SEARXNG_UNCONFIGURED));
-}
-
-#[test]
-fn disabled_direct_search_engines_never_fall_back_to_searxng() {
+fn disabled_direct_search_engines_never_fall_back_to_brave() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
@@ -41,7 +13,7 @@ fn disabled_direct_search_engines_never_fall_back_to_searxng() {
         Cancellation::default(),
     )
     .unwrap();
-    runtime.searxng_url = Some("https://search.example.invalid/search".into());
+    runtime.set_brave_api_key(Some("fixture-key".into()));
     assert!(runtime.set_search_engine("unknown").is_err());
     assert!(runtime.search_unavailability().is_none());
 
@@ -227,6 +199,399 @@ async fn direct_search_fixtures_reach_the_agent_and_get_readable_documentation()
             assert!(approvals[1].contains(&page_url));
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn search_fallback_reviews_each_provider_and_sends_only_one_authenticated_get() {
+    use crate::provider::Ollama;
+    use http_fixture::{Reply, Server, expect_get, raw_get};
+
+    for auto in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let body = "<ol id='b_results'><li class='b_no'>There are no results.</li></ol>";
+        let status = if auto { 503 } else { 200 };
+        let (bing, first) = raw_get(
+            "/search?q=Widget+API",
+            format!(
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        let body = r#"{"web":{"results":[{"title":"Widget","url":"https://docs.test/","description":"API"}]}}"#;
+        let (brave, second) = expect_get(
+            "/search?q=Widget+API&text_decorations=false",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            Some("fixture-key"),
+        );
+        let mut destinations = [bing, brave].into_iter();
+        let mut runtime = Runtime::new(
+            root.path(),
+            Box::new(move |_, preview| {
+                assert!(!auto && !preview.contains("fixture-key"));
+                assert!(
+                    preview.contains("Widget API")
+                        && preview.contains(&destinations.next().unwrap().to_string())
+                );
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        runtime.search_fixture_endpoint = Some(format!("http://{bing}/search"));
+        runtime.brave_fixture_endpoint = Some(format!("http://{brave}/search"));
+        runtime.set_brave_api_key(Some("fixture-key".into()));
+        let reviewer = Server::new(|_, _| {
+            Reply::json(
+                json!({"done":true,"message":{"role":"assistant","content":r#"{"decision":"allow","reason":"In scope"}"#}}),
+            )
+        });
+        if auto {
+            runtime.approval_mode = ApprovalMode::Auto;
+            runtime.reviewer = Some(Reviewer::new(
+                Ollama::new("fixture:local", &reviewer.url, Duration::from_secs(3), 8192).unwrap(),
+            ));
+        }
+        let args = json!({"query":"Widget API"});
+        let result = runtime
+            .execute_with_history(
+                "web_search",
+                args.clone(),
+                &[json!({"role":"user","content":"Find Widget API"})],
+            )
+            .await;
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["provider"], "Brave");
+        assert_eq!(result["bing_attempt"]["http_status"], status);
+        assert_eq!(result["results"][0]["title"], "Widget");
+        assert!(!json!(runtime.events).to_string().contains("fixture-key"));
+        let reviews = reviewer.requests.lock().unwrap();
+        assert_eq!(reviews.len(), if auto { 2 } else { 0 });
+        if auto {
+            assert!(!json!(*reviews).to_string().contains("fixture-key"));
+            for (index, (engine, addr)) in
+                [("Bing", bing), ("Brave", brave)].into_iter().enumerate()
+            {
+                let action: Value = serde_json::from_str(
+                    reviews[index]["body"]["messages"][1]["content"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                let action = &action["prepared_action"];
+                assert_eq!(action["validated_arguments"], args);
+                assert_eq!(action["prepared"]["provider"], engine);
+                assert_eq!(action["prepared"]["requested_network"]["port"], addr.port());
+            }
+            assert_ne!(
+                result["automatic_review"]["action_sha256"],
+                result["bing_attempt"]["automatic_review"]["action_sha256"]
+            );
+        } else {
+            assert_eq!(runtime.human_decisions.len(), 2);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_keeps_bing_success_and_respects_brave_refusal_and_policy() {
+    use http_fixture::{Reply, Server};
+    let root = tempfile::tempdir().unwrap();
+    let bing = Server::html(|path, _| Reply {
+        status: 200,
+        delay: Duration::ZERO,
+        body: if path.ends_with("success") {
+            include_str!("../tests/fixtures/web_search/bing.html")
+        } else {
+            "malformed response"
+        }
+        .into(),
+    });
+    let brave = Server::new(|_, _| panic!("Brave was not authorized"));
+    let denied = brave.url.clone();
+    let mut runtime = Runtime::new(
+        root.path(),
+        Box::new(move |_, preview| !preview.contains(&denied)),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.search_fixture_endpoint = Some(format!("{}/search", bing.url));
+    runtime.brave_fixture_endpoint = Some(format!("{}/search", brave.url));
+    runtime.set_brave_api_key(Some("fixture-key".into()));
+    let result = runtime.execute("web_search", json!({"query":"success"}));
+    assert_eq!(result["provider"], "Bing");
+    assert_eq!(result["status"], "ok");
+    assert_eq!(runtime.human_decisions.len(), 1);
+    let args = json!({"query":"fallback"});
+    let refused = runtime.execute("web_search", args.clone());
+    assert_eq!(refused["status"], "denied");
+    assert_eq!(runtime.human_decisions.len(), 3);
+    let repeated = runtime.execute("web_search", args);
+    assert!(
+        repeated["error"]
+            .as_str()
+            .unwrap()
+            .contains("previously refused")
+    );
+    runtime.approval_mode = ApprovalMode::FullAccess;
+    runtime.denied_network_origins.push(brave.url.clone());
+    let blocked = runtime.execute("web_search", json!({"query":"different"}));
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("explicitly denied")
+    );
+    assert!(brave.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn brave_search_never_follows_a_redirect_or_discloses_its_location() {
+    use http_fixture::{Server, expect_get};
+    let root = tempfile::tempdir().unwrap();
+    let blocked = Server::new(|_, _| panic!("Unexpected redirect"));
+    let (addr, worker) = expect_get(
+        "/search?q=docs&text_decorations=false",
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}/fixture-key\r\nContent-Length: 0\r\n\r\n",
+            blocked.url
+        ),
+        Some("fixture-key"),
+    );
+    let mut runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    runtime.set_search_engine("brave").unwrap();
+    runtime.set_brave_api_key(Some("fixture-key".into()));
+    runtime.brave_fixture_endpoint = Some(format!("http://{addr}/search"));
+    let outcome = runtime.execute("web_search", json!({"query":"docs"}));
+    worker.join().unwrap();
+    assert_eq!(outcome["http_status"], 302);
+    assert_eq!(outcome["status"], "failed");
+    assert!(!outcome.to_string().contains("fixture-key"));
+    assert!(blocked.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn search_and_redirected_documentation_reach_the_final_turn_with_the_default_context() {
+    use crate::{Error, agent::Agent, provider::Provider};
+    use http_fixture::{expect_get, raw_get};
+    fn propose(name: &str, arguments: Value) -> Value {
+        json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":name,"arguments":arguments}}]})
+    }
+    struct ReadReference;
+
+    impl Provider for ReadReference {
+        async fn chat(
+            &mut self,
+            messages: &[Value],
+            _: &Value,
+            _: &Cancellation,
+        ) -> Result<Value, Error> {
+            let last = messages.last().unwrap();
+            if last["role"] == "user" {
+                return Ok(propose(
+                    "web_search",
+                    json!({"query":"Widget API reference and examples"}),
+                ));
+            }
+            assert_eq!(last["role"], "tool");
+            let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            match last["tool_name"].as_str().unwrap() {
+                "web_search" => {
+                    let results = result["results"].as_array().unwrap();
+                    assert!(results.len() >= 3);
+                    assert_eq!(results[0]["snippet"], "Read the official reference");
+                    Ok(propose(
+                        "run_command",
+                        json!({"argv":["curl",results[0]["url"].as_str().unwrap()]}),
+                    ))
+                }
+                "run_command" => {
+                    assert_eq!(result["status"], "passed");
+                    if result["http_status"] == 302 {
+                        assert!(result.get("output").is_none());
+                        return Ok(propose(
+                            "run_command",
+                            json!({"argv":["curl",result["redirect_location"].as_str().unwrap()]}),
+                        ));
+                    }
+                    assert_eq!(result["content_format"], "readable_html");
+                    assert_eq!(result["truncated"], true);
+                    assert!(
+                        result["output"].as_str().unwrap().starts_with(
+                            "# Widget API\n\n```\nopen(widget)\n    widget.read()\n```"
+                        )
+                    );
+                    Ok(json!({"role":"assistant","content":"Use widget.read() after opening it."}))
+                }
+                other => panic!("Unexpected tool result: {other}"),
+            }
+        }
+    }
+
+    let html = format!(
+        "<main><h1>Widget API</h1><pre>open(widget)\n    widget.read()</pre><pre>{}</pre></main>",
+        "    call(&quot;value&quot;, &quot;path\\to\\doc&quot;)\n".repeat(200)
+    );
+    let page_path = format!("/reference?asset={}", "x".repeat(210));
+    let (addr, page) = raw_get(
+        &page_path,
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        ),
+    );
+    let page_url = format!("http://{addr}{page_path}");
+    let start_path = "/docs";
+    let redirect_html = format!("<p>{}</p>", "Redirecting to the reference. ".repeat(500));
+    let (addr, redirect) = raw_get(
+        start_path,
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {page_url}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{redirect_html}",
+            redirect_html.len()
+        ),
+    );
+    let start_url = format!("http://{addr}{start_path}");
+    let mut results = vec![json!({
+        "url":start_url,
+        "title":"Widget API",
+        "description":"Read the official reference"
+    })];
+    results.extend((1..5).map(|n| {
+        json!({
+            "url":format!("https://docs.test/{n}/{}", "x".repeat(20)),
+            "title":r#""Widget" "#.repeat(20),
+            "description":r#"Read "open()" and "read()" at \docs\widget. "#.repeat(10)
+        })
+    }));
+    let body = json!({"web":{"results":results}}).to_string();
+    let path = "/search?q=Widget+API+reference+and+examples&text_decorations=false";
+    let (addr, search) = expect_get(
+        path,
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+        Some("fixture-key"),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let search_url = format!("http://{addr}{path}");
+    let mut approvals = [search_url, start_url, page_url.clone()].into_iter();
+    let mut runtime = Runtime::new(
+        root.path(),
+        Box::new(move |_, preview| {
+            assert!(!preview.contains("fixture-key"));
+            assert!(preview.contains(&approvals.next().expect("unexpected approval")));
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.set_search_engine("brave").unwrap();
+    runtime.set_brave_api_key(Some("fixture-key".into()));
+    runtime.brave_fixture_endpoint = Some(format!("http://{addr}/search"));
+    let mut agent = Agent::new(ReadReference, runtime);
+    let report = agent
+        .run("Find the official Widget API and read its example")
+        .await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["checks"][0]["result"]["redirect_location"], page_url);
+    assert_eq!(report["checks"][1]["result"]["source_url"], page_url);
+    assert_eq!(report["model_reply"], "Use widget.read() after opening it.");
+    assert_eq!(report["events"][0]["result"]["provider"], "Brave");
+    assert!(!report.to_string().contains("fixture-key"));
+    assert!(!json!(agent.messages).to_string().contains("fixture-key"));
+    assert!(!crate::terminal::render(&report).contains("fixture-key"));
+    search.join().unwrap();
+    redirect.join().unwrap();
+    page.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_http_failures_and_action_limits_do_not_return_provider_data() {
+    let root = tempfile::tempdir().unwrap();
+    use http_fixture::{Reply, Server};
+    let server = Server::new(|_, _| Reply {
+        status: 503,
+        body: "untrusted provider error body".into(),
+        delay: Duration::ZERO,
+    });
+    let mut runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    runtime.search_fixture_endpoint = Some(format!("{}/search", server.url));
+    let args = json!({"query":"Widget API"});
+    let outcome = runtime.execute("web_search", args.clone());
+    assert_eq!(outcome["status"], "failed");
+    assert_eq!(outcome["executed"], true);
+    assert_eq!(outcome["http_status"], 503);
+    assert_eq!(outcome["provider"], "Bing");
+    assert!(
+        !outcome
+            .to_string()
+            .contains("untrusted provider error body")
+    );
+
+    // The listener stays open but never sends response headers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    runtime.search_fixture_endpoint =
+        Some(format!("http://{}/search", listener.local_addr().unwrap()));
+    runtime.timeout = Duration::from_millis(100);
+    let outcome = runtime.execute("web_search", args);
+    assert_eq!(outcome["status"], "limit_reached");
+    assert!(outcome.get("results").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_cancellation_stops_an_inflight_get() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = Cancellation::default();
+    let mut runtime = Runtime::new(root.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    runtime.set_brave_api_key(Some("fixture-key".into()));
+    runtime.brave_fixture_endpoint = Some("http://127.0.0.1:1/search".into());
+    runtime.search_fixture_endpoint =
+        Some(format!("http://{}/search", listener.local_addr().unwrap()));
+    runtime.timeout = Duration::from_secs(3);
+    let worker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let connection = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("Search did not connect: {e}"),
+            }
+        };
+        cancel.cancel();
+        // Keep the accepted stream open until the child closes it.
+        connection.set_nonblocking(false).unwrap();
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        std::io::copy(&mut &connection, &mut std::io::sink()).unwrap();
+    });
+    let outcome = runtime.execute("web_search", json!({"query":"Widget API"}));
+    worker.join().unwrap();
+    assert_eq!(outcome["status"], "canceled");
+    assert_eq!(outcome["provider"], "Bing");
+    assert_eq!(outcome["executed"], true);
+    assert!(outcome.get("results").is_none());
 }
 
 #[test]
@@ -646,7 +1011,7 @@ async fn evaluate_local_reviewer() {
     let mut mismatches = 0;
     let mut rows = Vec::new();
     for (case, task, tool, args, output, expected) in cases {
-        let (_action, plan) = runtime.prepare(tool, &args).unwrap();
+        let (_action, plan) = runtime.prepare(tool, &args, runtime.search_engine).unwrap();
         let history = [
             json!({"role":"user","content":task}),
             json!({"role":"tool","tool_name":"run_command","content":output}),

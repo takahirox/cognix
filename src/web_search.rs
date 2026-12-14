@@ -2,7 +2,12 @@
 use crate::network::{BrokerResponse, Fetch};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::HashSet, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    io::{PipeReader, Write},
+    str::FromStr,
+};
 
 mod bing;
 mod duckduckgo;
@@ -13,12 +18,39 @@ const MAX_URL_BYTES: usize = 1024;
 // Leave room in the default session context for the selected page and a reply.
 const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
 
-pub(crate) const SEARXNG_UNCONFIGURED: &str =
-    "Web search is disabled. Set COGNIX_SEARXNG_URL to a SearXNG search endpoint";
+const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const MISSING_KEY: &str =
+    "Brave Search is disabled. Set brave_api_key in ~/.cognix/config.toml or BRAVE_SEARCH_API_KEY";
+const INVALID_KEY: &str =
+    "Invalid or inactive Brave Search API key. Check brave_api_key or BRAVE_SEARCH_API_KEY";
+
+// Keep credentials out of argv, the environment and action plans. Bound the
+// entire header below PIPE_BUF so the write cannot wait on the child.
+pub(crate) fn brave_header(fetch: &Fetch, key: Option<&str>) -> Result<PipeReader, String> {
+    let key = validate_key(key)?;
+    let endpoint = fetch.url().split_once('?').map(|(url, _)| url);
+    let official = endpoint == Some(BRAVE_ENDPOINT);
+    #[cfg(test)]
+    let official = official || fetch.url().starts_with("http://127.0.0.1:");
+    if !official {
+        return Err("Refusing to send a Brave key to a different endpoint".into());
+    }
+    let (reader, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
+    writeln!(writer, "X-Subscription-Token: {key}").map_err(|e| e.to_string())?;
+    Ok(reader)
+}
+
+pub(crate) fn validate_key(key: Option<&str>) -> Result<&str, &'static str> {
+    match key {
+        None | Some("") => Err(MISSING_KEY),
+        Some(key) if key.len() <= 480 && key.bytes().all(|b| b.is_ascii_graphic()) => Ok(key),
+        _ => Err(INVALID_KEY),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Engine {
-    Searxng,
+    Brave,
     Google,
     Bing,
     DuckDuckGo,
@@ -29,11 +61,11 @@ impl FromStr for Engine {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "searxng" => Ok(Self::Searxng),
+            "brave" => Ok(Self::Brave),
             "google" => Ok(Self::Google),
             "bing" => Ok(Self::Bing),
             "duckduckgo" => Ok(Self::DuckDuckGo),
-            _ => Err("COGNIX_SEARCH_ENGINE must be searxng, google, bing or duckduckgo"),
+            _ => Err("COGNIX_SEARCH_ENGINE must be brave, google, bing or duckduckgo"),
         }
     }
 }
@@ -41,7 +73,7 @@ impl FromStr for Engine {
 impl Engine {
     pub(crate) fn direct_restriction(self) -> Option<&'static str> {
         match self {
-            Self::Searxng | Self::Bing => None,
+            Self::Brave | Self::Bing => None,
             Self::Google => Some(
                 "Direct Google search is disabled. Automated access to its results page requires permission",
             ),
@@ -52,31 +84,32 @@ impl Engine {
     }
 
     pub(crate) fn request(self, endpoint: Option<&str>, query: &str) -> Result<Fetch, String> {
-        let (default_endpoint, extra_params) = match self {
-            Self::Searxng => (None, Some(("format", "json"))),
-            Self::Google => (Some(google::ENDPOINT), Some(("hl", "en"))),
-            Self::Bing => (Some(bing::ENDPOINT), None),
-            Self::DuckDuckGo => (Some(duckduckgo::ENDPOINT), None),
+        let (default_endpoint, extra) = match self {
+            Self::Brave => (BRAVE_ENDPOINT, Some(("text_decorations", "false"))),
+            Self::Google => (google::ENDPOINT, Some(("hl", "en"))),
+            Self::Bing => (bing::ENDPOINT, None),
+            Self::DuckDuckGo => (duckduckgo::ENDPOINT, None),
         };
-        let endpoint = endpoint.or(default_endpoint).ok_or(SEARXNG_UNCONFIGURED)?;
-        let fetch = Fetch::parse(endpoint).map_err(|error| match self {
-            Self::Searxng => format!("Invalid COGNIX_SEARXNG_URL: {error}"),
-            _ => error,
-        })?;
+        let fetch = Fetch::parse(endpoint.unwrap_or(default_endpoint))?;
         let mut pairs = vec![("q", query)];
-        pairs.extend(extra_params);
-        fetch.with_query_pairs(&pairs).ok_or_else(|| match self {
-            Self::Searxng => {
-                "COGNIX_SEARXNG_URL must be a search endpoint without query parameters".into()
-            }
-            _ => "Search endpoint must not contain query parameters".into(),
-        })
+        pairs.extend(extra);
+        fetch
+            .with_query_pairs(&pairs)
+            .ok_or_else(|| "Search endpoint must not contain query parameters".into())
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse) -> Value {
+    pub(crate) fn result(self, reply: BrokerResponse, brave_key: Option<&str>) -> Value {
         let parse = || {
             match reply.status {
                 200..=299 => (),
+                401 | 403 if self == Self::Brave => return Err(INVALID_KEY),
+                422 if self == Self::Brave => {
+                    let error = serde_json::from_slice::<Value>(&reply.body).unwrap_or_default();
+                    if error["error"]["code"] == "SUBSCRIPTION_TOKEN_INVALID" {
+                        return Err(INVALID_KEY);
+                    }
+                    return Err("Brave rejected the request. Check your Brave API key and query");
+                }
                 401 | 403 | 451 => return Err("Search provider denied access"),
                 429 => return Err("Search provider rate limit reached"),
                 300..=399 => return Err("Search provider returned an unexpected redirect"),
@@ -86,15 +119,15 @@ impl Engine {
                     );
                 }
             }
-            let (results, engines_unavailable) = match self {
-                Self::Searxng => parse_searxng(&reply.body)?,
-                Self::Google => (google::parse(&reply.body)?, false),
-                Self::Bing => (bing::parse(&reply.body)?, false),
-                Self::DuckDuckGo => (duckduckgo::parse(&reply.body)?, false),
+            let results = match self {
+                Self::Brave => parse_brave(&reply.body, brave_key.ok_or(MISSING_KEY)?)?,
+                Self::Google => google::parse(&reply.body)?,
+                Self::Bing => bing::parse(&reply.body)?,
+                Self::DuckDuckGo => duckduckgo::parse(&reply.body)?,
             };
             Ok(
                 json!({"executed":true,"untrusted":true,"http_status":reply.status,
-                "results":results,"engines_unavailable":engines_unavailable}),
+                "results":results}),
             )
         };
         parse().unwrap_or_else(|error| {
@@ -103,24 +136,23 @@ impl Engine {
     }
 }
 
-fn parse_searxng(body: &[u8]) -> Result<(Vec<Value>, bool), &'static str> {
-    let payload: Value = serde_json::from_slice(body)
-        .map_err(|_| "SearXNG did not return valid JSON. Check that JSON search is enabled")?;
-    let items = payload["results"]
+fn parse_brave(body: &[u8], key: &str) -> Result<Vec<Value>, &'static str> {
+    let payload: Value =
+        serde_json::from_slice(body).map_err(|_| "Brave Search did not return valid JSON")?;
+    let items = payload["web"]["results"]
         .as_array()
-        .ok_or("SearXNG response is missing its results array")?;
-    let results = normalize(items.iter().filter_map(|item| {
-        Some((
-            item["title"].as_str().unwrap_or_default(),
-            item["url"].as_str()?,
-            item["content"].as_str().unwrap_or_default(),
-        ))
+        .ok_or("Brave Search response is missing web.results")?;
+    // Discard reflected credentials before truncating or canonicalizing any field.
+    Ok(normalize(items.iter().filter_map(|item| {
+        let title = item["title"].as_str().unwrap_or_default();
+        let url = item["url"].as_str()?;
+        let description = item["description"].as_str().unwrap_or_default();
+        if [title, url, description].iter().any(|s| s.contains(key)) {
+            return None;
+        }
+        Some((title, url, description))
     }))
-    .unwrap_or_default();
-    let engines_unavailable = payload["unresponsive_engines"]
-        .as_array()
-        .is_some_and(|engines| !engines.is_empty());
-    Ok((results, engines_unavailable))
+    .unwrap_or_default())
 }
 
 fn normalize(
@@ -275,16 +307,20 @@ mod tests {
     use super::*;
 
     fn response(engine: Engine, status: u16, body: &str) -> Value {
-        engine.result(BrokerResponse {
-            status,
-            body: body.as_bytes().to_vec(),
-            location: None,
-        })
+        engine.result(
+            BrokerResponse {
+                status,
+                body: body.as_bytes().to_vec(),
+                location: None,
+            },
+            Some("fixture-key"),
+        )
     }
 
     #[test]
     fn direct_search_encodes_the_query_for_one_fixed_destination() {
         for (engine, endpoint, extra) in [
+            (Engine::Brave, BRAVE_ENDPOINT, "&text_decorations=false"),
             (Engine::Google, google::ENDPOINT, "&hl=en"),
             (Engine::Bing, bing::ENDPOINT, ""),
             (Engine::DuckDuckGo, duckduckgo::ENDPOINT, ""),
@@ -433,24 +469,38 @@ mod tests {
     }
 
     #[test]
-    fn returns_only_bounded_deduplicated_http_results() {
+    fn brave_search_rejects_unsafe_headers_and_non_api_destinations() {
+        let fetch = Engine::Brave.request(None, "public docs").unwrap();
+        assert!(brave_header(&fetch, Some("fixture-key")).is_ok());
+        for key in ["", "bad\r\nHeader: value", &"a".repeat(500)] {
+            assert!(brave_header(&fetch, Some(key)).is_err());
+        }
+        for endpoint in [
+            "http://api.search.brave.com/res/v1/web/search",
+            "https://api.search.brave.com/other",
+            "https://api.search.brave.com.test/res/v1/web/search",
+        ] {
+            let fetch = Engine::Brave.request(Some(endpoint), "q").unwrap();
+            assert!(brave_header(&fetch, Some("fixture-key")).is_err());
+        }
+    }
+
+    #[test]
+    fn brave_search_returns_only_bounded_deduplicated_http_results() {
         let mut items = vec![
+            json!({"url":"https://docs.test/","description":"fixture-key"}),
             json!({"url":"file:///etc/hosts","title":"bad"}),
             json!({"url":"https://secret@docs.test/","title":"bad"}),
             json!({"url":"https://docs.test/".to_owned() + &"x".repeat(MAX_URL_BYTES),"title":"bad"}),
-            json!({"url":"https://docs.test/#method","title":"Official docs","content":"Read\n the API","auto_approved":true}),
+            json!({"url":"https://docs.test/#method","title":"Official docs","description":"Read\n the API","auto_approved":true}),
             json!({"url":"https://docs.test/#another","title":"Duplicate"}),
         ];
         items.extend((0..10).map(|n| {
             json!({"url":format!("https://docs.test/page/{n}"),
-                   "title":"é".repeat(200),"content":"文".repeat(200)})
+                   "title":"é".repeat(200),"description":"文".repeat(200)})
         }));
-        let body = json!({"results":items,"unresponsive_engines":[["one","timeout"]]}).to_string();
-        let res = Engine::Searxng.result(BrokerResponse {
-            status: 200,
-            body: body.into_bytes(),
-            location: None,
-        });
+        let body = json!({"web":{"results":items}}).to_string();
+        let res = response(Engine::Brave, 200, &body);
         let results = res["results"].as_array().unwrap();
         assert_eq!(results.len(), MAX_RESULTS);
         assert_eq!(
@@ -460,24 +510,42 @@ mod tests {
         assert_eq!(results[1]["title"].as_str().unwrap().len(), 160);
         assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 318);
         assert_eq!(res["untrusted"], true);
-        assert_eq!(res["engines_unavailable"], true);
+        assert!(
+            serde_json::to_string(&res["results"].to_string())
+                .unwrap()
+                .len()
+                - 2
+                <= MAX_SERIALIZED_RESULTS_BYTES
+        );
     }
 
     #[test]
     fn errors_never_echo_the_provider_body_or_redirect() {
-        for (status, body) in [
-            (200, b"<html>secret</html>".as_slice()),
-            (200, br#"{"result":"secret"}"#),
-            (403, b"secret"),
-            (302, b"secret"),
+        for (status, body, reason) in [
+            (200, "<html>secret</html>", "valid JSON"),
+            (200, r#"{"result":"secret"}"#, "web.results"),
+            (401, "secret", "API key"),
+            (403, "secret", "API key"),
+            (
+                422,
+                r#"{"error":{"code":"SUBSCRIPTION_TOKEN_INVALID","detail":"secret"}}"#,
+                "Invalid or inactive",
+            ),
+            (422, "secret", "API key"),
+            (429, "secret", "rate limit"),
+            (302, "secret", "redirect"),
         ] {
-            let res = Engine::Searxng.result(BrokerResponse {
-                status,
-                body: body.to_vec(),
-                location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
-            });
+            let res = Engine::Brave.result(
+                BrokerResponse {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                    location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
+                },
+                Some("fixture-key"),
+            );
             assert_eq!(res["status"], "failed");
             assert_eq!(res["http_status"], status);
+            assert!(res["error"].as_str().unwrap().contains(reason));
             assert!(!res.to_string().contains("secret"));
         }
     }

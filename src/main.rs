@@ -78,7 +78,7 @@ fn startup_timeout(dev: bool) -> Result<Duration, String> {
     Ok(Duration::from_secs(30))
 }
 
-async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
+async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     if args.task.as_ref().is_some_and(|s| s.trim().is_empty()) {
         return Err("--task must contain a request".into());
     }
@@ -98,9 +98,7 @@ async fn session(args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }));
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
-    runtime.searxng_url = std::env::var("COGNIX_SEARXNG_URL")
-        .ok()
-        .filter(|url| !url.is_empty());
+    runtime.set_brave_api_key(args.brave_api_key.take());
     if let Some(engine) = std::env::var_os("COGNIX_SEARCH_ENGINE") {
         runtime.set_search_engine(
             engine

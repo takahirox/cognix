@@ -1,6 +1,7 @@
 //! Cognix arguments and persisted settings.
 use crate::{
     action::{ApprovalMode, SandboxMode},
+    commands::{RUNTIME_DIRS, SYSTEM_RUBY_GEMS},
     network::deny_origin,
     provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
 };
@@ -38,6 +39,7 @@ fn context(n: usize) -> Result<usize, String> {
 #[serde(deny_unknown_fields)]
 struct Config {
     model: Option<String>,
+    brave_api_key: Option<String>,
     review_model: Option<String>,
     approval_mode: Option<ApprovalMode>,
     sandbox_mode: Option<SandboxMode>,
@@ -51,7 +53,7 @@ struct Config {
 }
 
 impl Config {
-    fn load() -> Result<Self, clap::Error> {
+    fn load(root: &std::path::Path) -> Result<Self, clap::Error> {
         let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) else {
             return Ok(Self::default());
         };
@@ -85,8 +87,46 @@ impl Config {
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .map_err(|e| error(&e.to_string()))?;
-        let mut config: Self =
-            toml::from_str(&contents).map_err(|e| error(&crate::terminal::text(&e.to_string())))?;
+        let mut config: Self = toml::from_str(&contents).map_err(|e| {
+            // TOML diagnostics can quote the full offending line, including a token.
+            // A quoted TOML setting name may also contain Unicode escapes.
+            if contents.contains("brave_api_key")
+                || contents.contains("\\u")
+                || contents.contains("\\U")
+            {
+                let offset = e.span().map_or(0, |span| span.start);
+                let line = contents.as_bytes()[..offset]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                error(&format!(
+                    "TOML parse error near line {line} (values hidden)"
+                ))
+            } else {
+                error(&crate::terminal::text(&e.to_string()))
+            }
+        })?;
+        if config
+            .brave_api_key
+            .as_ref()
+            .is_some_and(|key| !key.is_empty())
+        {
+            // Project reads (including patch previews) must never expose the settings file.
+            let file = path.canonicalize().map_err(|e| error(&e.to_string()))?;
+            let root = root.canonicalize().map_err(|e| error(&e.to_string()))?;
+            let in_runtime = RUNTIME_DIRS
+                .iter()
+                .copied()
+                .chain([SYSTEM_RUBY_GEMS])
+                .filter_map(|dir| std::fs::canonicalize(dir).ok())
+                .any(|dir| file.starts_with(dir));
+            if file.starts_with(root) || in_runtime {
+                return Err(error(
+                    "Store brave_api_key outside the project and runtime directories. Select a narrower --root or remove the saved key and use BRAVE_SEARCH_API_KEY",
+                ));
+            }
+        }
         if let Some(model) = &config.model {
             validate_model(model).map_err(|e| error(&format!("model: {e}")))?;
         }
@@ -137,6 +177,8 @@ pub struct Args {
     pub sandbox_mode: SandboxMode,
     #[arg(skip)]
     pub deny_network: Vec<String>,
+    #[arg(skip)]
+    pub brave_api_key: Option<String>,
     #[arg(long, env = "COGNIX_OLLAMA_URL", default_value = DEFAULT_OLLAMA_URL)]
     pub ollama_url: String,
     #[arg(long, hide = true, alias = "dev-provision-model")]
@@ -165,7 +207,10 @@ impl Args {
         // Parse first so --help and --version work even with a broken config.
         let matches = Self::command().try_get_matches_from(args)?;
         let mut args = Self::from_arg_matches(&matches)?;
-        let config = Config::load()?;
+        let config = Config::load(&args.root)?;
+        args.brave_api_key = std::env::var_os("BRAVE_SEARCH_API_KEY")
+            .map(|key| key.to_string_lossy().into_owned())
+            .or(config.brave_api_key);
         let use_config = |key| matches.value_source(key) == Some(ValueSource::DefaultValue);
         if use_config("model") {
             args.model = config.model.unwrap_or(args.model);
