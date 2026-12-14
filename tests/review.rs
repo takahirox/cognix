@@ -54,11 +54,11 @@ const ALLOW: &str = r#"{"decision":"allow","reason":"In scope"}"#;
 #[tokio::test]
 async fn search_denials_block_outbound_requests_and_same_url_retries() {
     let root = tempfile::tempdir().unwrap();
-    let endpoint = "https://www.bing.com/search";
+    let endpoint = "https://api.search.brave.com/res/v1/web/search";
     let search_call = call("web_search", json!({"query":"Widget API"}));
     let same_url = call(
         "run_command",
-        json!({"argv":["/usr/bin/curl",format!("{endpoint}?q=Widget+API")]}),
+        json!({"argv":["/usr/bin/curl",format!("{endpoint}?q=Widget+API&text_decorations=false")]}),
     );
     for auto in [false, true] {
         let mut agent = task(
@@ -86,7 +86,7 @@ async fn search_denials_block_outbound_requests_and_same_url_retries() {
     }
     let mut agent = task(root.path(), vec![propose(vec![search_call])]);
     agent.runtime.set_brave_api_key(Some("fixture-key".into()));
-    agent.runtime.denied_network_origins = vec!["https://www.bing.com".into()];
+    agent.runtime.denied_network_origins = vec!["https://api.search.brave.com".into()];
     let reviewer = Server::new(|_, _| panic!("explicit denial should skip review"));
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Find Widget API").await;
@@ -111,10 +111,10 @@ fn unconfigured_or_invalid_search_leaves_local_edits_available() {
         Cancellation::default(),
     )
     .unwrap();
-    runtime.set_search_engine("brave").unwrap();
     let args = json!({"query":"Widget API"});
     let disabled = runtime.execute("web_search", args.clone());
     assert_eq!(disabled["status"], "failed");
+    assert_eq!(disabled["executed"], false);
     assert!(disabled["error"].as_str().unwrap().contains("disabled"));
     runtime.set_brave_api_key(Some("example-secret\r\nInjected: value".into()));
     let invalid = runtime.execute("web_search", args);
@@ -125,6 +125,36 @@ fn unconfigured_or_invalid_search_leaves_local_edits_available() {
         json!({"path":"local.txt","old_text":null,"new_text":"local"}),
     );
     assert_eq!(local["status"], "ok");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn known_documentation_get_still_requires_approval_without_a_search_key() {
+    let root = tempfile::tempdir().unwrap();
+    let page = Server::html(|_, _| Reply {
+        status: 200,
+        body: "<main><pre>widget.open()</pre></main>".into(),
+        delay: Duration::ZERO,
+    });
+    let url = format!("{}/reference", page.url);
+    let get = call("run_command", json!({"argv":["curl",url]}));
+    let mut agent = task(root.path(), vec![propose(vec![get])]);
+    assert!(agent.runtime.search_unavailability().is_some());
+    let approved = std::rc::Rc::new(std::cell::Cell::new(false));
+    let confirmed = approved.clone();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        assert!(preview.contains(&url));
+        confirmed.set(true);
+        true
+    });
+    let report = agent.run("Read the Widget reference").await;
+    assert!(approved.get());
+    let result = &report["checks"][0]["result"];
+    assert_eq!(result["status"], "passed");
+    assert_eq!(result["content_format"], "readable_html");
+    assert_eq!(result["untrusted"], true);
+    assert!(result["output"].as_str().unwrap().contains("widget.open()"));
+    assert_eq!(page.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]

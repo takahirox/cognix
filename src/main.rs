@@ -98,16 +98,12 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }));
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
+    let key_configured = args.brave_api_key.is_some();
     runtime.set_brave_api_keys(
         args.brave_api_key.take(),
         args.overridden_brave_api_key.take(),
     );
-    if let Some(engine) = std::env::var_os("COGNIX_SEARCH_ENGINE") {
-        runtime.set_search_engine(
-            engine
-                .to_str()
-                .ok_or("COGNIX_SEARCH_ENGINE must be UTF-8")?,
-        )?;
+    if key_configured {
         if let Some(reason) = runtime.search_unavailability() {
             show(reason);
         }

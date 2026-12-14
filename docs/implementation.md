@@ -58,7 +58,7 @@ a server lying about its configuration is outside the client trust boundary.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `apply_patch` | `path`, `old_text`, `new_text` | Preview and approve a single-file update or creation. `old_text: null` selects creation. |
-| `web_search` | `query` | Search Bing by default. With a key, Brave can handle a failed or empty Bing search or be [selected directly](../README.md#search-the-web-and-read-documentation). Each provider uses a separately reviewed scoped GET and returns bounded, untrusted results. |
+| `web_search` | `query` | With a [Brave Search API key](../README.md#search-the-web-and-read-documentation), send one scoped GET to Brave and return bounded, untrusted results. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 Updates require a unique exact `old_text` match, including overlapping
 occurrences when testing uniqueness. Empty `old_text` matches only an empty
