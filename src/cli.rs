@@ -88,24 +88,33 @@ impl Config {
         file.read_to_string(&mut contents)
             .map_err(|e| error(&e.to_string()))?;
         let mut config: Self = toml::from_str(&contents).map_err(|e| {
-            // TOML diagnostics can quote the full offending line, including a token.
-            // A quoted TOML setting name may also contain Unicode escapes.
-            if contents.contains("brave_api_key")
-                || contents.contains("\\u")
-                || contents.contains("\\U")
-            {
-                let offset = e.span().map_or(0, |span| span.start);
-                let line = contents.as_bytes()[..offset]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count()
-                    + 1;
-                error(&format!(
-                    "TOML parse error near line {line} (values hidden)"
-                ))
+            // Both the source excerpt and the parser message can contain secrets,
+            // even when the setting name is misspelled. Only emit static details.
+            let offset = e.span().map_or(0, |span| span.start);
+            let line = contents
+                .bytes()
+                .take(offset)
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1;
+            let detail = if e.message().starts_with("unknown field") {
+                "unknown field"
+            } else if e.message().starts_with("invalid type") {
+                "invalid type"
+            } else if e.message().starts_with("unknown variant") {
+                match contents
+                    .lines()
+                    .nth(line - 1)
+                    .and_then(|s| s.split_once('='))
+                {
+                    Some((name, _)) if name.trim() == "approval_mode" => "invalid approval_mode",
+                    Some((name, _)) if name.trim() == "sandbox_mode" => "invalid sandbox_mode",
+                    _ => "invalid option",
+                }
             } else {
-                error(&crate::terminal::text(&e.to_string()))
-            }
+                "check syntax and setting values"
+            };
+            error(&format!("TOML parse error near line {line}: {detail}"))
         })?;
         if config
             .brave_api_key
