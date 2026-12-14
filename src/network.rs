@@ -179,9 +179,12 @@ impl Fetch {
         .collect()
     }
 
-    pub(crate) fn broker_args(&self) -> Vec<String> {
+    pub(crate) fn broker_args(&self, header_from_stdin: bool) -> Vec<String> {
         let mut args = self.args();
         args.retain(|arg| arg != "--fail");
+        if header_from_stdin {
+            args.extend(["--header".into(), "@-".into()]);
+        }
         args.extend(["--write-out".into(), "\\n%{size_download}".into()]);
         args
     }

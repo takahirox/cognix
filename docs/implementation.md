@@ -58,7 +58,7 @@ a server lying about its configuration is outside the client trust boundary.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `apply_patch` | `path`, `old_text`, `new_text` | Preview and approve a single-file update or creation. `old_text: null` selects creation. |
-| `web_search` | `query` | Search Bing by default or use a configured SearXNG endpoint, subject to [engine selection](../README.md#search-the-web-and-read-documentation). The query uses the scoped GET transport and returns bounded, untrusted results. |
+| `web_search` | `query` | Search Bing by default. With a key, Brave can handle a failed or empty Bing search or be [selected directly](../README.md#search-the-web-and-read-documentation). Each provider uses a separately reviewed scoped GET and returns bounded, untrusted results. |
 
 Updates require a unique exact `old_text` match, including overlapping
 occurrences when testing uniqueness. Empty `old_text` matches only an empty
@@ -140,9 +140,10 @@ Approved patch publication uses its own descriptor-relative boundary in both
 profiles.
 
 The scoped network transport accepts a single HTTP(S) GET from private scratch,
-using a fixed system client and Cognix-owned options. Configuration, stdin,
-workspace paths, proxy settings, URL globbing and redirect following are absent
-from this transport. The URL submitted for approval identifies the HTTP origin
+using a fixed system client and Cognix-owned options. The client ignores user
+configuration, proxies and URL globbing. It never follows redirects. Only an
+approved Brave search receives a header through a private stdin pipe. The key
+stays out of argv and review evidence. The reviewed URL identifies the origin
 by scheme, host and port. DNS resolution and TLS use the system transport.
 Origin denials apply before any approval. A command proposed with `http_get:
 true` receives a single private Unix socket path. Its direct network access

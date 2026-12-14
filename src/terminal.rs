@@ -153,10 +153,15 @@ pub fn render(report: &Value) -> String {
             out.push_str(&format!("{}: {}\n", e["tool"], result));
         } else if e["tool"] == "web_search" {
             let count = result["results"].as_array().map_or(0, Vec::len);
-            out.push_str(&format!("Web search returned {count} results\n"));
-            if result["engines_unavailable"] == true {
-                out.push_str("  Some SearXNG engines were unavailable.\n");
+            let provider = result["provider"].as_str().unwrap_or("Web");
+            if let Some(bing) = result.get("bing_attempt") {
+                out.push_str(&format!(
+                    "Bing: {}\n",
+                    bing["error"].as_str().unwrap_or("no usable results")
+                ));
+                render_review(&mut out, bing);
             }
+            out.push_str(&format!("{provider} search returned {count} results\n"));
             render_review(&mut out, result);
         } else if result["automatic_review"].is_object() {
             out.push_str(&format!("Patch {}\n", result["path"]));

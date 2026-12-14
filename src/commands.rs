@@ -57,7 +57,7 @@ pub const RUNTIME_DIRS: &[&str] = &[
 const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 // macOS system Ruby loads Rake, Minitest and other runtime gems from here.
-const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
+pub(crate) const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -587,7 +587,7 @@ pub(crate) fn run_command(
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false)?;
+    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false, None)?;
     if result["executed"] == true {
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
@@ -658,7 +658,7 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout)?;
+    let (_, reply) = capture_get(prepared, cancel, timeout, None)?;
     reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
 }
 
@@ -666,9 +666,18 @@ pub(crate) fn capture_get(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
+    header: Option<std::io::PipeReader>,
 ) -> Result<(Value, Option<BrokerResponse>), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
-    let (mut result, bytes) = capture(&prepared, cancel, timeout, MAX_BROKER_OUTPUT, None, true)?;
+    let (mut result, bytes) = capture(
+        &prepared,
+        cancel,
+        timeout,
+        MAX_BROKER_OUTPUT,
+        None,
+        true,
+        header,
+    )?;
     if result["status"] != "passed" {
         return Ok((result, None));
     }
@@ -689,6 +698,7 @@ fn capture(
     limit: usize,
     broker: Option<(&Path, &Cancellation)>,
     broker_reply: bool,
+    header: Option<std::io::PipeReader>,
 ) -> Result<(Value, Vec<u8>), String> {
     let root = &prepared.root;
     let deadline = Instant::now()
@@ -720,10 +730,13 @@ fn capture(
             // flags, workspace cwd, proxy settings or user configuration cross
             // this boundary. The reviewed URL is the only outbound request.
             command.current_dir(&scratch).args(if broker_reply {
-                fetch.broker_args()
+                fetch.broker_args(header.is_some())
             } else {
                 fetch.args()
             });
+            if let Some(reader) = header {
+                command.stdin(reader);
+            }
         } else {
             #[cfg(target_os = "macos")]
             if mode == SandboxMode::WorkspaceWrite {
@@ -777,7 +790,9 @@ fn capture(
         }
         temporary = Some(temp);
     } else {
-        command.args(&prepared.argv[1..]);
+        command
+            .env_remove("BRAVE_SEARCH_API_KEY")
+            .args(&prepared.argv[1..]);
     }
     #[cfg(target_os = "macos")]
     let job = if let Some(scratch_parent) = workspace_scratch_parent {

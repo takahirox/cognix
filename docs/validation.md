@@ -435,7 +435,7 @@ documentation checker, and the staged whitespace check passed.
 
 On December 1, 2026 (JST), none of the three providers had a confirmed route
 for Cognix to retrieve and reuse organic search results without an account,
-API key, or separate service. SearXNG remains the optional live route.
+API key, or separate service. SearXNG was the optional live route at the time.
 
 | Engine | Provider evidence | Live documentation search |
 | --- | --- | --- |
@@ -460,3 +460,18 @@ paths and CLI tool availability.
 The all-target Cargo suite passed 162 tests. The opt-in local reviewer
 evaluation was skipped. Formatting, Clippy with warnings denied, the
 documentation checker, the release build, and the staged whitespace check passed.
+
+## Issue #50 Brave Search verification
+
+On macOS, `cargo test --locked --all-targets` passed 169 tests. The opt-in
+local Ollama reviewer evaluation was ignored. Formatting, Clippy with warnings
+denied, the documentation checker and the release build passed. Synthetic
+HTTP fixtures checked Bing success, separate manual and automatic approval
+for fallback, header isolation, redirects, denials, cancellation and bounded
+results. The sandbox and Ollama startup tests used synthetic keys.
+
+Live Brave search and retrieval were not run because no maintainer test key
+was available. The [manual verification command](../README.md#search-the-web-and-read-documentation)
+uses explicit Brave selection. Check that the search names Brave and that
+the separately approved GET returns the official documentation. Loopback
+fixtures exercise this flow with synthetic data only.

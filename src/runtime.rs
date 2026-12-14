@@ -5,7 +5,7 @@ use crate::{
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
-    web_search::{Engine, SEARXNG_UNCONFIGURED},
+    web_search::{self, Engine},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,8 +44,10 @@ pub struct Runtime {
     pub sandbox_mode: SandboxMode,
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
-    pub searxng_url: Option<String>,
-    search_engine: Option<Engine>,
+    brave_api_key: Option<String>,
+    search_engine: Engine,
+    #[cfg(test)]
+    brave_fixture_endpoint: Option<String>,
     #[cfg(test)]
     search_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
@@ -257,8 +259,10 @@ impl Runtime {
             sandbox_mode: SandboxMode::default(),
             reviewer: None,
             denied_network_origins: vec![],
-            searxng_url: None,
-            search_engine: None,
+            brave_api_key: None,
+            search_engine: Engine::Bing,
+            #[cfg(test)]
+            brave_fixture_endpoint: None,
             #[cfg(test)]
             search_fixture_endpoint: None,
             human_decisions: vec![],
@@ -284,33 +288,33 @@ impl Runtime {
     }
 
     pub fn set_search_engine(&mut self, engine: &str) -> Result<(), &'static str> {
-        self.search_engine = Some(engine.parse()?);
+        self.search_engine = engine.parse()?;
         Ok(())
     }
 
-    pub fn search_unavailability(&self) -> Option<&'static str> {
-        self.search_route().err()
+    pub fn set_brave_api_key(&mut self, key: Option<String>) {
+        self.brave_api_key = key.filter(|key| !key.is_empty());
     }
 
-    fn search_route(&self) -> Result<(Engine, Option<&str>), &'static str> {
-        let engine = self.search_engine.unwrap_or(if self.searxng_url.is_some() {
-            Engine::Searxng
-        } else {
-            Engine::Bing
-        });
-        if engine == Engine::Searxng {
-            let endpoint = self.searxng_url.as_deref().ok_or(SEARXNG_UNCONFIGURED)?;
-            return Ok((engine, Some(endpoint)));
+    pub fn search_unavailability(&self) -> Option<&'static str> {
+        self.search_route(self.search_engine).err()
+    }
+
+    fn search_route(&self, engine: Engine) -> Result<Option<&str>, &'static str> {
+        if engine == Engine::Brave {
+            web_search::validate_key(self.brave_api_key.as_deref())?;
+            #[cfg(test)]
+            return Ok(self.brave_fixture_endpoint.as_deref());
         }
         // Exercise the normal reviewed GET path against local fixtures in tests.
         #[cfg(test)]
-        if let Some(endpoint) = self.search_fixture_endpoint.as_deref() {
-            return Ok((engine, Some(endpoint)));
+        if self.search_fixture_endpoint.is_some() {
+            return Ok(self.search_fixture_endpoint.as_deref());
         }
         if let Some(reason) = engine.direct_restriction() {
             return Err(reason);
         }
-        Ok((engine, None))
+        Ok(None)
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
@@ -638,7 +642,12 @@ impl Runtime {
         }
         Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
-    fn prepare(&self, name: &str, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare(
+        &self,
+        name: &str,
+        args: &Value,
+        engine: Engine,
+    ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
         if self.auto_denied {
             return Err("An action was denied. A new user request is required before proposing more actions".into());
@@ -647,7 +656,7 @@ impl Runtime {
             return self.prepare_patch(args);
         }
         if name == "web_search" {
-            let (engine, endpoint) = self.search_route()?;
+            let endpoint = self.search_route(engine)?;
             let query = args["query"].as_str().unwrap();
             let fetch = engine.request(endpoint, query)?;
             self.check_network_request(&fetch)?;
@@ -659,10 +668,11 @@ impl Runtime {
             let mut plan = prepared.plan();
             plan.kind = "web search";
             plan.preview = format!(
-                "Search query (public information only) = {query:?}\n{}",
+                "{engine:?} search query (public information only) = {query:?}\n{}",
                 plan.preview
             );
-            plan.evidence["effective_argv"] = json!(fetch.broker_args());
+            plan.evidence["provider"] = json!(format!("{engine:?}"));
+            plan.evidence["effective_argv"] = json!(fetch.broker_args(engine == Engine::Brave));
             plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
             return Ok((PreparedAction::Search(prepared, engine), plan));
         }
@@ -768,7 +778,7 @@ impl Runtime {
             parent.preview
         );
         plan.evidence["parent_command"] = parent.evidence.clone();
-        plan.evidence["effective_argv"] = json!(fetch.broker_args());
+        plan.evidence["effective_argv"] = json!(fetch.broker_args(false));
         plan.evidence["response_limit_bytes"] = json!(MAX_BROKER_BODY);
         Ok((prepared, plan))
     }
@@ -851,14 +861,22 @@ impl Runtime {
             }
             PreparedAction::Search(command, engine) => {
                 self.check_command_root()?;
+                let header = if engine == Engine::Brave {
+                    Some(web_search::brave_header(
+                        command.fetch.as_ref().ok_or("Missing approved GET")?,
+                        self.brave_api_key.as_deref(),
+                    )?)
+                } else {
+                    None
+                };
                 let (mut outcome, reply) =
-                    commands::capture_get(command, &self.cancel, self.timeout)?;
+                    commands::capture_get(command, &self.cancel, self.timeout, header)?;
                 if let Some(reply) = reply {
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = engine.result(reply);
+                    let result = engine.result(reply, self.brave_api_key.as_deref());
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
@@ -1107,16 +1125,50 @@ impl Runtime {
         {
             return self.execute(name, args);
         }
-        let (action, plan) = match self.prepare(name, &args) {
+        let mut result = self
+            .reviewed_attempt(name, &args, history, self.search_engine)
+            .await;
+        if self.should_try_brave(name, &result) {
+            let bing = result;
+            result = self
+                .reviewed_attempt(name, &args, history, Engine::Brave)
+                .await;
+            result["bing_attempt"] = bing;
+        }
+        self.record_result(name, args, result)
+    }
+
+    // A policy or preparation error never counts as a failed provider request.
+    fn should_try_brave(&self, name: &str, result: &Value) -> bool {
+        name == "web_search"
+            && self.search_engine == Engine::Bing
+            && self.brave_api_key.is_some()
+            && !self.cancel.is_canceled()
+            && result["executed"] == true
+            && match result["status"].as_str() {
+                Some("failed" | "limit_reached") => true,
+                Some("ok") => result["results"].as_array().is_some_and(Vec::is_empty),
+                _ => false,
+            }
+    }
+
+    async fn reviewed_attempt(
+        &mut self,
+        name: &str,
+        args: &Value,
+        history: &[Value],
+        engine: Engine,
+    ) -> Value {
+        let (action, plan) = match self.prepare(name, args, engine) {
             Ok(prepared) => prepared,
-            Err(error) => return self.record_result(name, args, Err(error)),
+            Err(error) => return self.finish_attempt(name, engine, Err(error)),
         };
         if !self.needs_approval(&action) {
             let result = self.commit(action);
-            return self.record_result(name, args, result);
+            return self.finish_attempt(name, engine, result);
         }
         let cancel = self.cancel.clone();
-        let evidence = self.action_evidence(name, &args, &plan);
+        let evidence = self.action_evidence(name, args, &plan);
         let (allowed, audit) = self
             .authorize(&plan, evidence, history, action.fetch(), &cancel)
             .await;
@@ -1127,22 +1179,25 @@ impl Runtime {
         } else {
             match action {
                 PreparedAction::Command(command) if command.broker => {
-                    self.serve_broker(command, &plan, &args, history).await
+                    self.serve_broker(command, &plan, args, history).await
                 }
                 _ => self.commit(action),
             }
         };
-        let mut result = finish_result(name, result, &self.cancel);
+        let mut result = self.finish_attempt(name, engine, result);
         result["automatic_review"] = audit;
-        self.record_result(name, args, Ok(result))
+        result
     }
-    pub(crate) fn record_result(
-        &mut self,
-        name: &str,
-        args: Value,
-        result: Result<Value, String>,
-    ) -> Value {
-        let result = finish_result(name, result, &self.cancel);
+
+    fn finish_attempt(&self, name: &str, engine: Engine, result: Result<Value, String>) -> Value {
+        let mut result = finish_result(name, result, &self.cancel);
+        if name == "web_search" {
+            result["provider"] = json!(format!("{engine:?}"));
+        }
+        result
+    }
+
+    pub(crate) fn record_result(&mut self, name: &str, args: Value, result: Value) -> Value {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
         }
@@ -1152,15 +1207,25 @@ impl Runtime {
     }
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
+        let mut result = self.manual_attempt(name, &args, self.search_engine);
+        if self.should_try_brave(name, &result) {
+            let bing = result;
+            result = self.manual_attempt(name, &args, Engine::Brave);
+            result["bing_attempt"] = bing;
+        }
+        self.record_result(name, args, result)
+    }
+
+    fn manual_attempt(&mut self, name: &str, args: &Value, engine: Engine) -> Value {
         let result = if self.cancel.is_canceled() {
             Ok(unexecuted("canceled"))
         } else {
-            self.prepare(name, &args).and_then(|(action, plan)| {
+            self.prepare(name, args, engine).and_then(|(action, plan)| {
                 if !self.needs_approval(&action) {
                     return self.commit(action);
                 }
                 let digest = hash(
-                    self.action_evidence(name, &args, &plan)
+                    self.action_evidence(name, args, &plan)
                         .to_string()
                         .as_bytes(),
                 );
@@ -1176,12 +1241,12 @@ impl Runtime {
                 }
                 match action {
                     PreparedAction::Command(command) if command.broker => {
-                        self.serve_broker_sync(command, &plan, &args)
+                        self.serve_broker_sync(command, &plan, args)
                     }
                     _ => self.commit(action),
                 }
             })
         };
-        self.record_result(name, args, result)
+        self.finish_attempt(name, engine, result)
     }
 }

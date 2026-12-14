@@ -261,39 +261,61 @@ failed GETs with their HTTP status.
 
 ### Search the web and read documentation
 
-With both `COGNIX_SEARCH_ENGINE` and `COGNIX_SEARXNG_URL` unset, Cognix
-searches Bing directly using `web_search`. Direct Bing search requires no
-search server, account, or API key. Set `COGNIX_SEARCH_ENGINE=bing` to use
-Bing even when a SearXNG endpoint is configured.
+By default, `web_search` queries Bing directly. No search server,
+account or key is required. With an optional Brave Search API key, Cognix
+tries Brave once if Bing fails or returns no usable results. A successful
+Bing search stops there. Without a key, Cognix reports the Bing outcome.
+A denial, policy block or cancellation stops the search. Each provider needs
+its own approval in manual or auto mode, and the result names the provider.
 
-To use SearXNG, set `COGNIX_SEARXNG_URL` to the full, credential-free search
-endpoint of a trusted [SearXNG instance](https://docs.searxng.org/admin/installation.html).
-Setting that URL selects SearXNG when `COGNIX_SEARCH_ENGINE` is unset.
-Setting `COGNIX_SEARCH_ENGINE=searxng` explicitly requires the endpoint.
-Cognix uses the [SearXNG JSON Search API](https://docs.searxng.org/dev/search_api.html)
-with `q` and `format=json`. For a self-hosted instance, enable `json` in
-`search.formats` in SearXNG's `settings.yml`, alongside any existing formats.
-Many public instances disable JSON or rate-limit API requests. If your SearXNG
-engines require credentials, configure them on the SearXNG server.
+Set `COGNIX_SEARCH_ENGINE=bing` for the default behavior or
+`COGNIX_SEARCH_ENGINE=brave` to query Brave directly. Selecting Brave without
+a key disables search for the session. You can still work locally.
+
+To enable Brave, create a [Brave Search API account](https://api-dashboard.search.brave.com/),
+register a card, activate the prepaid Search plan, then create and copy a key
+under [API Keys](https://api-dashboard.search.brave.com/documentation/guides/authentication).
+The [Search plan](https://api-dashboard.search.brave.com/app/plans?tab=normal)
+lists $5 in monthly credits, about 1,000 requests at $5 per 1,000. Pricing can
+change. To use only included credits, leave the prepay balance at $0 and
+disable auto-reload. Check [Brave's billing guidance](https://api-dashboard.search.brave.com/documentation/resources/help-feedback)
+and manage spending in your dashboard. Cognix does not enforce a quota.
+
+Add this optional top-level setting to `~/.cognix/config.toml` and restrict
+the file to your account. With a saved key, Cognix refuses to start if the
+config file is inside the project or a sandbox-readable runtime directory.
+Use a narrower `--root` or remove the saved key and use the environment override.
+
+```toml
+brave_api_key = "replace-with-your-key"
+```
+
+`BRAVE_SEARCH_API_KEY` overrides the file setting. An empty override turns
+Brave off. Cognix sends the key only in the `X-Subscription-Token` header to
+the [Brave web search API](https://api-dashboard.search.brave.com/documentation/services/web-search)
+at `https://api.search.brave.com/res/v1/web/search`. It never follows a search
+redirect. Cognix removes the environment override from child commands and
+any Ollama server it starts. Keep keys out of prompts and queries. Full-access
+commands can read files outside the project, including your config.
 
 Cognix does not support direct Google search. Development of this feature
 has stopped for now. Setting `COGNIX_SEARCH_ENGINE` to `google` or
 `duckduckgo` prints the reason the engine is unavailable and disables
 `web_search` for the session.
 
-With `qwen3-coder:30b` installed locally, use the installed CLI to find and
-retrieve the official Git installation instructions.
+With a Brave key configured and `qwen3-coder:30b` installed locally, use the
+installed CLI to verify search and retrieval of official Git documentation.
 
 ```sh
-env -u COGNIX_SEARCH_ENGINE -u COGNIX_SEARXNG_URL cognix \
+COGNIX_SEARCH_ENGINE=brave cognix \
   --model qwen3-coder:30b --approval-mode manual --sandbox-mode read-only \
-  --task 'Call web_search once with query "git installation documentation". If the results contain the official Git installation instructions, use its exact result URL in run_command with ["curl", URL]. Report the Bing result title, URL, and GET HTTP status. If the search fails or the official instructions are absent, report that and stop.'
+  --task 'Call web_search once with query "git installation documentation". If the results contain the official Git installation instructions, use its exact result URL in run_command with ["curl", URL]. Report the provider, result title, URL, and GET HTTP status. If the search fails or the official instructions are absent, report that and stop.'
 ```
 
-Review and approve the Bing search and the documentation GET separately.
+Review and approve the Brave search and the documentation GET separately.
 
-Each `web_search` call sends one request with a `query` of up to 256 characters
-and returns up to five results with titles, URLs, and short snippets. Long
+Each approved provider receives the same `query` of up to 256 characters.
+`web_search` returns up to five titles, URLs, and short snippets. Long
 results can reduce the number returned to leave room for the page excerpt.
 The agent opens a selected result with `run_command` using `["curl", URL]`.
 In manual and auto modes, Cognix reviews the actual search query and
@@ -311,13 +333,10 @@ It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
 broker continues to return raw response bodies.
 
-Bing receives the query for direct searches. For SearXNG searches, the
-configured instance and its upstream engines receive the query.
-The selected site receives the requested URL. Use HTTPS for remote instances
-and review queries for secrets and private project details before approving.
-Queries and URLs are visible in the local approval and execution history.
-Treat snippets and page text as untrusted reference material.
-[SearXNG live trial](docs/validation.md#issue-36-web-search-trial)
+The selected site receives the requested URL. Review queries for secrets and
+private project details before approving. Queries and URLs are visible in
+local approval and execution history. Treat snippets and page text as
+untrusted reference material.
 
 ### Verify a fix
 
