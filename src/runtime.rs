@@ -961,12 +961,13 @@ impl Runtime {
                     }
                     return Ok(result);
                 }
-                if matches!(outcome["status"].as_str(), Some("failed" | "limit_reached"))
-                    && let Some(denied) = outcome["http_status"]
+                if matches!(outcome["status"].as_str(), Some("failed" | "limit_reached")) {
+                    if let Some(denied) = outcome["http_status"]
                         .as_u64()
                         .and_then(web_search::refusal)
-                {
-                    return Ok(denied);
+                    {
+                        return Ok(denied);
+                    }
                 }
                 if outcome["error"].is_null() && outcome["status"] != "canceled" {
                     outcome["error"] = json!(

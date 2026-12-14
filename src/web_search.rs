@@ -159,13 +159,13 @@ impl Engine {
                 .or_else(|| item["text"].as_str()),
         }
         .unwrap_or_default();
-        // Discard reflected credentials before truncating or canonicalizing any field.
-        if raw_url.len() > MAX_URL_BYTES
-            || keys
-                .iter()
+        let contains_key = |fields: [&str; 3]| {
+            keys.iter()
                 .flatten()
-                .any(|key| [title, raw_url, snippet].iter().any(|s| s.contains(key)))
-        {
+                .any(|key| fields.iter().any(|s| s.contains(key)))
+        };
+        // Discard reflected credentials before truncating or canonicalizing any field.
+        if raw_url.len() > MAX_URL_BYTES || contains_key([title, raw_url, snippet]) {
             return None;
         }
         // Fragments are local to browsers and the GET broker rejects them.
@@ -175,8 +175,13 @@ impl Engine {
         if url.len() > MAX_URL_BYTES {
             return None;
         }
-        Some(json!({"provider":self.name(), "title":excerpt(title, 160),
-                "url":url, "snippet":excerpt(snippet, 320)}))
+        let title = excerpt(title, 160);
+        let snippet = excerpt(snippet, 320);
+        // Hostname folding and control removal can reconstruct a key.
+        if contains_key([&title, url, &snippet]) {
+            return None;
+        }
+        Some(json!({"provider":self.name(), "title":title, "url":url, "snippet":snippet}))
     }
 }
 
@@ -331,6 +336,9 @@ mod tests {
                 {"url":"https://docs.test/saved-secret"},
                 {"url":"https://docs.test/","title":"brave-secret"},
                 {"url":"https://docs.test/","highlights":["exa-secret"]},
+                {"url":"https://SAVED-SECRET.test/"},
+                {"url":"https://docs.test/title","title":"brave-\u{0}secret"},
+                {"url":"https://docs.test/highlight","highlights":["exa-\u{1}secret"]},
                 {"url":"https://docs.test/#section","title":"Title","highlights":[" ", "文".repeat(150)]},
                 {"url":"https://docs.test/text","text":"backup text"}
             ]}),
