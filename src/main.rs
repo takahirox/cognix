@@ -98,11 +98,12 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }));
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
-    let key_configured = args.brave_api_key.is_some();
+    let key_configured = args.brave_api_key.is_some() || args.exa_api_key.is_some();
     runtime.set_brave_api_keys(
         args.brave_api_key.take(),
         args.overridden_brave_api_key.take(),
     );
+    runtime.set_exa_api_keys(args.exa_api_key.take(), args.overridden_exa_api_key.take());
     if key_configured {
         if let Some(reason) = runtime.search_unavailability() {
             show(reason);

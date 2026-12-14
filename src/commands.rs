@@ -214,6 +214,9 @@ impl PreparedCommand {
             preview.push_str(&format!("Resolved executable = {:?}\n", self.executable));
         }
         let restrictions = match self.policy {
+            _ if self.fetch.as_ref().is_some_and(Fetch::is_exa_search) => {
+                "Exa Lite search POST. Redirects are disabled."
+            }
             _ if self.fetch.is_some() => "Brokered HTTP(S) GET. Redirects are disabled.",
             ExecutionPolicy::Sandbox(SandboxMode::ReadOnly) => {
                 "Read-only project; no network; scratch writes only."
@@ -658,17 +661,20 @@ pub(crate) fn broker_get(
     cancel: &Cancellation,
     timeout: Duration,
 ) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_get(prepared, cancel, timeout, None)?;
+    let (_, reply) = capture_response(prepared, cancel, timeout, None)?;
     reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
 }
 
-pub(crate) fn capture_get(
+pub(crate) fn capture_response(
     prepared: PreparedCommand,
     cancel: &Cancellation,
     timeout: Duration,
     header: Option<std::io::PipeReader>,
 ) -> Result<(Value, Option<BrokerResponse>), String> {
-    let fetch = prepared.fetch.as_ref().ok_or("Missing approved GET")?;
+    let fetch = prepared
+        .fetch
+        .as_ref()
+        .ok_or("Missing approved network request")?;
     let (mut result, bytes) = capture(
         &prepared,
         cancel,
@@ -792,6 +798,7 @@ fn capture(
     } else {
         command
             .env_remove("BRAVE_SEARCH_API_KEY")
+            .env_remove("EXA_API_KEY")
             .args(&prepared.argv[1..]);
     }
     #[cfg(target_os = "macos")]

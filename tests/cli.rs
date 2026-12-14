@@ -15,7 +15,8 @@ fn cli(home: &Path) -> Command {
     c.env("HOME", home)
         .env_remove("COGNIX_MODEL")
         .env_remove("COGNIX_OLLAMA_URL")
-        .env_remove("BRAVE_SEARCH_API_KEY");
+        .env_remove("BRAVE_SEARCH_API_KEY")
+        .env_remove("EXA_API_KEY");
     c
 }
 fn command(root: &Path, url: &str) -> Command {
@@ -80,7 +81,7 @@ fn final_answer() -> Reply {
 }
 
 #[test]
-fn brave_key_and_override_control_cli_search_availability() {
+fn search_keys_and_overrides_control_cli_search_availability() {
     let project = tempfile::tempdir().unwrap();
     let ollama = Server::new(|path, request| {
         if path == "/api/chat" && request["messages"].as_array().unwrap().len() > 1 {
@@ -91,33 +92,54 @@ fn brave_key_and_override_control_cli_search_availability() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join(".cognix")).unwrap();
     let config = home.path().join(".cognix/config.toml");
-    for (saved, override_key, enabled, warning) in [
-        (None, None, false, None),
-        (Some("saved-token"), None, true, None),
-        (None, Some("override-token"), true, None),
-        (Some("invalid token"), Some("override-token"), true, None),
+    let brave_key = "brave_api_key = 'saved-token'";
+    let exa_key = "exa_api_key = 'saved-token'";
+    let valid = Some("override-token");
+    let invalid = Some("invalid token");
+    let brave_only = &["brave"][..];
+    let exa_only = &["exa"][..];
+    let disabled = &[][..];
+    for (contents, brave, exa, providers, warning) in [
+        ("", None, None, disabled, None),
+        (brave_key, None, None, brave_only, None),
+        ("", valid, None, brave_only, None),
         (
-            Some("saved-token"),
-            Some("invalid token"),
-            false,
+            "brave_api_key = 'invalid token'",
+            valid,
+            None,
+            brave_only,
+            None,
+        ),
+        (
+            brave_key,
+            invalid,
+            None,
+            disabled,
             Some("Invalid or inactive"),
         ),
         (
-            Some("saved-token"),
+            brave_key,
             Some(""),
-            false,
+            None,
+            disabled,
             Some("Set brave_api_key"),
         ),
+        (exa_key, None, None, exa_only, None),
+        ("exa_api_key = 'invalid token'", None, valid, exa_only, None),
+        (exa_key, None, Some(""), disabled, Some("exa_api_key")),
+        (exa_key, valid, invalid, brave_only, None),
+        (brave_key, None, valid, &["exa", "brave", "both"], None),
     ] {
-        let contents = saved
-            .map(|key| format!("brave_api_key = '{key}'"))
-            .unwrap_or_default();
+        let enabled = !providers.is_empty();
         fs::write(&config, contents).unwrap();
         let mut cli = command(project.path(), &ollama.url);
         cli.env("HOME", home.path())
             .args(["--task", "Describe Widget API"]);
-        if let Some(key) = override_key {
+        if let Some(key) = brave {
             cli.env("BRAVE_SEARCH_API_KEY", key);
+        }
+        if let Some(key) = exa {
+            cli.env("EXA_API_KEY", key);
         }
         let output = run(&mut cli, "");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -134,12 +156,16 @@ fn brave_key_and_override_control_cli_search_availability() {
         }
         let request = &requests.last().unwrap()["body"];
         let tools = request["tools"].as_array().unwrap();
-        assert_eq!(
-            tools
-                .iter()
-                .any(|tool| tool["function"]["name"] == "web_search"),
-            enabled
-        );
+        let search = tools
+            .iter()
+            .find(|tool| tool["function"]["name"] == "web_search");
+        assert_eq!(search.is_some(), enabled);
+        if let Some(tool) = search {
+            assert_eq!(
+                tool["function"]["parameters"]["properties"]["provider"]["enum"],
+                json!(providers)
+            );
+        }
         assert_eq!(
             request["messages"][0]["content"]
                 .as_str()
@@ -151,7 +177,7 @@ fn brave_key_and_override_control_cli_search_availability() {
 }
 
 #[test]
-fn brave_config_errors_hide_keys_and_reject_project_readable_secrets() {
+fn search_config_errors_hide_keys_and_reject_project_readable_secrets() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join(".cognix")).unwrap();
     for (contents, reason) in [
@@ -162,6 +188,8 @@ fn brave_config_errors_hide_keys_and_reject_project_readable_secrets() {
         ("command_timeout = 'fixture-key'", "invalid type"),
         ("approval_mode = 'fixture-key'", "approval_mode"),
         ("brave_api_key = 'fixture-key'", "outside the project"),
+        ("exa_api_key = 'fixture-key'", "outside the project"),
+        ("exa_api_key = 'fixture-key", "TOML parse error"),
     ] {
         fs::write(home.path().join(".cognix/config.toml"), contents).unwrap();
         let output = run(cli(home.path()).arg("--root").arg(home.path()), "");
@@ -175,27 +203,38 @@ fn brave_config_errors_hide_keys_and_reject_project_readable_secrets() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn brave_environment_key_is_absent_from_sandbox_output_and_model_context() {
+fn search_keys_are_absent_from_child_environments_and_model_context() {
     let project = tempfile::tempdir().unwrap();
     let server = command_task_server(json!(["/usr/bin/env"]), false);
-    let out = run(
-        command(project.path(), &server.url)
-            .env("BRAVE_SEARCH_API_KEY", "fixture-key")
-            .args(["--task", "Show the sandbox environment"]),
-        "y\n",
-    );
-    assert!(out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("HOME=") && !stdout.contains("fixture-key"));
-    assert!(
-        !json!(*server.requests.lock().unwrap())
-            .to_string()
-            .contains("fixture-key")
-    );
+    for mode in ["manual", "full-access"] {
+        let out = run(
+            command(project.path(), &server.url)
+                .env("BRAVE_SEARCH_API_KEY", "fixture-key")
+                .env("EXA_API_KEY", "exa-fixture-key")
+                .args([
+                    "--approval-mode",
+                    mode,
+                    "--task",
+                    "Show the command environment",
+                ]),
+            "y\n",
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("HOME="));
+        for name in ["BRAVE_SEARCH_API_KEY=", "EXA_API_KEY=", "fixture-key"] {
+            assert!(!stdout.contains(name));
+            assert!(
+                !json!(*server.requests.lock().unwrap())
+                    .to_string()
+                    .contains(name)
+            );
+        }
+    }
 }
 
 #[test]
-fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
+fn full_access_config_reads_hide_saved_and_overriding_search_keys() {
     let project = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join(".cognix")).unwrap();
@@ -203,13 +242,17 @@ fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
     let saved = "saved-fixture-token";
     fs::write(
         &config,
-        format!("max_steps = 4\nbrave_api_key = '{saved}'\n"),
+        format!("max_steps = 4\nbrave_api_key = '{saved}'\nexa_api_key = 'saved-exa-token'\n"),
     )
     .unwrap();
     let copy = home.path().join("another-file");
     let server = command_task_server(json!(["/bin/cat", config, copy]), false);
 
-    for override_key in [None, Some("override-fixture-token"), Some("")] {
+    for overrides in [
+        None,
+        Some(("override-fixture-token", "override-exa-token")),
+        Some(("", "")),
+    ] {
         let mut cli = command(project.path(), &server.url);
         cli.env("HOME", home.path()).args([
             "--approval-mode",
@@ -217,11 +260,14 @@ fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
             "--task",
             "Read settings",
         ]);
-        if let Some(key) = override_key {
-            cli.env("BRAVE_SEARCH_API_KEY", key);
+        let mut extra = String::new();
+        if let Some((brave, exa)) = overrides {
+            cli.env("BRAVE_SEARCH_API_KEY", brave)
+                .env("EXA_API_KEY", exa);
+            extra = format!("{brave} {exa}");
         }
         // Exercise output filtering independently of child environment isolation.
-        fs::write(&copy, override_key.unwrap_or_default()).unwrap();
+        fs::write(&copy, extra).unwrap();
         let out = run(&mut cli, "");
         assert!(out.status.success());
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -236,7 +282,12 @@ fn full_access_config_reads_hide_saved_and_overriding_brave_keys() {
         assert_eq!(result["status"], "passed");
         assert!(result["output"].as_str().unwrap().contains("max_steps = 4"));
         assert!(stdout.contains("max_steps = 4"));
-        for key in [saved, "override-fixture-token"] {
+        for key in [
+            saved,
+            "override-fixture-token",
+            "saved-exa-token",
+            "override-exa-token",
+        ] {
             assert!(!json!(*requests).to_string().contains(key));
             assert!(!stdout.contains(key) && !stderr.contains(key));
         }

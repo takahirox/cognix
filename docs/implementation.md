@@ -58,7 +58,7 @@ a server lying about its configuration is outside the client trust boundary.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `apply_patch` | `path`, `old_text`, `new_text` | Preview and approve a single-file update or creation. `old_text: null` selects creation. |
-| `web_search` | `query` | With a [Brave Search API key](../README.md#search-the-web-and-read-documentation), send one scoped GET to Brave and return bounded, untrusted results. Without a key, the model can still use `run_command` to request a known documentation URL. |
+| `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 Updates require a unique exact `old_text` match, including overlapping
 occurrences when testing uniqueness. Empty `old_text` matches only an empty
@@ -139,11 +139,14 @@ profile and in sandboxed broker clients.
 Approved patch publication uses its own descriptor-relative boundary in both
 profiles.
 
-The scoped network transport accepts a single HTTP(S) GET from private scratch,
+The scoped command transport accepts a single HTTP(S) GET from private scratch,
 using a fixed system client and Cognix-owned options. The client ignores user
-configuration, proxies and URL globbing. It never follows redirects. Only an
-approved Brave search receives a header through a private stdin pipe. The key
-stays out of argv and review evidence. The reviewed URL identifies the origin
+configuration, proxies and URL globbing. It never follows redirects. Built-in
+search uses the same client and response limits. Exa alone uses a fixed Lite
+POST with a JSON body of at most 2 KiB. Brave uses GET. Each approved search
+receives only its own credential header through a private stdin pipe. Keys
+stay out of argv and review evidence. Refusals bind the exact URL and, for
+Exa, the query body. The reviewed URL identifies the origin
 by scheme, host and port. DNS resolution and TLS use the system transport.
 Origin denials apply before any approval. A command proposed with `http_get:
 true` receives a single private Unix socket path. Its direct network access

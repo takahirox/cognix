@@ -425,3 +425,21 @@ was available. The [manual verification command](../README.md#search-the-web-and
 requires a Brave API key. Check that the search names Brave and that the
 separately approved GET returns the official documentation. Loopback fixtures
 exercise this flow with synthetic data only.
+
+## Issue #55 Exa and Brave Search verification
+
+On macOS, `cargo test --locked --all-targets` passed 171 tests. The opt-in
+Ollama reviewer evaluation was ignored. Loopback tests checked the Exa Lite
+POST, credential isolation, provider selection, separate approvals, fallback,
+combined result limits, denials, cancellation and documentation retrieval.
+Formatting, Clippy with warnings denied and the release build passed.
+
+A live check through Cognix's runtime used Brave for
+`site:doc.rust-lang.org std vec Vec Rust documentation`. Brave returned HTTP
+200 and five results. A separately approved GET of the returned
+[Rust Vec reference](https://doc.rust-lang.org/std/vec/struct.Vec.html)
+returned HTTP 200 and readable HTML containing `Vec`.
+
+Live Exa search and retrieval were not run because no Exa key was available.
+To reproduce, configure `exa_api_key` and follow the
+[manual verification steps](../README.md#search-the-web-and-read-documentation).

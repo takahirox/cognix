@@ -121,7 +121,7 @@ impl<P: Provider> Agent<P> {
     }
 
     async fn loop_task(&mut self) -> Result<String, Error> {
-        let tools = schema::session_tools(self.runtime.search_unavailability().is_none());
+        let tools = schema::session_tools(self.runtime.search_providers());
         for _ in 0..self.max_steps {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
@@ -139,6 +139,14 @@ impl<P: Provider> Agent<P> {
             let mut batch = HashSet::new();
             if let Some(calls) = message["tool_calls"].as_array_mut() {
                 for (index, call) in calls.iter_mut().enumerate() {
+                    if call["function"]["name"] == "web_search"
+                        && self.runtime.sensitive_query(&call["function"]["arguments"])
+                    {
+                        return Err(Error::Provider(
+                            "Search query contained a credential; no calls from batch executed"
+                                .into(),
+                        ));
+                    }
                     if call.get("id").is_none() {
                         call["id"] = json!(format!("cognix-{}-{index}", self.total_steps));
                     }

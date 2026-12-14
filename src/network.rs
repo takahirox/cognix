@@ -1,4 +1,4 @@
-//! A fixed HTTP(S) GET transport. Project processes never inherit its sockets.
+//! A fixed HTTP(S) GET transport with one private Exa search POST. Project processes never inherit its sockets.
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,10 @@ pub(crate) const MAX_BROKER_HEADERS: usize = 64 * 1024;
 // Curl appends a newline and the decimal body length.
 pub(crate) const MAX_BROKER_OUTPUT: usize = MAX_BROKER_BODY + MAX_BROKER_HEADERS + 24;
 
-pub(crate) struct Fetch(Url);
+pub(crate) struct Fetch {
+    url: Url,
+    exa_body: Option<String>,
+}
 
 pub(crate) struct BrokerResponse {
     pub status: u16,
@@ -130,34 +133,69 @@ impl Fetch {
                     .into(),
             );
         }
-        Ok(Self(url))
+        Ok(Self {
+            url,
+            exa_body: None,
+        })
+    }
+
+    // Only the built-in search path can construct a POST. Neither command
+    // arguments nor the private GET broker can supply a body or method.
+    pub(crate) fn with_exa_query(mut self, query: &str) -> Result<Self, String> {
+        let official = self.url() == crate::web_search::EXA_ENDPOINT;
+        #[cfg(test)]
+        let official = official || self.url().starts_with("http://127.0.0.1:");
+        if !official {
+            return Err("Refusing to POST outside the Exa search endpoint".into());
+        }
+        let body = json!({"query":query, "type":"lite", "numResults":5,
+            "contents":{"highlights":true}})
+        .to_string();
+        if body.len() > 2048 {
+            return Err("Exa search body exceeds 2 KiB".into());
+        }
+        self.exa_body = Some(body);
+        Ok(self)
+    }
+
+    pub(crate) fn is_exa_search(&self) -> bool {
+        self.exa_body.is_some()
+    }
+
+    pub(crate) fn request_id(&self) -> String {
+        match &self.exa_body {
+            Some(body) => format!("POST {} {body}", self.url),
+            None => self.url.to_string(),
+        }
     }
 
     pub(crate) fn with_query_pairs(mut self, pairs: &[(&str, &str)]) -> Option<Self> {
-        if self.0.query().is_some() {
+        if self.is_exa_search() || self.url.query().is_some() {
             return None;
         }
-        self.0.query_pairs_mut().extend_pairs(pairs.iter().copied());
+        self.url
+            .query_pairs_mut()
+            .extend_pairs(pairs.iter().copied());
         Some(self)
     }
 
     pub(crate) fn origin(&self) -> String {
-        self.0.origin().ascii_serialization()
+        self.url.origin().ascii_serialization()
     }
 
     pub(crate) fn url(&self) -> &str {
-        self.0.as_str()
+        self.url.as_str()
     }
 
     pub(crate) fn scope(&self) -> Value {
-        json!({"url":self.0.as_str(),"protocol":self.0.scheme(),"host":self.0.host_str(),
-               "port":self.0.port_or_known_default(),"method":"GET","redirects":false})
+        json!({"url":self.url.as_str(),"protocol":self.url.scheme(),"host":self.url.host_str(),
+               "port":self.url.port_or_known_default(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false})
     }
 
     pub(crate) fn args(&self) -> Vec<String> {
         // Use only Cognix-owned flags. --disable must come first. libcurl is
         // prohibited from using proxies, expanding URLs, or following redirects.
-        let protocol = format!("={}", self.0.scheme());
+        let protocol = format!("={}", self.url.scheme());
         [
             "--disable",
             "--noproxy",
@@ -172,7 +210,7 @@ impl Fetch {
             "--include",
             "--fail",
             "--url",
-            self.0.as_str(),
+            self.url.as_str(),
         ]
         .into_iter()
         .map(str::to_owned)
@@ -182,6 +220,14 @@ impl Fetch {
     pub(crate) fn broker_args(&self, header_from_stdin: bool) -> Vec<String> {
         let mut args = self.args();
         args.retain(|arg| arg != "--fail");
+        if let Some(body) = &self.exa_body {
+            args.extend([
+                "--header".into(),
+                "Content-Type: application/json".into(),
+                "--data-binary".into(),
+                body.clone(),
+            ]);
+        }
         if header_from_stdin {
             args.extend(["--header".into(), "@-".into()]);
         }
@@ -247,11 +293,11 @@ impl Fetch {
             return None;
         }
         if location.starts_with("//") {
-            Self::parse(&format!("{}:{location}", self.0.scheme())).ok()
+            Self::parse(&format!("{}:{location}", self.url.scheme())).ok()
         } else if location.split(['/', '?', '#']).next()?.contains(':') {
             Self::parse(location).ok()
         } else {
-            Self::parse(self.0.join(location).ok()?.as_str()).ok()
+            Self::parse(self.url.join(location).ok()?.as_str()).ok()
         }
     }
 }
@@ -259,7 +305,7 @@ impl Fetch {
 pub(crate) fn deny_origin(origin: &str) -> Result<String, String> {
     let argv = ["curl".into(), origin.into()];
     let fetch = Fetch::from_argv(&argv)?.ok_or("Expected a denied HTTP(S) origin")?;
-    if fetch.0.path() != "/" || fetch.0.query().is_some() {
+    if fetch.url.path() != "/" || fetch.url.query().is_some() {
         return Err("deny_network entries must be HTTP(S) origins without paths or queries".into());
     }
     Ok(fetch.origin())
