@@ -386,13 +386,13 @@ fn search_stops_on_denial_policy_and_cancellation_with_both_keys() {
 }
 
 #[cfg(target_os = "macos")]
-fn assert_search_refusal_stops_fallback(status: u16, declared_length: usize, body: &str) {
+fn assert_search_refusal_stops_fallback(status: u16, headers: &str, body: &str) {
     use http_fixture::{Reply, Server, expect_request};
 
     let root = tempfile::tempdir().unwrap();
     let (addr, exa) = expect_request(
         "/search",
-        format!("HTTP/1.1 {status} Denied\r\nContent-Length: {declared_length}\r\n\r\n{body}"),
+        format!("HTTP/1.1 {status} Denied\r\n{headers}\r\n\r\n{body}"),
         Some("exa-secret"),
         Some(json!({"query":"docs","type":"lite","numResults":5,"contents":{"highlights":true}})),
     );
@@ -416,14 +416,28 @@ fn assert_search_refusal_stops_fallback(status: u16, declared_length: usize, bod
 #[cfg(target_os = "macos")]
 #[test]
 fn search_refusal_with_truncated_body_stops_fallback() {
-    assert_search_refusal_stops_fallback(403, 100, "secret");
+    assert_search_refusal_stops_fallback(403, "Content-Length: 100", "secret");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn search_refusal_with_oversized_body_stops_fallback() {
     let size = MAX_BROKER_BODY + 1;
-    assert_search_refusal_stops_fallback(451, size, &"x".repeat(size));
+    assert_search_refusal_stops_fallback(
+        451,
+        &format!("Content-Length: {size}"),
+        &"x".repeat(size),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn search_refusal_with_oversized_headers_stops_fallback() {
+    let padding = "x".repeat(crate::network::MAX_BROKER_HEADERS);
+    let headers = format!("X-Padding: {padding}\r\nContent-Length: 6");
+    for status in [403, 451] {
+        assert_search_refusal_stops_fallback(status, &headers, "secret");
+    }
 }
 
 #[cfg(target_os = "macos")]

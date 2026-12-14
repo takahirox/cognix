@@ -56,17 +56,11 @@ impl ResponseHead<'_> {
     }
 }
 
-/// Curl writes interim response blocks before the final response and body.
-pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
-    let mut body_start = 0;
+/// Skip curl's interim blocks. The final status line is usable even if the
+/// remaining headers are incomplete or exceed the header limit.
+pub(crate) fn final_response(mut bytes: &[u8]) -> Option<(u16, &[u8])> {
     loop {
-        let head = &bytes[body_start..];
-        let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
-        let first_line_end = head[..end].iter().position(|&byte| byte == b'\n');
-        let (status_line, fields) = match first_line_end {
-            Some(index) => (&head[..index], &head[index + 1..end]),
-            None => (&head[..end], &[][..]),
-        };
+        let status_line = &bytes[..bytes.iter().position(|&byte| byte == b'\n')?];
         let code = status_line
             .strip_prefix(b"HTTP/")?
             .split(|&byte| byte == b' ')
@@ -79,15 +73,26 @@ pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
         if !(100..600).contains(&status) {
             return None;
         }
-        body_start += end + 4;
         if status >= 200 {
-            return Some(ResponseHead {
-                status,
-                body_start,
-                fields,
-            });
+            return Some((status, bytes));
         }
+        let end = bytes.windows(4).position(|part| part == b"\r\n\r\n")?;
+        bytes = &bytes[end + 4..];
     }
+}
+
+pub(crate) fn response_head(bytes: &[u8]) -> Option<ResponseHead<'_>> {
+    let (status, head) = final_response(bytes)?;
+    let end = head.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let fields = head[..end]
+        .splitn(2, |&byte| byte == b'\n')
+        .nth(1)
+        .unwrap_or_default();
+    Some(ResponseHead {
+        status,
+        body_start: bytes.len() - head.len() + end + 4,
+        fields,
+    })
 }
 
 fn valid_url_characters(url: &str) -> bool {

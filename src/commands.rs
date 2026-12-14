@@ -3,7 +3,10 @@ use crate::{
     Cancellation,
     action::{ActionPlan, SandboxMode, unexecuted},
     documentation,
-    network::{BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, response_head},
+    network::{
+        BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, final_response,
+        response_head,
+    },
     schema,
 };
 use serde_json::{Value, json};
@@ -693,9 +696,9 @@ pub(crate) fn capture_response(
             }
         }
     }
-    // A failed transfer or invalid body can still have a valid final status.
-    if let Some(head) = response_head(&bytes[..bytes.len().min(MAX_BROKER_HEADERS)]) {
-        result["http_status"] = json!(head.status);
+    // Only recover the status from the bounded capture, never relay rejected headers or body.
+    if let Some((status, _)) = final_response(&bytes) {
+        result["http_status"] = json!(status);
     }
     Ok((result, None))
 }
