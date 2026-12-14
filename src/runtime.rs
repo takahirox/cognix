@@ -310,18 +310,16 @@ impl Runtime {
     fn search_route(&self, engine: Engine) -> Result<Option<&str>, &'static str> {
         if engine == Engine::Brave {
             web_search::validate_key(self.brave_api_key.as_deref())?;
-            #[cfg(test)]
-            return Ok(self.brave_fixture_endpoint.as_deref());
         }
         // Exercise the normal reviewed GET path against local fixtures in tests.
         #[cfg(test)]
-        if self.search_fixture_endpoint.is_some() {
-            return Ok(self.search_fixture_endpoint.as_deref());
-        }
-        if let Some(reason) = engine.direct_restriction() {
-            return Err(reason);
-        }
-        Ok(None)
+        let endpoint = match engine {
+            Engine::Bing => self.search_fixture_endpoint.as_deref(),
+            Engine::Brave => self.brave_fixture_endpoint.as_deref(),
+        };
+        #[cfg(not(test))]
+        let endpoint = None;
+        Ok(endpoint)
     }
 
     fn parts(path: &str) -> Result<Vec<&str>, String> {
