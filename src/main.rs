@@ -11,6 +11,7 @@ use cognix::{
     runtime::{ApprovalMode, Runtime},
     terminal::{input, render, show, submitted_input},
 };
+use serde_json::Value;
 use std::{
     sync::{
         Arc,
@@ -225,21 +226,42 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
             });
         }
         if args.task.is_some() {
-            let failed = agent.runtime.events.iter().any(|e| {
-                let result = &e["result"];
-                !matches!(result["status"].as_str(), Some("ok" | "passed"))
-                    || result["network_requests"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|request| {
-                            matches!(
-                                request["status"].as_str(),
-                                Some("denied" | "not_run" | "failed")
-                            )
-                        })
-            });
-            return Ok(if failed { 1 } else { 0 });
+            return Ok(single_task_exit_code(&agent.runtime.events));
         }
+    }
+}
+
+fn single_task_exit_code(events: &[Value]) -> i32 {
+    let failed = events.iter().any(|event| {
+        let result = &event["result"];
+        !matches!(result["status"].as_str(), Some("ok" | "passed"))
+            || result["attempts"]
+                .as_array()
+                .is_some_and(|attempts| attempts.iter().any(|attempt| attempt["status"] != "ok"))
+            || result["network_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|request| {
+                    matches!(
+                        request["status"].as_str(),
+                        Some("denied" | "not_run" | "failed")
+                    )
+                })
+    });
+    i32::from(failed)
+}
+
+#[test]
+fn single_task_exit_code_accounts_for_search_attempts_after_successful_fallback() {
+    use serde_json::json;
+
+    for (first, expected) in [("failed", 1), ("limit_reached", 1), ("ok", 0)] {
+        let event = json!({"tool":"web_search","result":{
+            "status":"ok","provider":"Brave",
+            "results":[{"provider":"Brave","url":"https://docs.test/"}],
+            "attempts":[{"provider":"Exa","status":first},{"provider":"Brave","status":"ok"}]
+        }});
+        assert_eq!(single_task_exit_code(&[event]), expected, "{first}");
     }
 }

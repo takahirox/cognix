@@ -257,13 +257,13 @@ async fn search_selects_one_provider_falls_back_once_and_merges_only_on_request(
     let pinned = rt.execute("web_search", json!({"query":"docs","provider":"brave"}));
     assert_eq!(pinned["provider"], "Brave");
     assert_eq!(exa.requests.lock().unwrap().len(), 2);
-    for query in ["empty", "error"] {
+    for (query, status, http_status) in [("empty", "ok", 200), ("error", "failed", 503)] {
         let result = rt.execute("web_search", json!({"query":query}));
         assert_eq!(result["provider"], "Brave");
-        assert_eq!(
-            result["attempts"][0]["http_status"],
-            if query == "error" { 503 } else { 200 }
-        );
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["attempts"][0]["status"], status);
+        assert_eq!(result["attempts"][0]["http_status"], http_status);
+        assert_eq!(result["attempts"][1]["status"], "ok");
         assert_eq!(result["results"][0]["provider"], "Brave");
     }
     assert_eq!(rt.human_decisions.len(), 7);
@@ -317,7 +317,18 @@ async fn search_selects_one_provider_falls_back_once_and_merges_only_on_request(
 fn search_stops_on_denial_policy_and_cancellation_with_both_keys() {
     use http_fixture::{Reply, Server};
     let root = tempfile::tempdir().unwrap();
-    let exa = Server::new(|_, _| Reply::json(json!({"results":[]})));
+    let exa = Server::new(|_, body| {
+        let status = match body["query"].as_str() {
+            Some("allow 403") => 403,
+            Some("allow 451") => 451,
+            _ => return Reply::json(json!({"results":[]})),
+        };
+        Reply {
+            status,
+            body: "secret".into(),
+            delay: Duration::ZERO,
+        }
+    });
     let brave = Server::new(|_, _| panic!("Brave was not approved"));
     let mut rt = Runtime::new(
         root.path(),
@@ -355,6 +366,14 @@ fn search_stops_on_denial_policy_and_cancellation_with_both_keys() {
     );
     assert_eq!(rt.human_decisions.len(), 4);
     rt.denied_network_origins.clear();
+    for status in [403, 451] {
+        let denied = rt.execute("web_search", json!({"query":format!("allow {status}")}));
+        assert_eq!(denied["status"], "denied");
+        assert_eq!(denied["http_status"], status);
+        assert_eq!(denied["provider"], "Exa");
+        assert!(!denied.to_string().contains("secret"));
+    }
+    assert_eq!(rt.human_decisions.len(), 6);
     let cancel = rt.cancel.clone();
     rt.approve = Box::new(move |_, _| {
         cancel.cancel();
@@ -362,7 +381,7 @@ fn search_stops_on_denial_policy_and_cancellation_with_both_keys() {
     });
     let canceled = rt.execute("web_search", json!({"query":"cancel"}));
     assert_eq!(canceled["status"], "canceled");
-    assert_eq!(exa.requests.lock().unwrap().len(), 2);
+    assert_eq!(exa.requests.lock().unwrap().len(), 4);
     assert!(brave.requests.lock().unwrap().is_empty());
 }
 

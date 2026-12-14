@@ -86,6 +86,11 @@ impl Engine {
     }
 
     pub(crate) fn result(self, reply: BrokerResponse, keys: &[Option<&str>]) -> Value {
+        // A 403 can enforce regional restrictions. Neither refusal permits fallback.
+        if matches!(reply.status, 403 | 451) {
+            return json!({"status":"denied","executed":true,"http_status":reply.status,
+                "error":"Search provider denied access"});
+        }
         match self.parse_response(&reply, keys) {
             Ok(results) => json!({"executed":true,"untrusted":true,"http_status":reply.status,
                 "results":results}),
@@ -102,7 +107,7 @@ impl Engine {
     ) -> Result<Vec<Value>, &'static str> {
         match reply.status {
             200..=299 => (),
-            401 | 403 => return Err(self.invalid_key()),
+            401 => return Err(self.invalid_key()),
             422 if self == Self::Brave => {
                 let error = serde_json::from_slice::<Value>(&reply.body).unwrap_or_default();
                 if error["error"]["code"] == "SUBSCRIPTION_TOKEN_INVALID" {
@@ -110,7 +115,6 @@ impl Engine {
                 }
                 return Err("Brave rejected the request. Check your Brave API key and query");
             }
-            451 => return Err("Search provider denied access"),
             429 => return Err("Search provider rate limit reached"),
             300..=399 => return Err("Search provider returned an unexpected redirect"),
             _ => {
@@ -444,7 +448,7 @@ mod tests {
             (200, "<html>secret</html>", "valid JSON"),
             (200, r#"{"result":"secret"}"#, "web.results"),
             (401, "secret", "API key"),
-            (403, "secret", "API key"),
+            (403, "secret", "denied access"),
             (
                 422,
                 r#"{"error":{"code":"SUBSCRIPTION_TOKEN_INVALID","detail":"secret"}}"#,
@@ -464,7 +468,11 @@ mod tests {
                 },
                 &[Some("fixture-key")],
             );
-            assert_eq!(res["status"], "failed");
+            let expected = match status {
+                403 | 451 => "denied",
+                _ => "failed",
+            };
+            assert_eq!(res["status"], expected);
             assert_eq!(res["http_status"], status);
             assert!(res["error"].as_str().unwrap().contains(reason));
             assert!(!res.to_string().contains("secret"));
