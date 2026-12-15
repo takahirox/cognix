@@ -198,8 +198,9 @@ or `[::1]` blocks all three operations. This includes implicit ports 80 and
 
 On the tested Mac, Seatbelt rejected a numeric host in the TCP filter and
 a `localhost` rule permitted wildcard binding. The command therefore gets
-no IP rules. After approval Cognix creates a private directory outside the
-project. For `listen`, Seatbelt allows socket creation and listening at one
+no IP rules. After approval Cognix creates the socket directory outside the
+project with owner-only permissions (`0700` subject to umask).
+For `listen`, Seatbelt allows socket creation and listening at one
 fixed Unix path. The command cannot substitute a symlink or write the
 directory. Cognix binds the approved IPv4 port exclusively before releasing
 the workspace launcher, then forwards accepted loopback streams to that
@@ -210,8 +211,10 @@ serving the client path, so an occupied port stops execution before a request
 can reach another service.
 
 One worker handles up to 64 concurrent forwarding streams across both
-directions. Connection and forwarding errors fail the relay. Normal command
-time and output ceilings apply. On exit, cancellation, failure or a limit,
+directions. A probe before the server is listening or a peer disconnect
+closes only that connection. Invalid socket paths, outbound TCP connection
+failures and other relay errors still stop the command. Normal command time
+and output ceilings apply. On exit, cancellation, failure or a limit,
 Cognix stops the worker, closes pending streams and the listener, and uses
 the existing coalition cleanup for project processes. The private paths
 are removed on return. A failed setup never selects another port or full
