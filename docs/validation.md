@@ -12,6 +12,35 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Direct local TCP (Issue #60)
+
+Validated the implementation based on `93a70d5` on Apple Silicon macOS
+27.2.1 with Homebrew Rust 1.94.0 and Python 3.15.3. The tested Git tree
+IDs are `7a385a8e9694` for `src` and `e0d76bc6aa26` for `tests`.
+The [local development tests](../tests/local_dev.rs) use disposable projects,
+real launchd jobs and Seatbelt. CLI and reviewer tests use scripted Ollama
+responses.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. Twice on one port, `sh start.sh PORT` served HTTP 200 at `/ready` with “hello from the project” and Cognix stopped the job. On that same port `sh test.sh PORT` ran its own HTTP server and client, checked the body and exited 0. The test compared both Python files and both shell scripts byte for byte after execution. |
+| AC2 | Pass. [CLI tests](../tests/cli.rs) reject read-only and full access. Parser, allowlist, model argument, refusal and repeated mismatched command checks passed. All six [relay tests](../tests/loopback.rs) passed. |
+| AC3 | Pass. Manual preview and terminal output showed the rule, listener, client risk and deadline. The [automatic review fixture](../tests/review.rs) received the same scope as execution for normally exempt `pwd`. Denied origins, default and configured Ollama ports and broker conflicts stopped before review. |
+| AC4 | Pass on stable interfaces. Without guards, a wildcard Seatbelt listener answered on the Mac’s non-loopback IPv4 address. With guards, wildcard IPv4, IPv6, mapped and assigned LAN binds failed even with address and port reuse. An inbound connection via the Mac’s LAN address failed while loopback succeeded. Serve-mode outbound TCP, alternate ports, off-host TCP, UDP bind, Git reads and outside writes failed. The unrelated listener received no connection. |
+| AC5 | Pass. Pre-existing IPv4 and IPv6 listeners prevented launch and received no probes. A racing listener received no HTTP bytes. Startup exits 0 and 17, HTTP 404 and wrong text failed. Cancellation, timeout and output overflow stopped stalled descendants and released the port. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with rustfmt, all-target Clippy with warnings denied, 197 tests passed, zero failed, one existing local model evaluation ignored, documentation checks, whitespace checks and the locked release build. |
+
+The LAN probe used the Mac's own non-loopback address. Interface changes
+during execution are outside the [supported boundary](implementation.md#direct-local-tcp).
+No second device was used.
+
+Optional validation used a disposable Node 26.12.1 project with npm 11.20.0.
+After isolating the Homebrew OpenSSL configuration, `npm run dev` returned
+HTTP 200 and “hi from Node” twice on one port. Both jobs stopped with
+SIGTERM (exit evidence `-15`). The package manifest and server were unchanged.
+An existing framework project was not tested. No post-merge verification
+is required.
+
 ## Command-scoped loopback TCP (Issue #58)
 
 Validated the Issue #58 implementation tree based on `99ce252` on Apple

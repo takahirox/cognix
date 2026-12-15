@@ -45,6 +45,7 @@ pub struct Runtime {
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
     pub loopback: Option<commands::LoopbackPolicy>,
+    pub local_dev: Option<commands::LocalDevPolicy>,
     pub ollama_port: u16,
     brave_api_key: Option<String>,
     overridden_brave_api_key: Option<String>,
@@ -264,6 +265,7 @@ impl Runtime {
             reviewer: None,
             denied_network_origins: vec![],
             loopback: None,
+            local_dev: None,
             ollama_port: 11434,
             brave_api_key: None,
             overridden_brave_api_key: None,
@@ -771,10 +773,18 @@ impl Runtime {
             }
             ExecutionPolicy::Sandbox(self.sandbox_mode)
         };
+        if self.loopback.is_some() && self.local_dev.is_some() {
+            return Err("Direct TCP and the loopback relay cannot be combined".into());
+        }
+        let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
         let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
         let mut prepared = PreparedCommand::new(&self.root, argv, policy)?;
         if args["http_get"] == true {
             prepared.enable_broker()?;
+        }
+        if let Some(rule) = local_dev {
+            rule.check(&self.denied_network_origins, self.ollama_port)?;
+            prepared.enable_local_dev(rule, self.timeout)?;
         }
         if let Some(grant) = grant {
             grant.check(&self.denied_network_origins, self.ollama_port)?;
@@ -1008,6 +1018,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else { "This command is outside the fixed inspection exemption and can execute project code" }})

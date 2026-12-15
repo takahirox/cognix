@@ -1266,3 +1266,62 @@ async fn loopback_review_binds_the_command_and_endpoint_after_host_denials() {
         assert_eq!(result["loopback"], scope);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn direct_tcp_auto_review_sees_same_scope_as_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let rule = json!({"argv":["pwd"],"port":port,"mode":"test"});
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    for denied in [true, false] {
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![call("run_command", json!({"argv":["pwd"]}))])],
+        );
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        agent.runtime.local_dev = Some(rule.to_string().parse().unwrap());
+        if denied {
+            agent.runtime.denied_network_origins = vec![format!("http://localhost:{port}")];
+        }
+        let report = agent.run("Run the configured command").await;
+        let result = &report["checks"][0]["result"];
+        let requests = reviewer.requests.lock().unwrap();
+        if denied {
+            assert!(requests.is_empty());
+            assert_eq!(result["status"], "not_run");
+            continue;
+        }
+        assert_eq!(requests.len(), 1);
+        let context: Value = serde_json::from_str(
+            requests[0]["body"]["messages"][1]["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let action = &context["prepared_action"];
+        let scope = &action["effective_policy"]["additional_network_permission"];
+        assert_eq!(scope["rule"], rule);
+        assert_eq!(scope["timeout_ms"], 30000);
+        assert!(
+            scope["client"]
+                .as_str()
+                .unwrap()
+                .contains("other local services")
+        );
+        assert!(
+            scope["listener"]
+                .as_str()
+                .unwrap()
+                .contains("other local programs")
+        );
+        assert_eq!(action["validated_arguments"]["argv"], rule["argv"]);
+        assert_eq!(result["automatic_review"]["decision"], "allow");
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(&result["local_dev"], scope);
+    }
+}

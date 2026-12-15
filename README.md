@@ -10,7 +10,8 @@ patch contract.
 ## Setup
 
 The supported application is a native Rust executable on Apple Silicon macOS.
-Use Rust/Cargo 1.87 or newer (validated with Homebrew Rust 1.94.0) and a local
+Use Apple Command Line Tools, Rust/Cargo 1.87 or newer (validated with
+Homebrew Rust 1.94.0) and a local
 [Ollama](https://ollama.com/) installation. Sandboxed commands require
 `/usr/bin/sandbox-exec` on macOS. Sandboxed command proposals fail closed on
 other platforms.
@@ -209,7 +210,7 @@ the approval mode and sandbox policy.
 In the default `workspace-write` profile, commands and their children can
 write directly to the live project and private scratch space. The sandbox
 blocks external file data apart from installed runtimes, protects `.git`, and
-blocks direct network access. Workspace-write supports tools such as Homebrew
+blocks direct network access by default. Workspace-write supports Homebrew
 Cargo, Apple Make and system Ruby. It uses a temporary macOS launchd job and
 tracks the job's resource coalition so process group and session changes stay
 within cleanup scope. Apple developer tool shims use the standalone Command
@@ -259,6 +260,52 @@ denied action makes the exit code 1, even if a later action succeeds. This
 includes brokered GET failures and denials, even when the parent command
 handles them and exits with code 0. HTTP 4xx and 5xx responses are reported as
 failed GETs with their HTTP status.
+
+### Run an unchanged local server or HTTP test on macOS
+
+Use `--allow-local-dev` in `workspace-write` to run an existing foreground
+command that uses ordinary TCP sockets. This permission is off by default.
+Choose one exact argv and one available TCP port (1–65535) per session.
+Each invocation needs manual or automatic approval. The model cannot change
+the rule, and failed commands receive no additional access.
+
+For an app that already starts on `127.0.0.1:3000` and returns “Welcome”
+at `/`, run this from the project directory.
+
+```sh
+cognix --allow-local-dev '{"argv":["npm","run","dev"],"port":3000,"mode":"serve","path":"/","expect":"Welcome"}' \
+  --task 'Run npm run dev once and report the HTTP check and shutdown.'
+```
+
+In **serve** mode the command can listen. It cannot initiate connections.
+Cognix waits for the app, verifies the connection belongs to the launched
+job, sends one HTTP GET to `127.0.0.1`, and stops the job. Success requires
+HTTP 200, the literal expected text in the body and verified cleanup.
+The report keeps the actual exit code, including a shutdown signal such as
+`-15`. The path and expected text appear in review and reports. Avoid secrets.
+
+For an existing test that starts its own server and connects to it on port
+3000, use **test** mode. Its exit status determines success.
+
+```sh
+cognix --allow-local-dev '{"argv":["npm","test"],"port":3000,"mode":"test"}' \
+  --task 'Run npm test and report the result.'
+```
+
+Both modes let other programs on this Mac reach the listener. Test mode also
+allows the command and children to exchange arbitrary TCP data with local
+services on that port. Use a trusted project on a stable network. Cognix
+reserves wildcard and non-loopback addresses and stops on detected address
+changes. A new interface can be exposed before detection. For stricter
+isolation use the [port-scoped relay](#test-a-loopback-server-on-macos).
+
+Use a fixed loopback bind with address reuse (common in Node and Python
+HTTP servers). Wildcard listeners, port zero, port fallback, UDP and
+persistent servers are unsupported. An occupied port stops launch. The
+ordinary command deadline applies (30 seconds by default). The rule cannot
+be combined with the relay or a GET broker on the command. Ollama ports
+and ports in `deny_network` are excluded. See the
+[implementation limits](docs/implementation.md#direct-local-tcp).
 
 ### Test a loopback server on macOS
 

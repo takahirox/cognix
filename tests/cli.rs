@@ -1364,14 +1364,17 @@ fn loopback_flag_requires_sandboxed_workspace_review() {
         ["--approval-mode", "full-access"],
         ["--sandbox-mode", "read-only"],
     ] {
-        let out = run(
-            cli(project.path())
-                .args(flags)
-                .args(["--allow-loopback", policy]),
-            "",
-        );
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("requires workspace-write"));
+        for rule in [
+            ["--allow-loopback", policy],
+            [
+                "--allow-local-dev",
+                r#"{"argv":["pwd"],"port":3000,"mode":"test"}"#,
+            ],
+        ] {
+            let out = run(cli(project.path()).args(flags).args(rule), "");
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("requires workspace-write"));
+        }
     }
 }
 
@@ -1396,35 +1399,56 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
         .unwrap()
         .port();
     for endpoint in [ollama, port] {
-        let policy =
-            json!({"argv":["pwd"],"address":"127.0.0.1","port":endpoint,"operation":"listen"});
-        let out = run(
-            command(project.path(), &server.url).args([
-                "--task",
-                "test",
+        for (flag, policy, label) in [
+            (
                 "--allow-loopback",
-                &policy.to_string(),
-            ]),
-            "y\n",
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        if endpoint == ollama {
-            assert!(
-                !out.status.success() && !stdout.contains("Approve this action?"),
-                "{stdout}"
+                json!({"argv":["pwd"],"address":"127.0.0.1","port":endpoint,"operation":"listen"}),
+                "Loopback relay",
+            ),
+            (
+                "--allow-local-dev",
+                json!({"argv":["pwd"],"port":endpoint,"mode":"test"}),
+                "Direct local TCP",
+            ),
+        ] {
+            let out = run(
+                command(project.path(), &server.url).args([
+                    "--task",
+                    "test",
+                    flag,
+                    &policy.to_string(),
+                ]),
+                "y\n",
             );
-            assert!(stdout.contains("Ollama port is prohibited"), "{stdout}");
-        } else {
-            assert!(out.status.success(), "{stdout}");
-            let (preview, report) = stdout.split_once("Approve this action?").unwrap();
-            assert!(report.contains("Loopback relay"));
-            for part in [preview, report] {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            if endpoint == ollama {
                 assert!(
-                    part.contains("127.0.0.1")
-                        && part.contains("listen")
-                        && part.contains(&port.to_string()),
+                    !out.status.success() && !stdout.contains("Approve this action?"),
                     "{stdout}"
                 );
+                assert!(stdout.contains("Ollama port is prohibited"), "{stdout}");
+            } else {
+                assert!(out.status.success(), "{stdout}");
+                let (preview, report) = stdout.split_once("Approve this action?").unwrap();
+                assert!(report.contains(label));
+                for part in [preview, report] {
+                    assert!(
+                        part.contains("127.0.0.1")
+                            && part.contains("listen")
+                            && part.contains(&port.to_string()),
+                        "{stdout}"
+                    );
+                    if flag == "--allow-local-dev" {
+                        for text in [
+                            "pwd",
+                            "timeout_ms",
+                            "other local services",
+                            "other local programs",
+                        ] {
+                            assert!(part.contains(text), "{stdout}");
+                        }
+                    }
+                }
             }
         }
     }
