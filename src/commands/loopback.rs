@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
 use std::{
-    io,
+    fs::Permissions,
+    io::{self, ErrorKind},
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU16,
-    os::unix::fs::FileTypeExt,
+    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -118,6 +119,7 @@ impl Paths {
     pub(super) fn new(grant: &LoopbackPolicy, root: &Path) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("cognix-tcp-")
+            .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")?;
         let private = directory.path();
         if private.starts_with(root) {
@@ -219,34 +221,66 @@ async fn serve(
             Some(result) = streams.join_next() => result??,
             pair = async { inbound.as_ref().unwrap().0.accept().await },
                 if inbound.is_some() && streams.len() < MAX_STREAMS => {
-                let (tcp, peer) = pair?;
+                let (tcp, peer) = match pair {
+                    Err(e) if matches!(e.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset) => continue,
+                    other => other?,
+                };
                 if peer.ip().is_loopback() {
                     streams.spawn(forward_inbound(tcp, inbound.as_ref().unwrap().1.clone()));
                 }
             }
             pair = async { outbound.as_ref().unwrap().accept().await },
                 if outbound.is_some() && streams.len() < MAX_STREAMS => {
-                let (mut local, _) = pair?;
+                let (local, _) = pair?;
                 streams.spawn(async move {
-                    let mut tcp = TcpStream::connect(endpoint).await?;
-                    copy_bidirectional(&mut local, &mut tcp).await?;
-                    Ok(())
+                    let tcp = TcpStream::connect(endpoint).await?;
+                    forward(tcp, local).await
                 });
             }
         }
     }
 }
 
-async fn forward_inbound(mut tcp: TcpStream, path: PathBuf) -> io::Result<()> {
+async fn forward_inbound(tcp: TcpStream, path: PathBuf) -> io::Result<()> {
     // Abort unfinished accepted connections at teardown so an immediate
     // rerun can still use an exclusive bind on Darwin.
     socket2::SockRef::from(&tcp).set_linger(Some(std::time::Duration::ZERO))?;
-    if !path.symlink_metadata()?.file_type().is_socket() {
-        return Err(io::Error::other("Invalid loopback server socket"));
+    // The TCP listener is reserved before the command binds and listens.
+    // Drop early probes, but keep invalid socket types and access errors fatal.
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.file_type().is_socket() => {
+            return Err(io::Error::other("Invalid loopback server socket"));
+        }
+        Ok(_) => {}
     }
-    let mut local = UnixStream::connect(path).await?;
-    copy_bidirectional(&mut tcp, &mut local).await?;
-    Ok(())
+    match UnixStream::connect(path).await {
+        Ok(local) => forward(tcp, local).await,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(()),
+        Err(e) if peer_disconnected(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn forward(mut tcp: TcpStream, mut local: UnixStream) -> io::Result<()> {
+    // A peer disconnect can surface on either leg of a "both" grant.
+    match copy_bidirectional(&mut tcp, &mut local).await {
+        Ok(_) => Ok(()),
+        Err(e) if peer_disconnected(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn peer_disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+            | ErrorKind::TimedOut
+    )
 }
 
 // Dropping the current-thread runtime closes every pending connection. Join
@@ -281,5 +315,115 @@ fn join(worker: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
 impl Drop for Relay {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn paths() -> Paths {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let policy = json!({"argv":["pwd"],"address":"127.0.0.1","port":port,"operation":"both"})
+            .to_string()
+            .parse()
+            .unwrap();
+        Paths::new(&policy, Path::new("/project")).unwrap()
+    }
+
+    #[test]
+    fn relay_paths_are_private_under_permissive_umask() {
+        // Set the process-wide mask only in an isolated copy of this test.
+        if std::env::var_os("COGNIX_TEST_UMASK").is_none() {
+            let result = Command::new("/bin/sh")
+                .args(["-c", r#"umask 000 && exec "$@""#, "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("COGNIX_TEST_UMASK", "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            return;
+        }
+        let paths = paths();
+        for path in [paths.listen.unwrap(), paths.connect.unwrap()] {
+            let directory = path.parent().unwrap().metadata().unwrap();
+            assert_eq!(directory.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    async fn check_next_client(paths: &Paths, server: &UnixListener) -> io::Result<()> {
+        let mut client = TcpStream::connect(paths.endpoint).await?;
+        let (mut connection, _) = server.accept().await?;
+        client.write_all(b"?").await?;
+        assert_eq!(connection.read_u8().await?, b'?');
+        connection.write_all(b"!").await?;
+        assert_eq!(client.read_u8().await?, b'!');
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_probe_does_not_stop_listener() -> io::Result<()> {
+        let paths = paths();
+        let mut relay = paths.start()?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut probe = TcpStream::connect(paths.endpoint).await?;
+            assert!(matches!(
+                probe.read_u8().await.unwrap_err().kind(),
+                ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+            ));
+            // A sandboxed client can also probe through the connect socket.
+            let mut local = UnixStream::connect(paths.connect.as_ref().unwrap()).await?;
+            assert_eq!(local.read(&mut [0]).await?, 0);
+            let server = UnixListener::bind(paths.listen.as_ref().unwrap())?;
+            check_next_client(&paths, &server).await
+        })
+        .await??;
+        relay.stop()
+    }
+
+    #[tokio::test]
+    async fn invalid_server_path_still_fails_the_relay() -> io::Result<()> {
+        let paths = paths();
+        std::fs::write(paths.listen.as_ref().unwrap(), b"not a socket")?;
+        let mut relay = paths.start()?;
+        let _client = TcpStream::connect(paths.endpoint).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !relay.finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            relay.stop().unwrap_err().to_string(),
+            "Invalid loopback server socket"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_reset_during_response_does_not_stop_listener() -> io::Result<()> {
+        let paths = paths();
+        let mut relay = paths.start()?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let server = UnixListener::bind(paths.listen.as_ref().unwrap())?;
+            let mut client = TcpStream::connect(paths.endpoint).await?;
+            let (mut connection, _) = server.accept().await?;
+            connection.write_all(b"partial").await?;
+            assert_eq!(client.read_u8().await?, b'p');
+            socket2::SockRef::from(&client).set_linger(Some(Duration::ZERO))?;
+            drop(client);
+            // Wait until the relay has processed the reset.
+            assert_eq!(connection.read(&mut [0]).await?, 0);
+            check_next_client(&paths, &server).await
+        })
+        .await??;
+        relay.stop()
     }
 }
