@@ -112,6 +112,7 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     }
     runtime.sandbox_mode = args.sandbox_mode;
     runtime.denied_network_origins = args.deny_network.clone();
+    runtime.loopback = args.allow_loopback.take();
     if args.approval_mode == ApprovalMode::FullAccess {
         show(
             "WARNING: Full access is enabled. Commands can read and change files outside the project, use the network and inherit your environment without approval.",
@@ -127,6 +128,12 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     };
     let mut provider = Ollama::new(&args.model, &args.ollama_url, model_timeout, args.num_ctx)
         .map_err(|e| e.to_string())?;
+    if runtime.loopback.is_some() {
+        runtime.ollama_port = reqwest::Url::parse(provider.endpoint())
+            .ok()
+            .and_then(|url| url.port_or_known_default())
+            .ok_or("Invalid Ollama URL")?;
+    }
     let (version, owned_server) = ollama_server::ensure_ready(
         provider.endpoint(),
         initial_version_timeout,

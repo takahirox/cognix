@@ -108,6 +108,9 @@ pub fn render(report: &Value) -> String {
             "Command argv: {}\n  {}; executed={}; exit={}\n",
             event["arguments"]["argv"], r["status"], r["executed"], r["exit_code"]
         ));
+        if let Some(scope) = r.get("loopback") {
+            out.push_str(&format!("  Loopback relay: {scope}\n"));
+        }
         if let Some(code) = r["http_status"].as_u64() {
             out.push_str(&format!("  HTTP {code}"));
             let destination = &r["redirect_location"];
