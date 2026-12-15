@@ -185,6 +185,42 @@ before execution. Full-access commands use process-group cleanup and can detach.
 Seatbelt provides no total CPU, memory, disk or process quota.
 [Apple XNU resource coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
 
+### Loopback relay
+
+The optional [`--allow-loopback` rule and Node example](../README.md#test-a-loopback-server-on-macos)
+use the existing `run_command` argv and approval flow. The
+[relay implementation](../src/commands/loopback.rs) accepts only literal
+`127.0.0.1` and one nonzero TCP port. The default and configured Ollama
+ports are reserved. Since TCP carries no scheme, a denied HTTP or HTTPS
+origin for the port on `127.0.0.1`, its IPv4-mapped IPv6 spelling, `localhost`
+or `[::1]` blocks all three operations. This includes implicit ports 80 and
+443. No hostname lookup or proxy is involved.
+
+On the tested Mac, Seatbelt rejected a numeric host in the TCP filter and
+a `localhost` rule permitted wildcard binding. The command therefore gets
+no IP rules. After approval Cognix creates the socket directory outside the
+project with owner-only permissions (`0700` subject to umask).
+For `listen`, Seatbelt allows socket creation and listening at one
+fixed Unix path. The command cannot substitute a symlink or write the
+directory. Cognix binds the approved IPv4 port exclusively before releasing
+the workspace launcher, then forwards accepted loopback streams to that
+server socket. Start the client once the server signals readiness. For
+`connect`, the command can open one host-owned Unix socket. Each connection
+goes to the fixed TCP endpoint. With `both`, Cognix holds the listener while
+serving the client path, so an occupied port stops execution before a request
+can reach another service.
+
+One worker handles up to 64 concurrent forwarding streams across both
+directions. A probe before the server is listening or a peer disconnect
+closes only that connection. Invalid socket paths, outbound TCP connection
+failures and other relay errors still stop the command. Normal command time
+and output ceilings apply. On exit, cancellation, failure or a limit,
+Cognix stops the worker, closes pending streams and the listener, and uses
+the existing coalition cleanup for project processes. The private paths
+are removed on return. A failed setup never selects another port or full
+access. Applications that require direct TCP binds, UDP, IPv6 or persistent
+services cannot use this interface.
+
 ## Limits, cancellation and reporting
 
 | Limit | Default / behavior |

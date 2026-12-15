@@ -1212,3 +1212,57 @@ fn full_access_flag_overrides_auto_configuration_and_warns() {
             .all(|r| r["body"]["model"] != "review:unused")
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn loopback_review_binds_the_command_and_endpoint_after_host_denials() {
+    let project = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let argv = json!(["pwd"]);
+    let scope = json!({"protocol":"tcp","address":"127.0.0.1","port":port,"operation":"listen"});
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    for denied in [true, false] {
+        let mut agent = task(
+            project.path(),
+            vec![propose(vec![call("run_command", json!({"argv":argv}))])],
+        );
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        agent.runtime.loopback = Some(
+            json!({"argv":argv,"address":"127.0.0.1","port":port,"operation":"listen"})
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        if denied {
+            agent.runtime.denied_network_origins = vec![format!("https://127.0.0.1:{port}")];
+        }
+        let report = agent.run("Run pwd with the configured listener").await;
+        let result = &report["checks"][0]["result"];
+        let requests = reviewer.requests.lock().unwrap();
+        if denied {
+            assert!(requests.is_empty());
+            assert_eq!(result["status"], "not_run");
+            continue;
+        }
+        assert_eq!(requests.len(), 1);
+        let evidence: Value = serde_json::from_str(
+            requests[0]["body"]["messages"][1]["content"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let action = &evidence["prepared_action"];
+        assert_eq!(action["validated_arguments"]["argv"], argv);
+        assert_eq!(
+            action["effective_policy"]["additional_network_permission"],
+            scope
+        );
+        assert_eq!(result["automatic_review"]["decision"], "allow");
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["loopback"], scope);
+    }
+}

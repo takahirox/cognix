@@ -317,8 +317,9 @@ uses a rebuilt environment with private HOME/TMP, receives null stdin, and
 inherits no application descriptors. Seatbelt protects outside file data, Git
 metadata, network and service endpoints. An exact argv entry does not turn
 project code or an interpreter into a safe inspection. Only fixed no-argument
-system inspection commands skip approval. Changes outside sandbox policy fail
-at execution even when a reviewer approves the command. Command results
+system inspection commands without extra permissions skip approval. Changes
+outside sandbox policy fail at execution even when a reviewer approves the
+command. Command results
 preserve exit/signal and bounded output. A project command can write directly
 without generating a patch-ledger entry.
 
@@ -349,6 +350,29 @@ apply before review. No prior request approval grants rights to a later one.
 There is no escalation based solely on the failure of a sandboxed subprocess.
 Cognix's existing loopback inference transport is separate from command network
 permissions.
+
+### Command-scoped loopback TCP
+
+The host can supply one [CLI rule](../README.md#test-a-loopback-server-on-macos)
+for a literal argv and one TCP endpoint. There is no new tool argument.
+Without a rule or on an argv mismatch, the existing sandbox applies.
+The rule requires `workspace-write` and manual or automatic approval. The
+exact argv allowlist still applies. A matching command cannot request
+`http_get` or run as the fixed GET transport. Origin denials and the
+inference service port checks precede review.
+
+The prepared command owns the validated address, port and operation.
+Its preview and automatic review evidence include the scope even for
+`pwd` or `ls`. Each execution records the same scope in `result.loopback`
+alongside the submitted argv and actual outcome. A refusal grants nothing.
+Every later invocation needs a fresh decision.
+
+The [host relay](implementation.md#loopback-relay) keeps direct IP access
+blocked in the command and its descendants. A listener exposes the server
+to other local clients. A client grant permits arbitrary TCP data to that
+single endpoint. Approval covers the command lifetime, including multiple
+requests, without HTTP filtering. The relay stops with the command and
+cannot survive as a background service.
 
 ### Future Git inspection
 

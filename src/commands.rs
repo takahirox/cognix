@@ -25,8 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod loopback;
 #[cfg(target_os = "macos")]
 mod workspace;
+pub use loopback::LoopbackPolicy;
 
 #[cfg(test)]
 thread_local! {
@@ -123,6 +125,7 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    loopback: Option<LoopbackPolicy>,
 }
 
 impl PreparedCommand {
@@ -162,14 +165,32 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            loopback: None,
         })
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), String> {
-        if self.policy == ExecutionPolicy::FullAccess || self.fetch.is_some() {
+        if self.policy == ExecutionPolicy::FullAccess
+            || self.fetch.is_some()
+            || self.loopback.is_some()
+        {
             return Err("http_get requires an ordinary sandboxed command".into());
         }
         self.broker = true;
+        Ok(())
+    }
+
+    pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), String> {
+        if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            || !policy.matches(&self.argv)
+            || self.broker
+            || self.fetch.is_some()
+        {
+            return Err(
+                "Loopback requires the exact workspace-write command without a GET broker".into(),
+            );
+        }
+        self.loopback = Some(policy.clone());
         Ok(())
     }
 
@@ -237,7 +258,14 @@ impl PreparedCommand {
                 "\nProject requests to the private HTTP(S) GET broker require separate approval.",
             );
         }
-        let permissions = self.fetch.as_ref().map(Fetch::scope);
+        let permissions = self
+            .fetch
+            .as_ref()
+            .map(Fetch::scope)
+            .or_else(|| self.loopback.as_ref().map(LoopbackPolicy::scope));
+        if self.loopback.is_some() {
+            preview.push_str("\nRaw TCP relay for this command and children only. Other local programs can reach a listener. Connect permits data exchange with the service on that port.");
+        }
         if let Some(scope) = &permissions {
             preview.push_str(&format!("\nRequested network destination = {scope}"));
         }
@@ -257,6 +285,7 @@ impl PreparedCommand {
         // Only fixed argument shapes for known system binaries. An absolute alias,
         // command option, filename or wrapper never qualifies for this exemption.
         !self.broker
+            && self.loopback.is_none()
             && (matches!((self.executable.to_str(), self.argv.as_slice()),
             (Some("/bin/ls"), [name]) if name == "ls" || name == "/bin/ls")
                 || matches!((self.executable.to_str(), self.argv.as_slice()),
@@ -292,7 +321,7 @@ fn sandbox_available() -> Result<(), String> {
 }
 
 pub fn sandbox_argv(root: &Path, scratch: &Path, argv: &[String]) -> Result<Vec<String>, String> {
-    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None)
+    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None)
 }
 
 fn wrap_sandbox(
@@ -301,6 +330,7 @@ fn wrap_sandbox(
     argv: &[String],
     mode: SandboxMode,
     socket: Option<&Path>,
+    loopback: Option<&loopback::Paths>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -339,6 +369,7 @@ fn wrap_sandbox(
             quote(path)
         )
     });
+    let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
     // absent for workspace builds and the broker's sandboxed curl client.
     let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
@@ -347,7 +378,7 @@ fn wrap_sandbox(
         ""
     };
     let profile = format!(
-        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {relay} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
         quote(scratch)
     );
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
@@ -595,6 +626,9 @@ pub(crate) fn run_command(
     }
     let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false, None)?;
     if result["executed"] == true {
+        if let Some(policy) = &prepared.loopback {
+            result["loopback"] = policy.scope();
+        }
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
             result["untrusted"] = json!(true);
@@ -719,6 +753,12 @@ fn capture(
     if cancel.is_canceled() {
         return Ok((unexecuted("canceled"), Vec::new()));
     }
+    let paths = prepared
+        .loopback
+        .as_ref()
+        .map(|grant| loopback::Paths::new(grant, root))
+        .transpose()
+        .map_err(|e| format!("Cannot prepare loopback sockets: {e}"))?;
     let mut temporary = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
@@ -774,6 +814,7 @@ fn capture(
                 &argv,
                 mode,
                 broker.map(|(socket, _)| socket),
+                paths.as_ref(),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -796,6 +837,9 @@ fn capture(
         ]);
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
+        }
+        if let Some(paths) = &paths {
+            paths.configure(&mut command);
         }
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
@@ -827,6 +871,11 @@ fn capture(
     } else {
         None
     };
+    let mut relay = paths
+        .as_ref()
+        .map(loopback::Paths::start)
+        .transpose()
+        .map_err(|e| format!("Cannot start approved loopback relay; command not run: {e}"))?;
     // Refuse to launch if the submitted path no longer resolves to the approved executable.
     let executable_check = prepared.check_executable();
     if cancel.is_canceled() {
@@ -882,6 +931,9 @@ fn capture(
         }
         if Instant::now() >= deadline {
             state = Some("limit_reached");
+            break;
+        }
+        if relay.as_ref().is_some_and(loopback::Relay::finished) {
             break;
         }
         let mut buf = [0u8; 4096];
@@ -965,6 +1017,11 @@ fn capture(
             unsafe {
                 libc::poll(&mut poll, 1, 10);
             }
+        }
+    }
+    if let Some(relay) = &mut relay {
+        if let Err(error) = relay.stop() {
+            io_error = Some(format!("Loopback relay failed: {error}"));
         }
     }
     // Always reap; no cancellation check may bypass cleanup or lose launch evidence.

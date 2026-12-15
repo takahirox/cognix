@@ -12,6 +12,26 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Command-scoped loopback TCP (Issue #58)
+
+Validated the Issue #58 implementation tree based on `99ce252` on Apple
+Silicon macOS 27.2.1 with Rust 1.94.0 and Homebrew Python 3.15.3.
+The [sandbox tests](../tests/loopback.rs) use disposable projects and local
+fixtures. The CLI and reviewer fixtures simulate Ollama without requiring
+model downloads, private services or credentials.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. Parser tests reject missing, duplicate, extra and invalid fields, ambiguous addresses and ports outside 1–65535. The CLI rejects the flag with read-only or full access. With no matching rule, a real workspace bind still fails with `PermissionError`. |
+| AC2 | Pass. [CLI tests](../tests/cli.rs) check preview, report and the configured inference port. The [scripted reviewer](../tests/review.rs) receives the exact argv and endpoint and gets no request for a denied origin. Tests cover the inspection exemption, allowlist, model-supplied fields, broker conflicts, refusal and cancellation. |
+| AC3 | Pass. A sandboxed Python child served HTTP 200 and the client checked the body through the TCP relay. Direct binds and connects, wildcard and alternate ports, a reserved off-host test address, socket path substitution, outside writes and Git reads were denied. The unrelated local listener received no connection. |
+| AC4 | Pass. An occupied port prevented command launch and remained available to a connect-only check. A host TCP client reached a listen-only command and lost its active stream on cancellation. Tests rebound the port after success, nonzero exit, cancellation, timeout and output overflow and verified socket removal and bounded output. |
+| AC5 | Pass. The real macOS workspace job and Seatbelt tests exercised all three operations. The [README example](../README.md#test-a-loopback-server-on-macos) also printed `HTTP OK` and exited 0 twice on the same available port under manual-mode runtime approval with Homebrew Node.js 26.12.1. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with formatting, all-target Clippy with warnings denied, 184 Cargo tests passed, zero failed, 15 Markdown documents checked with zero errors, whitespace checks and the locked release build. One pre-existing local model evaluation was ignored by the normal test command. |
+
+The separate original TypeScript project workflow was optional and was
+not run. No post-merge verification is required.
+
 ## Two core tools (Issue #28)
 
 Validated on Apple Silicon macOS with Rust 1.94.0 and Ollama 0.34.4.

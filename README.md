@@ -200,7 +200,8 @@ moves, directory creation, and multi-file patches are unsupported.
   selected by a reviewer or a fallback.
 
 In manual and auto modes, fixed no-argument system `ls` and `pwd` can run
-without a prompt. Other commands, including tests and builds, require approval.
+without a prompt unless they request a network capability. Other commands,
+including tests and builds, require approval.
 Repeat `--allow-command JSON_ARGV` to restrict commands to exact submitted
 arrays, including the executable spelling. An allowlist entry still follows
 the approval mode and sandbox policy.
@@ -258,6 +259,64 @@ denied action makes the exit code 1, even if a later action succeeds. This
 includes brokered GET failures and denials, even when the parent command
 handles them and exits with code 0. HTTP 4xx and 5xx responses are reported as
 failed GETs with their HTTP status.
+
+### Test a loopback server on macOS
+
+Loopback access is off by default. For one exact `workspace-write` command,
+use `--allow-loopback` with a JSON object containing literal `argv`, the address
+`127.0.0.1`, an integer TCP port from 1 to 65535 and one operation. The flag
+takes one rule per session. Each matching invocation still needs manual or
+automatic approval. Neither `--allow-command` nor a model request enables it.
+
+| Operation | What the command and its children can do |
+| --- | --- |
+| `listen` | Serve local TCP clients by listening on the Unix socket path in `COGNIX_LOOPBACK_LISTEN`. Other programs on the Mac can reach the TCP port. |
+| `connect` | Exchange bytes with the service on that exact TCP endpoint through the Unix socket in `COGNIX_LOOPBACK_CONNECT`. Choose a service you trust. |
+| `both` | Use both sockets for a server and test client. Cognix reserves the port before launch and rejects an occupied port. |
+
+Cognix relays traffic over real IPv4 TCP. Direct IP sockets stay blocked, so
+adapt the test runner to use the supplied paths. For example, save this as
+`http-test.mjs` in a project using Homebrew Node.js.
+
+```js
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+
+assert.ok(process.env.COGNIX_LOOPBACK_LISTEN);
+assert.ok(process.env.COGNIX_LOOPBACK_CONNECT);
+const server = http.createServer((req, res) => res.end('hello'));
+server.listen(process.env.COGNIX_LOOPBACK_LISTEN);
+await once(server, 'listening');
+try {
+  const req = http.get({ socketPath: process.env.COGNIX_LOOPBACK_CONNECT, agent: false });
+  const [res] = await once(req, 'response');
+  let body = '';
+  for await (const chunk of res) body += chunk;
+  assert.equal(res.statusCode, 200);
+  assert.equal(body, 'hello');
+  console.log('HTTP OK');
+} finally {
+  server.close();
+}
+```
+
+From that project, select an available port and run the following command.
+The Node option avoids loading a Homebrew OpenSSL configuration outside the
+sandbox's readable paths.
+
+```sh
+cognix --sandbox-mode workspace-write --approval-mode manual \
+  --allow-loopback '{"argv":["node","--openssl-config=/dev/null","http-test.mjs"],"address":"127.0.0.1","port":3000,"operation":"both"}' \
+  --task 'Run the configured loopback test once and report its output.'
+```
+
+Check the argv, endpoint and operation before approving. Look for `HTTP OK`
+and exit code 0 in the recorded command result. The relay permits raw TCP
+for the command lifetime. It cannot be combined with the GET broker.
+Loopback origin denials for the same port, the default Ollama port and the
+configured Ollama port take precedence. See the
+[relay boundaries](docs/implementation.md#loopback-relay) for details.
 
 ### Search the web and read documentation
 

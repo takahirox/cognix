@@ -204,6 +204,9 @@ pub struct Args {
     /// Restrict command proposals to these exact argv arrays in manual or auto mode.
     #[arg(long, value_name = "JSON_ARGV")]
     pub allow_command: Vec<String>,
+    /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
+    #[arg(long, value_name = "JSON")]
+    pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
     #[arg(long, default_value = "16", value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub max_steps: usize,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
@@ -247,6 +250,15 @@ impl Args {
         }
         if use_config("sandbox_mode") {
             args.sandbox_mode = config.sandbox_mode.unwrap_or(args.sandbox_mode);
+        }
+        if args.allow_loopback.is_some()
+            && (args.approval_mode == ApprovalMode::FullAccess
+                || args.sandbox_mode != SandboxMode::WorkspaceWrite)
+        {
+            return Err(clap::Error::raw(
+                ErrorKind::ArgumentConflict,
+                "--allow-loopback requires workspace-write with manual or auto approval",
+            ));
         }
         args.deny_network = config.deny_network.unwrap_or_default();
         if use_config("ollama_url") {
