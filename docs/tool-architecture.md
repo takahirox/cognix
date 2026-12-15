@@ -382,7 +382,8 @@ mode and any HTTP expectation. No model argument, allowlist entry, failure or
 retry adds this permission. A different argv retains its normal sandbox.
 Only reviewed `workspace-write` commands qualify, including otherwise exempt
 inspections. The host rejects conflicts with the relay, broker, configured
-origin denials, refused serve GETs and inference ports before approval.
+origin denials and inference ports before approval. Session refusals block
+the same GET in serve mode and raw test clients on the refused port.
 
 The prepared command carries the scope into the preview, automatic reviewer
 and `result.local_dev`. It distinguishes incoming TCP from the additional

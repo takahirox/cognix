@@ -20,13 +20,17 @@ def _loopback_bind(sock, address):
     with socket.socket(socket.AF_UNIX) as channel:
         channel.connect(os.path.join(_directory, endpoint))
         _, fds, _, _ = socket.recv_fds(channel, 1, 1)
-    if not fds:
-        raise OSError("Loopback socket unavailable")
-    try:
-        os.dup2(fds[0], sock.fileno(), inheritable=False)
-        sock.settimeout(sock.gettimeout())
-    finally:
-        os.close(fds[0])
+        if not fds:
+            raise OSError("Loopback socket unavailable")
+        try:
+            # Confirm receipt and wait for the host to drop its copy.
+            channel.sendall(b"\x01")
+            if channel.recv(1):
+                raise OSError("Unexpected loopback socket reply")
+            os.dup2(fds[0], sock.fileno(), inheritable=False)
+            sock.settimeout(sock.gettimeout())
+        finally:
+            os.close(fds[0])
 
 
 socket.socket.bind = _loopback_bind
