@@ -1241,6 +1241,31 @@ fn terminal_safety_and_all_evidence_statuses() {
     }
 }
 #[test]
+fn terminal_explains_verified_server_shutdown_with_nonzero_exit() {
+    let event = json!({
+        "tool": "run_command",
+        "arguments": {"argv": ["python3", "-m", "http.server"]},
+        "result": {
+            "status": "passed", "executed": true, "exit_code": -15,
+            "local_dev": {"rule": {"mode": "serve"}},
+            "http_status": 200, "body_matched": true, "server_stopped": true
+        }
+    });
+    let rendered = terminal::render(&json!({
+        "status": "final_answer", "modified_files": [], "checks": [event], "events": [event]
+    }));
+    assert!(rendered.contains("\"passed\"; executed=true; exit=-15"));
+    assert!(rendered.contains("Expected body text matched: true"));
+    assert!(rendered.contains("Server job stopped: true"));
+    assert!(rendered.contains("  HTTP 200\n"));
+    assert!(
+        rendered.contains(
+            "Cognix stops the server after verifying HTTP 200 and the expected body text"
+        )
+    );
+    assert!(!rendered.contains("Recorded 'passed' means exit code 0."));
+}
+#[test]
 fn sigint_during_input_and_model_wait() {
     for during_model in [false, true] {
         let reached = Arc::new(Mutex::new(false));
