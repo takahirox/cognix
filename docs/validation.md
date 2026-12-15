@@ -14,6 +14,28 @@ are historical evidence only. They are not Rust test results.
 
 ## Direct local TCP (Issue #60)
 
+### One-shot HTTP servers in PR #61
+
+Tested the fix for the review of `4856fcc` on Apple Silicon macOS 27.2.1
+with Rust 1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The tested
+Git object IDs are `041ecd402a84` for `src`, `46e4ad7ee89c` for `tests` and
+`c11cb7a6cea2` for `build.rs`.
+
+Before the fix, the [one-shot regression](../tests/local_dev.rs) logged
+HTTP 200 and exited 0, but Cognix reported “Server exited before HTTP
+verification completed”. With [verification on the same stream](implementation.md#direct-local-tcp),
+the regression passed five consecutive runs each in debug and release.
+All 13 local development tests passed in both profiles.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The one-shot Python server exited immediately after writing 4,000,005 bytes. Cognix recorded HTTP 200, the final `hello` match, exit 0 and verified shutdown. The unchanged Python and npm apps, HTTP integration test and file comparisons passed. |
+| AC2 | Pass. CLI restrictions, exact command matching, default sandbox behavior and all six relay tests passed. |
+| AC3 | Pass. Manual and automatic review evidence, session refusals, denied origins and Ollama exclusions passed. |
+| AC4 | Pass. Both loopback families worked. Native binds, LAN access via the Mac's own address, off-host and unrelated-port connections and protected file access were denied. |
+| AC5 | Pass. Declaring one extra byte failed HTTP verification despite the matching text and exit 0. The port was reusable after both responses. Startup errors, abnormal exits, occupied ports, unrelated listeners, cancellation, timeout, overflow and descendant cleanup checks passed. |
+| AC6 | Pass. All [repository checks](../README.md#check-and-build) passed. The full suite reported 202 passes, zero failures and one existing model evaluation ignored. |
+
 ### Port availability during startup in PR #61
 
 Tested the revision of `99f5abf` on Apple Silicon macOS 27.2.1 with Rust

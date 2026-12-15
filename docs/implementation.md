@@ -279,8 +279,11 @@ unrelated listener racing startup cannot supply a successful response.
 Hyper sends one GET over that same stream without DNS, proxies or redirects.
 Use an ASCII origin path of at most 2048 bytes and 1–1024 bytes of literal
 expected UTF-8 text. The body limit is 4 MiB. Results include the HTTP
-status, substring match and job cleanup evidence. An early exit, incomplete
-response, wrong status or mismatch fails verification. After a response,
+status, substring match and job cleanup evidence. If the leader exits with code 0
+after the GET starts, Cognix finishes checking that same stream within the
+original command deadline. Verification fails if the leader exits before the
+GET, the response is incomplete, the status is wrong or the body lacks the
+expected text. After a response,
 Cognix allows up to 50 ms for a one-shot server to exit, sends SIGTERM to
 remaining coalition members and allows 250 ms before forced cleanup. A
 matching response requires exit zero or a terminating signal that Cognix

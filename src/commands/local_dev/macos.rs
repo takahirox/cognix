@@ -17,6 +17,10 @@ use std::{
     },
     path::Path,
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -47,6 +51,7 @@ pub(in crate::commands) struct Session {
     rule: LocalDevPolicy,
     coalition: Option<u64>,
     cancel: Cancellation,
+    request_started: Arc<AtomicBool>,
     probe: Option<Probe>,
 }
 
@@ -105,6 +110,7 @@ impl Session {
             rule: rule.clone(),
             coalition: None,
             cancel: cancel.child(),
+            request_started: Arc::default(),
             probe: None,
         })
     }
@@ -149,11 +155,11 @@ impl Session {
         matches!(self.rule.mode, Mode::Serve { .. })
     }
 
-    pub(in crate::commands) fn poll(&mut self) -> Result<Option<Response>, String> {
-        let port = self.rule.port.get();
-        let coalition = self
-            .coalition
-            .ok_or("Direct TCP requires a workspace job")?;
+    pub(in crate::commands) fn request_started(&self) -> bool {
+        self.request_started.load(Ordering::Acquire)
+    }
+
+    fn poll_handoffs(&mut self, coalition: u64) -> Result<(), String> {
         for endpoint in &mut self.endpoints {
             let listener = match &mut endpoint.handoff {
                 Handoff::Available(listener) => listener,
@@ -196,6 +202,19 @@ impl Session {
                 channel: stream,
             };
         }
+        Ok(())
+    }
+
+    pub(in crate::commands) fn poll(
+        &mut self,
+        leader_exited: bool,
+    ) -> Result<Option<Response>, String> {
+        let coalition = self
+            .coalition
+            .ok_or("Direct TCP requires a workspace job")?;
+        if !leader_exited {
+            self.poll_handoffs(coalition)?;
+        }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {
                 return self
@@ -207,7 +226,9 @@ impl Session {
                     .map(Some);
             }
         } else if let Mode::Serve { path, expect } = self.rule.mode.clone() {
+            let port = self.rule.port.get();
             let cancel = self.cancel.clone();
+            let request_started = self.request_started.clone();
             self.probe = Some(
                 thread::Builder::new()
                     .spawn(move || {
@@ -218,7 +239,7 @@ impl Session {
                         runtime.block_on(async {
                             tokio::select! {
                                 _ = cancel.wait() => Err("HTTP check canceled".into()),
-                                result = verify(coalition, port, path, expect) =>
+                                result = verify(coalition, port, path, expect, &request_started) =>
                                     result.map_err(|e| format!("Server HTTP check failed: {e}")),
                             }
                         })
@@ -276,6 +297,7 @@ async fn verify(
     port: u16,
     path: String,
     expect: String,
+    request_started: &AtomicBool,
 ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
     let stream = loop {
         match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
@@ -304,6 +326,9 @@ async fn verify(
         .header("Host", format!("127.0.0.1:{port}"))
         .header("Connection", "close")
         .body(Empty::<Bytes>::new())?;
+    // A one-shot server can exit before we even read the response headers.
+    // Mark only the GET on the verified stream, never a readiness attempt.
+    request_started.store(true, Ordering::Release);
     let response = sender.send_request(request).await?;
     let status = response.status().as_u16();
     let body = Limited::new(response.into_body(), MAX_BROKER_BODY)
