@@ -58,7 +58,14 @@ from http.client import HTTPConnection
 from socket import create_connection
 from threading import Thread
 import sys
-with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
+port = int(sys.argv[1])
+for host in ('127.0.0.1', '::1'):
+    try:
+        with create_connection((host, port), timeout=0.6):
+            raise AssertionError(f'{host} already listening')
+    except ConnectionRefusedError:
+        pass
+with HTTPServer(('127.0.0.1', port), Handler) as server:
     worker = Thread(target=server.handle_request)
     worker.start()
     client = HTTPConnection(*server.server_address, timeout=2)
@@ -576,6 +583,53 @@ time.sleep(15)
             assert!(ready.exists(), "{result}");
             assert_port_reusable(port);
         }
+    }
+
+    #[test]
+    fn wildcard_claim_during_startup_blocks_socket_handoff() {
+        use socket2::{Domain, Socket, Type};
+        use std::{net::SocketAddr, thread, time::Instant};
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let port = port();
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+import os, socket, sys, time
+open('ready', 'w').close()
+while not os.path.exists('claimed'): time.sleep(.01)
+with socket.socket() as s:
+    s.bind(('127.0.0.1', int(sys.argv[1])))
+"#,
+            port.to_string()
+        ]);
+        let rule = json!({"argv":argv,"port":port,"mode":"test"});
+        let result = thread::scope(|scope| {
+            let command = scope.spawn(|| run(&mut runtime(root, &rule), &argv));
+            let end = Instant::now() + Duration::from_secs(4);
+            while !root.join("ready").exists() {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Claim the wildcard without opening a listener on the network.
+            let other = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+            other.set_reuse_address(true).unwrap();
+            let wildcard = SocketAddr::from(([0; 4], port));
+            other.bind(&wildcard.into()).unwrap();
+            fs::write(root.join("claimed"), "").unwrap();
+            command.join().unwrap()
+        });
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("Address already in use"),
+            "{result}"
+        );
+        assert_port_reusable(port);
     }
 
     #[test]

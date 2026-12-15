@@ -31,12 +31,7 @@ struct Endpoint {
 }
 
 enum Handoff {
-    // Reserve wildcard binds only until the loopback socket is bound.
-    // Keeping the guard after application close makes connects hang on Darwin.
-    Available {
-        listener: UnixListener,
-        _guard: Socket,
-    },
+    Available(UnixListener),
     // Keep the socket alive until recvmsg succeeds on Darwin. Fields drop
     // in declaration order so EOF tells the hook it now owns the only copy.
     Pending {
@@ -62,15 +57,12 @@ impl Session {
         cancel: &Cancellation,
     ) -> Result<Self, String> {
         let port = rule.port.get();
-        // Prevent a competing wildcard listener from taking the port.
-        let guard4 = reserve((Ipv4Addr::UNSPECIFIED, port).into())?;
-        let guard6 = reserve((Ipv6Addr::UNSPECIFIED, port).into())?;
         let v4 = (Ipv4Addr::LOCALHOST, port).into();
         let v6 = (Ipv6Addr::LOCALHOST, port).into();
-        // Detect existing listeners without contacting them. Bind again when
-        // the application asks, so a late conflict fails the actual bind.
-        reserve(v4)?;
-        reserve(v6)?;
+        // Probe without contacting existing listeners. Keeping a bound socket
+        // during startup makes pre-listen connects hang on Darwin.
+        bind_loopback(v4)?;
+        bind_loopback(v6)?;
         let prepare = || -> io::Result<_> {
             let directory = tempfile::Builder::new()
                 .prefix("cognix-bind-")
@@ -94,18 +86,15 @@ impl Session {
                 dir.join("claim.node"),
                 include_bytes!(concat!(env!("OUT_DIR"), "/claim.node")),
             )?;
-            let endpoint = |name: &str, address, guard| -> io::Result<_> {
+            let endpoint = |name: &str, address| -> io::Result<_> {
                 let socket = UnixListener::bind(dir.join(name))?;
                 socket.set_nonblocking(true)?;
                 Ok(Endpoint {
                     address,
-                    handoff: Handoff::Available {
-                        listener: socket,
-                        _guard: guard,
-                    },
+                    handoff: Handoff::Available(socket),
                 })
             };
-            let endpoints = [endpoint("v4", v4, guard4)?, endpoint("v6", v6, guard6)?];
+            let endpoints = [endpoint("v4", v4)?, endpoint("v6", v6)?];
             Ok((directory, endpoints))
         };
         let (directory, endpoints) = prepare()
@@ -167,7 +156,7 @@ impl Session {
             .ok_or("Direct TCP requires a workspace job")?;
         for endpoint in &mut self.endpoints {
             let listener = match &mut endpoint.handoff {
-                Handoff::Available { listener, .. } => listener,
+                Handoff::Available(listener) => listener,
                 Handoff::Pending { channel, .. } => {
                     let mut ack = [0];
                     match channel.read(&mut ack) {
@@ -194,7 +183,7 @@ impl Session {
             stream
                 .set_nonblocking(true)
                 .map_err(|e| format!("Cannot configure socket handoff: {e}"))?;
-            let socket = reserve(endpoint.address)?;
+            let socket = bind_loopback(endpoint.address)?;
             // SAFETY: both descriptors remain live for the nonblocking send.
             if !unsafe { cognix_send_socket(fd, socket.as_raw_fd()) } {
                 return Err(format!(
@@ -246,6 +235,17 @@ impl Session {
             let _ = probe.join();
         }
     }
+}
+
+fn bind_loopback(addr: SocketAddr) -> Result<Socket, String> {
+    // SO_REUSEADDR permits a specific bind alongside a wildcard listener.
+    // Check both at preflight and handoff, holding the wildcard only through bind.
+    let wildcard = match addr {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, addr.port()).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, addr.port()).into(),
+    };
+    let _guard = reserve(wildcard)?;
+    reserve(addr)
 }
 
 fn reserve(addr: SocketAddr) -> Result<Socket, String> {
