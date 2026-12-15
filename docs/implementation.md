@@ -221,6 +221,51 @@ are removed on return. A failed setup never selects another port or full
 access. Applications that require direct TCP binds, UDP, IPv6 or persistent
 services cannot use this interface.
 
+### Direct local TCP
+
+The [local development policy](../src/commands/local_dev.rs) accepts one
+[CLI rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
+Raw TCP cannot enforce HTTP origin or hostname distinctions. Reject any
+`deny_network` origin using the port, including implicit 80 or 443, plus
+11434 and the actual Ollama port. The direct exception uses the ordinary
+workspace launcher, filesystem checks, descriptor isolation and resource
+coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
+can start without reading its host configuration.
+
+Seatbelt allows bind and inbound TCP using `local tcp "localhost:PORT"`.
+Test mode adds `remote tcp "localhost:PORT"` for outbound connections.
+The port filter blocked alternate ports on the tested Mac. The host filter
+also matched wildcard binds and an assigned non-loopback address. A wildcard
+listener alone could answer on that address.
+
+Before the launcher is released, the [host](../src/commands/local_dev/macos.rs)
+binds non-listening IPv4 and IPv6 wildcard sockets and each other assigned
+address except `127.0.0.1` and `::1`. Separate specific guards matter because
+Darwin allows a specific bind alongside a wildcard with `SO_REUSEADDR`.
+Guards never use `SO_REUSEPORT`. Cognix checks both loopback binds for
+conflicts, releases them for the project and holds the guards through job
+cleanup. Any reservation failure prevents launch. Applications need address
+reuse and a fixed loopback port. The address set is checked again at setup
+and periodically during execution. Stable interfaces are required. Detection
+and shutdown cannot atomically exclude a newly assigned address. Use the
+relay when addresses can change or a single host-owned endpoint is required.
+Test clients may contact another process that acquires the same local port
+during the run.
+
+Serve mode retries connection refusals until the command deadline. Before
+sending bytes, Cognix waits up to two seconds within that deadline for an
+established peer socket in the job's coalition. The [SDK helper](../src/commands/peer.c)
+uses `proc_pidfdinfo` to match both IPv4 addresses and both ports. An
+unrelated listener racing startup cannot supply a successful response.
+Hyper sends one GET over that same stream without DNS, proxies or redirects.
+Use an ASCII origin path of at most 2048 bytes and 1–1024 bytes of literal
+expected UTF-8 text. The body limit is 4 MiB. Results include the HTTP
+status, substring match and job cleanup evidence. An early exit, incomplete
+response, wrong status or mismatch fails verification. After a response,
+Cognix sends SIGTERM to coalition members and allows 250 ms before the
+normal forced cleanup. The actual signal or exit code remains visible.
+Cancellation, time and output limits also stop the probe and drain the job.
+
 ## Limits, cancellation and reporting
 
 | Limit | Default / behavior |

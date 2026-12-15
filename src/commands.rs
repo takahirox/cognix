@@ -25,9 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod local_dev;
 mod loopback;
 #[cfg(target_os = "macos")]
 mod workspace;
+pub use local_dev::LocalDevPolicy;
 pub use loopback::LoopbackPolicy;
 
 #[cfg(test)]
@@ -126,6 +128,7 @@ pub(crate) struct PreparedCommand {
     pub fetch: Option<Fetch>,
     pub broker: bool,
     loopback: Option<LoopbackPolicy>,
+    local_dev: Option<(Box<LocalDevPolicy>, Duration)>,
 }
 
 impl PreparedCommand {
@@ -166,6 +169,7 @@ impl PreparedCommand {
             fetch,
             broker: false,
             loopback: None,
+            local_dev: None,
         })
     }
 
@@ -173,6 +177,7 @@ impl PreparedCommand {
         if self.policy == ExecutionPolicy::FullAccess
             || self.fetch.is_some()
             || self.loopback.is_some()
+            || self.local_dev.is_some()
         {
             return Err("http_get requires an ordinary sandboxed command".into());
         }
@@ -180,8 +185,26 @@ impl PreparedCommand {
         Ok(())
     }
 
+    pub(crate) fn enable_local_dev(
+        &mut self,
+        rule: &LocalDevPolicy,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            || !rule.matches(&self.argv)
+            || self.broker
+            || self.fetch.is_some()
+            || self.loopback.is_some()
+        {
+            return Err("Direct TCP requires the exact workspace-write command without a GET broker or relay".into());
+        }
+        self.local_dev = Some((Box::new(rule.clone()), timeout));
+        Ok(())
+    }
+
     pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), String> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            || self.local_dev.is_some()
             || !policy.matches(&self.argv)
             || self.broker
             || self.fetch.is_some()
@@ -245,6 +268,9 @@ impl PreparedCommand {
             ExecutionPolicy::Sandbox(SandboxMode::ReadOnly) => {
                 "Read-only project; no network; scratch writes only."
             }
+            _ if self.local_dev.is_some() => {
+                "Writes to the live project and private scratch. No .git access. Children inherit the sandbox and direct local TCP permission and are stopped with the command."
+            }
             ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) => {
                 "Writes to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox and are stopped with the command."
             }
@@ -262,7 +288,12 @@ impl PreparedCommand {
             .fetch
             .as_ref()
             .map(Fetch::scope)
-            .or_else(|| self.loopback.as_ref().map(LoopbackPolicy::scope));
+            .or_else(|| self.loopback.as_ref().map(LoopbackPolicy::scope))
+            .or_else(|| {
+                self.local_dev
+                    .as_ref()
+                    .map(|(rule, timeout)| rule.scope(*timeout))
+            });
         if self.loopback.is_some() {
             preview.push_str("\nRaw TCP relay for this command and children only. Other local programs can reach a listener. Connect permits data exchange with the service on that port.");
         }
@@ -286,6 +317,7 @@ impl PreparedCommand {
         // command option, filename or wrapper never qualifies for this exemption.
         !self.broker
             && self.loopback.is_none()
+            && self.local_dev.is_none()
             && (matches!((self.executable.to_str(), self.argv.as_slice()),
             (Some("/bin/ls"), [name]) if name == "ls" || name == "/bin/ls")
                 || matches!((self.executable.to_str(), self.argv.as_slice()),
@@ -321,7 +353,7 @@ fn sandbox_available() -> Result<(), String> {
 }
 
 pub fn sandbox_argv(root: &Path, scratch: &Path, argv: &[String]) -> Result<Vec<String>, String> {
-    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None)
+    wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None, None)
 }
 
 fn wrap_sandbox(
@@ -331,6 +363,7 @@ fn wrap_sandbox(
     mode: SandboxMode,
     socket: Option<&Path>,
     loopback: Option<&loopback::Paths>,
+    local_dev: Option<&LocalDevPolicy>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -370,6 +403,7 @@ fn wrap_sandbox(
         )
     });
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
+    let direct = local_dev.map(LocalDevPolicy::profile).unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
     // absent for workspace builds and the broker's sandboxed curl client.
     let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
@@ -378,7 +412,7 @@ fn wrap_sandbox(
         ""
     };
     let profile = format!(
-        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {relay} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {relay} {direct} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
         quote(scratch)
     );
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
@@ -436,18 +470,11 @@ fn validate_project_reads(
 }
 
 #[cfg(target_os = "macos")]
-fn descriptor_buffer() -> std::io::Result<Vec<libc::proc_fdinfo>> {
+fn descriptor_buffer(pid: i32) -> std::io::Result<Vec<libc::proc_fdinfo>> {
     // Allocate before fork. The kernel includes spare entries in its size estimate;
     // if other threads outgrow it before fork, the child fails closed below.
-    let bytes = unsafe {
-        libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
+    let bytes =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if bytes <= 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -563,7 +590,7 @@ fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), Strin
         .stdout(writer.try_clone().map_err(|e| e.to_string())?)
         .stderr(writer);
     #[cfg(target_os = "macos")]
-    let mut descriptors = descriptor_buffer()
+    let mut descriptors = descriptor_buffer(std::process::id() as i32)
         .map_err(|e| format!("Cannot prepare descriptor isolation; command not run: {e}"))?;
     // SAFETY: only syscall wrappers and preallocated memory are used after fork.
     unsafe {
@@ -624,7 +651,18 @@ pub(crate) fn run_command(
     if prepared.broker != broker.is_some() {
         return Err("Command broker does not match the prepared permissions".into());
     }
-    let (mut result, output) = capture(&prepared, cancel, timeout, limit, broker, false, None)?;
+    let captured = capture(&prepared, cancel, timeout, limit, broker, false, None);
+    let (mut result, output) = match captured {
+        Err(error) if prepared.local_dev.is_some() => {
+            let mut result = unexecuted("not_run");
+            result["error"] = json!(error.chars().take(1000).collect::<String>());
+            (result, Vec::new())
+        }
+        other => other?,
+    };
+    if let Some((rule, _)) = &prepared.local_dev {
+        result["local_dev"] = rule.scope(timeout);
+    }
     if result["executed"] == true {
         if let Some(policy) = &prepared.loopback {
             result["loopback"] = policy.scope();
@@ -815,6 +853,7 @@ fn capture(
                 mode,
                 broker.map(|(socket, _)| socket),
                 paths.as_ref(),
+                prepared.local_dev.as_ref().map(|(rule, _)| rule.as_ref()),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -837,6 +876,11 @@ fn capture(
         ]);
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
+        }
+        if prepared.local_dev.is_some() {
+            // Homebrew Node otherwise tries to read a host OpenSSL config
+            // outside the sandbox before npm can start the project script.
+            command.env("OPENSSL_CONF", "/dev/null");
         }
         if let Some(paths) = &paths {
             paths.configure(&mut command);
@@ -876,6 +920,13 @@ fn capture(
         .map(loopback::Paths::start)
         .transpose()
         .map_err(|e| format!("Cannot start approved loopback relay; command not run: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let mut local_dev = if let Some((rule, _)) = &prepared.local_dev {
+        let (_, job) = job.as_ref().ok_or("Direct TCP requires a workspace job")?;
+        Some(local_dev::Session::prepare(rule, job, cancel)?)
+    } else {
+        None
+    };
     // Refuse to launch if the submitted path no longer resolves to the approved executable.
     let executable_check = prepared.check_executable();
     if cancel.is_canceled() {
@@ -916,6 +967,8 @@ fn capture(
     } else {
         limit
     };
+    #[cfg(target_os = "macos")]
+    let mut verification = None;
     let mut state = None;
     let mut io_error = None;
     let mut eof = false;
@@ -932,6 +985,22 @@ fn capture(
         if Instant::now() >= deadline {
             state = Some("limit_reached");
             break;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(session) = &mut local_dev {
+            match session.poll() {
+                Ok(Some(response)) => {
+                    verification = Some(response);
+                    drain_after_cleanup = true;
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    io_error = Some(error);
+                    drain_after_cleanup = true;
+                    break;
+                }
+            }
         }
         if relay.as_ref().is_some_and(loopback::Relay::finished) {
             break;
@@ -1037,7 +1106,20 @@ fn capture(
         }
         #[cfg(target_os = "macos")]
         RunningCommand::Workspace(job) => {
-            let cleanup = job.stop().err();
+            if let Some(session) = &mut local_dev {
+                session.stop_probe();
+                if session.serving() && verification.is_none() && io_error.is_none() {
+                    io_error = Some(
+                        if state.is_some() {
+                            "Server HTTP verification interrupted before completion"
+                        } else {
+                            "Server exited before HTTP verification completed"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            let cleanup = job.stop(verification.is_some()).err();
             (job.exit_status(), cleanup)
         }
     };
@@ -1087,6 +1169,25 @@ fn capture(
     }
     let code = exit.map(|e| e.code().unwrap_or_else(|| -e.signal().unwrap_or(1)));
     let mut result = json!({"status":state.unwrap_or(if io_error.is_some(){"failed"}else if exit.is_some_and(|e|e.success()){"passed"}else{"failed"}),"executed":true,"pid":pid,"exit_code":code,"limit":if state==Some("limit_reached"){Some("time or output")}else{None}});
+    #[cfg(target_os = "macos")]
+    if local_dev.as_ref().is_some_and(local_dev::Session::serving) {
+        result["server_stopped"] = json!(state != Some("cleanup_failed"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some((status, matched)) = verification {
+        result["http_status"] = json!(status);
+        result["body_matched"] = json!(matched);
+        if state.is_none() && io_error.is_none() {
+            if status == 200 && matched {
+                result["status"] = json!("passed");
+            } else {
+                result["status"] = json!("failed");
+                io_error = Some(format!(
+                    "Expected HTTP 200 and configured body text, got HTTP {status}, body matched: {matched}"
+                ));
+            }
+        }
+    }
     if prepared.fetch.is_none()
         && prepared.policy != ExecutionPolicy::Sandbox(SandboxMode::ReadOnly)
         && !prepared.low_risk()
@@ -1107,7 +1208,7 @@ mod descriptor_tests {
     #[test]
     fn descriptor_sanitization_fails_closed_and_preserves_spawn_errors() {
         // An undersized list must abort spawn; it cannot silently omit handles.
-        let mut small = descriptor_buffer().unwrap();
+        let mut small = descriptor_buffer(std::process::id() as i32).unwrap();
         small.truncate(1);
         let mut command = Command::new("/usr/bin/true");
         unsafe {
@@ -1120,7 +1221,7 @@ mod descriptor_tests {
 
         // A failed exec after sanitization still reaches the parent's spawn pipe.
         let root = tempfile::tempdir().unwrap();
-        let mut descriptors = descriptor_buffer().unwrap();
+        let mut descriptors = descriptor_buffer(std::process::id() as i32).unwrap();
         let mut command = Command::new(root.path().join("missing-executable"));
         unsafe {
             command.pre_exec(move || sanitize_descriptors(&mut descriptors));

@@ -207,6 +207,9 @@ pub struct Args {
     /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
     #[arg(long, value_name = "JSON")]
     pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
+    /// Review direct local TCP for one workspace argv and port. Serve checks HTTP and stops. Test adds outbound TCP to local services on that port.
+    #[arg(long, value_name = "JSON", conflicts_with = "allow_loopback")]
+    pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
     #[arg(long, default_value = "16", value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub max_steps: usize,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
@@ -251,13 +254,13 @@ impl Args {
         if use_config("sandbox_mode") {
             args.sandbox_mode = config.sandbox_mode.unwrap_or(args.sandbox_mode);
         }
-        if args.allow_loopback.is_some()
+        if (args.allow_loopback.is_some() || args.allow_local_dev.is_some())
             && (args.approval_mode == ApprovalMode::FullAccess
                 || args.sandbox_mode != SandboxMode::WorkspaceWrite)
         {
             return Err(clap::Error::raw(
                 ErrorKind::ArgumentConflict,
-                "--allow-loopback requires workspace-write with manual or auto approval",
+                "--allow-loopback or --allow-local-dev requires workspace-write with manual or auto approval",
             ));
         }
         args.deny_network = config.deny_network.unwrap_or_default();

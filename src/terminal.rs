@@ -108,6 +108,15 @@ pub fn render(report: &Value) -> String {
             "Command argv: {}\n  {}; executed={}; exit={}\n",
             event["arguments"]["argv"], r["status"], r["executed"], r["exit_code"]
         ));
+        if let Some(scope) = r.get("local_dev") {
+            out.push_str(&format!("  Direct local TCP: {scope}\n"));
+            if let Some(matched) = r.get("body_matched") {
+                out.push_str(&format!("  Expected body text matched: {matched}\n"));
+            }
+            if let Some(stopped) = r.get("server_stopped") {
+                out.push_str(&format!("  Server job stopped: {stopped}\n"));
+            }
+        }
         if let Some(scope) = r.get("loopback") {
             out.push_str(&format!("  Loopback relay: {scope}\n"));
         }
