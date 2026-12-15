@@ -183,7 +183,17 @@ pub fn render(report: &Value) -> String {
             render_review(&mut out, result);
         }
     }
-    out.push_str("Recorded 'passed' means exit code 0.\n");
+    if checks
+        .iter()
+        .any(|event| event["result"]["server_stopped"] == true)
+    {
+        out.push_str(
+            "For ordinary commands, 'passed' means exit code 0.\n\
+             A nonzero exit can still count as 'passed' when Cognix stops the server after verifying HTTP 200 and the expected body text.\n",
+        );
+    } else {
+        out.push_str("Recorded 'passed' means exit code 0.\n");
+    }
     text(&out)
 }
 
