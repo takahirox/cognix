@@ -44,6 +44,8 @@ pub struct Runtime {
     pub sandbox_mode: SandboxMode,
     pub reviewer: Option<Reviewer>,
     pub denied_network_origins: Vec<String>,
+    pub loopback: Option<commands::LoopbackPolicy>,
+    pub ollama_port: u16,
     brave_api_key: Option<String>,
     overridden_brave_api_key: Option<String>,
     exa_api_key: Option<String>,
@@ -261,6 +263,8 @@ impl Runtime {
             sandbox_mode: SandboxMode::default(),
             reviewer: None,
             denied_network_origins: vec![],
+            loopback: None,
+            ollama_port: 11434,
             brave_api_key: None,
             overridden_brave_api_key: None,
             exa_api_key: None,
@@ -767,9 +771,14 @@ impl Runtime {
             }
             ExecutionPolicy::Sandbox(self.sandbox_mode)
         };
+        let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
         let mut prepared = PreparedCommand::new(&self.root, argv, policy)?;
         if args["http_get"] == true {
             prepared.enable_broker()?;
+        }
+        if let Some(grant) = grant {
+            grant.check(&self.denied_network_origins, self.ollama_port)?;
+            prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
@@ -999,6 +1008,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else { "This command is outside the fixed inspection exemption and can execute project code" }})
     }

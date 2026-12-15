@@ -36,6 +36,9 @@ impl<P: Provider> Agent<P> {
         if runtime.approval_mode != ApprovalMode::FullAccess {
             system.push_str(" Network is blocked in subprocesses. To propose a scoped HTTP(S) GET, use exactly [\"curl\",\"https://host/path\"]. The host reviews each URL and does not follow redirects.");
         }
+        if let Some(policy) = &runtime.loopback {
+            system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
+        }
         if runtime.search_unavailability().is_none() {
             system.push_str(" Use web_search to find public documentation when needed.");
         }
