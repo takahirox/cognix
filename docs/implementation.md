@@ -221,6 +221,76 @@ are removed on return. A failed setup never selects another port or full
 access. Applications that require direct TCP binds, UDP, IPv6 or persistent
 services cannot use this interface.
 
+### Direct local TCP
+
+The [local development policy](../src/commands/local_dev.rs) accepts one
+[CLI rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
+Raw TCP cannot enforce HTTP origin or hostname distinctions. Reject any
+`deny_network` origin using the port, including implicit 80 or 443, plus
+11434 and the actual Ollama port. The runtime records the effective port
+with each session refusal. Before review, it rejects test mode on any such
+port because the client could replay the refused request.
+The direct exception uses the ordinary
+workspace launcher, filesystem checks, descriptor isolation and resource
+coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
+can start without reading its host configuration.
+
+Seatbelt's `localhost` filter also matches wildcard and assigned LAN
+addresses on the tested Mac. An address inventory can become stale while
+a command runs. The [host](../src/commands/local_dev/macos.rs) therefore
+owns every bind. The profile permits inbound TCP on the selected local port
+and explicitly denies both `network-bind` and the `bind` system call.
+Test mode adds `remote tcp "localhost:PORT"` for outbound TCP, including
+other services on this Mac using that port.
+
+Before launch, Cognix checks the port by binding both wildcard and loopback
+addresses for each IP family. It releases all four sockets before startup
+so an availability check on an unused port gets a connection refusal.
+On macOS a bound wildcard socket can make that check time out.
+
+Cognix also creates two private Unix sockets outside the project before
+launch. Failure of either step prevents launch. The sandbox can read the
+private directory and connect to those two paths. Each path selects one
+fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer PID
+against the job coalition and repeats both binds for that family to detect
+late conflicts. It holds the wildcard only through the loopback bind and
+passes the loopback descriptor with `SCM_RIGHTS`. No client-supplied address
+reaches the host. The hook acknowledges receipt and waits for EOF
+on the Unix socket. The host drops its TCP descriptor before sending EOF,
+so the application controls listener shutdown. Each address can be claimed
+once per command.
+
+Cognix sets `PYTHONPATH` for a [Python startup hook](../src/commands/local_dev/sitecustomize.py)
+and `NODE_OPTIONS` for a [Node preload](../src/commands/local_dev/listen.cjs).
+They adapt explicit numeric loopback binds through Python's socket class
+and Node's server listen API. A small [Node-API addon](../src/commands/local_dev/claim.c)
+receives the descriptor. Applications listen, accept and transfer data over
+ordinary TCP. These hooks provide compatibility. Skipping them leaves native
+binds denied. Other runtimes, custom bind implementations, additional socket
+options set before bind and repeated binds within a job are unsupported.
+
+Serve mode checks the canonical GET against the same session refusals and
+origin rules as brokered requests before review. It retries connection
+refusals until the command deadline. Before sending bytes, Cognix waits
+up to two seconds within that deadline for an
+established peer socket in the job's coalition. The [SDK helper](../src/commands/peer.c)
+uses `proc_pidfdinfo` to match both IPv4 addresses and both ports. An
+unrelated listener racing startup cannot supply a successful response.
+Hyper sends one GET over that same stream without DNS, proxies or redirects.
+Use an ASCII origin path of at most 2048 bytes and 1–1024 bytes of literal
+expected UTF-8 text. The body limit is 4 MiB. Results include the HTTP
+status, substring match and job cleanup evidence. If the leader exits with code 0
+after the GET starts, Cognix finishes checking that same stream within the
+original command deadline. Verification fails if the leader exits before the
+GET, the response is incomplete, the status is wrong or the body lacks the
+expected text. After a response,
+Cognix allows up to 50 ms for a one-shot server to exit, sends SIGTERM to
+remaining coalition members and allows 250 ms before forced cleanup. A
+matching response requires exit zero or a terminating signal that Cognix
+successfully sent to the command leader. Nonzero exits, including errors
+during shutdown, remain failures. The actual signal or exit code stays visible.
+Cancellation, time and output limits also stop the probe and drain the job.
+
 ## Limits, cancellation and reporting
 
 | Limit | Default / behavior |

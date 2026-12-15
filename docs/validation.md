@@ -12,6 +12,136 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Direct local TCP (Issue #60)
+
+### One-shot HTTP servers in PR #61
+
+Tested the fix for the review of `4856fcc` on Apple Silicon macOS 27.2.1
+with Rust 1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The tested
+Git object IDs are `041ecd402a84` for `src`, `46e4ad7ee89c` for `tests` and
+`c11cb7a6cea2` for `build.rs`.
+
+Before the fix, the [one-shot regression](../tests/local_dev.rs) logged
+HTTP 200 and exited 0, but Cognix reported “Server exited before HTTP
+verification completed”. With [verification on the same stream](implementation.md#direct-local-tcp),
+the regression passed five consecutive runs each in debug and release.
+All 13 local development tests passed in both profiles.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The one-shot Python server exited immediately after writing 4,000,005 bytes. Cognix recorded HTTP 200, the final `hello` match, exit 0 and verified shutdown. The unchanged Python and npm apps, HTTP integration test and file comparisons passed. |
+| AC2 | Pass. CLI restrictions, exact command matching, default sandbox behavior and all six relay tests passed. |
+| AC3 | Pass. Manual and automatic review evidence, session refusals, denied origins and Ollama exclusions passed. |
+| AC4 | Pass. Both loopback families worked. Native binds, LAN access via the Mac's own address, off-host and unrelated-port connections and protected file access were denied. |
+| AC5 | Pass. Declaring one extra byte failed HTTP verification despite the matching text and exit 0. The port was reusable after both responses. Startup errors, abnormal exits, occupied ports, unrelated listeners, cancellation, timeout, overflow and descendant cleanup checks passed. |
+| AC6 | Pass. All [repository checks](../README.md#check-and-build) passed. The full suite reported 202 passes, zero failures and one existing model evaluation ignored. |
+
+### Port availability during startup in PR #61
+
+Tested the revision of `99f5abf` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The tested Git object
+IDs are `49d651483652` for `src`, `5c596ddfc110` for `tests` and
+`c11cb7a6cea2` for `build.rs`.
+
+Before the fix, the [Python integration test](../tests/local_dev.rs) timed
+out after 600 ms checking `127.0.0.1` before binding. With the
+[shorter reservations](implementation.md#direct-local-tcp), both
+`127.0.0.1` and `::1` returned `ConnectionRefusedError` before startup.
+All 12 local development tests passed in three consecutive runs of
+`cargo test --locked --test local_dev`.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. Python and npm servers returned HTTP 200 and the expected body. After checking availability, the Python test started its own server, verified the response, closed the listener and exited 0. Source and script comparisons passed. |
+| AC2 | Pass. CLI, exact command, default sandbox and all six relay tests passed. |
+| AC3 | Pass. Approval evidence, session refusals, denied origins and Ollama port exclusions passed. |
+| AC4 | Pass. Both loopback families worked. Native binds, LAN access to the listener, off-host and unrelated-port connections and protected file access were denied. |
+| AC5 | Pass. Occupied ports prevented launch. A wildcard bind during startup blocked handoff with an address-in-use error. A late unrelated listener received no HTTP request. Shutdown, failure, cancellation, timeout, overflow and port reuse checks passed. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed. The full suite reported 201 passes, zero failures and one existing model evaluation ignored. |
+
+### Session refusals and listener shutdown in PR #61
+
+Tested the revision of `35e6413` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The Git object IDs
+are `e67918c18f15` for `src`, `c1bf9b6853ca` for `tests` and `c11cb7a6cea2`
+for `build.rs`.
+
+The [regressions](../tests/local_dev.rs) first reproduced both failures.
+Test mode reached review after a GET refusal, and Python reconnected after
+closing its server. Releasing just the host's TCP descriptor left a wildcard
+reservation that made the connection time out. With the [revised handoff](implementation.md#direct-local-tcp),
+the same test received `ConnectionRefusedError` before exiting.
+
+The review reported `AddrInUse` on rebind after an HTTP mismatch. During
+parallel stress testing, a fixture also lost port 50060 before its first
+launch. The original conflict's owner was unknown. To avoid competing with
+ephemeral clients (49152–65535 on this Mac), the fixtures now check distinct
+ports in 20000–39999. Cleanup checks require connection refusal and a
+successful bind on the same port without retries.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The unchanged Python and npm apps returned HTTP 200 with the expected body. The Python test served its own request, closed the listener and exited 0. Source and script comparisons passed. |
+| AC2 | Pass. CLI restrictions, exact argv checks, default sandbox behavior and all six relay tests passed. |
+| AC3 | Pass. A refused GET blocked the broker retry, same-port test grant and matching serve probe before review or launch. A different port reached review. Origin, Ollama and approval evidence checks passed. |
+| AC4 | Pass. IPv4 and IPv6 loopback worked. Native binds including wildcard and LAN addresses, inbound access via this Mac's LAN address, off-host and unrelated-port connections and protected file access failed as expected. |
+| AC5 | Pass. The 11 local development tests passed in 15 consecutive parallel runs, including immediate port reuse after HTTP mismatch, abnormal exit, cancellation, timeout and overflow. Occupied ports and late listeners never produced success. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed. Default parallel `cargo test --locked --all-targets` passed 200 tests with one existing model evaluation ignored. |
+
+### Review fixes for PR #61
+
+Tested the revision of `252df1f` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. Git object IDs are
+`5da60ec98edb` for `src`, `d85c7725fc89` for `tests` and `c11cb7a6cea2`
+for `build.rs`. The [sandbox fixtures](../tests/local_dev.rs) use real
+workspace jobs and the [host socket handoff](implementation.md#direct-local-tcp).
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The unchanged Python server returned HTTP 200 and the expected body twice. The integration test started a server and client on the same port and exited 0. The npm fixture also returned HTTP 200 and the expected body. File comparisons passed for the scripts, sources and manifest. |
+| AC2 | Pass. The CLI, exact argv, refusal, read-only, full-access and existing relay tests passed. |
+| AC3 | Pass. Refusing the GET to `/ready` blocked both a broker retry and a serve command before further review or execution. Origin and Ollama denials, manual preview and automatic review evidence passed. |
+| AC4 | Pass. Bypassing the Python hook with native binds returned `EPERM` for loopback, wildcard, assigned LAN and IPv4-mapped addresses even with both reuse flags. No LAN addresses were reserved. IPv4 and IPv6 loopback connections succeeded on host-bound sockets. The LAN connection, implicit bind, UDP, alternate port, off-host connection, serve-mode TCP client, Git read and outside write failed. |
+| AC5 | Pass. Exit 17 after a response or in a SIGTERM handler and a self-sent SIGTERM all failed. Normal host shutdown passed. Startup, response mismatch, occupied port, late listener, cancellation, timeout, overflow, descendant cleanup and port reuse checks passed. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with 200 tests, zero failures and one existing model evaluation ignored. |
+
+The LAN test used the Mac's own non-loopback address. No second device or
+live interface reconfiguration was used. The bind denial is independent of
+the interface list. During development, releasing the host descriptor at
+handoff caused intermittent aborted accepts. Keeping it through cleanup
+passed five consecutive runs of the local development suite. This limits
+each command to one listener per family. The tested hooks support Python
+and Node. No external framework project was tested.
+
+### Earlier implementation before review
+
+Validated the implementation based on `93a70d5` on Apple Silicon macOS
+27.2.1 with Homebrew Rust 1.94.0 and Python 3.15.3. The tested Git tree
+IDs are `7a385a8e9694` for `src` and `e0d76bc6aa26` for `tests`.
+The [local development tests](../tests/local_dev.rs) use disposable projects,
+real launchd jobs and Seatbelt. CLI and reviewer tests use scripted Ollama
+responses.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. Twice on one port, `sh start.sh PORT` served HTTP 200 at `/ready` with “hello from the project” and Cognix stopped the job. On that same port `sh test.sh PORT` ran its own HTTP server and client, checked the body and exited 0. The test compared both Python files and both shell scripts byte for byte after execution. |
+| AC2 | Pass. [CLI tests](../tests/cli.rs) reject read-only and full access. Parser, allowlist, model argument, refusal and repeated mismatched command checks passed. All six [relay tests](../tests/loopback.rs) passed. |
+| AC3 | Pass. Manual preview and terminal output showed the rule, listener, client risk and deadline. The [automatic review fixture](../tests/review.rs) received the same scope as execution for normally exempt `pwd`. Denied origins, default and configured Ollama ports and broker conflicts stopped before review. |
+| AC4 | Pass on stable interfaces. Without guards, a wildcard Seatbelt listener answered on the Mac’s non-loopback IPv4 address. With guards, wildcard IPv4, IPv6, mapped and assigned LAN binds failed even with address and port reuse. An inbound connection via the Mac’s LAN address failed while loopback succeeded. Serve-mode outbound TCP, alternate ports, off-host TCP, UDP bind, Git reads and outside writes failed. The unrelated listener received no connection. |
+| AC5 | Pass. Pre-existing IPv4 and IPv6 listeners prevented launch and received no probes. A racing listener received no HTTP bytes. Startup exits 0 and 17, HTTP 404 and wrong text failed. Cancellation, timeout and output overflow stopped stalled descendants and released the port. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with rustfmt, all-target Clippy with warnings denied, 197 tests passed, zero failed, one existing local model evaluation ignored, documentation checks, whitespace checks and the locked release build. |
+
+The LAN probe used the Mac's own non-loopback address. That implementation
+assumed stable interfaces throughout execution.
+No second device was used.
+
+Optional validation used a disposable Node 26.12.1 project with npm 11.20.0.
+After isolating the Homebrew OpenSSL configuration, `npm run dev` returned
+HTTP 200 and “hi from Node” twice on one port. Both jobs stopped with
+SIGTERM (exit evidence `-15`). The package manifest and server were unchanged.
+An existing framework project was not tested. No post-merge verification
+is required.
+
 ## Command-scoped loopback TCP (Issue #58)
 
 Validated the Issue #58 implementation tree based on `99ce252` on Apple

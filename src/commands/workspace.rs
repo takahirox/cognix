@@ -250,16 +250,60 @@ impl Job {
         Ok(self.exit)
     }
 
-    pub(super) fn stop(&mut self) -> io::Result<()> {
+    pub(super) fn coalition(&self) -> u64 {
+        self.coalition
+    }
+
+    fn signal_members(&self, value: i32) -> io::Result<bool> {
+        let mut sent_to_leader = false;
+        for pid in members(self.coalition)? {
+            let Ok(identity) = process_identity(pid) else {
+                continue;
+            };
+            if process_coalition(pid).ok() == Some(self.coalition) {
+                // An exec or exit can invalidate the token. The next pass will
+                // cover anything still alive, up to the cleanup deadline.
+                if signal_process(self.signal, pid, identity.pid_version, value).is_ok()
+                    && pid == self.pid
+                {
+                    sent_to_leader = true;
+                }
+            }
+        }
+        Ok(sent_to_leader)
+    }
+
+    // Return whether the leader exited from a signal we sent during shutdown.
+    pub(super) fn stop(&mut self, graceful: bool) -> io::Result<bool> {
+        let mut terminated = false;
+        let mut killed = false;
+        if graceful {
+            // Let a one-shot server finish exiting after its final write.
+            let settle = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < settle && matches!(self.exit_status(), Ok(None)) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            terminated = self.signal_members(libc::SIGTERM).unwrap_or(false);
+            let grace = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < grace && !matches!(active_tasks(self.coalition), Ok(0)) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             // The kernel count includes detached and reparented descendants, as
             // well as children that raced our process list. Only zero proves drain.
             let remaining = active_tasks(self.coalition);
             if matches!(remaining, Ok(0)) && self.exit_status()?.is_some() {
-                return self.service.unload();
+                self.service.unload()?;
+                return Ok(match self.exit.and_then(|exit| exit.signal()) {
+                    Some(libc::SIGTERM) => terminated,
+                    Some(libc::SIGKILL) => killed,
+                    _ => false,
+                });
             }
-            let signaled = signal_members(self.signal, self.coalition);
+            let signaled = self.signal_members(libc::SIGKILL);
+            killed |= matches!(signaled, Ok(true));
             if Instant::now() >= deadline {
                 let detail = remaining.err().or_else(|| signaled.err());
                 let message = "Could not verify workspace command descendants stopped";
@@ -338,7 +382,7 @@ fn process_info<T>(pid: i32, flavor: i32) -> io::Result<T> {
     Ok(unsafe { info.assume_init() })
 }
 
-fn process_coalition(pid: i32) -> io::Result<u64> {
+pub(super) fn process_coalition(pid: i32) -> io::Result<u64> {
     let info: [u64; 5] = process_info(pid, PID_COALITION)?;
     Ok(info[0])
 }
@@ -372,7 +416,7 @@ fn signal_process(signal: Signal, pid: i32, version: u32, value: i32) -> io::Res
     }
 }
 
-fn signal_members(signal: Signal, coalition: u64) -> io::Result<()> {
+fn members(coalition: u64) -> io::Result<impl Iterator<Item = i32>> {
     let estimate = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
     if estimate <= 0 {
         return Err(io::Error::last_os_error());
@@ -383,18 +427,44 @@ fn signal_members(signal: Signal, coalition: u64) -> io::Result<()> {
     if count <= 0 {
         return Err(io::Error::last_os_error());
     }
-    for &pid in &pids[..count as usize] {
-        if pid <= 1 || process_coalition(pid).ok() != Some(coalition) {
-            continue;
-        }
-        let Ok(identity) = process_identity(pid) else {
+    Ok(pids
+        .into_iter()
+        .take(count as usize)
+        .filter(move |&pid| pid > 1 && process_coalition(pid).ok() == Some(coalition)))
+}
+
+unsafe extern "C" {
+    fn cognix_accepted_tcp(pid: i32, fd: i32, server: u16, client: u16) -> bool;
+}
+
+// Check the server end of this particular connection before writing any HTTP
+// bytes. Checking a listening PID alone would race port reuse or SO_REUSEPORT.
+pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::Result<bool> {
+    for pid in members(coalition)? {
+        let Ok(mut fds) = super::descriptor_buffer(pid) else {
             continue;
         };
-        if process_coalition(pid).ok() == Some(coalition) {
-            // An exec or exit can invalidate the token. The next pass will
-            // cover anything still alive, up to the cleanup deadline.
-            let _ = signal_process(signal, pid, identity.pid_version, libc::SIGKILL);
+        let size = size_of_val(&fds[..]) as i32;
+        if size == 0 {
+            continue;
+        }
+        // SAFETY: the buffer is live and sized for the requested descriptor list.
+        let bytes = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), size)
+        };
+        if bytes <= 0 || bytes > size {
+            continue;
+        }
+        for fd in &fds[..bytes as usize / size_of::<libc::proc_fdinfo>()] {
+            // SAFETY: the SDK helper accepts only integer identifiers, and
+            // returns false for closed descriptors and incomplete results.
+            if fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
+                && unsafe { cognix_accepted_tcp(pid, fd.proc_fd, server, client) }
+                && process_coalition(pid).ok() == Some(coalition)
+            {
+                return Ok(true);
+            }
         }
     }
-    Ok(())
+    Ok(false)
 }

@@ -192,9 +192,13 @@ impl Fetch {
         self.url.as_str()
     }
 
+    pub(crate) fn port(&self) -> u16 {
+        self.url.port_or_known_default().expect("HTTP(S) port")
+    }
+
     pub(crate) fn scope(&self) -> Value {
         json!({"url":self.url.as_str(),"protocol":self.url.scheme(),"host":self.url.host_str(),
-               "port":self.url.port_or_known_default(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false})
+               "port":self.port(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false})
     }
 
     pub(crate) fn args(&self) -> Vec<String> {

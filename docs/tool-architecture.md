@@ -332,7 +332,7 @@ detach. Cleanup provides no resource quotas.
 
 ### Destination-scoped network requests
 
-Sandboxed project processes keep direct network blocked, including loopback. A literal
+Sandboxed project processes block direct network access by default, including loopback. A literal
 `curl` or `/usr/bin/curl` plus one HTTP(S) URL asks the host for a fixed GET
 transport. The hosted action uses the exact validated URL, the system HTTP
 client and private scratch. The scope shows the protocol, host, port, URL and
@@ -373,6 +373,31 @@ to other local clients. A client grant permits arbitrary TCP data to that
 single endpoint. Approval covers the command lifetime, including multiple
 requests, without HTTP filtering. The relay stops with the command and
 cannot survive as a background service.
+
+### Direct TCP for local development
+
+[The local development rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
+uses the same `run_command` contract. The CLI owns the exact argv, fixed port,
+mode and any HTTP expectation. No model argument, allowlist entry, failure or
+retry adds this permission. A different argv retains its normal sandbox.
+Only reviewed `workspace-write` commands qualify, including otherwise exempt
+inspections. The host rejects conflicts with the relay, broker, configured
+origin denials and inference ports before approval. Session refusals block
+the same GET in serve mode and raw test clients on the refused port.
+
+The prepared command carries the scope into the preview, automatic reviewer
+and `result.local_dev`. It distinguishes incoming TCP from the additional
+raw local client access in test mode. The same restrictions and deadline
+cover descendants. In serve mode the host owns the GET, response checks and
+shutdown. In test mode the project owns its client and runs to normal exit.
+Neither mode creates a persistent service or extends the model tool surface.
+
+[Direct local TCP](implementation.md#direct-local-tcp) keeps the bind
+operation in the host. Seatbelt denies project binds throughout the job.
+Python and Node startup hooks obtain a TCP descriptor for a fixed loopback
+address and the approved port. The application accepts connections and
+exchanges bytes on that socket. The relay remains available for projects
+that can use Unix sockets and need a host-owned listener.
 
 ### Future Git inspection
 
