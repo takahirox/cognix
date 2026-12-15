@@ -979,6 +979,8 @@ fn capture(
     };
     #[cfg(target_os = "macos")]
     let mut verification = None;
+    #[cfg(target_os = "macos")]
+    let mut finishing_http = false;
     let mut state = None;
     let mut io_error = None;
     let mut eof = false;
@@ -998,7 +1000,7 @@ fn capture(
         }
         #[cfg(target_os = "macos")]
         if let Some(session) = &mut local_dev {
-            match session.poll() {
+            match session.poll(finishing_http) {
                 Ok(Some(response)) => {
                     verification = Some(response);
                     drain_after_cleanup = true;
@@ -1064,13 +1066,25 @@ fn capture(
             }
         }
         match child.exited() {
+            #[cfg(target_os = "macos")]
+            Ok(true) if finishing_http => {}
             Ok(true) => {
                 // A descendant can hold the output pipe after the leader exits.
                 if let Some((_, network_lifetime)) = broker {
                     network_lifetime.cancel();
                 }
                 #[cfg(target_os = "macos")]
-                if matches!(child, RunningCommand::Workspace(_)) {
+                if let RunningCommand::Workspace(job) = &mut child {
+                    // A clean exit can precede the probe reading the final bytes.
+                    // Keep polling under the same deadline, cancellation and output cap.
+                    if local_dev
+                        .as_ref()
+                        .is_some_and(local_dev::Session::request_started)
+                        && matches!(job.exit_status(), Ok(Some(status)) if status.success())
+                    {
+                        finishing_http = true;
+                        continue;
+                    }
                     drain_after_cleanup = !eof;
                     break;
                 }

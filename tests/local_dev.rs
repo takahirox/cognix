@@ -488,6 +488,55 @@ with socket.socket() as s:
     }
 
     #[test]
+    fn one_shot_server_exit_preserves_only_complete_http_responses() {
+        let project = tempfile::tempdir().unwrap();
+        let port = port();
+        // Put the match at the end so the probe still has work after the
+        // final write. A missing byte must fail even when the text matches.
+        for extra in [0, 1] {
+            let argv = json!([
+                PYTHON,
+                "-c",
+                r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os, sys
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'x' * 4_000_000 + b'hello'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body) + int(sys.argv[2])))
+        self.end_headers()
+        self.wfile.write(body)
+HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).handle_request()
+os._exit(0)
+"#,
+                port.to_string(),
+                extra.to_string()
+            ]);
+            let mut rule = serve(&argv, port);
+            rule["expect"] = json!("hello");
+            let result = run(&mut runtime(project.path(), &rule), &argv);
+            assert_eq!(result["exit_code"], 0, "{result}");
+            assert_eq!(result["server_stopped"], true);
+            if extra == 0 {
+                assert_eq!(result["status"], "passed", "{result}");
+                assert_eq!(result["http_status"], 200);
+                assert_eq!(result["body_matched"], true);
+            } else {
+                assert_eq!(result["status"], "failed", "{result}");
+                assert!(
+                    result["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("HTTP check failed"),
+                    "{result}"
+                );
+            }
+            assert_port_reusable(port);
+        }
+    }
+
+    #[test]
     fn matching_http_does_not_hide_server_failures() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
