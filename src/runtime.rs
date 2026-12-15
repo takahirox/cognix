@@ -784,6 +784,9 @@ impl Runtime {
         }
         if let Some(rule) = local_dev {
             rule.check(&self.denied_network_origins, self.ollama_port)?;
+            if let Some(probe) = rule.probe()? {
+                self.check_network_request(&probe)?;
+            }
             prepared.enable_local_dev(rule, self.timeout)?;
         }
         if let Some(grant) = grant {

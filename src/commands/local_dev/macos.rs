@@ -5,10 +5,15 @@ use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Socket, Type};
 use std::{
-    collections::BTreeSet,
-    io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
-    ptr, thread,
+    fs, io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixListener},
+    },
+    path::Path,
+    process::Command,
+    thread,
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
@@ -16,12 +21,20 @@ use tokio::net::TcpStream;
 type Response = (u16, bool);
 type Probe = thread::JoinHandle<Result<Response, String>>;
 
+struct Endpoint {
+    channel: UnixListener,
+    address: SocketAddr,
+    // Keep a host reference through job drain. Releasing our last reference
+    // during the handoff caused intermittent aborted accepts on Darwin.
+    bound: Option<Socket>,
+}
+
 pub(in crate::commands) struct Session {
-    _guards: Vec<Socket>,
-    addresses: BTreeSet<SocketAddr>,
-    next_check: Instant,
+    directory: tempfile::TempDir,
+    endpoints: [Endpoint; 2],
+    _guards: [Socket; 2],
     rule: LocalDevPolicy,
-    coalition: u64,
+    coalition: Option<u64>,
     cancel: Cancellation,
     probe: Option<Probe>,
 }
@@ -29,42 +42,103 @@ pub(in crate::commands) struct Session {
 impl Session {
     pub(in crate::commands) fn prepare(
         rule: &LocalDevPolicy,
-        job: &workspace::Job,
+        root: &Path,
         cancel: &Cancellation,
     ) -> Result<Self, String> {
         let port = rule.port.get();
-        let addresses = interfaces(port)?;
-        // localhost also matches wildcard and interface binds. Hold non-listening
-        // sockets with no SO_REUSEPORT through coalition drain. SO_REUSEADDR
-        // permits specific binds alongside a wildcard, so guard each separately.
-        let mut guards = Vec::new();
-        for addr in [
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-        ]
-        .into_iter()
-        .chain(addresses.iter().copied())
-        {
-            guards.push(reserve(addr)?);
-        }
-        // Check both families for existing services without connecting to them.
-        // Only the two loopback bindings are released for the application.
-        let _v4 = reserve((Ipv4Addr::LOCALHOST, port).into())?;
-        let _v6 = reserve((Ipv6Addr::LOCALHOST, port).into())?;
-        if interfaces(port)? != addresses {
-            return Err(
-                "Network interfaces changed during direct TCP setup. Command not run".into(),
-            );
-        }
+        // Prevent a competing wildcard listener from taking the port.
+        let guards = [
+            reserve((Ipv4Addr::UNSPECIFIED, port).into())?,
+            reserve((Ipv6Addr::UNSPECIFIED, port).into())?,
+        ];
+        let v4 = (Ipv4Addr::LOCALHOST, port).into();
+        let v6 = (Ipv6Addr::LOCALHOST, port).into();
+        // Detect existing listeners without contacting them. Bind again when
+        // the application asks, so a late conflict fails the actual bind.
+        reserve(v4)?;
+        reserve(v6)?;
+        let prepare = || -> io::Result<_> {
+            let directory = tempfile::Builder::new()
+                .prefix("cognix-bind-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/private/tmp")?;
+            let dir = directory.path();
+            if dir.starts_with(root) {
+                return Err(io::Error::other(
+                    "Socket handoff must be outside the project",
+                ));
+            }
+            fs::write(
+                dir.join("sitecustomize.py"),
+                include_str!("sitecustomize.py").replace("@PORT@", &port.to_string()),
+            )?;
+            fs::write(
+                dir.join("listen.cjs"),
+                include_str!("listen.cjs").replace("@PORT@", &port.to_string()),
+            )?;
+            fs::write(
+                dir.join("claim.node"),
+                include_bytes!(concat!(env!("OUT_DIR"), "/claim.node")),
+            )?;
+            let endpoint = |name: &str, address| -> io::Result<_> {
+                let socket = UnixListener::bind(dir.join(name))?;
+                socket.set_nonblocking(true)?;
+                Ok(Endpoint {
+                    channel: socket,
+                    address,
+                    bound: None,
+                })
+            };
+            let endpoints = [endpoint("v4", v4)?, endpoint("v6", v6)?];
+            Ok((directory, endpoints))
+        };
+        let (directory, endpoints) = prepare()
+            .map_err(|e| format!("Cannot prepare loopback socket handoff; command not run: {e}"))?;
         Ok(Self {
+            directory,
+            endpoints,
             _guards: guards,
-            addresses,
-            next_check: Instant::now(),
             rule: rule.clone(),
-            coalition: job.coalition(),
+            coalition: None,
             cancel: cancel.child(),
             probe: None,
         })
+    }
+
+    pub(in crate::commands) fn profile(&self) -> String {
+        let dir = self.directory.path();
+        let endpoint = format!("localhost:{}", self.rule.port);
+        // network-inbound implies bind on Darwin. Override that implication
+        // explicitly. The only bind capability lives in the host process.
+        let mut rules = format!(
+            r#"
+            (allow file-read* (subpath {}))
+            (allow network-outbound (remote unix-socket (path {})) (remote unix-socket (path {})))
+            (allow network-inbound (local tcp "{endpoint}"))
+            (deny network-bind)
+            (deny syscall-unix (syscall-number SYS_bind) (with errno EPERM))"#,
+            serde_json::json!(dir),
+            serde_json::json!(dir.join("v4")),
+            serde_json::json!(dir.join("v6"))
+        );
+        if matches!(self.rule.mode, Mode::Test {}) {
+            rules.push_str(&format!(
+                r#"(allow network-outbound (remote tcp "{endpoint}"))"#
+            ));
+        }
+        rules
+    }
+
+    pub(in crate::commands) fn configure(&self, command: &mut Command) {
+        let dir = self.directory.path();
+        command.env("PYTHONPATH", dir).env(
+            "NODE_OPTIONS",
+            format!("--require={}/listen.cjs", dir.display()),
+        );
+    }
+
+    pub(in crate::commands) fn attach(&mut self, job: &workspace::Job) {
+        self.coalition = Some(job.coalition());
     }
 
     pub(in crate::commands) fn serving(&self) -> bool {
@@ -73,11 +147,35 @@ impl Session {
 
     pub(in crate::commands) fn poll(&mut self) -> Result<Option<Response>, String> {
         let port = self.rule.port.get();
-        if Instant::now() >= self.next_check {
-            if interfaces(port)? != self.addresses {
-                return Err("Network interfaces changed during direct TCP command".into());
+        let coalition = self
+            .coalition
+            .ok_or("Direct TCP requires a workspace job")?;
+        for endpoint in &mut self.endpoints {
+            let stream = match endpoint.channel.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
+            };
+            let fd = stream.as_raw_fd();
+            // SAFETY: stream is a live connected Unix socket. Only a member
+            // of this job may receive the host's loopback-bound descriptor.
+            let pid = unsafe { cognix_peer_pid(fd) };
+            if pid <= 1 || workspace::process_coalition(pid).ok() != Some(coalition) {
+                continue;
             }
-            self.next_check = Instant::now() + Duration::from_millis(25);
+            if endpoint.bound.is_some() {
+                // Refuse a second bind without sharing a listener across apps.
+                continue;
+            }
+            let socket = reserve(endpoint.address)?;
+            // SAFETY: both descriptors remain live for the nonblocking send.
+            if !unsafe { cognix_send_socket(fd, socket.as_raw_fd()) } {
+                return Err(format!(
+                    "Cannot supply loopback socket: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            endpoint.bound = Some(socket);
         }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {
@@ -90,7 +188,6 @@ impl Session {
                     .map(Some);
             }
         } else if let Mode::Serve { path, expect } = self.rule.mode.clone() {
-            let coalition = self.coalition;
             let cancel = self.cancel.clone();
             self.probe = Some(
                 thread::Builder::new()
@@ -133,57 +230,15 @@ fn reserve(addr: SocketAddr) -> Result<Socket, String> {
     };
     bind().map_err(|e| {
         format!(
-            "Cannot reserve local TCP port {} (occupied or unavailable); command not run: {e}",
+            "Cannot reserve local TCP port {} (occupied or unavailable): {e}",
             addr.port()
         )
     })
 }
 
-fn interfaces(port: u16) -> Result<BTreeSet<SocketAddr>, String> {
-    let mut head = ptr::null_mut();
-    let mut addresses = BTreeSet::new();
-    // SAFETY: getifaddrs owns the list and its family-specific socket addresses
-    // until the matching freeifaddrs. Preserve link-local IPv6 scope IDs.
-    unsafe {
-        if libc::getifaddrs(&mut head) != 0 {
-            return Err(format!(
-                "Cannot enumerate local TCP addresses: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        let mut item = head;
-        while !item.is_null() {
-            let raw = (*item).ifa_addr;
-            item = (*item).ifa_next;
-            if raw.is_null() {
-                continue;
-            }
-            let addr = match (*raw).sa_family as i32 {
-                libc::AF_INET => {
-                    let ip = (*raw.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
-                    SocketAddr::from((Ipv4Addr::from(ip.to_ne_bytes()), port))
-                }
-                libc::AF_INET6 => {
-                    let v6 = &*raw.cast::<libc::sockaddr_in6>();
-                    SocketAddr::V6(SocketAddrV6::new(
-                        v6.sin6_addr.s6_addr.into(),
-                        port,
-                        0,
-                        v6.sin6_scope_id,
-                    ))
-                }
-                _ => continue,
-            };
-            if addr.ip() != Ipv4Addr::LOCALHOST
-                && addr.ip() != Ipv6Addr::LOCALHOST
-                && !addr.ip().is_unspecified()
-            {
-                addresses.insert(addr);
-            }
-        }
-        libc::freeifaddrs(head);
-    }
-    Ok(addresses)
+unsafe extern "C" {
+    fn cognix_peer_pid(fd: i32) -> i32;
+    fn cognix_send_socket(fd: i32, socket: i32) -> bool;
 }
 
 async fn verify(

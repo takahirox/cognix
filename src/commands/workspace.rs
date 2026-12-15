@@ -254,9 +254,36 @@ impl Job {
         self.coalition
     }
 
-    pub(super) fn stop(&mut self, graceful: bool) -> io::Result<()> {
+    fn signal_members(&self, value: i32) -> io::Result<bool> {
+        let mut sent_to_leader = false;
+        for pid in members(self.coalition)? {
+            let Ok(identity) = process_identity(pid) else {
+                continue;
+            };
+            if process_coalition(pid).ok() == Some(self.coalition) {
+                // An exec or exit can invalidate the token. The next pass will
+                // cover anything still alive, up to the cleanup deadline.
+                if signal_process(self.signal, pid, identity.pid_version, value).is_ok()
+                    && pid == self.pid
+                {
+                    sent_to_leader = true;
+                }
+            }
+        }
+        Ok(sent_to_leader)
+    }
+
+    // Return whether the leader exited from a signal we sent during shutdown.
+    pub(super) fn stop(&mut self, graceful: bool) -> io::Result<bool> {
+        let mut terminated = false;
+        let mut killed = false;
         if graceful {
-            let _ = signal_members(self.signal, self.coalition, libc::SIGTERM);
+            // Let a one-shot server finish exiting after its final write.
+            let settle = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < settle && matches!(self.exit_status(), Ok(None)) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            terminated = self.signal_members(libc::SIGTERM).unwrap_or(false);
             let grace = Instant::now() + Duration::from_millis(250);
             while Instant::now() < grace && !matches!(active_tasks(self.coalition), Ok(0)) {
                 thread::sleep(Duration::from_millis(5));
@@ -268,9 +295,15 @@ impl Job {
             // well as children that raced our process list. Only zero proves drain.
             let remaining = active_tasks(self.coalition);
             if matches!(remaining, Ok(0)) && self.exit_status()?.is_some() {
-                return self.service.unload();
+                self.service.unload()?;
+                return Ok(match self.exit.and_then(|exit| exit.signal()) {
+                    Some(libc::SIGTERM) => terminated,
+                    Some(libc::SIGKILL) => killed,
+                    _ => false,
+                });
             }
-            let signaled = signal_members(self.signal, self.coalition, libc::SIGKILL);
+            let signaled = self.signal_members(libc::SIGKILL);
+            killed |= matches!(signaled, Ok(true));
             if Instant::now() >= deadline {
                 let detail = remaining.err().or_else(|| signaled.err());
                 let message = "Could not verify workspace command descendants stopped";
@@ -349,7 +382,7 @@ fn process_info<T>(pid: i32, flavor: i32) -> io::Result<T> {
     Ok(unsafe { info.assume_init() })
 }
 
-fn process_coalition(pid: i32) -> io::Result<u64> {
+pub(super) fn process_coalition(pid: i32) -> io::Result<u64> {
     let info: [u64; 5] = process_info(pid, PID_COALITION)?;
     Ok(info[0])
 }
@@ -398,20 +431,6 @@ fn members(coalition: u64) -> io::Result<impl Iterator<Item = i32>> {
         .into_iter()
         .take(count as usize)
         .filter(move |&pid| pid > 1 && process_coalition(pid).ok() == Some(coalition)))
-}
-
-fn signal_members(signal: Signal, coalition: u64, value: i32) -> io::Result<()> {
-    for pid in members(coalition)? {
-        let Ok(identity) = process_identity(pid) else {
-            continue;
-        };
-        if process_coalition(pid).ok() == Some(coalition) {
-            // An exec or exit can invalidate the token. The next pass will
-            // cover anything still alive, up to the cleanup deadline.
-            let _ = signal_process(signal, pid, identity.pid_version, value);
-        }
-    }
-    Ok(())
 }
 
 unsafe extern "C" {

@@ -363,7 +363,7 @@ fn wrap_sandbox(
     mode: SandboxMode,
     socket: Option<&Path>,
     loopback: Option<&loopback::Paths>,
-    local_dev: Option<&LocalDevPolicy>,
+    direct: Option<&str>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let quote =
@@ -403,7 +403,7 @@ fn wrap_sandbox(
         )
     });
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
-    let direct = local_dev.map(LocalDevPolicy::profile).unwrap_or_default();
+    let direct = direct.unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
     // absent for workspace builds and the broker's sandboxed curl client.
     let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
@@ -797,6 +797,16 @@ fn capture(
         .map(|grant| loopback::Paths::new(grant, root))
         .transpose()
         .map_err(|e| format!("Cannot prepare loopback sockets: {e}"))?;
+    #[cfg(target_os = "macos")]
+    let mut local_dev = prepared
+        .local_dev
+        .as_ref()
+        .map(|(rule, _)| local_dev::Session::prepare(rule, root, cancel))
+        .transpose()?;
+    #[cfg(target_os = "macos")]
+    let direct = local_dev.as_ref().map(local_dev::Session::profile);
+    #[cfg(not(target_os = "macos"))]
+    let direct: Option<String> = None;
     let mut temporary = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
@@ -853,7 +863,7 @@ fn capture(
                 mode,
                 broker.map(|(socket, _)| socket),
                 paths.as_ref(),
-                prepared.local_dev.as_ref().map(|(rule, _)| rule.as_ref()),
+                direct.as_deref(),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -877,7 +887,9 @@ fn capture(
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
         }
-        if prepared.local_dev.is_some() {
+        #[cfg(target_os = "macos")]
+        if let Some(session) = &local_dev {
+            session.configure(&mut command);
             // Homebrew Node otherwise tries to read a host OpenSSL config
             // outside the sandbox before npm can start the project script.
             command.env("OPENSSL_CONF", "/dev/null");
@@ -921,12 +933,10 @@ fn capture(
         .transpose()
         .map_err(|e| format!("Cannot start approved loopback relay; command not run: {e}"))?;
     #[cfg(target_os = "macos")]
-    let mut local_dev = if let Some((rule, _)) = &prepared.local_dev {
+    if let Some(session) = &mut local_dev {
         let (_, job) = job.as_ref().ok_or("Direct TCP requires a workspace job")?;
-        Some(local_dev::Session::prepare(rule, job, cancel)?)
-    } else {
-        None
-    };
+        session.attach(job);
+    }
     // Refuse to launch if the submitted path no longer resolves to the approved executable.
     let executable_check = prepared.check_executable();
     if cancel.is_canceled() {
@@ -1099,6 +1109,8 @@ fn capture(
     }
     #[cfg(test)]
     boundary("cleanup");
+    #[cfg(target_os = "macos")]
+    let mut host_stopped_leader = false;
     let (exit, cleanup_error) = match &mut child {
         RunningCommand::Local(child) => {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -1119,7 +1131,10 @@ fn capture(
                     );
                 }
             }
-            let cleanup = job.stop(verification.is_some()).err();
+            let cleanup = job
+                .stop(verification.is_some())
+                .map(|sent| host_stopped_leader = sent)
+                .err();
             (job.exit_status(), cleanup)
         }
     };
@@ -1178,13 +1193,13 @@ fn capture(
         result["http_status"] = json!(status);
         result["body_matched"] = json!(matched);
         if state.is_none() && io_error.is_none() {
-            if status == 200 && matched {
-                result["status"] = json!("passed");
-            } else {
+            if status != 200 || !matched {
                 result["status"] = json!("failed");
                 io_error = Some(format!(
                     "Expected HTTP 200 and configured body text, got HTTP {status}, body matched: {matched}"
                 ));
+            } else if host_stopped_leader {
+                result["status"] = json!("passed");
             }
         }
     }
