@@ -243,16 +243,19 @@ and explicitly denies both `network-bind` and the `bind` system call.
 Test mode adds `remote tcp "localhost:PORT"` for outbound TCP, including
 other services on this Mac using that port.
 
-Before launching, Cognix reserves both wildcard sockets without port reuse,
-checks for conflicting loopback listeners and creates two private Unix
-sockets outside the project. Failure prevents launch. The sandbox can read
-the private directory and connect to those two paths. Each path selects
-one fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer
-PID against the job coalition, binds the approved port and passes one TCP
-descriptor with `SCM_RIGHTS`. No client-supplied address reaches the host.
-Once the loopback socket is bound and sent, the host releases that family's
-wildcard reservation. Leaving it bound would make connections time out
-after the listener closes. The hook acknowledges receipt and waits for EOF
+Before launch, Cognix checks the port by binding both wildcard and loopback
+addresses for each IP family. It releases all four sockets before startup
+so an availability check on an unused port gets a connection refusal.
+On macOS a bound wildcard socket can make that check time out.
+
+Cognix also creates two private Unix sockets outside the project before
+launch. Failure of either step prevents launch. The sandbox can read the
+private directory and connect to those two paths. Each path selects one
+fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer PID
+against the job coalition and repeats both binds for that family to detect
+late conflicts. It holds the wildcard only through the loopback bind and
+passes the loopback descriptor with `SCM_RIGHTS`. No client-supplied address
+reaches the host. The hook acknowledges receipt and waits for EOF
 on the Unix socket. The host drops its TCP descriptor before sending EOF,
 so the application controls listener shutdown. Each address can be claimed
 once per command.

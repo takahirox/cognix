@@ -14,6 +14,29 @@ are historical evidence only. They are not Rust test results.
 
 ## Direct local TCP (Issue #60)
 
+### Port availability during startup in PR #61
+
+Tested the revision of `99f5abf` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The tested Git object
+IDs are `49d651483652` for `src`, `5c596ddfc110` for `tests` and
+`c11cb7a6cea2` for `build.rs`.
+
+Before the fix, the [Python integration test](../tests/local_dev.rs) timed
+out after 600 ms checking `127.0.0.1` before binding. With the
+[shorter reservations](implementation.md#direct-local-tcp), both
+`127.0.0.1` and `::1` returned `ConnectionRefusedError` before startup.
+All 12 local development tests passed in three consecutive runs of
+`cargo test --locked --test local_dev`.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. Python and npm servers returned HTTP 200 and the expected body. After checking availability, the Python test started its own server, verified the response, closed the listener and exited 0. Source and script comparisons passed. |
+| AC2 | Pass. CLI, exact command, default sandbox and all six relay tests passed. |
+| AC3 | Pass. Approval evidence, session refusals, denied origins and Ollama port exclusions passed. |
+| AC4 | Pass. Both loopback families worked. Native binds, LAN access to the listener, off-host and unrelated-port connections and protected file access were denied. |
+| AC5 | Pass. Occupied ports prevented launch. A wildcard bind during startup blocked handoff with an address-in-use error. A late unrelated listener received no HTTP request. Shutdown, failure, cancellation, timeout, overflow and port reuse checks passed. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed. The full suite reported 201 passes, zero failures and one existing model evaluation ignored. |
+
 ### Session refusals and listener shutdown in PR #61
 
 Tested the revision of `35e6413` on Apple Silicon macOS 27.2.1 with Rust
