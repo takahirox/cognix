@@ -74,10 +74,22 @@ impl LocalDevPolicy {
         }
     }
 
-    pub(crate) fn check(&self, denied: &[String], ollama_port: u16) -> Result<(), String> {
+    pub(crate) fn check(
+        &self,
+        denied: &[String],
+        ollama_port: u16,
+        mut refused_ports: impl Iterator<Item = u16>,
+    ) -> Result<(), String> {
         let port = self.port.get();
         if port == 11434 || port == ollama_port {
             return Err("Direct TCP on the Ollama port is prohibited".into());
+        }
+        // A raw client can replay any refused request on this port. Serve
+        // mode instead checks the one exact GET performed by the host.
+        if matches!(self.mode, Mode::Test {}) && refused_ports.any(|p| p == port) {
+            return Err(format!(
+                "Direct TCP port {port} conflicts with a previously refused request in this session"
+            ));
         }
         // Seatbelt cannot distinguish host aliases or HTTP from HTTPS.
         for origin in denied {

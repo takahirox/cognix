@@ -297,7 +297,9 @@ cognix --allow-local-dev '{"argv":["npm","test"],"port":3000,"mode":"test"}' \
 
 Both modes let other programs on this Mac reach the listener. Test mode also
 allows the command and children to exchange arbitrary TCP data with local
-services on that port. Use a trusted project. For stricter isolation use
+services on that port. Refusing an HTTP(S) request blocks test mode on
+that port for the rest of the session, since raw TCP cannot filter requests.
+Use a trusted project. For stricter isolation use
 the [port-scoped relay](#test-a-loopback-server-on-macos).
 
 Cognix uses Python's `sitecustomize` and Node's `--require` startup hooks to

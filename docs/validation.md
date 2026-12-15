@@ -14,6 +14,35 @@ are historical evidence only. They are not Rust test results.
 
 ## Direct local TCP (Issue #60)
 
+### Session refusals and listener shutdown in PR #61
+
+Tested the revision of `35e6413` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. The Git object IDs
+are `e67918c18f15` for `src`, `c1bf9b6853ca` for `tests` and `c11cb7a6cea2`
+for `build.rs`.
+
+The [regressions](../tests/local_dev.rs) first reproduced both failures.
+Test mode reached review after a GET refusal, and Python reconnected after
+closing its server. Releasing just the host's TCP descriptor left a wildcard
+reservation that made the connection time out. With the [revised handoff](implementation.md#direct-local-tcp),
+the same test received `ConnectionRefusedError` before exiting.
+
+The review reported `AddrInUse` on rebind after an HTTP mismatch. During
+parallel stress testing, a fixture also lost port 50060 before its first
+launch. The original conflict's owner was unknown. To avoid competing with
+ephemeral clients (49152–65535 on this Mac), the fixtures now check distinct
+ports in 20000–39999. Cleanup checks require connection refusal and a
+successful bind on the same port without retries.
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The unchanged Python and npm apps returned HTTP 200 with the expected body. The Python test served its own request, closed the listener and exited 0. Source and script comparisons passed. |
+| AC2 | Pass. CLI restrictions, exact argv checks, default sandbox behavior and all six relay tests passed. |
+| AC3 | Pass. A refused GET blocked the broker retry, same-port test grant and matching serve probe before review or launch. A different port reached review. Origin, Ollama and approval evidence checks passed. |
+| AC4 | Pass. IPv4 and IPv6 loopback worked. Native binds including wildcard and LAN addresses, inbound access via this Mac's LAN address, off-host and unrelated-port connections and protected file access failed as expected. |
+| AC5 | Pass. The 11 local development tests passed in 15 consecutive parallel runs, including immediate port reuse after HTTP mismatch, abnormal exit, cancellation, timeout and overflow. Occupied ports and late listeners never produced success. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed. Default parallel `cargo test --locked --all-targets` passed 200 tests with one existing model evaluation ignored. |
+
 ### Review fixes for PR #61
 
 Tested the revision of `252df1f` on Apple Silicon macOS 27.2.1 with Rust

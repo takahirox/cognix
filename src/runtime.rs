@@ -56,7 +56,7 @@ pub struct Runtime {
     #[cfg(test)]
     brave_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
-    denied_requests: BTreeSet<String>,
+    denied_requests: HashMap<String, u16>,
     auto_denied: bool,
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
@@ -276,7 +276,7 @@ impl Runtime {
             #[cfg(test)]
             brave_fixture_endpoint: None,
             human_decisions: vec![],
-            denied_requests: BTreeSet::new(),
+            denied_requests: HashMap::new(),
             auto_denied: false,
             cancel,
             allowed_commands: vec![],
@@ -783,7 +783,11 @@ impl Runtime {
             prepared.enable_broker()?;
         }
         if let Some(rule) = local_dev {
-            rule.check(&self.denied_network_origins, self.ollama_port)?;
+            rule.check(
+                &self.denied_network_origins,
+                self.ollama_port,
+                self.denied_requests.values().copied(),
+            )?;
             if let Some(probe) = rule.probe()? {
                 self.check_network_request(&probe)?;
             }
@@ -809,7 +813,7 @@ impl Runtime {
         {
             return Err(format!("Network destination {origin} is explicitly denied"));
         }
-        if self.denied_requests.contains(&fetch.request_id()) {
+        if self.denied_requests.contains_key(&fetch.request_id()) {
             return Err("This HTTP(S) request was previously refused in this session".into());
         }
         Ok(())
@@ -1108,7 +1112,8 @@ impl Runtime {
     fn record_refusal(&mut self, fetch: Option<&Fetch>) {
         // Both GET paths share the canonical URL. Exa requests also bind the query body.
         if let Some(fetch) = fetch {
-            self.denied_requests.insert(fetch.request_id());
+            self.denied_requests
+                .insert(fetch.request_id(), fetch.port());
         } else {
             self.auto_denied = self.approval_mode == ApprovalMode::Auto;
         }

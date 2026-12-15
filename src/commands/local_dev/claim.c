@@ -27,6 +27,12 @@ static int receive_fd(int channel) {
         header->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
     int fd;
     memcpy(&fd, CMSG_DATA(header), sizeof(fd));
+    // Confirm receipt and wait for the host to drop its copy.
+    byte = 1;
+    if (send(channel, &byte, 1, MSG_NOSIGNAL) != 1 || recv(channel, &byte, 1, 0) != 0) {
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 

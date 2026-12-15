@@ -55,6 +55,7 @@ if __name__ == '__main__':
     const TEST: &str = r#"
 from app import Handler, HTTPServer
 from http.client import HTTPConnection
+from socket import create_connection
 from threading import Thread
 import sys
 with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
@@ -66,14 +67,52 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
     assert response.status == 200 and response.read() == b'hello from the project'
     worker.join()
     print('HTTP 200 OK')
+try:
+    with create_connection(server.server_address, timeout=2):
+        raise AssertionError('listener survived server_close')
+except ConnectionRefusedError:
+    pass
 "#;
 
     fn listener() -> TcpListener {
         TcpListener::bind(("127.0.0.1", 0)).unwrap()
     }
+
     fn port() -> u16 {
-        listener().local_addr().unwrap().port()
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // These ports must stay available between launches. Port zero picks
+        // from the same ephemeral range as parallel clients on macOS. Give
+        // each test a distinct candidate below that range, offset per run.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let start = (std::process::id() % 1000) * 20;
+        for _ in 0..100 {
+            let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+            let port = 20_000 + ((start + offset) % 20_000) as u16;
+            if TcpListener::bind(("127.0.0.1", port)).is_ok()
+                && TcpListener::bind(("::1", port)).is_ok()
+            {
+                return port;
+            }
+        }
+        panic!("no available loopback test port");
     }
+
+    #[track_caller]
+    fn assert_port_reusable(port: u16) {
+        use std::net::{Ipv4Addr, TcpStream};
+
+        let address = (Ipv4Addr::LOCALHOST, port).into();
+        assert_eq!(
+            TcpStream::connect_timeout(&address, Duration::from_millis(250))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::ConnectionRefused,
+            "{address}"
+        );
+        TcpListener::bind(address).unwrap_or_else(|e| panic!("cannot reuse {address}: {e}"));
+    }
+
     fn serve(argv: &Value, port: u16) -> Value {
         json!({"argv":argv,"port":port,"mode":"serve","path":"/ready","expect":"hello from the project"})
     }
@@ -158,7 +197,7 @@ require('node:http').createServer((req, res) => {{
             package
         );
         assert_eq!(fs::read_to_string(root.join("server.cjs")).unwrap(), server);
-        TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_port_reusable(port);
     }
 
     #[test]
@@ -224,17 +263,17 @@ require('node:http').createServer((req, res) => {{
     }
 
     #[test]
-    fn refused_get_blocks_broker_retry_and_serve_probe_before_review() {
+    fn refused_get_blocks_broker_retry_and_conflicting_tcp_grants_before_review() {
         let project = tempfile::tempdir().unwrap();
         let port = port();
         let argv = json!(["touch", "launched"]);
-        let mut rt = runtime(project.path(), &serve(&argv, port));
+        let test = json!({"argv":argv,"port":port,"mode":"test"});
+        let mut rt = runtime(project.path(), &test);
         rt.approve = Box::new(|_, _| false);
         let get = json!(["curl", format!("http://127.0.0.1:{port}/ready")]);
         assert_eq!(run(&mut rt, &get)["status"], "denied");
         rt.approve = Box::new(|_, _| panic!("refused request reached review"));
-        for retry in [&get, &argv] {
-            let result = run(&mut rt, retry);
+        let assert_refused = |result: Value| {
             assert_eq!(result["executed"], false, "{result}");
             assert!(
                 result["error"]
@@ -242,7 +281,16 @@ require('node:http').createServer((req, res) => {{
                     .unwrap()
                     .contains("previously refused")
             );
-        }
+        };
+        assert_refused(run(&mut rt, &get));
+        assert_refused(run(&mut rt, &argv));
+        rt.local_dev = Some(serve(&argv, port).to_string().parse().unwrap());
+        assert_refused(run(&mut rt, &argv));
+        // The refusal must not suppress review of a different port.
+        rt.approve = Box::new(|_, _| false);
+        let other = json!({"argv":argv,"port":8080,"mode":"test"});
+        rt.local_dev = Some(other.to_string().parse().unwrap());
+        assert_eq!(run(&mut rt, &argv)["status"], "denied");
         assert!(!project.path().join("launched").exists());
     }
 
@@ -428,7 +476,7 @@ with socket.socket() as s:
             assert_eq!(result["http_status"], status);
             assert_eq!(result["body_matched"], matched);
             assert_eq!(result["server_stopped"], true);
-            TcpListener::bind(("127.0.0.1", port)).unwrap();
+            assert_port_reusable(port);
         }
     }
 
@@ -469,7 +517,7 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
                 assert_eq!(result["http_status"], 200);
                 assert_eq!(result["body_matched"], true);
             }
-            TcpListener::bind(("127.0.0.1", port)).unwrap();
+            assert_port_reusable(port);
         }
     }
 
@@ -526,7 +574,7 @@ time.sleep(15)
             }
             assert_eq!(result["status"], status, "{result}");
             assert!(ready.exists(), "{result}");
-            TcpListener::bind(("127.0.0.1", port)).unwrap();
+            assert_port_reusable(port);
         }
     }
 

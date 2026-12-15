@@ -5,11 +5,15 @@ use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Socket, Type};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     os::{
         fd::AsRawFd,
-        unix::{fs::PermissionsExt, net::UnixListener},
+        unix::{
+            fs::PermissionsExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     path::Path,
     process::Command,
@@ -22,17 +26,29 @@ type Response = (u16, bool);
 type Probe = thread::JoinHandle<Result<Response, String>>;
 
 struct Endpoint {
-    channel: UnixListener,
     address: SocketAddr,
-    // Keep a host reference through job drain. Releasing our last reference
-    // during the handoff caused intermittent aborted accepts on Darwin.
-    bound: Option<Socket>,
+    handoff: Handoff,
+}
+
+enum Handoff {
+    // Reserve wildcard binds only until the loopback socket is bound.
+    // Keeping the guard after application close makes connects hang on Darwin.
+    Available {
+        listener: UnixListener,
+        _guard: Socket,
+    },
+    // Keep the socket alive until recvmsg succeeds on Darwin. Fields drop
+    // in declaration order so EOF tells the hook it now owns the only copy.
+    Pending {
+        _socket: Socket,
+        channel: UnixStream,
+    },
+    Complete,
 }
 
 pub(in crate::commands) struct Session {
     directory: tempfile::TempDir,
     endpoints: [Endpoint; 2],
-    _guards: [Socket; 2],
     rule: LocalDevPolicy,
     coalition: Option<u64>,
     cancel: Cancellation,
@@ -47,10 +63,8 @@ impl Session {
     ) -> Result<Self, String> {
         let port = rule.port.get();
         // Prevent a competing wildcard listener from taking the port.
-        let guards = [
-            reserve((Ipv4Addr::UNSPECIFIED, port).into())?,
-            reserve((Ipv6Addr::UNSPECIFIED, port).into())?,
-        ];
+        let guard4 = reserve((Ipv4Addr::UNSPECIFIED, port).into())?;
+        let guard6 = reserve((Ipv6Addr::UNSPECIFIED, port).into())?;
         let v4 = (Ipv4Addr::LOCALHOST, port).into();
         let v6 = (Ipv6Addr::LOCALHOST, port).into();
         // Detect existing listeners without contacting them. Bind again when
@@ -80,16 +94,18 @@ impl Session {
                 dir.join("claim.node"),
                 include_bytes!(concat!(env!("OUT_DIR"), "/claim.node")),
             )?;
-            let endpoint = |name: &str, address| -> io::Result<_> {
+            let endpoint = |name: &str, address, guard| -> io::Result<_> {
                 let socket = UnixListener::bind(dir.join(name))?;
                 socket.set_nonblocking(true)?;
                 Ok(Endpoint {
-                    channel: socket,
                     address,
-                    bound: None,
+                    handoff: Handoff::Available {
+                        listener: socket,
+                        _guard: guard,
+                    },
                 })
             };
-            let endpoints = [endpoint("v4", v4)?, endpoint("v6", v6)?];
+            let endpoints = [endpoint("v4", v4, guard4)?, endpoint("v6", v6, guard6)?];
             Ok((directory, endpoints))
         };
         let (directory, endpoints) = prepare()
@@ -97,7 +113,6 @@ impl Session {
         Ok(Self {
             directory,
             endpoints,
-            _guards: guards,
             rule: rule.clone(),
             coalition: None,
             cancel: cancel.child(),
@@ -151,7 +166,20 @@ impl Session {
             .coalition
             .ok_or("Direct TCP requires a workspace job")?;
         for endpoint in &mut self.endpoints {
-            let stream = match endpoint.channel.accept() {
+            let listener = match &mut endpoint.handoff {
+                Handoff::Available { listener, .. } => listener,
+                Handoff::Pending { channel, .. } => {
+                    let mut ack = [0];
+                    match channel.read(&mut ack) {
+                        Ok(1) if ack == [1] => endpoint.handoff = Handoff::Complete,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        _ => return Err("Loopback socket receipt was not confirmed".into()),
+                    }
+                    continue;
+                }
+                Handoff::Complete => continue,
+            };
+            let stream = match listener.accept() {
                 Ok((stream, _)) => stream,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
@@ -163,10 +191,9 @@ impl Session {
             if pid <= 1 || workspace::process_coalition(pid).ok() != Some(coalition) {
                 continue;
             }
-            if endpoint.bound.is_some() {
-                // Refuse a second bind without sharing a listener across apps.
-                continue;
-            }
+            stream
+                .set_nonblocking(true)
+                .map_err(|e| format!("Cannot configure socket handoff: {e}"))?;
             let socket = reserve(endpoint.address)?;
             // SAFETY: both descriptors remain live for the nonblocking send.
             if !unsafe { cognix_send_socket(fd, socket.as_raw_fd()) } {
@@ -175,7 +202,10 @@ impl Session {
                     io::Error::last_os_error()
                 ));
             }
-            endpoint.bound = Some(socket);
+            endpoint.handoff = Handoff::Pending {
+                _socket: socket,
+                channel: stream,
+            };
         }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {

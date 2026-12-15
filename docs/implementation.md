@@ -227,7 +227,10 @@ The [local development policy](../src/commands/local_dev.rs) accepts one
 [CLI rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
 Raw TCP cannot enforce HTTP origin or hostname distinctions. Reject any
 `deny_network` origin using the port, including implicit 80 or 443, plus
-11434 and the actual Ollama port. The direct exception uses the ordinary
+11434 and the actual Ollama port. The runtime records the effective port
+with each session refusal. Before review, it rejects test mode on any such
+port because the client could replay the refused request.
+The direct exception uses the ordinary
 workspace launcher, filesystem checks, descriptor isolation and resource
 coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
 can start without reading its host configuration.
@@ -247,8 +250,12 @@ the private directory and connect to those two paths. Each path selects
 one fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer
 PID against the job coalition, binds the approved port and passes one TCP
 descriptor with `SCM_RIGHTS`. No client-supplied address reaches the host.
-The host retains its copy through cleanup to avoid aborted accepts on
-Darwin. Each address can be claimed once per command.
+Once the loopback socket is bound and sent, the host releases that family's
+wildcard reservation. Leaving it bound would make connections time out
+after the listener closes. The hook acknowledges receipt and waits for EOF
+on the Unix socket. The host drops its TCP descriptor before sending EOF,
+so the application controls listener shutdown. Each address can be claimed
+once per command.
 
 Cognix sets `PYTHONPATH` for a [Python startup hook](../src/commands/local_dev/sitecustomize.py)
 and `NODE_OPTIONS` for a [Node preload](../src/commands/local_dev/listen.cjs).
