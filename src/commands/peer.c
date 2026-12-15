@@ -3,6 +3,8 @@
 #include <libproc.h>
 #include <netinet/in.h>
 #include <stdbool.h>
+#include <string.h>
+#include <sys/un.h>
 #include <sys/proc_info.h>
 
 bool cognix_accepted_tcp(int pid, int fd, uint16_t server, uint16_t client) {
@@ -17,4 +19,27 @@ bool cognix_accepted_tcp(int pid, int fd, uint16_t server, uint16_t client) {
            ip->insi_lport == htons(server) && ip->insi_fport == htons(client) &&
            ip->insi_laddr.ina_46.i46a_addr4.s_addr == htonl(INADDR_LOOPBACK) &&
            ip->insi_faddr.ina_46.i46a_addr4.s_addr == htonl(INADDR_LOOPBACK);
+}
+
+// A Unix connection carries one descriptor, never request-supplied addresses.
+int cognix_peer_pid(int fd) {
+    pid_t pid = 0;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) || len != sizeof(pid))
+        return -1;
+    return pid;
+}
+
+bool cognix_send_socket(int fd, int socket) {
+    char byte = 0;
+    struct iovec data = { &byte, 1 };
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr msg = { .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
+    struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(header), &socket, sizeof(socket));
+    return sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == 1;
 }

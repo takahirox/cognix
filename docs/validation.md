@@ -14,6 +14,33 @@ are historical evidence only. They are not Rust test results.
 
 ## Direct local TCP (Issue #60)
 
+### Review fixes for PR #61
+
+Tested the revision of `252df1f` on Apple Silicon macOS 27.2.1 with Rust
+1.94.0, Python 3.15.3, Node 26.12.1 and npm 11.20.0. Git object IDs are
+`5da60ec98edb` for `src`, `d85c7725fc89` for `tests` and `c11cb7a6cea2`
+for `build.rs`. The [sandbox fixtures](../tests/local_dev.rs) use real
+workspace jobs and the [host socket handoff](implementation.md#direct-local-tcp).
+
+| Criterion | Result and evidence |
+| --- | --- |
+| AC1 | Pass. The unchanged Python server returned HTTP 200 and the expected body twice. The integration test started a server and client on the same port and exited 0. The npm fixture also returned HTTP 200 and the expected body. File comparisons passed for the scripts, sources and manifest. |
+| AC2 | Pass. The CLI, exact argv, refusal, read-only, full-access and existing relay tests passed. |
+| AC3 | Pass. Refusing the GET to `/ready` blocked both a broker retry and a serve command before further review or execution. Origin and Ollama denials, manual preview and automatic review evidence passed. |
+| AC4 | Pass. Bypassing the Python hook with native binds returned `EPERM` for loopback, wildcard, assigned LAN and IPv4-mapped addresses even with both reuse flags. No LAN addresses were reserved. IPv4 and IPv6 loopback connections succeeded on host-bound sockets. The LAN connection, implicit bind, UDP, alternate port, off-host connection, serve-mode TCP client, Git read and outside write failed. |
+| AC5 | Pass. Exit 17 after a response or in a SIGTERM handler and a self-sent SIGTERM all failed. Normal host shutdown passed. Startup, response mismatch, occupied port, late listener, cancellation, timeout, overflow, descendant cleanup and port reuse checks passed. |
+| AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with 200 tests, zero failures and one existing model evaluation ignored. |
+
+The LAN test used the Mac's own non-loopback address. No second device or
+live interface reconfiguration was used. The bind denial is independent of
+the interface list. During development, releasing the host descriptor at
+handoff caused intermittent aborted accepts. Keeping it through cleanup
+passed five consecutive runs of the local development suite. This limits
+each command to one listener per family. The tested hooks support Python
+and Node. No external framework project was tested.
+
+### Earlier implementation before review
+
 Validated the implementation based on `93a70d5` on Apple Silicon macOS
 27.2.1 with Homebrew Rust 1.94.0 and Python 3.15.3. The tested Git tree
 IDs are `7a385a8e9694` for `src` and `e0d76bc6aa26` for `tests`.
@@ -30,8 +57,8 @@ responses.
 | AC5 | Pass. Pre-existing IPv4 and IPv6 listeners prevented launch and received no probes. A racing listener received no HTTP bytes. Startup exits 0 and 17, HTTP 404 and wrong text failed. Cancellation, timeout and output overflow stopped stalled descendants and released the port. |
 | AC6 | Pass. The [repository checks](../README.md#check-and-build) passed with rustfmt, all-target Clippy with warnings denied, 197 tests passed, zero failed, one existing local model evaluation ignored, documentation checks, whitespace checks and the locked release build. |
 
-The LAN probe used the Mac's own non-loopback address. Interface changes
-during execution are outside the [supported boundary](implementation.md#direct-local-tcp).
+The LAN probe used the Mac's own non-loopback address. That implementation
+assumed stable interfaces throughout execution.
 No second device was used.
 
 Optional validation used a disposable Node 26.12.1 project with npm 11.20.0.

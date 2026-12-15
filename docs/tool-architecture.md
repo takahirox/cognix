@@ -382,7 +382,7 @@ mode and any HTTP expectation. No model argument, allowlist entry, failure or
 retry adds this permission. A different argv retains its normal sandbox.
 Only reviewed `workspace-write` commands qualify, including otherwise exempt
 inspections. The host rejects conflicts with the relay, broker, configured
-origin denials and inference ports before approval.
+origin denials, refused serve GETs and inference ports before approval.
 
 The prepared command carries the scope into the preview, automatic reviewer
 and `result.local_dev`. It distinguishes incoming TCP from the additional
@@ -391,10 +391,12 @@ cover descendants. In serve mode the host owns the GET, response checks and
 shutdown. In test mode the project owns its client and runs to normal exit.
 Neither mode creates a persistent service or extends the model tool surface.
 
-[Direct local TCP](implementation.md#direct-local-tcp) combines Seatbelt port
-filters with host socket reservations. It assumes stable interface addresses
-during the command. The relay remains available for projects that can use
-Unix sockets and need a host-owned listener throughout execution.
+[Direct local TCP](implementation.md#direct-local-tcp) keeps the bind
+operation in the host. Seatbelt denies project binds throughout the job.
+Python and Node startup hooks obtain a TCP descriptor for a fixed loopback
+address and the approved port. The application accepts connections and
+exchanges bytes on that socket. The relay remains available for projects
+that can use Unix sockets and need a host-owned listener.
 
 ### Future Git inspection
 

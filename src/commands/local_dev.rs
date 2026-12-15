@@ -65,6 +65,15 @@ impl LocalDevPolicy {
         self.argv == argv
     }
 
+    pub(crate) fn probe(&self) -> Result<Option<Fetch>, String> {
+        match &self.mode {
+            Mode::Serve { path, .. } => {
+                Fetch::parse(&format!("http://127.0.0.1:{}{path}", self.port)).map(Some)
+            }
+            Mode::Test {} => Ok(None),
+        }
+    }
+
     pub(crate) fn check(&self, denied: &[String], ollama_port: u16) -> Result<(), String> {
         let port = self.port.get();
         if port == 11434 || port == ollama_port {
@@ -86,23 +95,12 @@ impl LocalDevPolicy {
         json!({
             "protocol":"tcp", "transport":"direct", "rule":self,
             "duration":"this command and descendants only", "timeout_ms":timeout.as_millis(),
-            "listener":"127.0.0.1 and ::1 on the selected port; other local programs can connect. Host reserves wildcard and interface binds. Changing network addresses can briefly expose a new interface. Use only on stable networks.",
+            "listener":"One listener each on 127.0.0.1 and ::1 on the selected port. All other local programs can connect. Cognix supplies loopback-bound TCP sockets through Python and Node startup hooks. The sandbox denies direct binds.",
             "client": match self.mode {
-                Mode::Serve { .. } => "No outbound command connections. Cognix checks HTTP 200 and body text on 127.0.0.1, then stops the server.",
+                Mode::Serve { .. } => "No outbound command connections over TCP. Cognix checks HTTP 200 and body text on 127.0.0.1, then stops the server.",
                 Mode::Test {} => "Raw TCP to this Mac on the selected port, including other local services that acquire that port. No HTTP filtering."
             }
         })
-    }
-
-    pub(super) fn profile(&self) -> String {
-        let endpoint = format!("localhost:{}", self.port);
-        let mut rules = format!(r#"(allow network-bind network-inbound (local tcp "{endpoint}"))"#);
-        if matches!(self.mode, Mode::Test {}) {
-            rules.push_str(&format!(
-                r#"(allow network-outbound (remote tcp "{endpoint}"))"#
-            ));
-        }
-        rules
     }
 }
 

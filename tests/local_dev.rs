@@ -131,6 +131,37 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
         }
     }
     #[test]
+    fn unchanged_node_server_uses_the_bound_socket() {
+        if !Path::new("/opt/homebrew/bin/npm").is_file() {
+            return;
+        }
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let port = port();
+        let package = r#"{"scripts":{"dev":"node server.cjs"}}"#;
+        let server = format!(
+            r#"
+require('node:http').createServer((req, res) => {{
+    res.end('hello from the project');
+}}).listen({port}, '127.0.0.1');
+"#
+        );
+        fs::write(root.join("package.json"), package).unwrap();
+        fs::write(root.join("server.cjs"), &server).unwrap();
+        let argv = json!(["npm", "run", "dev"]);
+        let result = run(&mut runtime(root, &serve(&argv, port)), &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["http_status"], 200);
+        assert_eq!(result["body_matched"], true);
+        assert_eq!(
+            fs::read_to_string(root.join("package.json")).unwrap(),
+            package
+        );
+        assert_eq!(fs::read_to_string(root.join("server.cjs")).unwrap(), server);
+        TcpListener::bind(("127.0.0.1", port)).unwrap();
+    }
+
+    #[test]
     fn direct_tcp_requires_host_rule_and_fresh_consent() {
         let project = tempfile::tempdir().unwrap();
         let argv = json!(["pwd"]);
@@ -193,6 +224,29 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
     }
 
     #[test]
+    fn refused_get_blocks_broker_retry_and_serve_probe_before_review() {
+        let project = tempfile::tempdir().unwrap();
+        let port = port();
+        let argv = json!(["touch", "launched"]);
+        let mut rt = runtime(project.path(), &serve(&argv, port));
+        rt.approve = Box::new(|_, _| false);
+        let get = json!(["curl", format!("http://127.0.0.1:{port}/ready")]);
+        assert_eq!(run(&mut rt, &get)["status"], "denied");
+        rt.approve = Box::new(|_, _| panic!("refused request reached review"));
+        for retry in [&get, &argv] {
+            let result = run(&mut rt, retry);
+            assert_eq!(result["executed"], false, "{result}");
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("previously refused")
+            );
+        }
+        assert!(!project.path().join("launched").exists());
+    }
+
+    #[test]
     fn occupied_port_never_runs_or_probes() {
         let project = tempfile::tempdir().unwrap();
         let argv = json!(["touch", "launched"]);
@@ -238,7 +292,7 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
         fs::write(
             root.join("probe.py"),
             r#"
-import errno, os, socket, sys, subprocess
+import _socket, errno, os, socket, sys, subprocess
 port, other, lan, outside, mode = sys.argv[1:]
 port = int(port)
 assert not any(k.startswith("COGNIX_") for k in os.environ)
@@ -246,12 +300,14 @@ for op in [lambda:open(outside+"/outside","w"),lambda:open(".git/config")]:
     try: op()
     except PermissionError: pass
     else: raise AssertionError("unexpected file access")
-for host in ["0.0.0.0","::","::ffff:0.0.0.0",lan,"::ffff:"+lan]:
+# Bypass the runtime hook. Even an unreserved address must fail at the kernel
+# boundary, independently of what interfaces existed at command startup.
+for host in ["127.0.0.1","::1","0.0.0.0","::","::ffff:0.0.0.0",lan,"::ffff:"+lan]:
     with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEPORT,1)
-        try: s.bind((host,port))
-        except OSError as e: assert e.errno in [errno.EPERM,errno.EADDRINUSE],e
+        try: _socket.socket.bind(s,(host,port))
+        except PermissionError as e: assert e.errno == errno.EPERM,e
         else: raise AssertionError("unexpected bind")
 for host,p,op in [("127.0.0.1",int(other),"connect"),("127.0.0.1",0,"bind"),
                   ("192.0.2.1",port,"connect"),("192.0.2.1",port,"bind")]:
@@ -274,9 +330,18 @@ if mode == "serve":
         except PermissionError: pass
         else: raise AssertionError("unexpected outbound TCP")
     sys.exit(subprocess.call([sys.executable,"app.py",str(port)]))
+with socket.socket(socket.AF_INET6) as s:
+    s.bind(("::1",port))
+    assert s.getsockname()[:2] == ("::1",port)
+    s.listen()
+    with socket.create_connection(("::1",port),timeout=2) as c:
+        conn,_ = s.accept()
+        with conn: conn.sendall(b"v6")
+        assert c.recv(2) == b"v6"
 with socket.socket() as s:
     s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
     s.bind(("127.0.0.1",port))
+    assert s.getsockname() == ("127.0.0.1",port)
     s.listen()
     open("listening","w").close()
     with socket.create_connection(("127.0.0.1",port),timeout=2) as c:
@@ -363,6 +428,47 @@ with socket.socket() as s:
             assert_eq!(result["http_status"], status);
             assert_eq!(result["body_matched"], matched);
             assert_eq!(result["server_stopped"], true);
+            TcpListener::bind(("127.0.0.1", port)).unwrap();
+        }
+    }
+
+    #[test]
+    fn matching_http_does_not_hide_server_failures() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::write(root.join("app.py"), APP).unwrap();
+        let port = port();
+        for mode in ["immediate", "shutdown", "self-signal"] {
+            let argv = json!([
+                PYTHON,
+                "-c",
+                r#"
+from app import Handler, HTTPServer
+import os, signal, sys
+with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
+    if sys.argv[2] == "shutdown":
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(17))
+        server.serve_forever()
+    server.handle_request()
+    if sys.argv[2] == "self-signal":
+        os.kill(os.getpid(), signal.SIGTERM)
+    sys.exit(17)
+"#,
+                port.to_string(),
+                mode
+            ]);
+            let result = run(&mut runtime(root, &serve(&argv, port)), &argv);
+            assert_eq!(result["status"], "failed", "{result}");
+            assert_eq!(
+                result["exit_code"],
+                if mode == "self-signal" { -15 } else { 17 },
+                "{result}"
+            );
+            assert_eq!(result["server_stopped"], true);
+            if mode == "shutdown" {
+                assert_eq!(result["http_status"], 200);
+                assert_eq!(result["body_matched"], true);
+            }
             TcpListener::bind(("127.0.0.1", port)).unwrap();
         }
     }
