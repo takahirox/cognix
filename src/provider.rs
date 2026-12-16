@@ -62,6 +62,11 @@ pub fn normalize(mut message: Value) -> Result<Value, Error> {
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
+// Ollama 0.40.22's promptTooLongMessage from llm/llama_server.go.
+const PROMPT_TOO_LONG: &str = "the prompt is longer than the context length currently available \
+    to the model; shorten the prompt, adjust the context length in settings, or use a model with \
+    a longer context length";
+
 pub struct Ollama {
     pub model: String,
     pub version: String,
@@ -528,7 +533,7 @@ impl Provider for Ollama {
         }
         let (status, response) = self.request_json("/api/chat", Some(json!({
             "model":self.model, "messages":messages, "tools":tools, "stream":false,
-            "truncate":false,
+            "truncate":false, "shift":false,
             "options":{"num_ctx":self.num_ctx,"num_predict":self.num_predict,"temperature":0}
         })), cancel).await?;
         // Chat errors can echo private prompt text. Never infer truncation from free text.
@@ -545,7 +550,8 @@ impl Provider for Ollama {
             if (status == StatusCode::BAD_REQUEST || status.is_success())
                 && matches!(
                     detail.trim(),
-                    "input length exceeds maximum context length"
+                    PROMPT_TOO_LONG
+                        | "input length exceeds maximum context length"
                         | "context length exceeded"
                         | "context overflow"
                 )

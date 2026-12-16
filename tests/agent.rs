@@ -1060,14 +1060,20 @@ async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
 }
 
 const OVERFLOW: &str = "input length exceeds maximum context length";
+// Ollama 0.40.22, llm/llama_server.go (promptTooLongMessage).
+const PROMPT_TOO_LONG: &str = "the prompt is longer than the context length currently available \
+    to the model; shorten the prompt, adjust the context length in settings, or use a model with \
+    a longer context length";
 
 #[tokio::test]
 async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
     for (http, error, steps, cancel, status, attempts) in [
         (400, OVERFLOW, 16, false, "context_limit", 2),
+        (400, PROMPT_TOO_LONG, 16, false, "context_limit", 2),
         (400, OVERFLOW, 1, false, "limit_reached", 1),
         (400, OVERFLOW, 16, true, "canceled", 1),
-        (429, OVERFLOW, 16, false, "limit_reached", 1),
+        (429, PROMPT_TOO_LONG, 16, false, "limit_reached", 1),
+        (500, PROMPT_TOO_LONG, 16, false, "error", 1),
         (400, "context deadline exceeded", 16, false, "error", 1),
     ] {
         let server = common::Server::new(move |_, _| common::Reply {
@@ -1102,7 +1108,7 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
         Reply::json(json!({"done":true,"message":calls(vec![read.clone()])})),
         Reply {
             status: 400,
-            ..Reply::json(json!({"error":OVERFLOW}))
+            ..Reply::json(json!({"error":PROMPT_TOO_LONG}))
         },
         Reply::json(
             json!({"done":true,"message":calls(vec![read, create("test.ts", "// next action")])}),
@@ -1121,6 +1127,10 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     assert_eq!(report["checks"][1]["result"]["status"], "not_run");
     assert_eq!(report["modified_files"], json!(["test.ts"]));
     let requests = server.requests.lock().unwrap();
+    for request in requests.iter() {
+        assert_eq!(request["body"]["truncate"], false);
+        assert_eq!(request["body"]["shift"], false);
+    }
     let rejected = &requests[1]["body"]["messages"];
     assert_eq!(rejected, &json!(&agent.messages[..4]));
     let retry = &requests[2]["body"]["messages"];
