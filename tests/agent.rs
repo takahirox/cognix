@@ -676,6 +676,43 @@ async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn length_retry_reclaims_measured_tool_growth_within_the_deletion_cap() {
+    // The initial estimate fits. Ollama then reports more growth than the
+    // estimate attributed to the tool result. Shortening it saves ~1040 bytes.
+    for (measured, expected) in [(7000, "final_answer"), (7300, "context_limit")] {
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"prompt_eval_count":5400,"eval_count":60,
+                "message":calls(vec![call("run_command", json!({"argv":["cat","file"]}))])}),
+            json!({"done":true,"done_reason":"length","prompt_eval_count":measured}),
+            json!({"done":true,"message":answer("finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (t, a) = setup(vec![]);
+        let output = "x".repeat(1470);
+        fs::write(t.path().join("file"), &output).unwrap();
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        let report = agent.run("Read file").await;
+        assert_eq!(report["status"], expected, "{:?}", report["diagnostics"]);
+        assert_eq!(report["checks"][0]["result"]["output"], output);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[1]["body"]["messages"], json!(&agent.messages[..4]));
+        if expected == "final_answer" {
+            assert_eq!(requests.len(), 3);
+            let retry = &requests[2]["body"]["messages"];
+            assert!(retry[0]["content"].as_str().unwrap().contains("cut off"));
+            let result: Value =
+                serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["compacted"], true);
+        } else {
+            assert_eq!(requests.len(), 2);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() {
     let server = common::Server::new(|_, request| {
         let response = match request["messages"].as_array().unwrap().len() {
@@ -977,6 +1014,46 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
     }
     assert_eq!(checks[2]["arguments"]["argv"], json!(["sh", "./append.sh"]));
     assert_eq!(checks[3]["arguments"]["argv"], json!(["cat", "./file"]));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
+    for (first, retry, allow) in [
+        ("record.sh", "alias.sh", true),
+        ("alias.sh", "record.sh", false),
+    ] {
+        let (t, mut agent) = setup(vec![]);
+        fs::write(t.path().join("record.sh"), "printf x >> saved\n").unwrap();
+        std::os::unix::fs::symlink("record.sh", t.path().join("alias.sh")).unwrap();
+        let mut approvals = [allow].into_iter();
+        agent.runtime.approve = Box::new(move |_, preview| {
+            let decision = approvals.next().expect("unexpected reapproval");
+            assert!(preview.contains(&format!("argv = {}", json!(["sh", first]))));
+            decision
+        });
+        let run = |path: &str| calls(vec![call("run_command", json!({"argv":["sh",path]}))]);
+        agent.provider.0.extend([
+            Ok(run(first)),
+            Err(Error::Length("Provider length".into())),
+            Ok(run(retry)),
+            Ok(answer("done")),
+        ]);
+        let report = agent.run("Append once").await;
+        assert_eq!(report["status"], "final_answer");
+        let checks = &report["checks"];
+        assert_eq!(checks[0]["arguments"]["argv"], json!(["sh", first]));
+        assert_eq!(checks[1]["arguments"]["argv"], json!(["sh", retry]));
+        assert_eq!(checks[1]["result"]["status"], "not_run");
+        assert_eq!(checks[1]["result"]["executed"], false);
+        if allow {
+            assert_eq!(checks[0]["result"]["status"], "passed");
+            assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+        } else {
+            assert_eq!(checks[0]["result"]["status"], "denied");
+            assert!(!t.path().join("saved").exists());
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
