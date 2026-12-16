@@ -1548,6 +1548,31 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn changing_control_operator_spacing_cannot_replay_a_failed_write() {
+    let root = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["sh", "-c", "printf x >> runs && exit 1"])),
+            call(
+                "run_command",
+                json!({"argv":["sh", "-c", "printf x >> runs&&exit 1"],"http_get":true}),
+            ),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Record one attempt").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
+    assert_eq!(fs::read_to_string(root.path().join("runs")).unwrap(), "x");
+    assert_eq!(checks[1]["result"]["status"], "not_run", "{report}");
+    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn auto_review_checks_actual_effects_and_capabilities() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("x.c"), "int x;").unwrap();
@@ -1688,6 +1713,10 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
             command(json!(["cat", "notes"])),
         ),
         (
+            command(json!(["sh", "-c", "(cat notes"])),
+            command(json!(["cat", "notes"])),
+        ),
+        (
             command(json!(["sh", "-c", "uname -s"])),
             command(json!(["/usr/bin/uname", "-s"])),
         ),
@@ -1725,7 +1754,7 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
         }
     }
     assert!(!root.path().join("out").exists());
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 8);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 9);
 }
 
 #[cfg(target_os = "macos")]
@@ -1799,7 +1828,7 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     let nested = format!("{}/nested?q=1&v=2", destination.url);
     let printed = format!("{}/printed?q=1&v=2", destination.url);
     let script = format!(
-        r#"base={0}; curl "$base/file"; curl "$1/download"
+        r#"base={0}; (curl "$base/file"); curl "$1/download"
            env bash -ec 'curl "{nested}"'
            echo "$(curl "$base/printed?q=1&v=2")"
            url='{assigned}'; exec /usr/bin/curl -s "$url" '{0}/dir/../file?q=1&v=2'"#,
@@ -1892,6 +1921,9 @@ async fn refused_shell_expansions_protect_matching_files_only() {
     fs::write(root.path().join("other.md"), "public").unwrap();
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Private file"}"#));
     let scripts = [
+        "(cat notes.txt)",
+        "(ls; cat notes.txt)",
+        r#"f=notes.txt; (f=other.md; (echo "(quoted)")); (cat "$f")"#,
         r#"cat "$PWD/notes.txt""#,
         "cat *.txt",
         r#"printf '%s' "$(cat notes.txt)""#,
@@ -2044,6 +2076,7 @@ async fn refused_shell_read_after_failed_cd_protects_the_original_directory() {
         "cd missing; cat notes",
         "cd src || cat notes",
         "cd missing && true; cat notes",
+        "(cd src); cat notes",
     ] {
         let mut agent = task(
             root.path(),
@@ -2061,7 +2094,7 @@ async fn refused_shell_read_after_failed_cd_protects_the_original_directory() {
         assert_eq!(checks[1]["result"]["executed"], false);
         assert_eq!(checks[2]["result"]["output"], "public", "{report}");
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
 }
 
 #[cfg(target_os = "macos")]
@@ -2109,6 +2142,34 @@ async fn refused_directory_inspections_are_scoped_to_the_operation_and_directory
         assert_eq!(checks[2]["result"]["status"], "passed", "{report}");
     }
     assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_listing_allows_directory_creation_and_independent_compilation() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    fs::write(root.path().join("a.c"), "int a;").unwrap();
+    let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"No listing"}"#));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["ls", "-la", "src/"])),
+            command(json!(["mkdir", "-p", "src/build"])),
+            command(json!(["clang", "-c", "a.c", "-o", "a.o"])),
+            command(json!(["ls", "./src"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Set up and compile the project").await;
+    let checks = &report["checks"];
+    for (index, status) in ["denied", "passed", "passed", "not_run"].iter().enumerate() {
+        assert_eq!(checks[index]["result"]["status"], *status, "{report}");
+    }
+    assert_eq!(checks[3]["result"]["executed"], false);
+    assert!(root.path().join("src/build").is_dir());
+    assert!(root.path().join("a.o").is_file());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]

@@ -1527,14 +1527,19 @@ impl Runtime {
             if effects.root_pwd && self.refused_commands().any(|old| old.root_pwd) {
                 return Some("This working directory check was already denied in this task");
             }
-            if effects
-                .targets
-                .iter()
-                .any(|(path, resolved)| self.refused_target(path, resolved.as_ref(), effects.kind))
-            {
-                return Some(
-                    "This command overlaps an already denied target. Continue independent work",
-                );
+            for (targets, kind) in [
+                (&effects.files, effects.kind),
+                (&effects.listings, Effect::List),
+            ] {
+                if targets
+                    .paths
+                    .iter()
+                    .any(|(path, resolved)| self.refused_target(path, resolved.as_ref(), kind))
+                {
+                    return Some(
+                        "This command overlaps an already denied target. Continue independent work",
+                    );
+                }
             }
         } else if name == "apply_patch"
             && args["path"].as_str().is_some_and(|path| {
@@ -1575,22 +1580,14 @@ impl Runtime {
         {
             return true;
         }
+        let path = self.root.join(target);
         self.refused_commands().any(|old| {
-            if effect == Effect::Inspect && old.kind == Effect::Delete {
+            if matches!(effect, Effect::Inspect | Effect::List) && old.kind == Effect::Delete {
                 return false;
             }
-            if old.unresolved_shell
-                || old.matches_pattern(&self.root.join(target))
-                || resolved.is_some_and(|file| old.matches_pattern(Path::new(&file.path)))
-            {
-                return true;
-            }
-            old.targets.iter().any(|(path, prior)| {
-                same(path)
-                    || prior.as_ref().is_some_and(|left| {
-                        same(&left.path) || resolved.is_some_and(|right| left.matches(right))
-                    })
-            })
+            old.unresolved_shell
+                || old.files.overlaps(&path, resolved, same)
+                || effect == Effect::List && old.listings.overlaps(&path, resolved, same)
         })
     }
 
