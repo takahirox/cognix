@@ -249,14 +249,7 @@ impl<P: Provider> Agent<P> {
                 };
                 self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
                 (self.activity)(&format!("Result: {}", result["status"]));
-                let refused = matches!(result["status"].as_str(), Some("denied" | "not_run"))
-                    || result["network_requests"]
-                        .as_array()
-                        .is_some_and(|requests| {
-                            requests
-                                .iter()
-                                .any(|r| matches!(r["status"].as_str(), Some("denied" | "not_run")))
-                        });
+                let refused = crate::action::was_refused(&result);
                 stopped |= stop_on_denial && refused;
                 if result["status"] == "canceled" && !stopped {
                     self.runtime.cancel.cancel();

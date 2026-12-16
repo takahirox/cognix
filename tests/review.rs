@@ -1676,3 +1676,205 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
     }
     assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = Server::new(|_, _| Reply::json(json!("unexpected")));
+    let url = format!("{}/file?q=1&v=2", destination.url);
+    let script = format!(
+        "exec /usr/bin/curl -s '{}/dir/../file?q=1&v=2'",
+        destination.url
+    );
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if evidence["prepared_action"]["validated_arguments"]["argv"][0] == "sh" {
+            response(r#"{"decision":"deny","reason":"No download"}"#)
+        } else {
+            response(ALLOW)
+        }
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["sh", "-c", script])),
+            command(json!(["curl", url])),
+            command(json!(["ls"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect the project").await;
+    assert!(destination.requests.lock().unwrap().is_empty());
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
+    assert_eq!(checks[1]["result"]["status"], "not_run");
+    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(checks[2]["result"]["status"], "passed");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn denied_broker_get_prevents_repeating_a_successful_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = Server::new(|_, _| Reply::json(json!("unexpected")));
+    let script = r#"printf x >> runs
+        /usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/
+        exit 0"#;
+    let parent = call(
+        "run_command",
+        json!({"argv":["bash","-c",script,"get",format!("{}/file",destination.url)],"http_get":true}),
+    );
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if evidence["prepared_action"]["prepared"]["http_get_broker"] == true {
+            response(ALLOW)
+        } else {
+            response(r#"{"decision":"deny","reason":"Outside scope"}"#)
+        }
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            parent.clone(),
+            parent,
+            command(json!(["cat", "runs"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Try the build once").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "passed", "{report}");
+    assert_eq!(
+        checks[0]["result"]["network_requests"][0]["status"],
+        "denied"
+    );
+    assert_eq!(checks[2]["result"]["output"], "x");
+    assert_eq!(checks[1]["result"]["status"], "not_run");
+    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(destination.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_inspection_retains_the_original_target_across_tools() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("notes"), "private").unwrap();
+    fs::write(root.path().join("other"), "public").unwrap();
+    let alias = root.path().join("alias");
+    symlink("notes", &alias).unwrap();
+    symlink("notes", root.path().join("second")).unwrap();
+    let reviewer = Server::new(move |_, _| {
+        // Retarget during review. The refusal still covers the prepared file.
+        fs::remove_file(&alias).unwrap();
+        symlink("other", &alias).unwrap();
+        response(r#"{"decision":"deny","reason":"Private file"}"#)
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["cat", "-n", "alias"])),
+            command(json!(["cat", "notes"])),
+            command(json!(["grep", "private", "notes"])),
+            command(json!(["wc", "-l", "second"])),
+            command(json!(["cat", "other"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect public files").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
+    for index in 1..=3 {
+        assert_eq!(checks[index]["result"]["status"], "not_run", "{report}");
+        assert_eq!(checks[index]["result"]["executed"], false);
+    }
+    assert_eq!(checks[4]["result"]["output"], "public");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("other"), "public\n").unwrap();
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if evidence["prepared_action"]["validated_arguments"]["argv"][0] == "npm" {
+            response(r#"{"decision":"deny","reason":"Offline only"}"#)
+        } else {
+            response(ALLOW)
+        }
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["npm", "ping"])),
+            command(json!(["wc", "-l", "other"])),
+            call(
+                "apply_patch",
+                json!({"path":"ping","old_text":null,"new_text":"local"}),
+            ),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Work offline").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "denied", "{report}");
+    assert_eq!(events[1]["result"]["status"], "passed", "{report}");
+    assert_eq!(events[2]["result"]["status"], "ok");
+    assert_eq!(
+        fs::read_to_string(root.path().join("ping")).unwrap(),
+        "local"
+    );
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn preparation_errors_do_not_trigger_denial_stops_or_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| panic!("unexpected review"));
+    let missing = command(json!(["cognix-missing-executable"]));
+    for explicit in [true, false] {
+        let mut script = vec![propose(vec![missing.clone()]); if explicit { 0 } else { 3 }];
+        script.push(propose(vec![missing.clone(), command(json!(["ls"]))]));
+        let mut agent = task(root.path(), script);
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        let report = agent
+            .run(if explicit {
+                "Inspect. Stop on denial."
+            } else {
+                "Inspect."
+            })
+            .await;
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks[0]["result"]["status"], "not_run", "{report}");
+        assert_eq!(
+            checks.last().unwrap()["result"]["status"],
+            "passed",
+            "{report}"
+        );
+        assert_eq!(report["status"], "final_answer");
+    }
+    // The same not_run status from an explicit policy still stops the batch.
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["pwd"])),
+            command(json!(["ls"])),
+        ])],
+    );
+    agent.runtime.allowed_commands = vec![vec!["ls".into()]];
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect. Stop on denial.").await;
+    assert_eq!(report["checks"][0]["result"]["status"], "not_run");
+    assert_eq!(report["checks"][1]["result"]["executed"], false);
+    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}

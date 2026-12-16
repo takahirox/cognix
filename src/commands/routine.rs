@@ -140,23 +140,4 @@ impl PreparedCommand {
             _ => None,
         }
     }
-
-    // Other commands can execute arbitrary code, including a refused
-    // operation hidden behind a script or wrapper with entirely new argv.
-    pub(crate) fn bounded_targets(&self) -> Option<&[String]> {
-        if self.fetch.is_some()
-            || self.low_risk()
-            || !self.broker
-                && self.loopback.is_none()
-                && self.local_dev.is_none()
-                && matches!(
-                    self.executable.to_str(),
-                    Some("/bin/echo" | "/usr/bin/true" | "/usr/bin/false")
-                )
-        {
-            Some(&[])
-        } else {
-            self.routine()
-        }
-    }
 }
