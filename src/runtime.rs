@@ -1228,6 +1228,34 @@ impl Runtime {
         self.auto_denied = false;
     }
 
+    // Compare effective arguments without changing the proposal or approval evidence.
+    pub(crate) fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
+        if left == right {
+            return true;
+        }
+        match name {
+            "apply_patch" => {
+                fn parts(args: &Value) -> Option<Vec<&str>> {
+                    Runtime::parts(args["path"].as_str()?).ok()
+                }
+                left.get("old_text") == right.get("old_text")
+                    && left.get("new_text") == right.get("new_text")
+                    && parts(left).is_some_and(|path| Some(path) == parts(right))
+            }
+            "run_command" => {
+                left["argv"] == right["argv"]
+                    && left.get("http_get").unwrap_or(&Value::Bool(false))
+                        == right.get("http_get").unwrap_or(&Value::Bool(false))
+            }
+            "web_search" => {
+                left["query"] == right["query"]
+                    && (left["provider"] == "both") == (right["provider"] == "both")
+                    && self.search_engine(left) == self.search_engine(right)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) async fn execute_with_history(
         &mut self,
         name: &str,

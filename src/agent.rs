@@ -199,7 +199,8 @@ impl<P: Provider> Agent<P> {
                     let result = json!({"status":"not_run","executed":false,"error":"Session canceled before this call"});
                     self.runtime.record_result(name, arguments, result)
                 } else if let Some(reason) = replay_blocker(
-                    &self.runtime.events[task_start..],
+                    &self.runtime,
+                    task_start,
                     name,
                     &arguments,
                     recovered_events,
@@ -235,23 +236,46 @@ impl<P: Provider> Agent<P> {
 
 // A fresh call ID does not undo a refusal or make a completed write safe to replay.
 fn replay_blocker(
-    events: &[Value],
+    runtime: &Runtime,
+    task_start: usize,
     name: &str,
     args: &Value,
     recovered: usize,
 ) -> Option<&'static str> {
-    for (index, event) in events.iter().enumerate().rev() {
-        if event["tool"] != name || event["arguments"] != *args {
+    let mut edited = false;
+    let mut seen_execution = false;
+    for (index, event) in runtime.events[task_start..].iter().enumerate().rev() {
+        let result = &event["result"];
+        if !seen_execution
+            && event["tool"] == "apply_patch"
+            && result["status"] == "ok"
+            && result["executed"] == true
+        {
+            edited = true;
+        }
+        if event["tool"] != name || !runtime.same_action(name, &event["arguments"], args) {
             continue;
         }
-        let result = &event["result"];
         if result["status"] == "denied" {
             return Some("This action was already denied in this task");
         }
-        if index < recovered
-            && result["executed"] == true
-            && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
+        if result["executed"] != true {
+            continue;
+        }
+        seen_execution = true;
+        if index >= recovered {
+            continue;
+        }
+        // A failed check can be proposed again through normal approval once
+        // a patch has changed the workspace since its most recent execution.
+        if name == "run_command"
+            && edited
+            && result["status"] == "failed"
+            && result["exit_code"].as_i64().is_some_and(|code| code > 0)
         {
+            continue;
+        }
+        if name == "apply_patch" || result["workspace_mutations_possible"] == true {
             return Some("This action already ran. Check the recorded result before continuing");
         }
     }

@@ -319,9 +319,11 @@ reply when available. It estimates new messages, missing counts and changed
 history from serialized JSON, counting one token per three ASCII characters
 (rounded up) and one per non-ASCII character, plus eight per message and 128
 for template overhead. After compaction it also checks the previous usage
-minus estimated savings and keeps the higher estimate. Tokenizers and
-templates vary. Preflight estimates show
-space remaining after the reserve. Provider counts describe the actual request
+minus estimated savings and keeps the higher estimate. For a measured reply,
+it credits at most the reply's original token cost and charges for the
+retained text. Shortening a reply cannot free space in the unchanged prompt.
+Tokenizers and templates vary. Preflight estimates show space remaining
+after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
 When the next request would overflow, Cognix makes one oldest-first pass,
@@ -340,9 +342,13 @@ discards the entire response, including apparently complete calls, and requests
 a smaller self-contained step from the last valid state. Two consecutive retries
 are allowed within the task's model step limit. Another length stop returns
 `provider_length`. Cancellation, provider errors and usage limits do not trigger
-these retries. Recovery preserves call IDs and blocks exact replays of prior
-patches and commands that could have written to the workspace. Exact denied
-actions stay blocked for the task, in addition to runtime refusal rules.
+these retries. Recovery preserves call IDs and blocks replays of completed
+patches and commands that could have written to the workspace. If a check
+exited with a failure code, a successful patch since its last execution lets
+the model propose it again under the usual approval policy. Denied actions
+stay blocked for the task, in addition to runtime refusal rules. Replay checks
+use normalized patch paths and effective argument defaults while the ledger
+keeps the submitted arguments.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may
