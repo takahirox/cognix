@@ -232,6 +232,8 @@ hard-link, executable identity and process checks remain in force.
 
 A pre-launch refusal records `denied`, `executed=false` and no process exit
 code. Hard command restrictions and blocked replays return `not_run`.
+An executable outside the trusted runtime directories triggers `Stop on denial.`
+A missing executable also returns `not_run` but does not trigger that stop.
 A network probe that starts inside the sandbox and exits unsuccessfully
 records `failed`, `executed=true` and the actual exit code. A failed process
 may already have written files. Adding `http_get` cannot authorize a replay
@@ -406,17 +408,19 @@ these retries. Recovery preserves call IDs and blocks replays of completed
 patches and commands that could have written to the workspace, even when the
 command exited with an error. In the workspace-write sandbox, simple system
 `cat [--] file` and `grep [-n] [--] pattern file` inspections and routine
-`test` and `cmp` checks can run again under normal approval if a successful
-patch changed an input since the last run.
+`test`, `cmp` and `clang -fsyntax-only` checks can run again under normal
+approval if a successful patch changed an input since the last run. This
+exception excludes object builds.
 Denied actions stay blocked for the task. Auto mode keeps local refusals
 in the original execution ledger through compaction and length recovery.
 It includes refused arguments in subsequent reviews, blocks commands with
 opaque effects that might repeat a refusal, and checks direct operands and
 literal redirection targets for overlap. Refusal matching also accounts for
-trailing slashes on directory names and literal URLs in shell assignments.
+trailing `/` and `/.` on directory names, literal paths and URLs in shell
+assignments, and wrapped `npm ping` probes with intervening options.
 Independent local operations, separately reviewed edits and distinct scoped
 requests remain available. For example, after a refused `npm ping`, a direct
-Homebrew `node --version` or `node -v` still goes through review.
+Homebrew `node --version`, `node -v` or system `uname -s` still goes through review.
 HTTP refusals continue to apply across tasks in the session. Auto mode
 stops after three consecutive blocked batches without progress. A user can
 request an earlier stop with the standalone sentence `Stop on denial.`
@@ -435,7 +439,9 @@ determines which options Cognix recognizes before a script path.
 - `python`, `python3` and versioned Python 3 binaries support `-B`, `-E`, `-I`,
   `-O`, `-s`, `-S` and `-u`, separately or grouped.
 
-The optional `--` ends option parsing. Options, search
+The optional `--` ends option parsing. For shell `-c` invocations, replay
+checks also recognize an optional `--` or `-` before the command string.
+Options, command strings, search
 patterns and script arguments must still match literally. Cognix does not interpret
 arbitrary shell syntax. For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps

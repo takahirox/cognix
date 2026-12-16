@@ -1,6 +1,6 @@
 use crate::{
     Cancellation,
-    action::{ActionPlan, finish_result, unexecuted, was_refused},
+    action::{ActionPlan, PrepareError, finish_result, unexecuted, was_refused},
     commands::{self, Effect, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
@@ -69,43 +69,6 @@ pub struct Runtime {
     pub events: Vec<Value>,
     #[cfg(test)]
     pub hook: Option<CommitHook>,
-}
-
-#[derive(Debug)]
-enum PrepareError {
-    Failed(String),
-    Refused(String),
-}
-
-impl From<String> for PrepareError {
-    fn from(error: String) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<&str> for PrepareError {
-    fn from(error: &str) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
-impl std::fmt::Display for PrepareError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Failed(error) | Self::Refused(error)) = self;
-        f.write_str(error)
-    }
-}
-
-impl PrepareError {
-    fn result(self, name: &str, cancel: &Cancellation) -> Value {
-        let refused = matches!(self, Self::Refused(_));
-        let (Self::Failed(error) | Self::Refused(error)) = self;
-        let mut result = finish_result(name, Err(error), cancel);
-        if refused {
-            result["policy_refusal"] = json!(true);
-        }
-        result
-    }
 }
 
 #[derive(Default)]
@@ -1544,6 +1507,9 @@ impl Runtime {
             if effects.node_version && self.refused_commands().any(|old| old.node_version) {
                 return Some("This Node version check was already denied in this task");
             }
+            if effects.uname && self.refused_commands().any(|old| old.uname) {
+                return Some("This system information check was already denied in this task");
+            }
             if effects
                 .targets
                 .iter()
@@ -1612,9 +1578,9 @@ impl Runtime {
     // paths with no parent traversal, and commands keep their literal argv.
     fn replay_parts<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
         // A refused directory may not exist yet, so canonicalization alone
-        // cannot equate "out/" with the operand of "mkdir -p out".
+        // cannot equate "out/" or "out/." with the operand of "mkdir -p out".
         let path = path.trim_end_matches('/');
-        if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+        if matches!(path.rsplit('/').next(), Some("" | "..")) {
             return None;
         }
         let relative = if Path::new(path).is_absolute() {

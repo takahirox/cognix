@@ -1,7 +1,7 @@
 //! Exact argv policy and macOS Seatbelt isolation. Never retry unsandboxed.
 use crate::{
     Cancellation,
-    action::{ActionPlan, SandboxMode, unexecuted},
+    action::{ActionPlan, PrepareError, SandboxMode, unexecuted},
     documentation,
     network::{
         BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, final_response,
@@ -163,25 +163,47 @@ pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata), &'static str> {
+fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
     let path = Path::new(program);
-    if path.is_absolute() {
-        return installed_executable(path)
-            .map(|(canonical, metadata)| (path.to_owned(), canonical, metadata))
-            .ok_or("Absolute executable must resolve to a file in a documented system runtime directory");
-    }
-    if program.is_empty() || program.contains('/') || matches!(program, "." | "..") {
-        return Err("Use a bare command name or an absolute executable path");
-    }
-    for dir in COMMAND_PATH.split(':') {
-        let invocation = Path::new(dir).join(program);
-        if let Some((canonical, metadata)) = installed_executable(&invocation) {
+    let candidates = if path.is_absolute() {
+        vec![path.to_owned()]
+    } else if program.is_empty() || program.contains('/') || matches!(program, "." | "..") {
+        return Err(PrepareError::Refused(
+            "Use a bare command name or an absolute executable path".into(),
+        ));
+    } else {
+        COMMAND_PATH
+            .split(':')
+            .map(|dir| Path::new(dir).join(path))
+            .collect()
+    };
+    let mut untrusted = false;
+    for invocation in candidates {
+        let Ok(canonical) = invocation.canonicalize() else {
+            continue;
+        };
+        let Ok(metadata) = canonical.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        if trusted_executable_path(&canonical) {
             return Ok((invocation, canonical, metadata));
         }
+        untrusted = true;
     }
-    Err(
-        "Command not found in /usr/bin, /bin or /opt/homebrew/bin. Use an installed command or an eligible absolute path",
-    )
+    if untrusted {
+        return Err(PrepareError::Refused(
+            "Executable must resolve to a file in a documented system runtime directory".into(),
+        ));
+    }
+    let missing = if path.is_absolute() {
+        "Command not found or not executable at the given absolute path"
+    } else {
+        "Command not found in /usr/bin, /bin or /opt/homebrew/bin. Use an installed command or an eligible absolute path"
+    };
+    Err(missing.into())
 }
 
 fn trusted_executable_path(canonical: &Path) -> bool {
@@ -189,19 +211,6 @@ fn trusted_executable_path(canonical: &Path) -> bool {
         .iter()
         .filter_map(|dir| fs::canonicalize(dir).ok())
         .any(|dir| canonical.starts_with(dir))
-}
-
-fn installed_executable(path: &Path) -> Option<(PathBuf, fs::Metadata)> {
-    let canonical = path.canonicalize().ok()?;
-    let metadata = canonical.symlink_metadata().ok()?;
-    if metadata.is_file()
-        && metadata.permissions().mode() & 0o111 != 0
-        && trusted_executable_path(&canonical)
-    {
-        Some((canonical, metadata))
-    } else {
-        None
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +222,7 @@ pub(crate) enum ExecutionPolicy {
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
+    shell_terminator: Option<usize>,
     operand: Option<FileOperand>,
     pub effects: CommandEffects,
 }
@@ -247,6 +257,23 @@ impl FileOperand {
                 })
             })
             .count()
+    }
+
+    // In shell command mode, only a terminator between the options and
+    // the command string is optional. Preserve every positional argument.
+    fn shell_terminator(executable: &Path, args: &[String]) -> Option<usize> {
+        if !matches!(
+            executable.to_str(),
+            Some("/bin/sh" | "/bin/bash" | "/bin/zsh")
+        ) {
+            return None;
+        }
+        let n = Self::short_options(args, &['-', '+'], b"cefnuvx");
+        (matches!(&args[n..], [end, _, ..] if end == "--" || end == "-")
+            && args[..n]
+                .iter()
+                .any(|s| s.starts_with('-') && s.contains('c')))
+        .then_some(n)
     }
 
     // Homebrew's python3 symlink resolves to a versioned binary.
@@ -328,7 +355,7 @@ impl PreparedCommand {
         root: &Path,
         argv: Vec<String>,
         policy: ExecutionPolicy,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PrepareError> {
         let program = argv.first().ok_or("Command needs an executable")?;
         let fetch = match policy {
             ExecutionPolicy::Sandbox(_) => {
@@ -415,9 +442,9 @@ impl PreparedCommand {
         policy: ExecutionPolicy,
         program: &str,
         fetch: bool,
-    ) -> Result<(PathBuf, PathBuf, fs::Metadata), String> {
+    ) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
         if let ExecutionPolicy::Sandbox(_) = policy {
-            return resolve_executable(if fetch { CURL } else { program }).map_err(str::to_owned);
+            return resolve_executable(if fetch { CURL } else { program });
         }
         let path = Path::new(program);
         let mut paths = Vec::new();
@@ -517,6 +544,7 @@ impl PreparedCommand {
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
+                shell_terminator: FileOperand::shell_terminator(executable, args),
                 operand: FileOperand::parse(executable, args, &resolve),
                 effects: CommandEffects::default(),
             }
@@ -574,6 +602,12 @@ impl PreparedCommand {
         if old == new {
             return true;
         }
+        match (prior.shell_terminator, current.shell_terminator) {
+            (Some(i), None) => return old[..i].iter().chain(&old[i + 1..]).eq(new),
+            (None, Some(i)) => return new[..i].iter().chain(&new[i + 1..]).eq(old),
+            (Some(i), Some(j)) => return old[..i] == new[..j] && old[i + 1..] == new[j + 1..],
+            (None, None) => {}
+        }
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
@@ -609,7 +643,11 @@ impl PreparedCommand {
         {
             return &[];
         }
-        if matches!(self.executable.to_str(), Some("/bin/test" | "/usr/bin/cmp")) {
+        if matches!(
+            self.executable.to_str(),
+            Some("/bin/test" | "/usr/bin/cmp" | "/usr/bin/clang")
+        ) && !self.creates_paths()
+        {
             return self.routine().unwrap_or_default();
         }
         if let Some(operand) = &identity.operand {
