@@ -223,6 +223,7 @@ pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
     shell: Option<ShellOptions>,
+    script: Option<ShellReplay>,
     operand: Option<FileOperand>,
     pub effects: CommandEffects,
 }
@@ -254,20 +255,77 @@ struct ShellOptions {
     command: Option<usize>,
 }
 
-// Compare shell formatting without stripping quotes, expanding words or
-// changing the command submitted for review and execution.
-fn shell_replay_key(script: &str) -> String {
+struct ShellReplay {
+    key: String,
+    redirects: Vec<(String, Option<ResolvedOperand>)>,
+}
+
+impl ShellReplay {
+    fn new(script: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) -> Self {
+        let (key, paths) = shell_replay_key(script);
+        let redirects = paths
+            .into_iter()
+            .map(|path| {
+                let target = resolve(&path);
+                (path, target)
+            })
+            .collect();
+        Self { key, redirects }
+    }
+
+    fn matches(&self, other: &Self, same_file: impl Fn(&str, &str) -> bool) -> bool {
+        self.key == other.key
+            && self.redirects.len() == other.redirects.len()
+            && self
+                .redirects
+                .iter()
+                .zip(&other.redirects)
+                .all(|((left, a), (right, b))| {
+                    left == right
+                        || a.as_ref()
+                            .zip(b.as_ref())
+                            .is_some_and(|(a, b)| a.matches(b))
+                        || same_file(left, right)
+                })
+    }
+}
+
+// Only literal redirection operands are paths. Keep all other words and
+// operators in place, including quotes around data and dynamic expressions.
+fn shell_replay_key(script: &str) -> (String, Vec<String>) {
     // Here-document bodies can contain significant unquoted whitespace.
     if script.contains("<<") {
-        return script.trim_end_matches('\n').to_owned();
+        return (script.trim_end_matches('\n').to_owned(), Vec::new());
     }
     let mut key = String::new();
+    let mut redirects = Vec::new();
+    let mut redirect = false;
+    let mut finish_redirect = |key: &mut String, start: usize| {
+        let word = &key[start..];
+        if word.is_empty() || word.contains(['$', '`', '*', '?', '[', '~', '{']) {
+            return;
+        }
+        if let Some([path]) = shlex::split(word).as_deref() {
+            redirects.push(path.clone());
+            key.truncate(start);
+            key.push('\0'); // Impossible in argv, preserves the operand position.
+        }
+    };
     let mut chars = script.chars().peekable();
     let mut quote = None;
     let mut pending = None;
     let mut word_start = 0;
     while let Some(c) = chars.next() {
         if quote.is_none() {
+            if redirect
+                && matches!(
+                    c,
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                )
+            {
+                finish_redirect(&mut key, word_start);
+                redirect = false;
+            }
             match c {
                 ' ' | '\t' => {
                     pending.get_or_insert(' ');
@@ -317,6 +375,7 @@ fn shell_replay_key(script: &str) -> String {
         key.push(c);
         if quote.is_none() && matches!(c, '<' | '>') {
             word_start = key.len();
+            redirect = true;
         }
         if c == '\\' && quote != Some('\'') {
             key.extend(chars.next());
@@ -326,7 +385,10 @@ fn shell_replay_key(script: &str) -> String {
             quote = Some(c);
         }
     }
-    key
+    if redirect {
+        finish_redirect(&mut key, word_start);
+    }
+    (key, redirects)
 }
 
 struct FileOperand {
@@ -652,10 +714,16 @@ impl PreparedCommand {
     ) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
             let args = &self.argv[program + 1..];
+            let shell = FileOperand::shell_options(executable, args);
+            let script = shell
+                .as_ref()
+                .and_then(|s| args.get(s.command?))
+                .map(|script| ShellReplay::new(script, &resolve));
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
-                shell: FileOperand::shell_options(executable, args),
+                shell,
+                script,
                 operand: FileOperand::parse(executable, args, &resolve),
                 effects: CommandEffects::default(),
             }
@@ -722,7 +790,12 @@ impl PreparedCommand {
                         return old[i..] == new[j..];
                     };
                     return left_args == right_args
-                        && (left == right || shell_replay_key(left) == shell_replay_key(right));
+                        && (left == right
+                            || prior
+                                .script
+                                .as_ref()
+                                .zip(current.script.as_ref())
+                                .is_some_and(|(a, b)| a.matches(b, same_file)));
                 }
                 true
             }
@@ -1749,6 +1822,9 @@ fn shell_replay_ignores_formatting_but_preserves_data() {
         (script, "printf 'x y' >> runs; exit 1"),
         ("echo 2 >out", "echo 2>out"),
         ("echo '>> text'", "echo '>>text'"),
+        ("printf runs >> out", "printf ./runs >> out"),
+        ("echo x >one 2>two", "echo x >two 2>one"),
+        ("echo x >'$out'", "echo x >$out"),
         ("echo \\> text", "echo \\>text"),
         ("printf \"a\nb\"", "printf \"a;b\""),
         ("printf x\\ ", "printf x"),

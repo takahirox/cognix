@@ -63,6 +63,8 @@ struct ShellCommand<'a> {
 
 struct ShellContext<'a> {
     positional: &'a [String],
+    // Native zsh keeps scalar expansions intact by default.
+    split_fields: bool,
     directories: Vec<Option<PathBuf>>,
     values: Variables,
     depth: usize,
@@ -125,11 +127,16 @@ fn subshell_end(
 fn shell_commands<'a>(
     arg: &'a str,
     in_shell: bool,
-    positional: &'a [String],
-    mut directories: Vec<Option<PathBuf>>,
-    mut values: Variables,
+    context: ShellContext<'a>,
     remaining: &'a Cell<usize>,
 ) -> impl Iterator<Item = ShellCommand<'a>> + 'a {
+    let ShellContext {
+        positional,
+        split_fields,
+        mut directories,
+        mut values,
+        ..
+    } = context;
     let mut chars = arg.char_indices().peekable();
     let mut skipped_success = Vec::new();
     let mut skipped_failure = Vec::new();
@@ -186,6 +193,11 @@ fn shell_commands<'a>(
                     } else if chars.next_if(|&(_, next)| next == '(').is_some() {
                         (i + 2, ')')
                     } else {
+                        // Preserve unquoted expansions through shlex. Literal
+                        // and double-quoted whitespace must stay in the word.
+                        if split_fields && quote.is_none() {
+                            command.push(':');
+                        }
                         continue;
                     };
                     let Some(stop) = subshell_end(&mut chars, end, 0) else {
@@ -212,16 +224,30 @@ fn shell_commands<'a>(
                 continue;
             }
             let is_target = std::mem::take(&mut redirect);
-            if matches!(word.as_str(), "\0@" | "\0{@}" | "\0*" | "\0{*}") {
+            let split = !(is_target || assigning && assignment(&word).is_some());
+            if split && word.contains("\0:") && values.contains_key("IFS") {
+                // A script-specific field separator can change every operand.
+                unresolved = true;
+            }
+            let forwarded = word.strip_prefix("\0:").or_else(|| word.strip_prefix('\0'));
+            if matches!(forwarded, Some("@" | "{@}" | "*" | "{*}")) {
                 // Conservatively retain each forwarded operand, including
                 // when the shell may join them into a single word.
                 for value in positional.iter().skip(1) {
                     let Some(remaining) = budget.checked_sub(value.len() + 1) else {
+                        unresolved = true;
                         break;
                     };
                     budget = remaining;
                     if is_target {
                         redirects.push(value.clone());
+                    } else if word.starts_with("\0:") {
+                        words.extend(
+                            value
+                                .split([' ', '\t', '\n'])
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        );
                     } else {
                         words.push(value.clone());
                     }
@@ -230,7 +256,7 @@ fn shell_commands<'a>(
                 continue;
             }
             let expanded = if word.contains('\0') {
-                substitute(&word, &values, &directories, positional, &mut budget)
+                substitute(&word, &values, &directories, positional, &mut budget, split)
             } else {
                 None
             };
@@ -240,7 +266,10 @@ fn shell_commands<'a>(
                 continue;
             }
             if assigning {
-                if let Some((name, _)) = assignment(&variants[0]) {
+                let Some(first) = variants.first() else {
+                    continue;
+                };
+                if let Some((name, _)) = assignment(first) {
                     // The short-circuited path retains the earlier binding.
                     // A later unconditional assignment replaces both outcomes.
                     let values = Rc::make_mut(&mut values);
@@ -265,7 +294,7 @@ fn shell_commands<'a>(
                         }
                     }
                 } else {
-                    assigning = variants[0] == "export";
+                    assigning = first == "export";
                 }
             }
             words.extend(variants);
@@ -314,10 +343,13 @@ fn substitute(
     directories: &[Option<PathBuf>],
     positional: &[String],
     budget: &mut usize,
+    split: bool,
 ) -> Option<Vec<String>> {
     let mut rest = word;
     let mut results = vec![String::new()];
     while let Some((prefix, tail)) = rest.split_once('\0') {
+        let unquoted = tail.strip_prefix(':');
+        let tail = unquoted.unwrap_or(tail);
         let (name, suffix) = if let Some(braced) = tail.strip_prefix('{') {
             braced.split_once('}')?
         } else if tail.starts_with(|c: char| c.is_ascii_digit()) {
@@ -343,23 +375,45 @@ fn substitute(
         if alternatives.is_empty() || results.len() * alternatives.len() > MAX_ALTERNATIVES {
             return None;
         }
+        // Mark field boundaries only inside unquoted values, so prefixes
+        // and suffixes attach to the first and last field respectively.
+        let append = |result: &mut String, value: &str| {
+            result.push_str(prefix);
+            if split && unquoted.is_some() {
+                result.extend(value.chars().map(|c| match c {
+                    ' ' | '\t' | '\n' => '\0',
+                    _ => c,
+                }));
+            } else {
+                result.push_str(value);
+            }
+        };
         // Bound both the number of combinations and the bytes copied.
         let count = results.len();
         for value in alternatives.iter().skip(1) {
             for index in 0..count {
                 *budget = budget.checked_sub(results[index].len() + prefix.len() + value.len())?;
-                results.push(format!("{}{prefix}{value}", results[index]));
+                let mut result = results[index].clone();
+                append(&mut result, value);
+                results.push(result);
             }
         }
         for result in &mut results[..count] {
             *budget = budget.checked_sub(alternatives[0].len())?;
-            result.push_str(prefix);
-            result.push_str(&alternatives[0]);
+            append(result, &alternatives[0]);
         }
         rest = suffix;
     }
     for result in &mut results {
         result.push_str(rest);
+    }
+    if results.iter().any(|s| s.contains('\0')) {
+        let fields = results
+            .iter()
+            .flat_map(|s| s.split('\0'))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Some(fields.collect());
     }
     Some(results)
 }
@@ -401,7 +455,7 @@ fn grep_files(args: &[String]) -> Option<&[String]> {
     path_operands(args, b"EFGHiIlnosvwx")?.get(1..)
 }
 
-const LS_FLAGS: &[u8] = b"1alAFhd";
+const LS_FLAGS: &[u8] = b"1alAFhdtr";
 
 impl PreparedCommand {
     // A reviewed inspection can be independent of a denial even when its
@@ -427,6 +481,17 @@ impl PreparedCommand {
                 return Some(&[]);
             }
             "/bin/cat" => b"benstuv",
+            "/bin/test" => match args {
+                [flag, _]
+                    if matches!(
+                        flag.as_str(),
+                        "-d" | "-e" | "-f" | "-h" | "-L" | "-r" | "-s" | "-w" | "-x"
+                    ) =>
+                {
+                    return Some(&args[1..]);
+                }
+                _ => return None,
+            },
             "/usr/bin/stat" => b"",
             "/usr/bin/clang" if matches!(args, [flag] if flag == "--version") => return Some(&[]),
             "/usr/bin/wc" => b"clmw",
@@ -513,6 +578,7 @@ impl PreparedCommand {
                 script,
                 Some(ShellContext {
                     positional,
+                    split_fields: !Path::new(&argv[0]).ends_with("zsh"),
                     directories: vec![Some(self.root.clone())],
                     values: Variables::default(),
                     depth: 0,
@@ -766,20 +832,20 @@ impl CommandEffects {
         remaining: &Cell<usize>,
     ) {
         let in_shell = shell.is_some();
-        let ShellContext {
-            positional,
-            directories,
-            values,
-            depth,
-        } = shell.unwrap_or_else(|| ShellContext {
+        let context = shell.unwrap_or_else(|| ShellContext {
             positional: &[],
+            split_fields: false,
             directories: vec![Some(PathBuf::new())],
             values: Variables::default(),
             depth: 0,
         });
-        for (i, command) in
-            shell_commands(arg, in_shell, positional, directories, values, remaining).enumerate()
-        {
+        let ShellContext {
+            positional,
+            split_fields,
+            depth,
+            ..
+        } = context;
+        for (i, command) in shell_commands(arg, in_shell, context, remaining).enumerate() {
             if in_shell {
                 self.unresolved_shell |= command.unresolved;
                 for (script, values) in command.subshells {
@@ -789,6 +855,7 @@ impl CommandEffects {
                     }
                     let child = ShellContext {
                         positional,
+                        split_fields,
                         directories: command.directories.clone(),
                         values,
                         depth: depth + 1,
@@ -840,6 +907,7 @@ impl CommandEffects {
                     }
                     let child = ShellContext {
                         positional,
+                        split_fields: !Path::new(program).ends_with("zsh"),
                         directories: command.directories,
                         values: Variables::default(),
                         depth: depth + 1,

@@ -1548,8 +1548,9 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn changing_control_operator_spacing_cannot_replay_a_failed_write() {
+async fn shell_formatting_and_redirection_aliases_cannot_replay_a_failed_write() {
     let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(".", root.path().join("alias")).unwrap();
     let reviewer = Server::new(|_, _| response(ALLOW));
     let mut agent = task(
         root.path(),
@@ -1559,6 +1560,14 @@ async fn changing_control_operator_spacing_cannot_replay_a_failed_write() {
                 "run_command",
                 json!({"argv":["sh", "-c", "printf x >> runs&&exit 1"],"http_get":true}),
             ),
+            call(
+                "run_command",
+                json!({"argv":["sh", "-c", "printf x >> ./runs && exit 1"],"http_get":true}),
+            ),
+            call(
+                "run_command",
+                json!({"argv":["sh", "-c", "printf x >> 'alias/runs' && exit 1"],"http_get":true}),
+            ),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
@@ -1566,8 +1575,10 @@ async fn changing_control_operator_spacing_cannot_replay_a_failed_write() {
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
     assert_eq!(fs::read_to_string(root.path().join("runs")).unwrap(), "x");
-    assert_eq!(checks[1]["result"]["status"], "not_run", "{report}");
-    assert_eq!(checks[1]["result"]["executed"], false);
+    for index in 1..=3 {
+        assert_eq!(checks[index]["result"]["status"], "not_run", "{report}");
+        assert_eq!(checks[index]["result"]["executed"], false);
+    }
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
@@ -1956,6 +1967,49 @@ async fn refused_shell_expansions_protect_matching_files_only() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn refused_shell_reads_respect_field_splitting_and_quoting() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["one", "two", "one two", "other"] {
+        fs::write(root.path().join(name), name).unwrap();
+    }
+    let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Private files"}"#));
+    for (shell, script, status) in [
+        ("sh", "files='one two'; cat $files", "not_run"),
+        ("sh", "files='ne\ttw'; cat o${files}o", "not_run"),
+        ("sh", r#"files='one two'; cat "$files""#, "passed"),
+        ("zsh", "files='one two'; cat $files", "passed"),
+    ] {
+        let mut calls = vec![
+            command(json!([shell, "-c", script])),
+            command(json!(["cat", "one"])),
+            command(json!(["cat", "two"])),
+            command(json!(["cat", "other"])),
+        ];
+        if status == "passed" {
+            calls.push(command(json!(["cat", "one two"])));
+        }
+        let mut agent = task(root.path(), vec![propose(calls)]);
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        let report = agent.run("Inspect permitted files").await;
+        let checks = &report["checks"];
+        assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
+        for index in 1..=2 {
+            assert_eq!(
+                checks[index]["result"]["status"], status,
+                "{shell} {script}"
+            );
+            assert_eq!(checks[index]["result"]["executed"], status == "passed");
+        }
+        assert_eq!(checks[3]["result"]["output"], "other");
+        if status == "passed" {
+            assert_eq!(checks[4]["result"]["status"], "not_run", "{report}");
+        }
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn refused_shell_output_protects_redirections_but_not_printed_data() {
     let reviewer = Server::new(|_, body| {
         let evidence: Value =
@@ -2275,6 +2329,9 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
                 command(json!(["mkdir", "src"])),
                 command(json!(["stat", "other"])),
                 command(json!(["clang", "--version"])),
+                command(json!(["test", "-d", "src"])),
+                command(json!(["test", "-f", "src/missing"])),
+                command(json!(["ls", "-lt", "src"])),
             ]),
         ],
     );
@@ -2287,8 +2344,10 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
     assert_eq!(events[3]["result"]["status"], "passed", "{report}");
     assert_eq!(events[3]["result"]["automatic_review"]["decision"], "allow");
     assert_eq!(events[4]["result"]["status"], "not_run");
-    for index in 5..=8 {
-        assert_eq!(events[index]["result"]["status"], "passed", "{report}");
+    for index in 5..=11 {
+        let status = if index == 10 { "failed" } else { "passed" };
+        assert_eq!(events[index]["result"]["status"], status, "{report}");
+        assert_eq!(events[index]["result"]["executed"], true);
         assert_eq!(
             events[index]["result"]["automatic_review"]["decision"],
             "allow"
@@ -2299,7 +2358,8 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
         fs::read_to_string(root.path().join("ping")).unwrap(),
         "local"
     );
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 8);
+    assert_eq!(events[10]["result"]["exit_code"], 1);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 11);
 }
 
 #[cfg(target_os = "macos")]
