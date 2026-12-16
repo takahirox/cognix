@@ -1057,6 +1057,68 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn recovery_resolves_symlink_parents_and_absolute_project_aliases() {
+    let (t, mut agent) = setup(vec![]);
+    fs::create_dir_all(t.path().join("sub/nested")).unwrap();
+    fs::write(t.path().join("sub/append.sh"), "printf x >> saved\n").unwrap();
+    fs::write(t.path().join("sub/file"), "private").unwrap();
+    std::os::unix::fs::symlink("sub/nested", t.path().join("link")).unwrap();
+    // Simulate an alternate absolute prefix such as /var for /private/var.
+    let aliases = tempfile::tempdir().unwrap();
+    let project = aliases.path().join("project");
+    std::os::unix::fs::symlink(&agent.runtime.root, &project).unwrap();
+
+    let mut approvals = [
+        (json!(["sh", "sub/append.sh"]), true),
+        (json!(["cat", "sub/file"]), false),
+        (json!(["cat", "file"]), true),
+    ]
+    .into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let (argv, allow) = approvals.next().expect("unexpected reapproval");
+        assert!(preview.contains(&format!("argv = {argv}")));
+        allow
+    });
+    let commands = |dir: &std::path::Path| {
+        calls(vec![
+            call("run_command", json!({"argv":["sh",dir.join("append.sh")]})),
+            call("run_command", json!({"argv":["cat",dir.join("file")]})),
+        ])
+    };
+    agent.provider.0.extend([
+        Ok(commands("sub".as_ref())),
+        Err(Error::Length("Provider length".into())),
+        Ok(commands("link/..".as_ref())),
+        Ok(commands(&project.join("sub"))),
+        Ok(calls(vec![call(
+            "run_command",
+            json!({"argv":["cat","file"]}),
+        )])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Append once and inspect the files").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "passed");
+    assert_eq!(checks[1]["result"]["status"], "denied");
+    for (index, reason) in [
+        (2, "already ran"),
+        (3, "already denied"),
+        (4, "already ran"),
+        (5, "already denied"),
+    ] {
+        let result = &checks[index]["result"];
+        assert_eq!(result["status"], "not_run");
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains(reason));
+    }
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    // link/../file refers to sub/file. The root file needs its own approval.
+    assert_eq!(checks[6]["result"]["output"], "content");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
     for (first, retry, allow) in [
         ("record.sh", "alias.sh", true),

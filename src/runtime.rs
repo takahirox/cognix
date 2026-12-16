@@ -1404,9 +1404,9 @@ impl Runtime {
     }
 
     // Capture what sh, cat or grep would follow before approval or execution
-    // can change an alias. Only retain targets inside the project.
+    // can change an alias. Resolve symlinks (including those before "..")
+    // before checking that the target is inside the project.
     fn resolve_command_file(&self, path: &str) -> Option<commands::ResolvedOperand> {
-        self.replay_parts(path)?;
         let resolved = self.root.join(path).canonicalize().ok()?;
         let path = resolved.to_str()?;
         self.replay_parts(path)?;
