@@ -320,9 +320,11 @@ reply when available. It estimates new messages, missing counts and changed
 history from serialized JSON, counting one token per three ASCII characters
 (rounded up) and one per non-ASCII character, plus eight per message and 128
 for template overhead. After compaction it also checks the previous usage
-minus estimated savings and keeps the higher estimate. For a measured reply,
-it credits at most the reply's original token cost and charges for the
-retained text. Shortening a reply cannot free space in the unchanged prompt.
+minus estimated savings and keeps the higher estimate. When Ollama reports
+less prompt growth than estimated, Cognix reduces the token costs assigned
+to new messages, newest first. Shortening a reply or tool result can free
+at most its assigned cost, and Cognix still counts the retained text. This
+preserves the measured cost of the unchanged prompt prefix.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.

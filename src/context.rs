@@ -1,7 +1,6 @@
 //! A session-local view for inference. The original transcript remains the source for review.
 use crate::{Error, provider::Usage};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, repeat completed work or retry a denial.";
 const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
@@ -31,8 +30,9 @@ pub(crate) struct Context {
     capacity: usize,
     reserve: usize,
     schemas: usize,
-    // Keep measured replies separate so shortening one cannot spend the prompt.
-    reply_costs: HashMap<usize, usize>,
+    // Maximum credit for each message if it is later shortened.
+    costs: Vec<usize>,
+    measured_len: usize,
     used: usize,
     next: usize,
     retries: usize,
@@ -97,19 +97,26 @@ impl Context {
     }
 
     pub fn append(&mut self, message: &Value, generated: Option<usize>) {
-        let cost = if let Some(generated) = generated {
-            let cost = generated.saturating_add(8);
-            self.reply_costs.insert(self.messages.len(), cost);
-            cost
-        } else {
-            message_tokens(message)
-        };
+        let cost = generated.map_or_else(|| message_tokens(message), |n| n.saturating_add(8));
+        self.costs.push(cost);
         self.used = self.used.saturating_add(cost);
         self.messages.push(message.clone());
     }
 
     pub fn observe(&mut self, usage: Usage) -> String {
-        self.used = usage.prompt.unwrap_or(self.used);
+        if let Some(prompt) = usage.prompt {
+            // If the prompt grew less than estimated, remove the overestimate
+            // from the new messages only, starting with the trailing tool data.
+            // Their combined compaction credit cannot reach into the old prompt.
+            let mut excess = self.used.saturating_sub(prompt);
+            for cost in self.costs[self.measured_len..].iter_mut().rev() {
+                let reduction = excess.min(*cost);
+                *cost -= reduction;
+                excess -= reduction;
+            }
+            self.measured_len = self.messages.len();
+            self.used = prompt;
+        }
         let prompt = usage
             .prompt
             .map_or_else(|| format!("{} (estimated)", self.used), |n| n.to_string());
@@ -181,9 +188,8 @@ impl Context {
             self.messages[index] = shorter;
             // Credit at most the original contribution, then charge the retained
             // message. Check the full estimate independently across the pass.
-            let cost = self.reply_costs.remove(&index).unwrap_or(before);
             adjusted = adjusted
-                .saturating_sub(before.min(cost))
+                .saturating_sub(before.min(self.costs[index]))
                 .saturating_add(after);
             estimate -= before - after;
             self.used = adjusted.max(estimate);

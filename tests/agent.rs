@@ -592,6 +592,35 @@ async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() {
+    let server = common::Server::new(|_, request| {
+        let response = match request["messages"].as_array().unwrap().len() {
+            2 => json!({"done":true,"prompt_eval_count":4700,"eval_count":60,
+                "message":calls(vec![call("run_command", json!({"argv":["cat","file"]}))])}),
+            4 => json!({"done":true,"prompt_eval_count":4820,"eval_count":1700,
+                "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+            _ => json!({"done":true,"message":answer("unexpected request")}),
+        };
+        common::Reply::json(response)
+    });
+    let (t, a) = setup(vec![]);
+    let output = " ".repeat(3300);
+    fs::write(t.path().join("file"), &output).unwrap();
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Read file and create saved").await;
+    // Even removing the entire tool result leaves 4700 + 1700 > 8192 - 2048.
+    assert_eq!(report["checks"][0]["result"]["output"], output);
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(
+        report["status"], "context_limit",
+        "{}",
+        report["diagnostics"]
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
 // A replay would still match the original span and turn "ab" into "abb".
 fn replace(path: &str) -> Value {
     call(
