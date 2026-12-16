@@ -1323,6 +1323,24 @@ impl Runtime {
         None
     }
 
+    fn same_patch_target(&self, left: &Value, right: &Value) -> Option<bool> {
+        let left = Self::parts(left["path"].as_str()?).ok()?;
+        let right = Self::parts(right["path"].as_str()?).ok()?;
+        if left == right {
+            return Some(true);
+        }
+        let (a, a_dirs) = left.split_last()?;
+        let (b, b_dirs) = right.split_last()?;
+        let parent = self.directory(a_dirs).ok()?;
+        if a_dirs != b_dirs {
+            let other = self.directory(b_dirs).ok()?;
+            if !identity(&parent.metadata().ok()?, &other.metadata().ok()?) {
+                return Some(false);
+            }
+        }
+        Some(patch::same_entry(&parent, a, b))
+    }
+
     // Compare effective arguments without changing the proposal or approval evidence.
     fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
         if left == right {
@@ -1330,12 +1348,9 @@ impl Runtime {
         }
         match name {
             "apply_patch" => {
-                fn parts(args: &Value) -> Option<Vec<&str>> {
-                    Runtime::parts(args["path"].as_str()?).ok()
-                }
                 left.get("old_text") == right.get("old_text")
                     && left.get("new_text") == right.get("new_text")
-                    && parts(left).is_some_and(|path| Some(path) == parts(right))
+                    && self.same_patch_target(left, right) == Some(true)
             }
             "web_search" => {
                 left["query"] == right["query"]
