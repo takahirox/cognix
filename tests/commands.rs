@@ -252,6 +252,88 @@ assert os.waitstatus_to_exitcode(status) == 1
 }
 
 #[cfg(target_os = "macos")]
+fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
+    use cognix::runtime::Runtime;
+
+    let mut runtime = Runtime::new(root, Box::new(|_, _| true), Cancellation::default()).unwrap();
+    runtime.timeout = Duration::from_secs(timeout_secs);
+    runtime.execute("run_command", json!({"argv": argv}))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_signals_reach_children_without_network_access() {
+    let project = tempfile::tempdir().unwrap();
+    let probe = r#"
+import os, signal, subprocess
+for sig in (signal.SIGTERM, signal.SIGKILL):
+    child = subprocess.Popen(['/bin/sleep', '10'])
+    os.kill(child.pid, sig)
+    assert child.wait(timeout=2) == -sig, (sig, child.returncode)
+"#;
+    let result = workspace_command(
+        project.path(),
+        json!([common::FRAMEWORK_PYTHON, "-c", probe]),
+        5,
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    assert!(result.get("local_dev").is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_signals_cannot_reach_host_or_another_command() {
+    use common::FRAMEWORK_PYTHON;
+    use std::{
+        process::{Command, Stdio},
+        thread,
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    // Both targets must live until released by the test and then exit normally.
+    let mut host = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let target = r#"
+import os, time
+from pathlib import Path
+Path('pid.tmp').write_text(str(os.getpid()))
+os.rename('pid.tmp', 'peer.pid')
+while not Path('done').exists():
+    time.sleep(.01)
+"#;
+    let probe = r#"
+import errno, os, signal, sys, time
+from pathlib import Path
+while not Path('peer.pid').exists():
+    time.sleep(.01)
+for pid in (int(sys.argv[1]), int(Path('peer.pid').read_text())):
+    assert pid > 1
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, sig)
+        except PermissionError as e:
+            assert e.errno == errno.EPERM, e
+        else:
+            raise AssertionError(f'unexpected {sig.name} to {pid}')
+"#;
+    let (sender, peer) = thread::scope(|scope| {
+        let peer =
+            scope.spawn(|| workspace_command(root, json!([FRAMEWORK_PYTHON, "-c", target]), 10));
+        let argv = json!([FRAMEWORK_PYTHON, "-c", probe, host.id().to_string()]);
+        let sender = workspace_command(root, argv, 5);
+        fs::write(root.join("done"), "").unwrap();
+        (sender, peer.join().unwrap())
+    });
+    let host_status = host.wait().unwrap();
+    assert_eq!(sender["status"], "passed", "{sender}");
+    assert_eq!(peer["status"], "passed", "{peer}");
+    assert!(host_status.success(), "{host_status}");
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn fixed_inspection_bypasses_approval_but_options_and_hard_policy_do_not() {
     use cognix::runtime::Runtime;
