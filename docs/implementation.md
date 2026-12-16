@@ -322,9 +322,10 @@ history from serialized JSON, counting one token per three ASCII characters
 for template overhead. After compaction it also checks the previous usage
 minus estimated savings and keeps the higher estimate. When Ollama reports
 less prompt growth than estimated, Cognix reduces the token costs assigned
-to new messages, newest first. Shortening a reply or tool result can free
-at most its assigned cost, and Cognix still counts the retained text. This
-preserves the measured cost of the unchanged prompt prefix.
+to new messages, newest first. Compaction replaces the shortened message's
+assigned cost with an estimate for the retained text, preserving the measured
+cost of the unchanged prompt prefix. Savings are capped at one token per
+removed JSON byte so a small deletion cannot erase a large measured cost.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
@@ -358,7 +359,9 @@ command exited with an error. In the workspace-write sandbox, simple system
 approval after a successful patch to that file since the last inspection.
 Denied actions stay blocked for the task. Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
-same arguments. For edits to the same file, Cognix checks whether a different
+same arguments. They also recognize commands wrapped in `/usr/bin/env` with
+an optional `--` and no options or variable assignments. For edits to the
+same file, Cognix checks whether a different
 replacement span would produce the same result on the original file. It keeps
 the source snapshot in memory for that task. Approval and the execution ledger
 retain the submitted arguments.

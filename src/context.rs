@@ -7,10 +7,10 @@ const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the s
 
 // Estimate serialized JSON including arguments and escaping. Allow extra framing for
 // the model template. This is deliberately independent of the reviewer's byte cap.
-fn tokens(value: &Value) -> usize {
+fn tokens(serialized: &str) -> usize {
     let mut ascii: usize = 0;
     let mut other = 0;
-    for c in value.to_string().chars() {
+    for c in serialized.chars() {
         if c.is_ascii() {
             ascii += 1;
         } else {
@@ -20,8 +20,13 @@ fn tokens(value: &Value) -> usize {
     ascii.div_ceil(3) + other
 }
 
+fn message_size(message: &Value) -> (usize, usize) {
+    let serialized = message.to_string();
+    (tokens(&serialized) + 8, serialized.len())
+}
+
 fn message_tokens(message: &Value) -> usize {
-    tokens(message) + 8
+    message_size(message).0
 }
 
 #[derive(Default)]
@@ -41,7 +46,7 @@ pub(crate) struct Context {
 
 impl Context {
     pub fn new(tools: &Value, capacity: usize, reserve: usize) -> Self {
-        let schemas = tokens(tools) + 128;
+        let schemas = tokens(&tools.to_string()) + 128;
         Self {
             capacity,
             reserve,
@@ -73,7 +78,7 @@ impl Context {
             *self = Self::new(tools, capacity, reserve);
             return;
         }
-        let schemas = tokens(tools) + 128;
+        let schemas = tokens(&tools.to_string()) + 128;
         if schemas != self.schemas {
             self.used = self
                 .used
@@ -200,18 +205,22 @@ impl Context {
             let Some(shorter) = compact(message) else {
                 continue;
             };
-            let before = message_tokens(message);
-            let after = message_tokens(&shorter);
+            let (before, original_bytes) = message_size(message);
+            let (after, retained_bytes) = message_size(&shorter);
             if after >= before {
                 continue;
             }
             self.messages[index] = shorter;
             shortened = true;
-            // Credit at most the original contribution, then charge the retained
-            // message. Check the full estimate independently across the pass.
+            // Replace only this message's assigned cost, even when generation
+            // exceeded its estimate. Cap savings at one token per removed byte
+            // so dropping a tiny field cannot erase a large measured reply.
+            let cost = self.costs[index];
+            let removed = original_bytes.saturating_sub(retained_bytes);
+            self.costs[index] = after.max(cost.saturating_sub(removed));
             adjusted = adjusted
-                .saturating_sub(before.min(self.costs[index]))
-                .saturating_add(after);
+                .saturating_sub(cost)
+                .saturating_add(self.costs[index]);
             estimate -= before - after;
             self.used = adjusted.max(estimate);
             if !exhaust_history && self.fits() {

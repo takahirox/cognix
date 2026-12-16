@@ -569,6 +569,39 @@ async fn interactive_turn_compacts_a_measured_reply_only_once() {
 }
 
 #[tokio::test]
+async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
+    let mut message = calls(vec![create("saved", "ok")]);
+    message["thinking"] = json!("x".repeat(1950));
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"prompt_eval_count":5800,"eval_count":1900,"message":message}),
+        json!({"done":true,"message":answer("done")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Create saved").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let view = &requests[1]["body"]["messages"];
+    assert!(view[2].get("thinking").is_none());
+    assert!(agent.messages[2].get("thinking").is_some());
+    assert_eq!(view[2]["tool_calls"], agent.messages[2]["tool_calls"]);
+    assert_eq!(view[3], agent.messages[3]);
+    let retained = [&view[2], &view[3]]
+        .iter()
+        .map(|m| m.to_string().len().div_ceil(3) + 8)
+        .sum::<usize>();
+    assert!(report["diagnostics"].to_string().contains(&format!(
+        "History compacted: estimated prompt usage {} tokens",
+        5800 + retained
+    )));
+}
+
+#[tokio::test]
 async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     let patch = "a".repeat(2400);
     let server = common::Server::new(move |_, request| {
@@ -810,6 +843,46 @@ async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases(
     {
         assert_eq!(checks[index]["arguments"]["argv"][0], *program);
         assert_eq!(checks[index]["result"]["status"], *status);
+    }
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    assert!(!t.path().join("denied").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_blocks_completed_and_denied_commands_with_or_without_env() {
+    let (t, mut agent) = setup(vec![]);
+    let direct = json!(["sh", "-c", "printf x >> saved"]);
+    let wrapped = json!(["/usr/bin/env", "/bin/sh", "-c", "printf x >> saved"]);
+    let denied = json!(["env", "--", "sh", "-c", "printf x >> denied"]);
+    let unwrapped = json!(["/bin/sh", "-c", "printf x >> denied"]);
+    let mut approvals = [(direct.clone(), true), (denied.clone(), false)].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let (argv, allow) = approvals.next().expect("unexpected reapproval");
+        assert!(preview.contains(&format!("argv = {argv}")));
+        allow
+    });
+    let command = |argv: &Value| call("run_command", json!({"argv":argv}));
+    agent.provider.0.extend([
+        Ok(calls(vec![command(&direct), command(&denied)])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![command(&wrapped), command(&unwrapped)])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Append once").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    for (index, (argv, status)) in [
+        (direct, "passed"),
+        (denied, "denied"),
+        (wrapped, "not_run"),
+        (unwrapped, "not_run"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(checks[index]["arguments"]["argv"], argv);
+        assert_eq!(checks[index]["result"]["status"], status);
     }
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     assert!(!t.path().join("denied").exists());

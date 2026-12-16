@@ -117,6 +117,12 @@ pub(crate) enum ExecutionPolicy {
     FullAccess,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReplayIdentity {
+    program: usize,
+    file: (u64, u64),
+}
+
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     invocation: PathBuf,
@@ -312,18 +318,58 @@ impl PreparedCommand {
         }
     }
 
-    pub(crate) fn executable_id(&self) -> (u64, u64) {
-        (self.metadata.dev(), self.metadata.ino())
+    // Only for replay comparisons. Approval, policy and execution always use
+    // the submitted argv, including any wrappers.
+    pub(crate) fn replay_identity(&self) -> ReplayIdentity {
+        let mut identity = ReplayIdentity {
+            program: 0,
+            file: (self.metadata.dev(), self.metadata.ino()),
+        };
+        let mut is_env = self.executable == Path::new("/usr/bin/env");
+        while is_env {
+            let mut next = identity.program + 1;
+            if self.argv.get(next).is_some_and(|arg| arg == "--") {
+                next += 1;
+            }
+            let Some(program) = self.argv.get(next) else {
+                break;
+            };
+            // Options and variable assignments can change what runs.
+            if program.starts_with('-') || program.contains('=') {
+                break;
+            }
+            let Ok((_, path, metadata)) = Self::resolve(&self.root, self.policy, program, false)
+            else {
+                break;
+            };
+            identity = ReplayIdentity {
+                program: next,
+                file: (metadata.dev(), metadata.ino()),
+            };
+            is_env = path == Path::new("/usr/bin/env");
+        }
+        identity
     }
 
-    pub(crate) fn matches_replay(&self, previous: &Value, id: Option<(u64, u64)>) -> bool {
-        let Some((program, args)) = previous["argv"].as_array().and_then(|v| v.split_first())
-        else {
+    pub(crate) fn matches_replay(
+        &self,
+        current: ReplayIdentity,
+        previous: &Value,
+        prior: Option<ReplayIdentity>,
+    ) -> bool {
+        let Some(argv) = previous["argv"].as_array() else {
             return false;
         };
         // Broker access changes the approval scope, but the same command
         // can repeat its workspace effects with or without that access.
-        (program == &self.argv[0] || id == Some(self.executable_id())) && args == &self.argv[1..]
+        if argv == &self.argv {
+            return true;
+        }
+        let Some(prior) = prior else {
+            return false;
+        };
+        (argv[prior.program] == self.argv[current.program] || prior.file == current.file)
+            && argv[prior.program + 1..] == self.argv[current.program + 1..]
     }
 
     // Only for replay checks. These reads still require normal approval.
