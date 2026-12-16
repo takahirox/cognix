@@ -55,7 +55,8 @@ impl PreparedCommand {
                 && self.argv.get(1).is_some_and(|s| s == "-c")
     }
 
-    // Return only the effective project operands. Unknown effects never
+    // Return the project inputs (or directories for mkdir). Object outputs
+    // are tracked separately by the replay identity. Unknown effects never
     // qualify, even if the command happens to have an exact allowlist entry.
     pub(crate) fn routine(&self) -> Option<&[String]> {
         let ExecutionPolicy::Sandbox(mode) = self.policy else {
@@ -130,7 +131,7 @@ impl PreparedCommand {
                         && object.ends_with(".o")
                         && self.ordinary_path(object, Target::NewObject) =>
                 {
-                    Some(&args[1..])
+                    Some(std::slice::from_ref(source))
                 }
                 _ => None,
             },

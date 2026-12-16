@@ -421,9 +421,14 @@ literal shell assignments or positional arguments to `sh -c`, `bash -c`
 and `zsh -c`, and wrapped `npm ping` probes with intervening options.
 An implicit `ls` target matches an explicit listing of the same directory.
 Printing the working directory with `pwd` remains a separate operation.
-Cognix tracks simple `cd` commands and compares filenames across
-directories when the destination cannot be determined. For missing targets
+Cognix follows nested shell `-c` commands and tracks both success and
+failure of simple `cd` commands through `&&`, `||` and command lists.
+It compares filenames across directories when the destination cannot be
+determined. For missing targets
 it records the resolved existing ancestor and the remaining path before review.
+After a refused file read, Cognix blocks compilation because Clang can
+read files through includes. A refused object overwrite protects the source
+and output paths while allowing a build with independent operands.
 Independent local operations, separately reviewed edits and distinct scoped
 requests remain available. For example, after a refused `npm ping`, a direct
 Homebrew `node --version`, `node -v` or system `uname -s` still goes through review.
@@ -448,8 +453,10 @@ determines which options Cognix recognizes before a script path.
 The optional `--` ends option parsing. For shell `-c` invocations, replay
 checks also recognize an optional `--` or `-` before the command string.
 Replay checks ignore grouping and the order of independent shell flags
-such as `-ec` and `-ce`. Signs and their order for the same flag, command
-strings, search patterns and script arguments must still match literally.
+such as `-ec` and `-ce`. They also recognize formatting changes in simple
+shell commands, including trailing newlines and extra unquoted spaces.
+Quoted text, signs and their order for the same flag, search patterns and
+script arguments must still match literally.
 Cognix does not interpret arbitrary shell syntax.
 For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
