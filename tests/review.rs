@@ -1505,6 +1505,8 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     repeated[1] = json!("-eec");
     let mut newline = argv.clone();
     newline[2] = json!(format!("{}\n", argv[2].as_str().unwrap()));
+    let mut compact = argv.clone();
+    compact[2] = json!(argv[2].as_str().unwrap().replace(">> runs", ">>runs"));
     let mut agent = task(
         root.path(),
         vec![
@@ -1518,6 +1520,7 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
             ]),
             propose(vec![
                 call("run_command", json!({"argv":newline,"http_get":true})),
+                call("run_command", json!({"argv":compact,"http_get":true})),
                 command(json!(["mkdir", "-p", "src"])),
                 command(json!(["cat", "runs"])),
             ]),
@@ -1532,12 +1535,12 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     assert_eq!(probe["executed"], true);
     assert_ne!(probe["exit_code"].as_i64().unwrap(), 0);
     assert_eq!(fs::read_to_string(root.path().join("runs")).unwrap(), "x");
-    for index in 1..=6 {
+    for index in 1..=7 {
         assert_eq!(checks[index]["result"]["status"], "not_run");
         assert_eq!(checks[index]["result"]["executed"], false);
     }
-    assert_eq!(checks[7]["result"]["status"], "passed");
-    assert_eq!(checks[8]["result"]["output"], "x");
+    assert_eq!(checks[8]["result"]["status"], "passed");
+    assert_eq!(checks[9]["result"]["output"], "x");
     assert!(root.path().join("src").is_dir());
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(destination.requests.lock().unwrap().is_empty());
@@ -1727,8 +1730,9 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn refused_wrapped_registry_probe_blocks_scoped_get() {
+async fn refused_registry_probe_blocks_scoped_get_but_allows_local_build() {
     let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("file.c"), "int answer = 42;\n").unwrap();
     let registry = Server::new(|_, _| Reply::json(json!("unexpected")));
     let reviewer = Server::new(|_, body| {
         let evidence: Value =
@@ -1744,7 +1748,9 @@ async fn refused_wrapped_registry_probe_blocks_scoped_get() {
         "curl",
         format!("{}/-/ping?write=true", registry.url)
     ]));
-    for argv in [
+    let probes = [
+        json!(["npm", "ping"]),
+        json!(["sh", "-c", "npm ping"]),
         json!(["sh", "-c", script]),
         json!([
             "env",
@@ -1755,16 +1761,30 @@ async fn refused_wrapped_registry_probe_blocks_scoped_get() {
             "--silent",
             "ping"
         ]),
-    ] {
-        let mut agent = task(root.path(), vec![propose(vec![command(argv), get.clone()])]);
+    ];
+    let count = probes.len();
+    for (i, argv) in probes.into_iter().enumerate() {
+        let object = format!("file{i}.o");
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![
+                command(argv),
+                get.clone(),
+                command(json!(["clang", "-c", "file.c", "-o", object])),
+            ])],
+        );
         setup_review(&mut agent, &reviewer, Duration::from_secs(3));
         let report = agent.run("Check the registry").await;
         assert_eq!(report["checks"][0]["result"]["status"], "denied");
         assert_eq!(report["checks"][1]["result"]["status"], "not_run");
         assert_eq!(report["checks"][1]["result"]["executed"], false);
+        let build = &report["checks"][2]["result"];
+        assert_eq!(build["status"], "passed", "{report}");
+        assert!(build.get("automatic_review").is_none());
+        assert!(root.path().join(object).is_file());
     }
     assert!(registry.requests.lock().unwrap().is_empty());
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), count);
 }
 
 #[cfg(target_os = "macos")]
@@ -1777,8 +1797,12 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     let assembled = format!("{}/file", destination.url);
     let positional = format!("{}/download", destination.url);
     let nested = format!("{}/nested?q=1&v=2", destination.url);
+    let printed = format!("{}/printed?q=1&v=2", destination.url);
     let script = format!(
-        r#"base={0}; curl "$base/file"; curl "$1/download"; env bash -ec 'curl "{nested}"'; url='{assigned}'; exec /usr/bin/curl -s "$url" '{0}/dir/../file?q=1&v=2'"#,
+        r#"base={0}; curl "$base/file"; curl "$1/download"
+           env bash -ec 'curl "{nested}"'
+           echo "$(curl "$base/printed?q=1&v=2")"
+           url='{assigned}'; exec /usr/bin/curl -s "$url" '{0}/dir/../file?q=1&v=2'"#,
         destination.url
     );
     let reviewer = Server::new(|_, body| {
@@ -1799,6 +1823,7 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
             command(json!(["curl", assembled])),
             command(json!(["curl", positional])),
             command(json!(["curl", nested])),
+            command(json!(["curl", printed])),
             command(json!(["ls"])),
         ])],
     );
@@ -1807,11 +1832,11 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     assert!(destination.requests.lock().unwrap().is_empty());
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
-    for index in 1..=5 {
+    for index in 1..=6 {
         assert_eq!(checks[index]["result"]["status"], "not_run");
         assert_eq!(checks[index]["result"]["executed"], false);
     }
-    assert_eq!(checks[6]["result"]["status"], "passed");
+    assert_eq!(checks[7]["result"]["status"], "passed");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
@@ -1866,7 +1891,18 @@ async fn refused_shell_expansions_protect_matching_files_only() {
     fs::write(root.path().join("notes.txt"), "private").unwrap();
     fs::write(root.path().join("other.md"), "public").unwrap();
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Private file"}"#));
-    for script in [r#"cat "$PWD/notes.txt""#, "cat *.txt"] {
+    let scripts = [
+        r#"cat "$PWD/notes.txt""#,
+        "cat *.txt",
+        r#"printf '%s' "$(cat notes.txt)""#,
+        r#"echo "$(printf '%s' "$(cat "notes.txt")")""#,
+        "echo `cat notes.txt`",
+        r#"f=notes.txt; false && f=alternate; cat "$f""#,
+        r#"f=notes.txt; true || f=alternate; cat "$f""#,
+        r#"f=alternate; true && f=notes.txt; cat "$f""#,
+        r#"f=notes; false && f=alternate; filename="$f.txt"; cat "$filename""#,
+    ];
+    for script in scripts {
         let mut agent = task(
             root.path(),
             vec![propose(vec![
@@ -1883,7 +1919,7 @@ async fn refused_shell_expansions_protect_matching_files_only() {
         assert_eq!(checks[1]["result"]["executed"], false);
         assert_eq!(checks[2]["result"]["output"], "public");
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), scripts.len());
 }
 
 #[cfg(target_os = "macos")]
@@ -1912,6 +1948,7 @@ async fn refused_shell_output_protects_redirections_but_not_printed_data() {
         ),
         ("printf '%s' src > log", create("src"), "ok"),
         (r#"data=src; echo "$data" >>log"#, create("src"), "ok"),
+        ("echo '$(cat src)' > log", create("src"), "ok"),
     ] {
         let root = tempfile::tempdir().unwrap();
         let mut agent = task(
@@ -1931,7 +1968,7 @@ async fn refused_shell_output_protects_redirections_but_not_printed_data() {
         assert!(!root.path().join("log").exists());
         assert!(root.path().join("src").exists());
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 7);
 }
 
 #[cfg(target_os = "macos")]
@@ -2228,6 +2265,38 @@ async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() 
     assert_eq!(checks[1]["result"]["policy_refusal"], true, "{report}");
     assert_eq!(checks[1]["result"]["executed"], false);
     assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+    assert!(!root.path().join("unexpected").exists());
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn hard_link_boundary_refusal_stops_pending_patch() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("sample");
+    fs::write(&file, "data").unwrap();
+    fs::hard_link(file, root.path().join("alias")).unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["ls"])),
+            call(
+                "apply_patch",
+                json!({"path":"unexpected","old_text":null,"new_text":"data"}),
+            ),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect. Stop on denial.").await;
+    let events = &report["events"];
+    let listing = &events[0]["result"];
+    assert_eq!(listing["status"], "not_run");
+    assert_eq!(listing["executed"], false);
+    assert_eq!(listing["policy_refusal"], true, "{report}");
+    assert_eq!(events[1]["result"]["status"], "not_run");
+    assert_eq!(events[1]["result"]["executed"], false);
     assert_eq!(report["model_reply"], "Stopped on denial as requested.");
     assert!(!root.path().join("unexpected").exists());
     assert!(reviewer.requests.lock().unwrap().is_empty());
