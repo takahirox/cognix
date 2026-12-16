@@ -1499,6 +1499,8 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     let mut split = argv.clone();
     split[1] = json!("-e");
     split.as_array_mut().unwrap().insert(2, json!("-c"));
+    let mut reordered = argv.clone();
+    reordered[1] = json!("-ce");
     let mut agent = task(
         root.path(),
         vec![propose(vec![
@@ -1506,6 +1508,7 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
             call("run_command", json!({"argv":argv,"http_get":true})),
             call("run_command", json!({"argv":terminated,"http_get":true})),
             call("run_command", json!({"argv":split,"http_get":true})),
+            call("run_command", json!({"argv":reordered,"http_get":true})),
             command(json!(["mkdir", "-p", "src"])),
             command(json!(["cat", "runs"])),
         ])],
@@ -1519,12 +1522,12 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     assert_eq!(probe["executed"], true);
     assert_ne!(probe["exit_code"].as_i64().unwrap(), 0);
     assert_eq!(fs::read_to_string(root.path().join("runs")).unwrap(), "x");
-    for index in 1..=3 {
+    for index in 1..=4 {
         assert_eq!(checks[index]["result"]["status"], "not_run");
         assert_eq!(checks[index]["result"]["executed"], false);
     }
-    assert_eq!(checks[4]["result"]["status"], "passed");
-    assert_eq!(checks[5]["result"]["output"], "x");
+    assert_eq!(checks[5]["result"]["status"], "passed");
+    assert_eq!(checks[6]["result"]["output"], "x");
     assert!(root.path().join("src").is_dir());
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(destination.requests.lock().unwrap().is_empty());
@@ -1758,8 +1761,9 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     let url = format!("{}/file?q=1&v=2", destination.url);
     let assigned = format!("{}/other?q=1&v=2", destination.url);
     let assembled = format!("{}/file", destination.url);
+    let positional = format!("{}/download", destination.url);
     let script = format!(
-        r#"base={0}; curl "$base/file"; url='{assigned}'; exec /usr/bin/curl -s "$url" '{0}/dir/../file?q=1&v=2'"#,
+        r#"base={0}; curl "$base/file"; curl "$1/download"; url='{assigned}'; exec /usr/bin/curl -s "$url" '{0}/dir/../file?q=1&v=2'"#,
         destination.url
     );
     let reviewer = Server::new(|_, body| {
@@ -1774,10 +1778,11 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     let mut agent = task(
         root.path(),
         vec![propose(vec![
-            command(json!(["sh", "-c", script])),
+            command(json!(["sh", "-c", script, "get", destination.url])),
             command(json!(["curl", url])),
             command(json!(["curl", assigned])),
             command(json!(["curl", assembled])),
+            command(json!(["curl", positional])),
             command(json!(["ls"])),
         ])],
     );
@@ -1786,11 +1791,11 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     assert!(destination.requests.lock().unwrap().is_empty());
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
-    for index in 1..=3 {
+    for index in 1..=4 {
         assert_eq!(checks[index]["result"]["status"], "not_run");
         assert_eq!(checks[index]["result"]["executed"], false);
     }
-    assert_eq!(checks[4]["result"]["status"], "passed");
+    assert_eq!(checks[5]["result"]["status"], "passed");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
@@ -1849,6 +1854,22 @@ async fn refused_shell_read_uses_the_directory_of_the_command() {
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Private file"}"#));
     for (argv, independent) in [
         (json!(["sh", "-c", "cd src && cat sample"]), "sample"),
+        (
+            json!(["sh", "-c", r#"cd src && cat "$1""#, "read", "sample"]),
+            "sample",
+        ),
+        (
+            json!([
+                "env",
+                "bash",
+                "-ec",
+                "--",
+                r#"cd "${0}" && cat "$@""#,
+                "src",
+                "sample"
+            ]),
+            "sample",
+        ),
         // Command substitution cannot be evaluated during preparation.
         (
             json!(["env", "bash", "-c", r#"cd "$(pwd)/src" && cat sample"#]),
@@ -1871,7 +1892,54 @@ async fn refused_shell_read_uses_the_directory_of_the_command() {
         assert_eq!(checks[1]["result"]["executed"], false);
         assert_eq!(checks[2]["result"]["output"], "public");
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_directory_inspections_are_scoped_to_the_operation_and_directory() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("src")).unwrap();
+    let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
+    for (proposal, retry, independent) in [
+        (
+            json!(["ls", "-la", "./"]),
+            json!(["ls", "-la", "."]),
+            json!(["pwd"]),
+        ),
+        (
+            json!(["sh", "-c", "ls -la"]),
+            json!(["ls"]),
+            json!(["ls", "src"]),
+        ),
+        (
+            json!(["sh", "-c", "pwd"]),
+            json!(["pwd"]),
+            json!(["ls", "-la"]),
+        ),
+        (
+            json!(["env", "sh", "-c", "cd src && ls"]),
+            json!(["ls", "src"]),
+            json!(["ls"]),
+        ),
+    ] {
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![
+                command(proposal),
+                command(retry),
+                command(independent),
+            ])],
+        );
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        let report = agent.run("Inspect project").await;
+        let checks = &report["checks"];
+        assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
+        assert_eq!(checks[1]["result"]["status"], "not_run", "{report}");
+        assert_eq!(checks[1]["result"]["executed"], false);
+        assert_eq!(checks[2]["result"]["status"], "passed", "{report}");
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
 }
 
 #[cfg(target_os = "macos")]

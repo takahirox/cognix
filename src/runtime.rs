@@ -1510,6 +1510,9 @@ impl Runtime {
             if effects.uname && self.refused_commands().any(|old| old.uname) {
                 return Some("This system information check was already denied in this task");
             }
+            if effects.root_pwd && self.refused_commands().any(|old| old.root_pwd) {
+                return Some("This working directory check was already denied in this task");
+            }
             if effects
                 .targets
                 .iter()
@@ -1639,7 +1642,11 @@ impl Runtime {
         }
         let path = resolved.join(missing);
         let path = path.to_str()?.trim_end_matches('/');
-        self.replay_parts(path)?;
+        // A listing can inspect the root itself. Keep empty paths out of
+        // replay_parts so the root never matches every creation's ancestor.
+        if Path::new(path) != self.root {
+            self.replay_parts(path)?;
+        }
         Some(commands::ResolvedOperand {
             path: path.to_owned(),
             existing: (metadata.dev(), metadata.ino()),

@@ -417,8 +417,11 @@ It includes refused arguments in subsequent reviews, blocks commands with
 opaque effects that might repeat a refusal, and checks direct operands and
 literal redirection targets for overlap. Refusal matching also accounts for
 trailing `/` and `/.` on directory names, paths and URLs assembled from
-literal shell assignments, and wrapped `npm ping` probes with intervening
-options. It tracks simple `cd` commands and compares filenames across
+literal shell assignments or positional arguments to `sh -c`, `bash -c`
+and `zsh -c`, and wrapped `npm ping` probes with intervening options.
+An implicit `ls` target matches an explicit listing of the same directory.
+Printing the working directory with `pwd` remains a separate operation.
+Cognix tracks simple `cd` commands and compares filenames across
 directories when the destination cannot be determined. For missing targets
 it records the resolved existing ancestor and the remaining path before review.
 Independent local operations, separately reviewed edits and distinct scoped
@@ -444,10 +447,11 @@ determines which options Cognix recognizes before a script path.
 
 The optional `--` ends option parsing. For shell `-c` invocations, replay
 checks also recognize an optional `--` or `-` before the command string.
-Grouping recognized shell flags together or separately preserves their
-meaning for replay checks. Flag signs and order, command strings, search
-patterns and script arguments must still match literally. Cognix does not interpret
-arbitrary shell syntax. For edits to the same file, Cognix checks whether a
+Replay checks ignore grouping and the order of independent shell flags
+such as `-ec` and `-ce`. Signs and their order for the same flag, command
+strings, search patterns and script arguments must still match literally.
+Cognix does not interpret arbitrary shell syntax.
+For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
 the source snapshot in memory for that task. Approval and the execution ledger
 retain the submitted arguments.

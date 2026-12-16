@@ -79,8 +79,9 @@ impl PreparedCommand {
                 let flags = super::FileOperand::short_options(args, &['-'], b"1alAFh");
                 match &args[flags..] {
                     [] => Some(&[]),
-                    [path] if path == "." => Some(&[]),
-                    [path] if self.ordinary_path(path, Target::Directory) => Some(&args[flags..]),
+                    [path] if path == "." || self.ordinary_path(path, Target::Directory) => {
+                        Some(&args[flags..])
+                    }
                     _ => None,
                 }
             }

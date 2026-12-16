@@ -273,8 +273,8 @@ impl FileOperand {
             .count()
     }
 
-    // Keep the sign and order of each flag, independent of grouping. Only
-    // skip a terminator before the command, never a positional argument.
+    // Independent switches commute. Stable sorting preserves the order of
+    // opposing signs on the same switch, e.g. -e +e versus +e -e.
     fn shell_options(executable: &Path, args: &[String]) -> Option<ShellOptions> {
         if !matches!(
             executable.to_str(),
@@ -283,10 +283,11 @@ impl FileOperand {
             return None;
         }
         let n = Self::short_options(args, &['-', '+'], b"cefnuvx");
-        let flags: Vec<_> = args[..n]
+        let mut flags: Vec<_> = args[..n]
             .iter()
             .flat_map(|arg| arg.bytes().skip(1).map(|flag| (arg.as_bytes()[0], flag)))
             .collect();
+        flags.sort_by_key(|&(_, flag)| flag);
         let terminated = matches!(&args[n..], [end, _, ..] if end == "--" || end == "-");
         let command = flags
             .contains(&(b'-', b'c'))
@@ -589,7 +590,7 @@ impl PreparedCommand {
             is_env = path == Path::new("/usr/bin/env");
         }
         if compare_effects {
-            identity.effects = self.command_effects(identity.program, resolve);
+            identity.effects = self.command_effects(&identity, resolve);
         }
         identity
     }
@@ -1612,6 +1613,19 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
+}
+
+#[test]
+fn replay_preserves_opposing_shell_switches() {
+    let flags = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        FileOperand::shell_options(Path::new("/bin/sh"), &args)
+            .unwrap()
+            .flags
+    };
+    assert_eq!(flags(&["-eu", "+e", "-c"]), flags(&["-ce", "+e", "-u"]));
+    assert_ne!(flags(&["-e", "+e", "-c"]), flags(&["+e", "-e", "-c"]));
+    assert_ne!(flags(&["-ec"]), flags(&["+e", "-c"]));
 }
 
 #[test]
