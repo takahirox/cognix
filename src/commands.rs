@@ -149,6 +149,26 @@ impl FileOperand {
             .map_or(submitted, |target| &target.path)
     }
 
+    // Only consume flags that leave the next operand as a script path.
+    // Shell -c/-s and Python -c/-m, for example, change how it is interpreted.
+    fn short_options(args: &[String], prefixes: &[char], allowed: &[u8]) -> usize {
+        args.iter()
+            .take_while(|arg| {
+                arg.strip_prefix(prefixes).is_some_and(|flags| {
+                    !flags.is_empty() && flags.bytes().all(|flag| allowed.contains(&flag))
+                })
+            })
+            .count()
+    }
+
+    // Homebrew's python3 symlink resolves to a versioned binary.
+    fn is_python(name: &str) -> bool {
+        matches!(name, "python" | "python3")
+            || name
+                .strip_prefix("python3.")
+                .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+    }
+
     // Parse only the known forms. A terminator is meaningful only before
     // the first operand, never among arguments passed to a script.
     fn parse(
@@ -156,22 +176,28 @@ impl FileOperand {
         args: &[String],
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> Option<Self> {
+        let name = executable.file_name()?.to_str()?;
         let (command, options) = match executable.to_str()? {
-            "/bin/sh" | "/bin/bash" | "/bin/zsh" => {
-                // Only flags that leave the next operand as a script path.
-                // In particular, -c takes command text and -s reads stdin.
-                let options = args
-                    .iter()
-                    .take_while(|arg| {
-                        arg.strip_prefix(['-', '+']).is_some_and(|flags| {
-                            !flags.is_empty() && flags.bytes().all(|flag| b"efnuvx".contains(&flag))
-                        })
-                    })
-                    .count();
-                (FileCommand::Script, options)
-            }
+            "/bin/sh" | "/bin/bash" | "/bin/zsh" => (
+                FileCommand::Script,
+                Self::short_options(args, &['-', '+'], b"efnuvx"),
+            ),
             "/bin/cat" => (FileCommand::Cat, 0),
             "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
+            _ if Self::is_python(name) => (
+                FileCommand::Script,
+                Self::short_options(args, &['-'], b"BEIOsSu"),
+            ),
+            _ if matches!(name, "node" | "nodejs") => {
+                let options = args
+                    .iter()
+                    .take_while(|arg| arg.starts_with("--openssl-config="))
+                    .count();
+                if args.get(options)? == "inspect" {
+                    return None;
+                }
+                (FileCommand::Script, options)
+            }
             _ => return None,
         };
         let terminated = args.get(options)? == "--";
@@ -1411,6 +1437,37 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
+}
+
+#[test]
+fn replay_recognizes_only_interpreter_script_paths() {
+    // Exercise the parser even on hosts without either interpreter installed.
+    let operand = |program: &str, argv: &[&str]| {
+        let args: Vec<_> = argv.iter().map(|s| s.to_string()).collect();
+        FileOperand::parse(Path::new(program), &args, &|_| None)
+            .map(|file| (file.options, args[file.index].clone()))
+    };
+    assert_eq!(
+        operand(
+            "node",
+            &["--openssl-config=/dev/null", "--", "app.cjs", "./file"]
+        ),
+        Some((1, "app.cjs".into()))
+    );
+    assert_eq!(
+        operand("python3.15", &["-IB", "app.py", "--", "./file"]),
+        Some((1, "app.py".into()))
+    );
+    for (program, flag) in [
+        ("node", "-e"),
+        ("node", "--print"),
+        ("node", "inspect"),
+        ("python3", "-Ic"),
+        ("python", "-m"),
+        ("python3.15-config", "-I"),
+    ] {
+        assert_eq!(operand(program, &[flag, "file"]), None, "{program} {flag}");
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

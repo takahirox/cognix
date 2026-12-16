@@ -1059,36 +1059,81 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
 #[tokio::test]
 async fn recovery_blocks_completed_and_denied_shell_script_aliases() {
     for shell in [&["bash"][..], &["sh", "-e"], &["zsh"]] {
-        let (t, mut agent) = setup(vec![]);
-        fs::write(t.path().join("saved.sh"), "printf x >> saved\n").unwrap();
-        fs::write(t.path().join("denied.sh"), "printf x >> denied\n").unwrap();
-        let mut approvals = [true, false].into_iter();
-        agent.runtime.approve =
-            Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
-        let run = |path: &str| {
-            let argv = [shell, &[path]].concat();
-            call("run_command", json!({"argv":argv}))
-        };
-        agent.provider.0.extend([
-            Ok(calls(vec![run("saved.sh"), run("denied.sh")])),
-            Err(Error::Length("Provider length".into())),
-            Ok(calls(vec![run("./saved.sh"), run("./denied.sh")])),
-            Ok(answer("done")),
-        ]);
-        let report = agent.run("Append once").await;
-        assert_eq!(report["status"], "final_answer");
-        let checks = &report["checks"];
-        assert_eq!(checks[0]["result"]["status"], "passed");
-        assert_eq!(checks[1]["result"]["status"], "denied");
-        for (index, reason) in [(2, "already ran"), (3, "already denied")] {
-            let result = &checks[index]["result"];
-            assert_eq!(result["status"], "not_run");
-            assert_eq!(result["executed"], false);
-            assert!(result["error"].as_str().unwrap().contains(reason));
-        }
-        assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
-        assert!(!t.path().join("denied").exists());
+        check_script_aliases(shell, "sh", "printf x >> saved\n").await;
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_blocks_completed_and_denied_node_script_aliases() {
+    if std::path::Path::new("/opt/homebrew/bin/node").is_file() {
+        check_script_aliases(
+            &["node", "--openssl-config=/dev/null"],
+            "cjs",
+            "require('node:fs').appendFileSync('saved', 'x')",
+        )
+        .await;
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_blocks_completed_and_denied_python_script_aliases() {
+    check_script_aliases(
+        &["/opt/homebrew/bin/python3", "-I", "-B"],
+        "py",
+        "with open('saved', 'a') as f: f.write('x')",
+    )
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+async fn check_script_aliases(interpreter: &[&str], extension: &str, script: &str) {
+    let (t, mut agent) = setup(vec![]);
+    let saved = format!("record.{extension}");
+    let denied = format!("denied.{extension}");
+    fs::write(t.path().join(&saved), script).unwrap();
+    fs::write(t.path().join(&denied), script.replace("saved", "denied")).unwrap();
+    let argv = |path: &str| json!([interpreter, &[path]].concat());
+    let commands = [
+        argv(&saved),
+        argv(&denied),
+        argv(&format!("./{saved}")),
+        argv(&format!("./{denied}")),
+    ];
+    let mut approvals = [(commands[0].clone(), true), (commands[1].clone(), false)].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let (argv, allow) = approvals.next().expect("unexpected reapproval");
+        assert!(preview.contains(&format!("argv = {argv}")));
+        allow
+    });
+    let run = |index: usize| call("run_command", json!({"argv":commands[index]}));
+    agent.provider.0.extend([
+        Ok(calls(vec![run(0), run(1)])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![run(2), run(3)])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Append once").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    for (index, argv) in commands.iter().enumerate() {
+        assert_eq!(checks[index]["arguments"]["argv"], *argv);
+    }
+    assert_eq!(
+        checks[0]["result"]["status"], "passed",
+        "{}",
+        checks[0]["result"]
+    );
+    assert_eq!(checks[1]["result"]["status"], "denied");
+    for (index, reason) in [(2, "already ran"), (3, "already denied")] {
+        let result = &checks[index]["result"];
+        assert_eq!(result["status"], "not_run");
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains(reason));
+    }
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    assert!(!t.path().join("denied").exists());
 }
 
 #[cfg(target_os = "macos")]

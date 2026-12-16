@@ -364,11 +364,17 @@ Denied actions stay blocked for the task. Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
 an optional `--` and no options or variable assignments. For the inspections
-above and scripts run with `/bin/sh`, `/bin/bash` or `/bin/zsh`, replay checks
-compare relative paths, absolute project paths and symlinks that
-resolve within the project. Before the script path, Cognix recognizes the
-short flags `e`, `f`, `n`, `u`, `v` and `x` with a `-` or `+` prefix, including
-groups such as `-eu`. The optional `--` ends option parsing. Options, search
+above and recognized scripts, replay checks compare relative paths, absolute
+project paths and symlinks that resolve within the project. The interpreter
+determines which options Cognix recognizes before a script path.
+
+- `/bin/sh`, `/bin/bash` and `/bin/zsh` accept `e`, `f`, `n`, `u`, `v` and `x`
+  with a `-` or `+` prefix, including groups such as `-eu`.
+- `node` and `nodejs` support `--openssl-config=PATH`.
+- `python`, `python3` and versioned Python 3 binaries support `-B`, `-E`, `-I`,
+  `-O`, `-s`, `-S` and `-u`, separately or grouped.
+
+The optional `--` ends option parsing. Options, search
 patterns and script arguments must still match literally. Cognix does not interpret
 arbitrary shell syntax. For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
