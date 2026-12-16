@@ -1562,13 +1562,18 @@ impl Runtime {
             if effect == Effect::Inspect && old.kind == Effect::Delete {
                 return false;
             }
+            // If a shell changed to an unknown directory, its relative
+            // operands could refer to these names anywhere in the project.
+            if old.unlocated.iter().any(|name| {
+                Path::new(target).ends_with(name)
+                    || resolved.is_some_and(|file| Path::new(&file.path).ends_with(name))
+            }) {
+                return true;
+            }
             old.targets.iter().any(|(path, prior)| {
                 same(path)
                     || prior.as_ref().is_some_and(|left| {
-                        same(&left.path)
-                            || resolved.is_some_and(|right| {
-                                left.file == right.file || left.path == right.path
-                            })
+                        same(&left.path) || resolved.is_some_and(|right| left.matches(right))
                     })
             })
         })
@@ -1612,13 +1617,33 @@ impl Runtime {
     // can change an alias. Resolve symlinks (including those before "..")
     // before checking that the target is inside the project.
     fn resolve_command_file(&self, path: &str) -> Option<commands::ResolvedOperand> {
-        let resolved = self.root.join(path).canonicalize().ok()?;
-        let path = resolved.to_str()?;
-        self.replay_parts(path)?;
+        let target = self.root.join(path);
+        // Creation targets may not exist yet. Snapshot the deepest existing
+        // directory now, before an alias can change during review. Never
+        // discard a traversal component or treat a lookup error as absence.
+        let mut ancestor = target.as_path();
+        let resolved = loop {
+            match ancestor.canonicalize() {
+                Ok(path) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ancestor.file_name()?;
+                    ancestor = ancestor.parent()?;
+                }
+                Err(_) => return None,
+            }
+        };
+        let missing = target.strip_prefix(ancestor).ok()?;
         let metadata = resolved.symlink_metadata().ok()?;
+        if !missing.as_os_str().is_empty() && !metadata.is_dir() {
+            return None;
+        }
+        let path = resolved.join(missing);
+        let path = path.to_str()?.trim_end_matches('/');
+        self.replay_parts(path)?;
         Some(commands::ResolvedOperand {
             path: path.to_owned(),
-            file: (metadata.dev(), metadata.ino()),
+            existing: (metadata.dev(), metadata.ino()),
+            missing: missing.to_owned(),
         })
     }
 
