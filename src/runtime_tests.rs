@@ -856,6 +856,7 @@ fn recovery_compares_only_supported_file_operands() {
     // Seed the ledger through preparation without spawning a shell.
     for (argv, status, executed) in [
         (json!(["sh", "task.sh", "arg"]), "passed", true),
+        (json!(["sh", "-ec", "--", "exit 1", "arg"]), "failed", true),
         (json!(["cat", "--", "file"]), "denied", false),
         (json!(["grep", "-n", "text", "file"]), "denied", false),
     ] {
@@ -873,6 +874,8 @@ fn recovery_compares_only_supported_file_operands() {
     for (argv, reason) in [
         (json!(["sh", "--", "task.sh", "arg"]), "already ran"),
         (json!(["env", "--", "sh", script, "arg"]), "already ran"),
+        (json!(["sh", "-ec", "exit 1", "arg"]), "already ran"),
+        (json!(["sh", "-ec", "-", "exit 1", "arg"]), "already ran"),
         (json!(["cat", "./file"]), "already denied"),
         (json!(["cat", "--", file]), "already denied"),
         (
@@ -889,6 +892,7 @@ fn recovery_compares_only_supported_file_operands() {
         json!(["sh", "--", "./task.sh", "./arg"]),
         json!(["sh", "task.sh", "--", "arg"]),
         json!(["sh", "-c", "task.sh", "arg"]),
+        json!(["sh", "-ec", "exit 1", "--", "arg"]),
         json!(["cat", "--", "sub/file"]),
         json!(["cat", "link/../file"]), // Resolves to sub/file.
         json!(["grep", "-n", "--", "./text", "file"]),

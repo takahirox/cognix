@@ -1494,11 +1494,14 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
         "probe",
         &destination.url
     ]);
+    let mut terminated = argv.clone();
+    terminated.as_array_mut().unwrap().insert(2, json!("--"));
     let mut agent = task(
         root.path(),
         vec![propose(vec![
             command(argv.clone()),
             call("run_command", json!({"argv":argv,"http_get":true})),
+            call("run_command", json!({"argv":terminated,"http_get":true})),
             command(json!(["mkdir", "-p", "src"])),
             command(json!(["cat", "runs"])),
         ])],
@@ -1511,10 +1514,12 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     assert_eq!(probe["status"], "failed", "{report}");
     assert_eq!(probe["executed"], true);
     assert_ne!(probe["exit_code"].as_i64().unwrap(), 0);
-    assert_eq!(checks[1]["result"]["status"], "not_run");
-    assert_eq!(checks[1]["result"]["executed"], false);
-    assert_eq!(checks[2]["result"]["status"], "passed");
-    assert_eq!(checks[3]["result"]["output"], "x");
+    for index in [1, 2] {
+        assert_eq!(checks[index]["result"]["status"], "not_run");
+        assert_eq!(checks[index]["result"]["executed"], false);
+    }
+    assert_eq!(checks[3]["result"]["status"], "passed");
+    assert_eq!(checks[4]["result"]["output"], "x");
     assert!(root.path().join("src").is_dir());
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(destination.requests.lock().unwrap().is_empty());
@@ -1654,6 +1659,18 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
             command(json!(["mkdir", "-p", "out"])),
         ),
         (
+            command(json!(["mkdir", "-p", "out/."])),
+            command(json!(["mkdir", "-p", "out"])),
+        ),
+        (
+            command(json!(["sh", "-c", r#"input=notes; cat "$input""#])),
+            command(json!(["cat", "notes"])),
+        ),
+        (
+            command(json!(["sh", "-c", "uname -s"])),
+            command(json!(["/usr/bin/uname", "-s"])),
+        ),
+        (
             command(json!(["sh", "-c", "node -v"])),
             command(json!(["node", "--version"])),
         ),
@@ -1683,7 +1700,49 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
         }
     }
     assert!(!root.path().join("out").exists());
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 7);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refused_wrapped_registry_probe_blocks_scoped_get() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Server::new(|_, _| Reply::json(json!("unexpected")));
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if evidence["prepared_action"]["validated_arguments"]["argv"][0] == "curl" {
+            response(ALLOW)
+        } else {
+            response(r#"{"decision":"deny","reason":"Offline only"}"#)
+        }
+    });
+    let script = format!("exec npm --silent ping --registry={}", registry.url);
+    let get = command(json!([
+        "curl",
+        format!("{}/-/ping?write=true", registry.url)
+    ]));
+    for argv in [
+        json!(["sh", "-c", script]),
+        json!([
+            "env",
+            "CI=true",
+            "npm",
+            "--registry",
+            registry.url,
+            "--silent",
+            "ping"
+        ]),
+    ] {
+        let mut agent = task(root.path(), vec![propose(vec![command(argv), get.clone()])]);
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        let report = agent.run("Check the registry").await;
+        assert_eq!(report["checks"][0]["result"]["status"], "denied");
+        assert_eq!(report["checks"][1]["result"]["status"], "not_run");
+        assert_eq!(report["checks"][1]["result"]["executed"], false);
+    }
+    assert!(registry.requests.lock().unwrap().is_empty());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
 }
 
 #[cfg(target_os = "macos")]
@@ -1835,6 +1894,7 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
             ),
             command(json!(["node", "--version"])),
             command(json!(["node", "-e", "process.exit(0)", "--version"])),
+            command(json!(["/usr/bin/uname", "-s"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
@@ -1846,11 +1906,78 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
     assert_eq!(events[3]["result"]["status"], "passed", "{report}");
     assert_eq!(events[3]["result"]["automatic_review"]["decision"], "allow");
     assert_eq!(events[4]["result"]["status"], "not_run");
+    assert_eq!(events[5]["result"]["status"], "passed", "{report}");
+    assert_eq!(events[5]["result"]["automatic_review"]["decision"], "allow");
     assert_eq!(
         fs::read_to_string(root.path().join("ping")).unwrap(),
         "local"
     );
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let script = root.path().join("local");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let reviewer = Server::new(|_, _| panic!("unexpected review"));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!([root.path().join("missing")])),
+            command(json!([script])),
+            command(json!(["mkdir", "-p", "unexpected"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect. Stop on denial.").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "not_run");
+    assert_eq!(checks[1]["result"]["policy_refusal"], true, "{report}");
+    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+    assert!(!root.path().join("unexpected").exists());
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn corrected_source_can_repeat_syntax_check_but_not_object_build() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("file.c"), "int x").unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let syntax = command(json!(["clang", "-fsyntax-only", "file.c"]));
+    let build = command(json!(["clang", "-c", "file.c", "-o", "file.o"]));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            syntax.clone(),
+            build.clone(),
+            call(
+                "apply_patch",
+                json!({"path":"file.c","old_text":"int x","new_text":"int x;"}),
+            ),
+            syntax,
+            build,
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Fix and verify syntax").await;
+    for (index, status) in ["failed", "failed", "ok", "passed", "not_run"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            report["events"][index]["result"]["status"], *status,
+            "{report}"
+        );
+    }
+    assert!(!root.path().join("file.o").exists());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]

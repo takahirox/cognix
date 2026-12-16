@@ -92,6 +92,49 @@ impl ActionPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum PrepareError {
+    Failed(String),
+    Refused(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Failed(error) | Self::Refused(error)) = self;
+        f.write_str(error)
+    }
+}
+
+impl From<PrepareError> for String {
+    fn from(error: PrepareError) -> Self {
+        let (PrepareError::Failed(message) | PrepareError::Refused(message)) = error;
+        message
+    }
+}
+
+impl PrepareError {
+    pub(crate) fn result(self, name: &str, cancel: &Cancellation) -> Value {
+        let refused = matches!(self, Self::Refused(_));
+        let mut result = finish_result(name, Err(self.into()), cancel);
+        if refused {
+            result["policy_refusal"] = json!(true);
+        }
+        result
+    }
+}
+
 pub(crate) fn unexecuted(status: &str) -> Value {
     json!({"status":status,"executed":false})
 }
