@@ -316,8 +316,10 @@ In the sandboxed profiles, the selected command starts from the project root,
 uses a rebuilt environment with private HOME/TMP, receives null stdin, and
 inherits no application descriptors. Seatbelt protects outside file data, Git
 metadata, network and service endpoints. An exact argv entry does not turn
-project code or an interpreter into a safe inspection. Only fixed no-argument
-system inspection commands without extra permissions skip approval. Changes
+project code or an interpreter into a safe inspection. Manual mode exempts
+fixed no-argument system inspections. Auto mode also exempts
+[bounded local operations](implementation.md#routine-commands-in-auto-mode).
+Any additional network capability requires approval. Changes
 outside sandbox policy fail at execution even when a reviewer approves the
 command. Command results
 preserve exit/signal and bounded output. A project command can write directly
@@ -359,7 +361,8 @@ Without a rule or on an argv mismatch, the existing sandbox applies.
 The rule requires `workspace-write` and manual or automatic approval. The
 exact argv allowlist still applies. A matching command cannot request
 `http_get` or run as the fixed GET transport. Origin denials and the
-inference service port checks precede review.
+inference service port checks precede review. A refused HTTP request also
+blocks a raw relay client grant on the same port for the session.
 
 The prepared command owns the validated address, port and operation.
 Its preview and automatic review evidence include the scope even for

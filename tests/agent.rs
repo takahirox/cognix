@@ -1757,3 +1757,85 @@ async fn oversized_command_output_is_shortened_only_in_the_model_request() {
     assert!(excerpt.len() < 1500 && excerpt.ends_with("// 最後\n"));
     assert_eq!(requests[2]["body"]["messages"][3], view[3]);
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
+    let (root, mut agent) = setup(vec![]);
+    let denied = create("blocked", "no");
+    let mut proposal = calls(vec![denied]);
+    proposal["thinking"] = json!("large history".repeat(2000));
+    agent.context_budget = 8192;
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+    let mut decisions = [false, true].into_iter();
+    agent.runtime.approve = Box::new(move |kind, _| {
+        assert_eq!(kind, "patch");
+        decisions.next().unwrap()
+    });
+    agent.provider.0.extend([
+        Ok(proposal),
+        Err(Error::Length("discard".into())),
+        Ok(calls(vec![
+            create("./blocked", "no"),
+            call(
+                "run_command",
+                json!({"argv":["/bin/sh","-c","printf no > blocked"]}),
+            ),
+            create("unrelated", "yes"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Create files").await;
+    assert_eq!(report["status"], "final_answer", "{report}");
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("History compacted")
+    );
+    for (i, status) in ["denied", "not_run", "not_run", "ok"].iter().enumerate() {
+        assert_eq!(report["events"][i]["result"]["status"], *status);
+    }
+    assert!(!root.path().join("blocked").exists());
+    assert_eq!(
+        fs::read_to_string(root.path().join("unrelated")).unwrap(),
+        "yes"
+    );
+}
+
+#[tokio::test]
+async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
+    for explicit in [false, true] {
+        let denied = create("blocked", "no");
+        let script = if explicit {
+            vec![calls(vec![denied, create("also", "no")])]
+        } else {
+            vec![calls(vec![denied]); 3]
+        };
+        let (root, mut agent) = setup(script);
+        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+        let mut approvals = 0;
+        agent.runtime.approve = Box::new(move |_, _| {
+            approvals += 1;
+            assert_eq!(approvals, 1);
+            false
+        });
+        let report = agent
+            .run(if explicit {
+                "Create files. Stop on denial."
+            } else {
+                "Create files."
+            })
+            .await;
+        if explicit {
+            assert_eq!(report["steps"], 1);
+            assert_eq!(report["events"][1]["result"]["status"], "not_run");
+            assert!(report["model_reply"].as_str().unwrap().contains("Stopped"));
+        } else {
+            assert_eq!(report["steps"], 3);
+            assert_eq!(report["status"], "limit_reached");
+            assert!(report["error"].as_str().unwrap().contains("refusals"));
+        }
+        assert!(!root.path().join("blocked").exists());
+        assert!(!root.path().join("also").exists());
+    }
+}

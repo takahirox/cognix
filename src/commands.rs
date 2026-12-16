@@ -27,6 +27,7 @@ use std::{
 
 mod local_dev;
 mod loopback;
+mod routine;
 #[cfg(test)]
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
@@ -320,6 +321,7 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    pub(crate) routine_approved: bool,
     loopback: Option<LoopbackPolicy>,
     local_dev: Option<(Box<LocalDevPolicy>, Duration)>,
 }
@@ -361,6 +363,7 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            routine_approved: false,
             loopback: None,
             local_dev: None,
         })
@@ -622,6 +625,9 @@ impl PreparedCommand {
     }
 
     fn check_executable(&self) -> Result<(), String> {
+        if self.routine_approved && self.routine().is_none() {
+            return Err("Routine command operands changed before launch. Check the project before continuing".into());
+        }
         let changed = "Command executable changed after preview; command not run";
         let (invocation, resolved, current) =
             Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
@@ -1047,15 +1053,6 @@ pub(crate) fn run_command(
         result["output"] = json!(decoded);
     }
     Ok(result)
-}
-
-pub(crate) fn broker_get(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_response(prepared, cancel, timeout, None)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
 }
 
 pub(crate) fn capture_response(

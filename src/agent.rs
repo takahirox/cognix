@@ -37,7 +37,7 @@ impl<P: Provider> Agent<P> {
         };
         system.push_str(&format!("\n{permissions}"));
         if runtime.approval_mode != ApprovalMode::FullAccess {
-            system.push_str(" Network is blocked in subprocesses by default. To propose a scoped HTTP(S) GET, use exactly [\"curl\",\"https://host/path\"]. The host reviews each URL and does not follow redirects.");
+            system.push_str(" Direct network is blocked by default. For a needed one-time GET propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Never rerun a failed command to add permissions. After refusal continue independent work unless told to stop.");
         }
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
@@ -82,9 +82,17 @@ impl<P: Provider> Agent<P> {
     }
     pub async fn run(&mut self, task: &str) -> Value {
         self.diagnostics.clear();
-        self.runtime.begin_task();
+        // Only a user instruction can request this behavior. Never interpret
+        // reviewer reasons, tool output or assistant text as stop commands.
+        let stop_on_denial = task.split(['.', '!', '\n']).any(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "stop on denial" | "stop on any denial" | "stop if anything is denied"
+            )
+        });
+        self.runtime.begin_task(stop_on_denial);
         self.messages.push(json!({"role":"user","content":task}));
-        let result = self.loop_task().await;
+        let result = self.loop_task(stop_on_denial).await;
         self.context.set_retries(&self.messages, 0);
         self.runtime.end_task();
         match result {
@@ -101,8 +109,11 @@ impl<P: Provider> Agent<P> {
         self.diagnostics.push(message);
     }
 
-    async fn loop_task(&mut self) -> Result<String, Error> {
+    async fn loop_task(&mut self, stop_on_denial: bool) -> Result<String, Error> {
         const MAX_RETRIES: usize = 2;
+        const MAX_BLOCKED_BATCHES: usize = 3;
+        let mut blocked_batches = 0;
+        let mut stopped = false;
         let tools = schema::session_tools(self.runtime.search_providers());
         let capacity = self
             .provider
@@ -217,11 +228,18 @@ impl<P: Provider> Agent<P> {
             if calls.is_empty() {
                 return Ok(message["content"].as_str().unwrap().into());
             }
+            let mut blocked = false;
+            let mut progressed = false;
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap();
                 let arguments = call["function"]["arguments"].clone();
-                let result = if self.runtime.cancel.is_canceled() {
-                    let result = json!({"status":"not_run","executed":false,"error":"Session canceled before this call"});
+                let result = if self.runtime.cancel.is_canceled() || stopped {
+                    let reason = if stopped {
+                        "User requested a stop on denial"
+                    } else {
+                        "Session canceled before this call"
+                    };
+                    let result = json!({"status":"not_run","executed":false,"error":reason});
                     self.runtime.record_result(name, arguments, result)
                 } else {
                     (self.activity)(&format!("Tool: {name}"));
@@ -231,12 +249,34 @@ impl<P: Provider> Agent<P> {
                 };
                 self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
                 (self.activity)(&format!("Result: {}", result["status"]));
-                if result["status"] == "canceled" {
+                let refused = matches!(result["status"].as_str(), Some("denied" | "not_run"))
+                    || result["network_requests"]
+                        .as_array()
+                        .is_some_and(|requests| {
+                            requests
+                                .iter()
+                                .any(|r| matches!(r["status"].as_str(), Some("denied" | "not_run")))
+                        });
+                stopped |= stop_on_denial && refused;
+                if result["status"] == "canceled" && !stopped {
                     self.runtime.cancel.cancel();
                 }
+                blocked |= refused;
+                progressed |= !refused && result["executed"] == true;
             }
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
+            }
+            if stopped {
+                return Ok("Stopped on denial as requested.".into());
+            }
+            if self.runtime.approval_mode == ApprovalMode::Auto && blocked && !progressed {
+                blocked_batches += 1;
+                if blocked_batches >= MAX_BLOCKED_BATCHES {
+                    return Err(Error::Limit("Repeated refusals without progress. Check the denied actions and their reasons before continuing.".into()));
+                }
+            } else {
+                blocked_batches = 0;
             }
         }
         // A separate report status preserves step exhaustion independently of tool results.
