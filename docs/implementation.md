@@ -325,7 +325,8 @@ When growth exceeds the estimate, Cognix divides the extra tokens among
 the new messages in proportion to their assigned costs.
 Compaction keeps the measured cost of the unchanged prompt prefix and the
 charges for later messages. It replaces only the shortened message's assigned
-cost with an estimate for the retained text. Savings are capped at one token
+cost with an estimate for the retained text. It skips changes that would
+increase the assigned cost. Savings are capped at one token
 per removed JSON byte so a small deletion cannot erase a large measured cost.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
@@ -365,8 +366,8 @@ same arguments. They also recognize commands wrapped in `/usr/bin/env` with
 an optional `--` and no options or variable assignments. For the inspections
 above and `sh [--] script [args...]`, replay checks compare the file operand
 across relative paths and absolute paths under the canonical project root.
-For `sh`, the comparison also follows script symlinks that resolve within
-the project.
+For all three commands, the comparison also follows symlinks that resolve
+within the project.
 The optional `--` ends option parsing. Search patterns, the `-n` flag and
 script arguments must still match literally. Cognix does not interpret
 arbitrary shell syntax. For edits to the same file, Cognix checks whether a
