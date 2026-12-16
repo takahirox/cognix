@@ -121,6 +121,8 @@ pub(crate) enum ExecutionPolicy {
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
+    // Index relative to the arguments after the resolved program.
+    file_operand: Option<usize>,
 }
 
 pub(crate) struct PreparedCommand {
@@ -321,10 +323,19 @@ impl PreparedCommand {
     // Only for replay comparisons. Approval, policy and execution always use
     // the submitted argv, including any wrappers.
     pub(crate) fn replay_identity(&self) -> ReplayIdentity {
-        let mut identity = ReplayIdentity {
-            program: 0,
-            file: (self.metadata.dev(), self.metadata.ino()),
+        let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
+            let args = &self.argv[program + 1..];
+            let file_operand = match (executable.to_str(), args) {
+                (Some("/bin/sh"), [script, ..]) if !script.starts_with(['-', '+']) => Some(0),
+                _ => Self::inspection_file(executable, args).map(|_| args.len() - 1),
+            };
+            ReplayIdentity {
+                program,
+                file: (metadata.dev(), metadata.ino()),
+                file_operand,
+            }
         };
+        let mut identity = identify(0, &self.executable, &self.metadata);
         let mut is_env = self.executable == Path::new("/usr/bin/env");
         while is_env {
             let mut next = identity.program + 1;
@@ -342,10 +353,7 @@ impl PreparedCommand {
             else {
                 break;
             };
-            identity = ReplayIdentity {
-                program: next,
-                file: (metadata.dev(), metadata.ino()),
-            };
+            identity = identify(next, &path, &metadata);
             is_env = path == Path::new("/usr/bin/env");
         }
         identity
@@ -356,6 +364,7 @@ impl PreparedCommand {
         current: ReplayIdentity,
         previous: &Value,
         prior: Option<ReplayIdentity>,
+        same_file: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let Some(argv) = previous["argv"].as_array() else {
             return false;
@@ -368,12 +377,27 @@ impl PreparedCommand {
         let Some(prior) = prior else {
             return false;
         };
-        (argv[prior.program] == self.argv[current.program] || prior.file == current.file)
-            && argv[prior.program + 1..] == self.argv[current.program + 1..]
+        if argv[prior.program] != self.argv[current.program] && prior.file != current.file {
+            return false;
+        }
+        let old = &argv[prior.program + 1..];
+        let new = &self.argv[current.program + 1..];
+        if old == new {
+            return true;
+        }
+        // Only the known file operand may vary. Patterns, shell code and
+        // arguments passed to a script must still match literally.
+        let Some(i) = current.file_operand else {
+            return false;
+        };
+        prior.file_operand == Some(i)
+            && old[..i] == new[..i]
+            && old[i + 1..] == new[i + 1..]
+            && old[i].as_str().is_some_and(|path| same_file(path, &new[i]))
     }
 
     // Only for replay checks. These reads still require normal approval.
-    pub(crate) fn inspection_target(&self) -> Option<&Path> {
+    pub(crate) fn inspection_target(&self) -> Option<&str> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.broker
             || self.loopback.is_some()
@@ -381,17 +405,21 @@ impl PreparedCommand {
         {
             return None;
         }
-        let file = match (self.executable.to_str()?, self.argv.as_slice()) {
-            ("/bin/cat", [_, file]) => file,
-            ("/usr/bin/grep", [_, pattern, file]) if !pattern.starts_with('-') => file,
-            ("/usr/bin/grep", [_, flag, pattern, file])
+        Self::inspection_file(&self.executable, &self.argv[1..])
+    }
+
+    fn inspection_file<'a>(executable: &Path, args: &'a [String]) -> Option<&'a str> {
+        let file = match (executable.to_str()?, args) {
+            ("/bin/cat", [file]) => file,
+            ("/usr/bin/grep", [pattern, file]) if !pattern.starts_with('-') => file,
+            ("/usr/bin/grep", [flag, pattern, file])
                 if flag == "-n" && !pattern.starts_with('-') =>
             {
                 file
             }
             _ => return None,
         };
-        (!file.starts_with('-')).then(|| Path::new(file))
+        (!file.starts_with('-')).then_some(file)
     }
 
     pub(crate) fn low_risk(&self) -> bool {

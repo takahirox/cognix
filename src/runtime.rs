@@ -1318,7 +1318,11 @@ impl Runtime {
                 && event["tool"] == "apply_patch"
                 && result["status"] == "ok"
                 && result["executed"] == true
-                && target.is_some_and(|path| result["path"].as_str().map(Path::new) == Some(path))
+                && target
+                    .zip(result["path"].as_str())
+                    .is_some_and(|(file, edited)| {
+                        self.same_project_file(file, edited) == Some(true)
+                    })
             {
                 edited = true;
             }
@@ -1338,6 +1342,7 @@ impl Runtime {
                     identity,
                     previous,
                     task.executables.get(&index).copied(),
+                    |left, right| self.same_project_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
@@ -1365,9 +1370,9 @@ impl Runtime {
         None
     }
 
-    fn same_patch_target(&self, left: &Value, right: &Value) -> Option<bool> {
-        let left = Self::parts(left["path"].as_str()?).ok()?;
-        let right = Self::parts(right["path"].as_str()?).ok()?;
+    fn same_project_file(&self, left: &str, right: &str) -> Option<bool> {
+        let left = Self::parts(left).ok()?;
+        let right = Self::parts(right).ok()?;
         if left == right {
             return Some(true);
         }
@@ -1396,7 +1401,10 @@ impl Runtime {
         }
         match name {
             "apply_patch" => {
-                self.same_patch_target(left, right) == Some(true)
+                left["path"]
+                    .as_str()
+                    .zip(right["path"].as_str())
+                    .is_some_and(|(a, b)| self.same_project_file(a, b) == Some(true))
                     && ((left.get("old_text") == right.get("old_text")
                         && left.get("new_text") == right.get("new_text"))
                         || edit.is_some_and(|effect| effect.matches(right)))
