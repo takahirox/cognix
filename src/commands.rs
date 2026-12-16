@@ -391,7 +391,9 @@ fn wrap_sandbox(
     let workspace = match mode {
         SandboxMode::ReadOnly => String::new(),
         SandboxMode::WorkspaceWrite => format!(
-            "(allow process-fork) (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM)) (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)",
+            "(allow process-fork) (allow signal (target same-sandbox)) \
+             (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM)) \
+             (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)",
             quote(root),
             quote(root)
         ),
