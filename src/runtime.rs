@@ -77,7 +77,7 @@ struct TaskHistory {
     start: usize,
     recovering: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
-    executables: HashMap<usize, (u64, u64)>,
+    executables: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
 }
 
@@ -847,12 +847,12 @@ impl Runtime {
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
         }
-        if let Some(reason) = self.replay_blocker(name, args, Some(&prepared)) {
+        let identity = prepared.replay_identity();
+        if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, identity))) {
             return Err(reason.into());
         }
         if let Some(task) = &mut self.task_history {
-            task.executables
-                .insert(self.events.len(), prepared.executable_id());
+            task.executables.insert(self.events.len(), identity);
         }
         let plan = prepared.plan();
         Ok((PreparedAction::Command(prepared), plan))
@@ -1302,14 +1302,14 @@ impl Runtime {
         &self,
         name: &str,
         args: &Value,
-        command: Option<&PreparedCommand>,
+        command: Option<(&PreparedCommand, commands::ReplayIdentity)>,
     ) -> Option<&'static str> {
         let task = self.task_history.as_ref()?;
         // Commands need the resolved executable, so preparation checks them instead.
         if name == "run_command" && command.is_none() {
             return None;
         }
-        let target = command.and_then(PreparedCommand::inspection_target);
+        let target = command.and_then(|(command, _)| command.inspection_target());
         let mut edited = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
@@ -1334,9 +1334,11 @@ impl Runtime {
             }
             let previous = &event["arguments"];
             let same = match command {
-                Some(command) => {
-                    command.matches_replay(previous, task.executables.get(&index).copied())
-                }
+                Some((command, identity)) => command.matches_replay(
+                    identity,
+                    previous,
+                    task.executables.get(&index).copied(),
+                ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
             if !same {
