@@ -321,9 +321,9 @@ impl PreparedCommand {
         else {
             return false;
         };
-        (program == &self.argv[0] || id == Some(self.executable_id()))
-            && args == &self.argv[1..]
-            && (previous["http_get"] == true) == self.broker
+        // Broker access changes the approval scope, but the same command
+        // can repeat its workspace effects with or without that access.
+        (program == &self.argv[0] || id == Some(self.executable_id())) && args == &self.argv[1..]
     }
 
     // Only for replay checks. These reads still require normal approval.

@@ -531,16 +531,18 @@ async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     );
 }
 
+// A replay would still match the original span and turn "ab" into "abb".
+fn replace(path: &str) -> Value {
+    call(
+        "apply_patch",
+        json!({"path":path,"old_text":"a","new_text":"ab"}),
+    )
+}
+
 #[tokio::test]
 async fn recovery_recognizes_equivalent_denied_and_completed_patch_paths() {
     let (t, mut agent) = setup(vec![]);
     fs::write(t.path().join("sample"), "a").unwrap();
-    let replace = |path: &str| {
-        call(
-            "apply_patch",
-            json!({"path":path,"old_text":"a","new_text":"ab"}),
-        )
-    };
     let mut approvals = [false, true].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
     agent.provider.0.extend([
@@ -559,6 +561,60 @@ async fn recovery_recognizes_equivalent_denied_and_completed_patch_paths() {
     assert_eq!(events[3]["arguments"]["path"], ".//sample");
     assert!(!t.path().join("denied").exists());
     assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
+}
+
+#[tokio::test]
+async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() {
+    let (t, mut agent) = setup(vec![]);
+    fs::create_dir(t.path().join("src")).unwrap();
+    for name in ["sample", "src/blocked"] {
+        fs::write(t.path().join(name), "a").unwrap();
+    }
+    let aliases = t.path().join("Sample").try_exists().unwrap();
+    if !aliases {
+        fs::create_dir(t.path().join("Src")).unwrap();
+        for name in ["Sample", "Src/Blocked"] {
+            fs::write(t.path().join(name), "a").unwrap();
+        }
+    }
+    let mut approvals = [true, false, false].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| {
+        approvals.next().unwrap_or_else(|| {
+            assert!(!aliases, "unexpected reapproval for a case alias");
+            true
+        })
+    });
+    agent.provider.0.extend([
+        Ok(calls(vec![
+            replace("sample"),
+            replace("src/blocked"),
+            create("missing", "new"),
+        ])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![
+            replace("Sample"),
+            replace("Src/Blocked"),
+            create("Missing", "new"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit the project").await;
+    assert_eq!(report["status"], "final_answer");
+    let events = &report["events"];
+    for (index, status) in ["ok", "denied", "denied"].iter().enumerate() {
+        assert_eq!(events[index]["result"]["status"], *status);
+        assert_eq!(
+            events[index + 3]["result"]["status"],
+            if aliases { "not_run" } else { "ok" }
+        );
+    }
+    assert_eq!(events[3]["arguments"]["path"], "Sample");
+    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
+    assert_eq!(
+        fs::read_to_string(t.path().join("src/blocked")).unwrap(),
+        "a"
+    );
+    assert!(!t.path().join("missing").exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -599,6 +655,51 @@ async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases(
     {
         assert_eq!(checks[index]["arguments"]["argv"][0], *program);
         assert_eq!(checks[index]["result"]["status"], *status);
+    }
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    assert!(!t.path().join("denied").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes() {
+    let (t, mut agent) = setup(vec![]);
+    let append = |file: &str, broker: bool| {
+        let mut args = json!({"argv":["sh","-c",format!("printf x >> {file}")]});
+        if broker {
+            args["http_get"] = json!(true);
+        }
+        call("run_command", args)
+    };
+    let mut approvals = [(true, true), (false, false)].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let (broker, allow) = approvals.next().expect("unexpected reapproval");
+        assert_eq!(preview.contains("GET broker"), broker);
+        allow
+    });
+    agent.provider.0.extend([
+        Ok(calls(vec![append("saved", true), append("denied", false)])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![append("saved", false), append("denied", true)])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Append once").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    for (index, (status, broker)) in [
+        ("passed", true),
+        ("denied", false),
+        ("not_run", false),
+        ("not_run", true),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(checks[index]["result"]["status"], *status);
+        assert_eq!(
+            checks[index]["arguments"].get("http_get"),
+            broker.then_some(&Value::Bool(true))
+        );
     }
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     assert!(!t.path().join("denied").exists());
