@@ -312,6 +312,42 @@ impl PreparedCommand {
         }
     }
 
+    pub(crate) fn executable_id(&self) -> (u64, u64) {
+        (self.metadata.dev(), self.metadata.ino())
+    }
+
+    pub(crate) fn matches_replay(&self, previous: &Value, id: Option<(u64, u64)>) -> bool {
+        let Some((program, args)) = previous["argv"].as_array().and_then(|v| v.split_first())
+        else {
+            return false;
+        };
+        (program == &self.argv[0] || id == Some(self.executable_id()))
+            && args == &self.argv[1..]
+            && (previous["http_get"] == true) == self.broker
+    }
+
+    // Only for replay checks. These reads still require normal approval.
+    pub(crate) fn inspection_target(&self) -> Option<&Path> {
+        if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            || self.broker
+            || self.loopback.is_some()
+            || self.local_dev.is_some()
+        {
+            return None;
+        }
+        let file = match (self.executable.to_str()?, self.argv.as_slice()) {
+            ("/bin/cat", [_, file]) => file,
+            ("/usr/bin/grep", [_, pattern, file]) if !pattern.starts_with('-') => file,
+            ("/usr/bin/grep", [_, flag, pattern, file])
+                if flag == "-n" && !pattern.starts_with('-') =>
+            {
+                file
+            }
+            _ => return None,
+        };
+        (!file.starts_with('-')).then(|| Path::new(file))
+    }
+
     pub(crate) fn low_risk(&self) -> bool {
         // Only fixed argument shapes for known system binaries. An absolute alias,
         // command option, filename or wrapper never qualifies for this exemption.
