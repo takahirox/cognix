@@ -277,6 +277,25 @@ fn shell_replay_key(script: &str) -> String {
                     pending = Some(';');
                     continue;
                 }
+                '&' | '|' => {
+                    pending = None;
+                    key.push(c);
+                    let paired = chars.next_if(|&next| next == c || (c == '|' && next == '&'));
+                    key.extend(paired);
+                    word_start = key.len();
+                    // A pipeline or conditional may continue on the next
+                    // line. Keep a separate redirection distinct from &>.
+                    let continuation = c == '|' || paired.is_some();
+                    while chars
+                        .next_if(|&ch| matches!(ch, ' ' | '\t') || continuation && ch == '\n')
+                        .is_some()
+                    {
+                        if !continuation && chars.peek() == Some(&'>') {
+                            pending = Some(' ');
+                        }
+                    }
+                    continue;
+                }
                 '<' | '>' => {
                     // Only an adjacent unquoted number selects a descriptor.
                     // Keep "echo 2 >out" distinct from "echo 2>out".
@@ -296,7 +315,7 @@ fn shell_replay_key(script: &str) -> String {
             word_start = key.len();
         }
         key.push(c);
-        if quote.is_none() && matches!(c, '<' | '>' | '&' | '|') {
+        if quote.is_none() && matches!(c, '<' | '>') {
             word_start = key.len();
         }
         if c == '\\' && quote != Some('\'') {
@@ -1718,7 +1737,15 @@ fn shell_replay_ignores_formatting_but_preserves_data() {
         shell_replay_key("cat < in 2>> err"),
         shell_replay_key("cat<in 2>>err")
     );
+    assert_eq!(
+        shell_replay_key("echo 2 | cat &&\n true || exit 1 & wait"),
+        shell_replay_key("echo 2|cat&&true||exit 1&wait")
+    );
     for (left, right) in [
+        ("echo 'x && y'", "echo 'x&&y'"),
+        ("echo \"x | y\"", "echo \"x|y\""),
+        ("echo x\\& y", "echo x\\&y"),
+        ("echo x & >out", "echo x &>out"),
         (script, "printf 'x y' >> runs; exit 1"),
         ("echo 2 >out", "echo 2>out"),
         ("echo '>> text'", "echo '>>text'"),
