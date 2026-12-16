@@ -395,7 +395,7 @@ impl PreparedCommand {
         current: ReplayIdentity,
         previous: &Value,
         prior: Option<ReplayIdentity>,
-        same_file: impl Fn(&str, &str, bool) -> bool,
+        same_file: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let Some(argv) = previous["argv"].as_array() else {
             return false;
@@ -425,9 +425,9 @@ impl PreparedCommand {
                 || old[a.index - 1] == new[b.index - 1])
             && old[a.index + 1..] == new[b.index + 1..]
             && (old[a.index] == new[b.index]
-                || old[a.index].as_str().is_some_and(|path| {
-                    same_file(path, &new[b.index], a.command == FileCommand::Script)
-                }))
+                || old[a.index]
+                    .as_str()
+                    .is_some_and(|path| same_file(path, &new[b.index])))
     }
 
     // Only for replay checks. These reads still require normal approval.

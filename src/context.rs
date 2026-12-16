@@ -216,7 +216,9 @@ impl Context {
             };
             let (before, original_bytes) = message_size(message);
             let (after, retained_bytes) = message_size(&shorter);
-            if after >= before {
+            // Measured growth can be smaller than even the excerpt's estimate.
+            let cost = self.costs[index];
+            if after >= before || after > cost {
                 continue;
             }
             self.messages[index] = shorter;
@@ -225,7 +227,6 @@ impl Context {
             // costs already charged for later messages. Re-estimating either
             // can reject a fitting request. Credit at most this message's
             // assigned cost and one token per removed JSON byte.
-            let cost = self.costs[index];
             let removed = original_bytes.saturating_sub(retained_bytes);
             self.costs[index] = after.max(cost.saturating_sub(removed));
             self.used = self

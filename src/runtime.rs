@@ -1321,7 +1321,7 @@ impl Runtime {
                 && target
                     .zip(result["path"].as_str())
                     .is_some_and(|(file, edited)| {
-                        self.same_project_file(file, edited) == Some(true)
+                        self.same_command_file(file, edited) == Some(true)
                     })
             {
                 edited = true;
@@ -1342,10 +1342,7 @@ impl Runtime {
                     identity,
                     previous,
                     task.executables.get(&index).copied(),
-                    |left, right, script| {
-                        self.same_project_file(left, right) == Some(true)
-                            || (script && self.same_script_target(left, right) == Some(true))
-                    },
+                    |left, right| self.same_command_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
@@ -1404,9 +1401,12 @@ impl Runtime {
         (!parts.is_empty()).then_some(parts)
     }
 
-    // sh follows symlinks. Resolve only for replay comparison, checking both
-    // submitted and resolved paths against the project boundary.
-    fn same_script_target(&self, left: &str, right: &str) -> Option<bool> {
+    // sh, cat and grep follow symlinks. Resolve only for replay comparison,
+    // checking both submitted and resolved paths against the project boundary.
+    fn same_command_file(&self, left: &str, right: &str) -> Option<bool> {
+        if self.same_project_file(left, right) == Some(true) {
+            return Some(true);
+        }
         let resolve = |path: &str| {
             self.replay_parts(path)?;
             self.root.join(path).canonicalize().ok()

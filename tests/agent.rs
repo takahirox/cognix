@@ -713,6 +713,45 @@ async fn length_retry_reclaims_measured_tool_growth_within_the_deletion_cap() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured() {
+    // Ollama charged just 120 tokens for the call and its whitespace-heavy result.
+    let read = call("run_command", json!({"argv":["cat","file"]}));
+    let mut reply = answer(&"a".repeat(1000));
+    reply["thinking"] = json!("x".repeat(1800));
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"prompt_eval_count":5580,"eval_count":60,
+            "message":{"role":"assistant","content":"","tool_calls":[read]}}),
+        json!({"done":true,"prompt_eval_count":5700,"eval_count":600,"message":reply}),
+        json!({"done":true,"message":answer("finished")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let (t, a) = setup(vec![]);
+    fs::write(t.path().join("file"), " ".repeat(1000)).unwrap();
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    assert_eq!(agent.run("Read file").await["status"], "final_answer");
+    let report = agent.run("Continue again").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert!(
+        report["diagnostics"][0]
+            .as_str()
+            .unwrap()
+            .contains("6081 tokens, 2048 reserved for output, 63 remaining of 8192"),
+        "{}",
+        report["diagnostics"]
+    );
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let view = requests[2]["body"]["messages"].as_array().unwrap();
+    assert_eq!(view[..4], agent.messages[..4]);
+    assert!(view[4].get("thinking").is_none());
+    assert_eq!(view[4]["content"], reply["content"]);
+    assert_eq!(requests[2]["body"]["options"]["num_predict"], 2048);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() {
     let server = common::Server::new(|_, request| {
         let response = match request["messages"].as_array().unwrap().len() {
@@ -1058,6 +1097,44 @@ async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn recovery_blocks_denied_inspections_through_symlinks() {
+    let (t, mut agent) = setup(vec![]);
+    std::os::unix::fs::symlink("file", t.path().join("alias")).unwrap();
+    let first = [
+        json!(["cat", "file"]),
+        json!(["grep", "-n", "content", "alias"]),
+    ];
+    let retry = [
+        json!(["cat", "alias"]),
+        json!(["grep", "-n", "content", "file"]),
+    ];
+    let mut approvals = first.clone().into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let argv = approvals.next().expect("unexpected reapproval");
+        assert!(preview.contains(&format!("argv = {argv}")));
+        false
+    });
+    let inspect = |argv: &Value| call("run_command", json!({"argv":argv}));
+    agent.provider.0.extend([
+        Ok(calls(first.iter().map(inspect).collect())),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(retry.iter().map(inspect).collect())),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Inspect file").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    for i in 0..first.len() {
+        assert_eq!(checks[i]["arguments"]["argv"], first[i]);
+        assert_eq!(checks[i]["result"]["status"], "denied");
+        assert_eq!(checks[i + 2]["arguments"]["argv"], retry[i]);
+        assert_eq!(checks[i + 2]["result"]["status"], "not_run");
+        assert_eq!(checks[i + 2]["result"]["executed"], false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes() {
     let (t, mut agent) = setup(vec![]);
     let append = |file: &str, broker: bool| {
@@ -1126,10 +1203,11 @@ async fn recovery_does_not_repeat_a_failed_write_after_a_patch() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval() {
-    let (_t, mut agent) = setup(vec![]);
+    let (t, mut agent) = setup(vec![]);
+    std::os::unix::fs::symlink("file", t.path().join("alias")).unwrap();
     let read = call("run_command", json!({"argv":["cat","./file"]}));
     let alias = call("run_command", json!({"argv":["cat","file"]}));
-    let absolute = json!(["cat", "--", agent.runtime.root.join("file")]);
+    let absolute = json!(["cat", "--", agent.runtime.root.join("alias")]);
     let inspect = call("run_command", json!({"argv":absolute}));
     let patch = |old: &str, new: &str| {
         call(
