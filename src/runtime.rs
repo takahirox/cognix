@@ -77,7 +77,7 @@ struct TaskHistory {
     start: usize,
     recovering: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
-    executables: HashMap<usize, commands::ReplayIdentity>,
+    commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
 }
 
@@ -847,12 +847,14 @@ impl Runtime {
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
         }
-        let identity = prepared.replay_identity();
-        if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, identity))) {
-            return Err(reason.into());
-        }
-        if let Some(task) = &mut self.task_history {
-            task.executables.insert(self.events.len(), identity);
+        if self.task_history.is_some() {
+            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
+            if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
+                return Err(reason.into());
+            }
+            if let Some(task) = &mut self.task_history {
+                task.commands.insert(self.events.len(), identity);
+            }
         }
         let plan = prepared.plan();
         Ok((PreparedAction::Command(prepared), plan))
@@ -1302,7 +1304,7 @@ impl Runtime {
         &self,
         name: &str,
         args: &Value,
-        command: Option<(&PreparedCommand, commands::ReplayIdentity)>,
+        command: Option<(&PreparedCommand, &commands::ReplayIdentity)>,
     ) -> Option<&'static str> {
         let task = self.task_history.as_ref()?;
         // Commands need the resolved executable, so preparation checks them instead.
@@ -1321,7 +1323,7 @@ impl Runtime {
                 && target
                     .zip(result["path"].as_str())
                     .is_some_and(|(file, edited)| {
-                        self.same_command_file(file, edited) == Some(true)
+                        self.same_project_file(file, edited) == Some(true)
                     })
             {
                 edited = true;
@@ -1341,8 +1343,8 @@ impl Runtime {
                 Some((command, identity)) => command.matches_replay(
                     identity,
                     previous,
-                    task.executables.get(&index).copied(),
-                    |left, right| self.same_command_file(left, right) == Some(true),
+                    task.commands.get(&index),
+                    |left, right| self.same_project_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
@@ -1401,17 +1403,18 @@ impl Runtime {
         (!parts.is_empty()).then_some(parts)
     }
 
-    // sh, cat and grep follow symlinks. Resolve only for replay comparison,
-    // checking both submitted and resolved paths against the project boundary.
-    fn same_command_file(&self, left: &str, right: &str) -> Option<bool> {
-        if self.same_project_file(left, right) == Some(true) {
-            return Some(true);
-        }
-        let resolve = |path: &str| {
-            self.replay_parts(path)?;
-            self.root.join(path).canonicalize().ok()
-        };
-        self.same_project_file(resolve(left)?.to_str()?, resolve(right)?.to_str()?)
+    // Capture what sh, cat or grep would follow before approval or execution
+    // can change an alias. Only retain targets inside the project.
+    fn resolve_command_file(&self, path: &str) -> Option<commands::ResolvedOperand> {
+        self.replay_parts(path)?;
+        let resolved = self.root.join(path).canonicalize().ok()?;
+        let path = resolved.to_str()?;
+        self.replay_parts(path)?;
+        let metadata = resolved.symlink_metadata().ok()?;
+        Some(commands::ResolvedOperand {
+            path: path.to_owned(),
+            file: (metadata.dev(), metadata.ino()),
+        })
     }
 
     fn same_project_file(&self, left: &str, right: &str) -> Option<bool> {

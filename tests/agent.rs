@@ -1097,6 +1097,47 @@ async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn recovery_remembers_script_targets_after_aliases_disappear_or_change() {
+    let (t, mut agent) = setup(vec![]);
+    fs::write(
+        t.path().join("record.sh"),
+        "printf x >> saved\nmv alias.sh blocked.sh\n",
+    )
+    .unwrap();
+    fs::write(t.path().join("denied.sh"), "printf x >> denied\n").unwrap();
+    std::os::unix::fs::symlink("record.sh", t.path().join("alias.sh")).unwrap();
+    std::os::unix::fs::symlink("denied.sh", t.path().join("blocked.sh")).unwrap();
+    let mut approvals = [false, true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
+    let run = |path: &str| call("run_command", json!({"argv":["sh",path]}));
+    agent.provider.0.extend([
+        Ok(calls(vec![run("blocked.sh"), run("alias.sh")])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![run("denied.sh"), run("record.sh")])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Append once").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "denied");
+    assert_eq!(checks[1]["result"]["status"], "passed");
+    assert!(!t.path().join("alias.sh").exists());
+    assert_eq!(
+        fs::read_link(t.path().join("blocked.sh")).unwrap(),
+        std::path::Path::new("record.sh")
+    );
+    for (index, reason) in [(2, "already denied"), (3, "already ran")] {
+        let result = &checks[index]["result"];
+        assert_eq!(result["status"], "not_run");
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains(reason));
+    }
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    assert!(!t.path().join("denied").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn recovery_blocks_denied_inspections_through_symlinks() {
     let (t, mut agent) = setup(vec![]);
     std::os::unix::fs::symlink("file", t.path().join("alias")).unwrap();
