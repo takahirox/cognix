@@ -1058,7 +1058,7 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn recovery_blocks_completed_and_denied_shell_script_aliases() {
-    for shell in [&["bash"][..], &["sh", "-e"]] {
+    for shell in [&["bash"][..], &["sh", "-e"], &["zsh"]] {
         let (t, mut agent) = setup(vec![]);
         fs::write(t.path().join("saved.sh"), "printf x >> saved\n").unwrap();
         fs::write(t.path().join("denied.sh"), "printf x >> denied\n").unwrap();
