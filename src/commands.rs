@@ -157,7 +157,7 @@ impl FileOperand {
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> Option<Self> {
         let (command, options) = match executable.to_str()? {
-            "/bin/sh" | "/bin/bash" => {
+            "/bin/sh" | "/bin/bash" | "/bin/zsh" => {
                 // Only flags that leave the next operand as a script path.
                 // In particular, -c takes command text and -s reads stdin.
                 let options = args
