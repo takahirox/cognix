@@ -1,7 +1,7 @@
 //! Cognix arguments and persisted settings.
 use crate::{
     action::{ApprovalMode, SandboxMode},
-    commands::{RUNTIME_DIRS, SYSTEM_RUBY_GEMS},
+    commands::runtime_can_read,
     network::deny_origin,
     provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
 };
@@ -125,15 +125,9 @@ impl Config {
             // Project reads (including patch previews) must never expose the settings file.
             let file = path.canonicalize().map_err(|e| error(&e.to_string()))?;
             let root = root.canonicalize().map_err(|e| error(&e.to_string()))?;
-            let in_runtime = RUNTIME_DIRS
-                .iter()
-                .copied()
-                .chain([SYSTEM_RUBY_GEMS])
-                .filter_map(|dir| std::fs::canonicalize(dir).ok())
-                .any(|dir| file.starts_with(dir));
-            if file.starts_with(root) || in_runtime {
+            if file.starts_with(root) || runtime_can_read(&file) {
                 return Err(error(
-                    "Store search API keys outside the project and runtime directories. Select a narrower --root or remove saved keys and use environment overrides",
+                    "Store search API keys outside the project and sandbox-readable runtime paths. Select a narrower --root or remove saved keys and use environment overrides",
                 ));
             }
         }

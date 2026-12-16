@@ -262,6 +262,41 @@ fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn workspace_runs_homebrew_node_and_offline_npm_scripts() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("hello.js"),
+        "if (process.env.OPENSSL_CONF !== undefined) process.exit(1); console.log('hello from Node');",
+    )
+    .unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"check":"node hello.js"}}"#,
+    )
+    .unwrap();
+    for (argv, expected) in [
+        (
+            json!(["node", "-p", "process.version"]),
+            r"^v\d+\.\d+\.\d+$",
+        ),
+        (json!(["node", "hello.js"]), "^hello from Node$"),
+        (json!(["npm", "--version"]), r"^\d+\.\d+\.\d+$"),
+        (json!(["npm", "run", "check"]), "(?m)^hello from Node$"),
+    ] {
+        let result = workspace_command(root, argv.clone(), 10);
+        assert_eq!(result["status"], "passed", "{argv} {result}");
+        assert_eq!(result["exit_code"], 0, "{argv} {result}");
+        let output = result["output"].as_str().unwrap().trim();
+        assert!(
+            regex::Regex::new(expected).unwrap().is_match(output),
+            "{argv} {result}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn workspace_signals_reach_children_without_network_access() {
     let project = tempfile::tempdir().unwrap();
     let probe = r#"
