@@ -1057,6 +1057,72 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn recovery_blocks_completed_and_denied_shell_script_aliases() {
+    for shell in [&["bash"][..], &["sh", "-e"]] {
+        let (t, mut agent) = setup(vec![]);
+        fs::write(t.path().join("saved.sh"), "printf x >> saved\n").unwrap();
+        fs::write(t.path().join("denied.sh"), "printf x >> denied\n").unwrap();
+        let mut approvals = [true, false].into_iter();
+        agent.runtime.approve =
+            Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
+        let run = |path: &str| {
+            let argv = [shell, &[path]].concat();
+            call("run_command", json!({"argv":argv}))
+        };
+        agent.provider.0.extend([
+            Ok(calls(vec![run("saved.sh"), run("denied.sh")])),
+            Err(Error::Length("Provider length".into())),
+            Ok(calls(vec![run("./saved.sh"), run("./denied.sh")])),
+            Ok(answer("done")),
+        ]);
+        let report = agent.run("Append once").await;
+        assert_eq!(report["status"], "final_answer");
+        let checks = &report["checks"];
+        assert_eq!(checks[0]["result"]["status"], "passed");
+        assert_eq!(checks[1]["result"]["status"], "denied");
+        for (index, reason) in [(2, "already ran"), (3, "already denied")] {
+            let result = &checks[index]["result"];
+            assert_eq!(result["status"], "not_run");
+            assert_eq!(result["executed"], false);
+            assert!(result["error"].as_str().unwrap().contains(reason));
+        }
+        assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+        assert!(!t.path().join("denied").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_keeps_shell_options_commands_and_script_arguments_literal() {
+    let (t, mut agent) = setup(vec![]);
+    fs::write(t.path().join("task.sh"), "exit 0\n").unwrap();
+    agent.runtime.approve = Box::new(|_, _| false);
+    let run = |argv: &[&str]| call("run_command", json!({"argv":argv}));
+    agent.provider.0.extend([
+        Ok(calls(vec![
+            run(&["bash", "-eu", "--", "task.sh", "file"]),
+            run(&["sh", "-ec", "task.sh"]),
+        ])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![
+            run(&["bash", "-eu", "./task.sh", "file"]),
+            run(&["bash", "-ex", "./task.sh", "file"]),
+            run(&["bash", "-eu", "./task.sh", "./file"]),
+            run(&["sh", "-ec", "./task.sh"]),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Check script invocations").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    assert_eq!(checks[2]["result"]["status"], "not_run");
+    for index in [0, 1, 3, 4, 5] {
+        assert_eq!(checks[index]["result"]["status"], "denied");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn recovery_resolves_symlink_parents_and_absolute_project_aliases() {
     let (t, mut agent) = setup(vec![]);
     fs::create_dir_all(t.path().join("sub/nested")).unwrap();

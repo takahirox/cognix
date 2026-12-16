@@ -127,7 +127,7 @@ pub(crate) struct ReplayIdentity {
 enum FileCommand {
     Script,
     Cat,
-    Grep { numbered: bool },
+    Grep,
 }
 
 pub(crate) struct ResolvedOperand {
@@ -137,6 +137,7 @@ pub(crate) struct ResolvedOperand {
 
 struct FileOperand {
     command: FileCommand,
+    options: usize,
     index: usize,
     resolved: Option<ResolvedOperand>,
 }
@@ -155,23 +156,38 @@ impl FileOperand {
         args: &[String],
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> Option<Self> {
-        let program = executable.to_str()?;
-        let numbered = program == "/usr/bin/grep" && args.first()? == "-n";
-        let terminated = args.get(usize::from(numbered))? == "--";
-        let start = usize::from(numbered) + usize::from(terminated);
-        let (command, index) = match (program, &args[start..]) {
-            ("/bin/sh", [script, ..]) if terminated || !script.starts_with('+') => {
-                (FileCommand::Script, start)
+        let (command, options) = match executable.to_str()? {
+            "/bin/sh" | "/bin/bash" => {
+                // Only flags that leave the next operand as a script path.
+                // In particular, -c takes command text and -s reads stdin.
+                let options = args
+                    .iter()
+                    .take_while(|arg| {
+                        arg.strip_prefix(['-', '+']).is_some_and(|flags| {
+                            !flags.is_empty() && flags.bytes().all(|flag| b"efnuvx".contains(&flag))
+                        })
+                    })
+                    .count();
+                (FileCommand::Script, options)
             }
-            ("/bin/cat", [_]) => (FileCommand::Cat, start),
-            ("/usr/bin/grep", [pattern, _]) if terminated || !pattern.starts_with('-') => {
-                (FileCommand::Grep { numbered }, start + 1)
+            "/bin/cat" => (FileCommand::Cat, 0),
+            "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
+            _ => return None,
+        };
+        let terminated = args.get(options)? == "--";
+        let start = options + usize::from(terminated);
+        let index = match (command, &args[start..]) {
+            (FileCommand::Script, [script, ..]) if terminated || !script.starts_with('+') => start,
+            (FileCommand::Cat, [_]) => start,
+            (FileCommand::Grep, [pattern, _]) if terminated || !pattern.starts_with('-') => {
+                start + 1
             }
             _ => return None,
         };
         let file = &args[index];
         (file != "-" && (terminated || !file.starts_with('-'))).then(|| Self {
             command,
+            options,
             index,
             resolved: resolve(file),
         })
@@ -440,10 +456,10 @@ impl PreparedCommand {
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
-        // Keep the grep flag, pattern and all script arguments literal.
+        // Only the optional terminator and file spelling may differ.
         if a.command != b.command
-            || (matches!(a.command, FileCommand::Grep { .. })
-                && old[a.index - 1] != new[b.index - 1])
+            || old[..a.options] != new[..b.options]
+            || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
             || old[a.index + 1..] != new[b.index + 1..]
         {
             return false;
