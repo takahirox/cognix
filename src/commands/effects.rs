@@ -1,5 +1,5 @@
 //! Task-local refusal comparisons. These classifications never grant approval.
-use super::{Fetch, FileOperand, PreparedCommand, ResolvedOperand};
+use super::{Fetch, FileOperand, PreparedCommand, ReplayIdentity, ResolvedOperand};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -24,6 +24,7 @@ pub(crate) struct CommandEffects {
     pub registry_ping: bool,
     pub node_version: bool,
     pub uname: bool,
+    pub root_pwd: bool,
 }
 
 fn assignment(word: &str) -> Option<(&str, &str)> {
@@ -36,11 +37,14 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 // Separate operators before shlex removes quoting. Keep quoted URL queries
 // intact. NUL cannot appear in argv, so use it to mark expandable dollars
 // while keeping escaped and single-quoted dollars literal.
-fn shell_commands(arg: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+fn shell_commands<'a>(
+    arg: &'a str,
+    positional: &'a [String],
+) -> impl Iterator<Item = Vec<String>> + 'a {
     let mut chars = arg.chars().peekable();
     let mut values = HashMap::new();
     // Bound cumulative substitutions to the tool argument size limit.
-    let mut budget = 1024 * 1024;
+    let mut budget: usize = 1024 * 1024;
     std::iter::from_fn(move || {
         chars.peek()?;
         let mut command = String::new();
@@ -61,16 +65,29 @@ fn shell_commands(arg: &str) -> impl Iterator<Item = Vec<String>> + '_ {
                 _ => command.push(c),
             }
         }
-        let mut words = shlex::split(&command).unwrap_or_default();
+        let mut words = Vec::new();
         let mut assigning = true;
-        for word in &mut words {
+        for mut word in shlex::split(&command).unwrap_or_default() {
+            if matches!(word.as_str(), "\0@" | "\0{@}" | "\0*" | "\0{*}") {
+                // Conservatively retain each forwarded operand, including
+                // when the shell may join them into a single word.
+                for value in positional.iter().skip(1) {
+                    let Some(remaining) = budget.checked_sub(value.len() + 1) else {
+                        break;
+                    };
+                    budget = remaining;
+                    words.push(value.clone());
+                }
+                assigning = false;
+                continue;
+            }
             if word.contains('\0') {
-                if let Some(expanded) = substitute(word, &values, &mut budget) {
-                    *word = expanded;
+                if let Some(expanded) = substitute(&word, &values, positional, &mut budget) {
+                    word = expanded;
                 }
             }
             if assigning {
-                if let Some((name, value)) = assignment(word) {
+                if let Some((name, value)) = assignment(&word) {
                     if value.contains(['\0', '`']) {
                         values.remove(name);
                     } else {
@@ -80,27 +97,39 @@ fn shell_commands(arg: &str) -> impl Iterator<Item = Vec<String>> + '_ {
                     assigning = word == "export";
                 }
             }
+            words.push(word);
         }
         Some(words)
     })
 }
 
-// Only substitute names with literal values from this command string.
+// Only substitute literal assignments and arguments supplied after -c's
+// command string, starting with the shell's $0.
 // Never consult the process environment or execute shell expressions.
-fn substitute(word: &str, values: &HashMap<String, String>, budget: &mut usize) -> Option<String> {
+fn substitute(
+    word: &str,
+    values: &HashMap<String, String>,
+    positional: &[String],
+    budget: &mut usize,
+) -> Option<String> {
     let mut rest = word;
     let mut result = String::new();
     while let Some((prefix, tail)) = rest.split_once('\0') {
         result.push_str(prefix);
         let (name, suffix) = if let Some(braced) = tail.strip_prefix('{') {
             braced.split_once('}')?
+        } else if tail.starts_with(|c: char| c.is_ascii_digit()) {
+            tail.split_at(1)
         } else {
             let end = tail
                 .find(|c: char| c != '_' && !c.is_ascii_alphanumeric())
                 .unwrap_or(tail.len());
             tail.split_at(end)
         };
-        let value = values.get(name)?;
+        let value = match name.parse::<usize>() {
+            Ok(index) => positional.get(index)?,
+            Err(_) => values.get(name)?,
+        };
         *budget = budget.checked_sub(value.len())?;
         result.push_str(value);
         rest = suffix;
@@ -215,7 +244,7 @@ impl PreparedCommand {
 
     pub(super) fn command_effects(
         &self,
-        program: usize,
+        identity: &ReplayIdentity,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> CommandEffects {
         let (kind, paths) = self.file_effects();
@@ -223,7 +252,20 @@ impl PreparedCommand {
             kind,
             ..Default::default()
         };
-        let argv = &self.argv[program..];
+        let argv = &self.argv[identity.program..];
+        // The positional arguments are data for this script. Recording each
+        // independently would apply it in the launch directory even after cd.
+        let mut wrapped_npm = false;
+        if let Some((script, positional)) = identity
+            .shell
+            .as_ref()
+            .and_then(|shell| shell.command)
+            .and_then(|index| argv[1 + index..].split_first())
+        {
+            effects.record_words(script, Some(positional), &resolve, &mut wrapped_npm);
+            return effects;
+        }
+        effects.record_directory_inspection(argv, Some(Path::new("")), &resolve);
         // A probe has a network target. Its subcommand and retry options
         // are not workspace paths, even if a file has the same spelling.
         let npm = Path::new(&argv[0]).ends_with("npm");
@@ -236,13 +278,12 @@ impl PreparedCommand {
         effects.node_version = Path::new(&argv[0]).ends_with("node")
             && argv.get(1).is_some_and(|arg| version_flag(arg));
         effects.uname = self.executable == Path::new("/usr/bin/uname");
-        let mut wrapped_npm = false;
         for path in paths {
             if kind == Effect::Opaque {
                 if effects.record_url(path) || ping {
                     continue;
                 }
-                effects.record_words(path, &resolve, &mut wrapped_npm);
+                effects.record_words(path, None, &resolve, &mut wrapped_npm);
             }
             effects.record_file(path, &resolve);
         }
@@ -251,6 +292,39 @@ impl PreparedCommand {
 }
 
 impl CommandEffects {
+    // Explicit ls operands are collected with the other files. For implicit
+    // listings snapshot the current directory, keeping pwd distinct from ls.
+    fn record_directory_inspection(
+        &mut self,
+        mut words: &[String],
+        directory: Option<&Path>,
+        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
+    ) {
+        let Some(directory) = directory else { return };
+        while let Some((word, rest)) = words.split_first() {
+            if assignment(word).is_none()
+                && !matches!(
+                    word.as_str(),
+                    "exec" | "command" | "env" | "/usr/bin/env" | "--"
+                )
+            {
+                break;
+            }
+            words = rest;
+        }
+        let Some((program, args)) = words.split_first() else {
+            return;
+        };
+        let program = Path::new(program);
+        if program.ends_with("ls") && args.iter().all(|arg| arg.starts_with('-')) {
+            self.record_file(directory.join(".").to_str().unwrap(), resolve);
+        } else if program.ends_with("pwd") {
+            self.root_pwd |= directory.as_os_str().is_empty()
+                || resolve(directory.to_str().unwrap())
+                    .is_some_and(|dir| resolve(".").is_some_and(|root| dir.matches(&root)));
+        }
+    }
+
     fn record_file(&mut self, path: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) {
         if !path.is_empty() && path.len() < libc::PATH_MAX as usize {
             self.targets.push((path.to_owned(), resolve(path)));
@@ -276,17 +350,21 @@ impl CommandEffects {
     fn record_words(
         &mut self,
         arg: &str,
+        positional: Option<&[String]>,
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
         npm: &mut bool,
     ) {
         let mut directory = Some(PathBuf::new());
-        for (i, words) in shell_commands(arg).enumerate() {
+        for (i, words) in shell_commands(arg, positional.unwrap_or_default()).enumerate() {
             if i > 0 {
                 *npm = false;
             }
             if words.first().is_some_and(|word| word == "cd") {
                 directory = change_directory(directory.as_deref(), &words[1..]);
                 continue;
+            }
+            if positional.is_some() {
+                self.record_directory_inspection(&words, directory.as_deref(), resolve);
             }
             let mut node = false;
             for word in words {
