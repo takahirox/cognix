@@ -43,8 +43,10 @@ remain in memory across interactive turns. Supplied call IDs are preserved;
 missing native Ollama IDs receive session-unique IDs. Duplicate IDs or malformed
 envelopes stop the batch before side effects. Tool results include both native
 `tool_name` and `tool_call_id`, in original order. Invalid arguments and ordinary
-tool errors return to the model for recovery. Every model request includes the
-full retained history and current tool schemas. No history is silently removed.
+tool errors return to the model for recovery. Working requests include the
+current tool schemas and as much of the transcript as the
+[context window](#limits-cancellation-and-reporting) permits. Cognix announces
+when it compacts the transcript for the working model.
 
 The adapter follows Ollama's official [chat API](https://docs.ollama.com/api/chat)
 and [tool-calling protocol](https://docs.ollama.com/capabilities/tool-calling).
@@ -318,13 +320,82 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
-| Context accounting | Serialized UTF-8 history + schemas + 64/message + 4,096 reserved tokens; conservative byte-tokenizer budget. No truncation. |
-| Generated response | 2,048 tokens; provider length exhaustion is a visible context-limit error. |
+| Context accounting | Estimated prompt including tool schemas plus the configured response reserve. |
+| Generated response | `--num-predict` defaults to 2,048 tokens. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
 | Provider JSON response | 1 MiB; larger response rejected. |
 | File size / patch result / new-file content | 64 KiB of UTF-8 bytes; oversized files rejected, not silently shortened. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command time | 30 seconds; `--command-timeout` (maximum 86,400 seconds). |
 | Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
+
+Working requests reserve the full output limit inside the context window and
+ask Ollama to disable silent truncation. Across interactive turns, Cognix
+keeps the working history and uses Ollama's
+`prompt_eval_count` for the previous prompt and `eval_count` for an accepted
+reply when available. It estimates new messages, missing counts and changed
+history from serialized JSON, counting one token per three ASCII characters
+(rounded up) and one per non-ASCII character, plus eight per message and 128
+for template overhead. When Ollama reports less prompt growth than estimated,
+Cognix reduces the token costs assigned to new messages, newest first.
+When growth exceeds the estimate, Cognix divides the extra tokens among
+the new messages in proportion to their assigned costs.
+Compaction keeps the measured cost of the unchanged prompt prefix and the
+charges for later messages. It replaces only the shortened message's assigned
+cost with an estimate for the retained text. It skips changes that would
+increase the assigned cost. Savings are capped at one token
+per removed JSON byte so a small deletion cannot erase a large measured cost.
+Tokenizers and templates vary. Preflight estimates show space remaining
+after the reserve. Provider counts describe the actual request
+and generation, including discarded output, without logging prompt text.
+
+When the next request would overflow, Cognix makes one oldest-first pass,
+shortening each message at most once per session until the request fits. It
+preserves user instructions and corrections, assistant plans, tool names, IDs,
+result order, statuses and verification metadata. It can omit thinking, long
+patch text or command arguments, search results and URLs, and keep only the
+first and last 192 characters of long command output. The original transcript
+remains available to approval review and the execution ledger stays intact.
+Tool content remains untrusted. Compaction grants no permissions. A local
+`context_limit` stops before another request if the retained history and reserve
+still exceed the window. Reduce the reserve or increase the supported context.
+
+Ollama can reject a prompt as too long even when the local estimate fits.
+On an explicit overflow, Cognix shortens all remaining eligible messages
+because the actual excess is unknown. It retries once within the model step
+limit if the history shrank and still fits the local budget. A second
+rejection stops the task.
+
+Ollama's `done_reason: "length"` does not identify which limit was hit. Cognix
+discards the entire response, including apparently complete calls, and requests
+a smaller self-contained step from the last valid state. Two consecutive retries
+are allowed within the task's model step limit. Another length stop returns
+`provider_length`. Cancellation, provider errors and usage limits do not trigger
+these retries. Recovery preserves call IDs and blocks replays of completed
+patches and commands that could have written to the workspace, even when the
+command exited with an error. In the workspace-write sandbox, simple system
+`cat [--] file` and `grep [-n] [--] pattern file` inspections can run again
+under normal approval after a successful patch to that file since the last
+inspection.
+Denied actions stay blocked for the task. Replay checks recognize normalized
+patch paths, argument defaults and aliases for the same executable with the
+same arguments. They also recognize commands wrapped in `/usr/bin/env` with
+an optional `--` and no options or variable assignments. For the inspections
+above and recognized scripts, replay checks compare relative paths, absolute
+project paths and symlinks that resolve within the project. The interpreter
+determines which options Cognix recognizes before a script path.
+
+- `/bin/sh`, `/bin/bash` and `/bin/zsh` accept `e`, `f`, `n`, `u`, `v` and `x`
+  with a `-` or `+` prefix, including groups such as `-eu`.
+- `node` and `nodejs` support `--openssl-config=PATH`.
+- `python`, `python3` and versioned Python 3 binaries support `-B`, `-E`, `-I`,
+  `-O`, `-s`, `-S` and `-u`, separately or grouped.
+
+The optional `--` ends option parsing. Options, search
+patterns and script arguments must still match literally. Cognix does not interpret
+arbitrary shell syntax. For edits to the same file, Cognix checks whether a
+different replacement span would produce the same result on the original file. It keeps
+the source snapshot in memory for that task. Approval and the execution ledger
+retain the submitted arguments.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may

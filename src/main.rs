@@ -129,6 +129,7 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     };
     let mut provider = Ollama::new(&args.model, &args.ollama_url, model_timeout, args.num_ctx)
         .map_err(|e| e.to_string())?;
+    provider.num_predict = args.num_predict;
     if runtime.loopback.is_some() || runtime.local_dev.is_some() {
         runtime.ollama_port = reqwest::Url::parse(provider.endpoint())
             .ok()
@@ -191,7 +192,6 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     ));
     let mut agent = Agent::new(provider, runtime);
     agent.max_steps = args.max_steps;
-    agent.context_budget = args.num_ctx;
     agent.activity = Box::new(show);
     loop {
         if cancel.is_canceled() {

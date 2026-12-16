@@ -207,6 +207,109 @@ pub(crate) enum ExecutionPolicy {
     FullAccess,
 }
 
+pub(crate) struct ReplayIdentity {
+    program: usize,
+    file: (u64, u64),
+    operand: Option<FileOperand>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCommand {
+    Script,
+    Cat,
+    Grep,
+}
+
+pub(crate) struct ResolvedOperand {
+    pub path: String,
+    pub file: (u64, u64),
+}
+
+struct FileOperand {
+    command: FileCommand,
+    options: usize,
+    index: usize,
+    resolved: Option<ResolvedOperand>,
+}
+
+impl FileOperand {
+    fn target<'a>(&'a self, submitted: &'a str) -> &'a str {
+        self.resolved
+            .as_ref()
+            .map_or(submitted, |target| &target.path)
+    }
+
+    // Only consume flags that leave the next operand as a script path.
+    // Shell -c/-s and Python -c/-m, for example, change how it is interpreted.
+    fn short_options(args: &[String], prefixes: &[char], allowed: &[u8]) -> usize {
+        args.iter()
+            .take_while(|arg| {
+                arg.strip_prefix(prefixes).is_some_and(|flags| {
+                    !flags.is_empty() && flags.bytes().all(|flag| allowed.contains(&flag))
+                })
+            })
+            .count()
+    }
+
+    // Homebrew's python3 symlink resolves to a versioned binary.
+    fn is_python(name: &str) -> bool {
+        matches!(name, "python" | "python3")
+            || name
+                .strip_prefix("python3.")
+                .is_some_and(|minor| !minor.is_empty() && minor.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    // Parse only the known forms. A terminator is meaningful only before
+    // the first operand, never among arguments passed to a script.
+    fn parse(
+        executable: &Path,
+        args: &[String],
+        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
+    ) -> Option<Self> {
+        let name = executable.file_name()?.to_str()?;
+        let (command, options) = match executable.to_str()? {
+            "/bin/sh" | "/bin/bash" | "/bin/zsh" => (
+                FileCommand::Script,
+                Self::short_options(args, &['-', '+'], b"efnuvx"),
+            ),
+            "/bin/cat" => (FileCommand::Cat, 0),
+            "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
+            _ if Self::is_python(name) => (
+                FileCommand::Script,
+                Self::short_options(args, &['-'], b"BEIOsSu"),
+            ),
+            _ if matches!(name, "node" | "nodejs") => {
+                let options = args
+                    .iter()
+                    .take_while(|arg| arg.starts_with("--openssl-config="))
+                    .count();
+                if args.get(options)? == "inspect" {
+                    return None;
+                }
+                (FileCommand::Script, options)
+            }
+            _ => return None,
+        };
+        let terminated = args.get(options)? == "--";
+        let start = options + usize::from(terminated);
+        let index = match (command, &args[start..]) {
+            (FileCommand::Script, [script, ..]) if terminated || !script.starts_with('+') => start,
+            (FileCommand::Cat, [_]) => start,
+            (FileCommand::Grep, [pattern, _]) if terminated || !pattern.starts_with('-') => {
+                start + 1
+            }
+            _ => return None,
+        };
+        let file = &args[index];
+        (file != "-" && (terminated || !file.starts_with('-'))).then(|| Self {
+            command,
+            options,
+            index,
+            resolved: resolve(file),
+        })
+    }
+}
+
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     invocation: PathBuf,
@@ -400,6 +503,110 @@ impl PreparedCommand {
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
         }
+    }
+
+    // Only for replay comparisons. Approval, policy and execution always use
+    // the submitted argv, including any wrappers.
+    pub(crate) fn replay_identity(
+        &self,
+        resolve: impl Fn(&str) -> Option<ResolvedOperand>,
+    ) -> ReplayIdentity {
+        let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
+            let args = &self.argv[program + 1..];
+            ReplayIdentity {
+                program,
+                file: (metadata.dev(), metadata.ino()),
+                operand: FileOperand::parse(executable, args, &resolve),
+            }
+        };
+        let mut identity = identify(0, &self.executable, &self.metadata);
+        let mut is_env = self.executable == Path::new("/usr/bin/env");
+        while is_env {
+            let mut next = identity.program + 1;
+            if self.argv.get(next).is_some_and(|arg| arg == "--") {
+                next += 1;
+            }
+            let Some(program) = self.argv.get(next) else {
+                break;
+            };
+            // Options and variable assignments can change what runs.
+            if program.starts_with('-') || program.contains('=') {
+                break;
+            }
+            let Ok((_, path, metadata)) = Self::resolve(&self.root, self.policy, program, false)
+            else {
+                break;
+            };
+            identity = identify(next, &path, &metadata);
+            is_env = path == Path::new("/usr/bin/env");
+        }
+        identity
+    }
+
+    pub(crate) fn matches_replay(
+        &self,
+        current: &ReplayIdentity,
+        previous: &Value,
+        prior: Option<&ReplayIdentity>,
+        same_file: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        let Some(argv) = previous["argv"].as_array() else {
+            return false;
+        };
+        // Broker access changes the approval scope, but the same command
+        // can repeat its workspace effects with or without that access.
+        if argv == &self.argv {
+            return true;
+        }
+        let Some(prior) = prior else {
+            return false;
+        };
+        if argv[prior.program] != self.argv[current.program] && prior.file != current.file {
+            return false;
+        }
+        let old = &argv[prior.program + 1..];
+        let new = &self.argv[current.program + 1..];
+        if old == new {
+            return true;
+        }
+        let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
+            return false;
+        };
+        // Only the optional terminator and file spelling may differ.
+        if a.command != b.command
+            || old[..a.options] != new[..b.options]
+            || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
+            || old[a.index + 1..] != new[b.index + 1..]
+        {
+            return false;
+        }
+        if let (Some(left), Some(right)) = (&a.resolved, &b.resolved) {
+            // A rename can preserve the inode, and a patch can replace it.
+            if left.file == right.file || left.path == right.path {
+                return true;
+            }
+        }
+        // Retain literal and normalized spelling checks without following
+        // the previous command's symlinks again.
+        old[a.index] == new[b.index]
+            || old[a.index]
+                .as_str()
+                .is_some_and(|path| same_file(path, &new[b.index]))
+    }
+
+    // Only for replay checks. These reads still require normal approval.
+    pub(crate) fn inspection_target<'a>(&'a self, identity: &'a ReplayIdentity) -> Option<&'a str> {
+        if identity.program != 0
+            || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            || self.broker
+            || self.loopback.is_some()
+            || self.local_dev.is_some()
+        {
+            return None;
+        }
+        let operand = identity.operand.as_ref()?;
+        (operand.command != FileCommand::Script)
+            .then(|| operand.target(&self.argv[1 + operand.index]))
     }
 
     pub(crate) fn low_risk(&self) -> bool {
@@ -1338,6 +1545,37 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
+}
+
+#[test]
+fn replay_recognizes_only_interpreter_script_paths() {
+    // Exercise the parser even on hosts without either interpreter installed.
+    let operand = |program: &str, argv: &[&str]| {
+        let args: Vec<_> = argv.iter().map(|s| s.to_string()).collect();
+        FileOperand::parse(Path::new(program), &args, &|_| None)
+            .map(|file| (file.options, args[file.index].clone()))
+    };
+    assert_eq!(
+        operand(
+            "node",
+            &["--openssl-config=/dev/null", "--", "app.cjs", "./file"]
+        ),
+        Some((1, "app.cjs".into()))
+    );
+    assert_eq!(
+        operand("python3.15", &["-IB", "app.py", "--", "./file"]),
+        Some((1, "app.py".into()))
+    );
+    for (program, flag) in [
+        ("node", "-e"),
+        ("node", "--print"),
+        ("node", "inspect"),
+        ("python3", "-Ic"),
+        ("python", "-m"),
+        ("python3.15-config", "-I"),
+    ] {
+        assert_eq!(operand(program, &[flag, "file"]), None, "{program} {flag}");
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

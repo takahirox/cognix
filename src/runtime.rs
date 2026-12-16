@@ -56,6 +56,7 @@ pub struct Runtime {
     #[cfg(test)]
     brave_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
+    task_history: Option<TaskHistory>,
     denied_requests: HashMap<String, u16>,
     auto_denied: bool,
     pub cancel: Cancellation,
@@ -70,6 +71,52 @@ pub struct Runtime {
     #[cfg(test)]
     pub hook: Option<CommitHook>,
 }
+
+#[derive(Default)]
+struct TaskHistory {
+    start: usize,
+    recovering: bool,
+    // Keep the identity at preparation time even if an alias is later retargeted.
+    commands: HashMap<usize, commands::ReplayIdentity>,
+    edits: HashMap<usize, EditEffect>,
+}
+
+// Compare alternative spans against the file as previewed, even after a write.
+// The bounded source snapshot stays private to this task.
+struct EditEffect {
+    before: String,
+    after_sha256: String,
+}
+
+impl EditEffect {
+    fn matches(&self, args: &Value) -> bool {
+        let (Some(old), Some(new)) = (args["old_text"].as_str(), args["new_text"].as_str()) else {
+            return false;
+        };
+        replacement(&self.before, old, new)
+            .is_ok_and(|after| hash(after.as_bytes()) == self.after_sha256)
+    }
+}
+
+fn replacement(text: &str, old: &str, new: &str) -> Result<String, String> {
+    let mut after = text.to_owned();
+    if old.is_empty() && text.is_empty() {
+        after.push_str(new);
+    } else {
+        let mismatch = "old_text must match exactly once (use empty text only for an empty file)";
+        let first = old.chars().next().ok_or(mismatch)?;
+        let start = text.find(old).ok_or(mismatch)?;
+        if text[start + first.len_utf8()..].contains(old) {
+            return Err(mismatch.into());
+        }
+        after.replace_range(start..start + old.len(), new);
+    }
+    if after.len() > schema::PATCH_FILE_BYTES {
+        return Err("Patched file exceeds 64 KiB".into());
+    }
+    Ok(after)
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -276,6 +323,7 @@ impl Runtime {
             #[cfg(test)]
             brave_fixture_endpoint: None,
             human_decisions: vec![],
+            task_history: None,
             denied_requests: HashMap::new(),
             auto_denied: false,
             cancel,
@@ -569,7 +617,7 @@ impl Runtime {
         self.seen.remove(path);
         self.patch_reads.remove(path);
     }
-    fn prepare_patch(&self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare_patch(&mut self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
         let parts = Self::parts(args["path"].as_str().unwrap())?;
         let normalized = parts.join("/");
         let (name, parent_parts) = parts.split_last().unwrap();
@@ -587,25 +635,20 @@ impl Runtime {
             if text.contains('\0') {
                 return Err("Binary files are unsupported".into());
             }
-            let mut after = text.to_owned();
-            if old.is_empty() && text.is_empty() {
-                after.push_str(new);
-            } else {
-                let mismatch =
-                    "old_text must match exactly once (use empty text only for an empty file)";
-                let first = old.chars().next().ok_or(mismatch)?;
-                let start = text.find(old).ok_or(mismatch)?;
-                if text[start + first.len_utf8()..].contains(old) {
-                    return Err(mismatch.into());
-                }
-                after.replace_range(start..start + old.len(), new);
-            }
-            if after.len() > schema::PATCH_FILE_BYTES {
-                return Err("Patched file exceeds 64 KiB".into());
-            }
+            let after = replacement(text, old, new)?;
             let mut plan = ActionPlan::patch(&normalized, text, &after, old, new);
             plan.evidence["mode"] = json!(snapshot.info.mode() & 0o777);
-            plan.evidence["after_sha256"] = json!(hash(after.as_bytes()));
+            let after_sha256 = hash(after.as_bytes());
+            if let Some(task) = &mut self.task_history {
+                task.edits.insert(
+                    self.events.len(),
+                    EditEffect {
+                        before: text.to_owned(),
+                        after_sha256: after_sha256.clone(),
+                    },
+                );
+            }
+            plan.evidence["after_sha256"] = json!(after_sha256);
             (Some(snapshot), after, plan)
         } else {
             Self::destination_absent(&parent, &target)?;
@@ -715,7 +758,11 @@ impl Runtime {
         }
         Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
-    fn prepare(&self, name: &str, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
         if self.auto_denied {
             return Err("An action was denied. A new user request is required before proposing more actions".into());
@@ -799,6 +846,15 @@ impl Runtime {
         }
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
+        }
+        if self.task_history.is_some() {
+            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
+            if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
+                return Err(reason.into());
+            }
+            if let Some(task) = &mut self.task_history {
+                task.commands.insert(self.events.len(), identity);
+            }
         }
         let plan = prepared.plan();
         Ok((PreparedAction::Command(prepared), plan))
@@ -1226,6 +1282,187 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
+        self.task_history = Some(TaskHistory {
+            start: self.events.len(),
+            ..TaskHistory::default()
+        });
+    }
+
+    pub(crate) fn mark_recovery(&mut self) {
+        if let Some(history) = &mut self.task_history {
+            // Include actions executed in the retry batch and later steps too.
+            history.recovering = true;
+        }
+    }
+
+    pub(crate) fn end_task(&mut self) {
+        self.task_history = None;
+    }
+
+    // A fresh call ID does not undo a refusal or make a write safe to replay.
+    fn replay_blocker(
+        &self,
+        name: &str,
+        args: &Value,
+        command: Option<(&PreparedCommand, &commands::ReplayIdentity)>,
+    ) -> Option<&'static str> {
+        let task = self.task_history.as_ref()?;
+        // Commands need the resolved executable, so preparation checks them instead.
+        if name == "run_command" && command.is_none() {
+            return None;
+        }
+        let target = command.and_then(|(command, identity)| command.inspection_target(identity));
+        let mut edited = false;
+        let mut seen_execution = false;
+        for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
+            let result = &event["result"];
+            if !seen_execution
+                && event["tool"] == "apply_patch"
+                && result["status"] == "ok"
+                && result["executed"] == true
+                && target
+                    .zip(result["path"].as_str())
+                    .is_some_and(|(file, edited)| {
+                        self.same_project_file(file, edited) == Some(true)
+                    })
+            {
+                edited = true;
+            }
+            if event["tool"] != name {
+                continue;
+            }
+            // Before recovery only denials can block a patch.
+            if name == "apply_patch"
+                && result["status"] != "denied"
+                && (!task.recovering || result["executed"] != true)
+            {
+                continue;
+            }
+            let previous = &event["arguments"];
+            let same = match command {
+                Some((command, identity)) => command.matches_replay(
+                    identity,
+                    previous,
+                    task.commands.get(&index),
+                    |left, right| self.same_project_file(left, right) == Some(true),
+                ),
+                None => self.same_action(name, previous, args, task.edits.get(&index)),
+            };
+            if !same {
+                continue;
+            }
+            if result["status"] == "denied" {
+                return Some("This action was already denied in this task");
+            }
+            if result["executed"] != true {
+                continue;
+            }
+            seen_execution = true;
+            // A failed command may already have written files. Only a known
+            // inspection of a file patched since its latest run can repeat.
+            if task.recovering
+                && !edited
+                && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
+            {
+                return Some(
+                    "This action already ran. Check the recorded result before continuing",
+                );
+            }
+        }
+        None
+    }
+
+    // For replay comparison only. Patch validation still requires relative
+    // paths with no parent traversal, and commands keep their literal argv.
+    fn replay_parts<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
+        if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+            return None;
+        }
+        let relative = if Path::new(path).is_absolute() {
+            Path::new(path).strip_prefix(&self.root).ok()?.to_str()?
+        } else {
+            path
+        };
+        let mut parts = Vec::new();
+        for part in relative.split('/') {
+            match part {
+                "" | "." => continue,
+                ".." => {
+                    // Only cancel real in-project directories. A symlink
+                    // followed by .. can lead to a different parent.
+                    if parts.is_empty() || path.len() >= libc::PATH_MAX as usize {
+                        return None;
+                    }
+                    self.directory(&parts).ok()?;
+                    parts.pop();
+                }
+                _ if part.eq_ignore_ascii_case(".git") || part.contains('\0') => return None,
+                _ => parts.push(part),
+            }
+        }
+        (!parts.is_empty()).then_some(parts)
+    }
+
+    // Capture what sh, cat or grep would follow before approval or execution
+    // can change an alias. Resolve symlinks (including those before "..")
+    // before checking that the target is inside the project.
+    fn resolve_command_file(&self, path: &str) -> Option<commands::ResolvedOperand> {
+        let resolved = self.root.join(path).canonicalize().ok()?;
+        let path = resolved.to_str()?;
+        self.replay_parts(path)?;
+        let metadata = resolved.symlink_metadata().ok()?;
+        Some(commands::ResolvedOperand {
+            path: path.to_owned(),
+            file: (metadata.dev(), metadata.ino()),
+        })
+    }
+
+    fn same_project_file(&self, left: &str, right: &str) -> Option<bool> {
+        let left = self.replay_parts(left)?;
+        let right = self.replay_parts(right)?;
+        if left == right {
+            return Some(true);
+        }
+        let (a, a_dirs) = left.split_last()?;
+        let (b, b_dirs) = right.split_last()?;
+        let parent = self.directory(a_dirs).ok()?;
+        if a_dirs != b_dirs {
+            let other = self.directory(b_dirs).ok()?;
+            if !identity(&parent.metadata().ok()?, &other.metadata().ok()?) {
+                return Some(false);
+            }
+        }
+        Some(patch::same_entry(&parent, a, b))
+    }
+
+    // Compare effective arguments without changing the proposal or approval evidence.
+    fn same_action(
+        &self,
+        name: &str,
+        left: &Value,
+        right: &Value,
+        edit: Option<&EditEffect>,
+    ) -> bool {
+        if left == right {
+            return true;
+        }
+        match name {
+            "apply_patch" => {
+                left["path"]
+                    .as_str()
+                    .zip(right["path"].as_str())
+                    .is_some_and(|(a, b)| self.same_project_file(a, b) == Some(true))
+                    && ((left.get("old_text") == right.get("old_text")
+                        && left.get("new_text") == right.get("new_text"))
+                        || edit.is_some_and(|effect| effect.matches(right)))
+            }
+            "web_search" => {
+                left["query"] == right["query"]
+                    && (left["provider"] == "both") == (right["provider"] == "both")
+                    && self.search_engine(left) == self.search_engine(right)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) async fn execute_with_history(
@@ -1234,6 +1471,13 @@ impl Runtime {
         args: Value,
         history: &[Value],
     ) -> Value {
+        if let Some(reason) = self.replay_blocker(name, &args, None) {
+            return self.record_result(
+                name,
+                args,
+                json!({"status":"not_run","executed":false,"error":reason}),
+            );
+        }
         if self.approval_mode != ApprovalMode::Auto
             || self.reviewer.is_none()
             || self.cancel.is_canceled()

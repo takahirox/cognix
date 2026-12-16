@@ -3,7 +3,26 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 
+pub const DEFAULT_NUM_PREDICT: usize = 2048;
+
+#[derive(Clone, Copy, Default)]
+pub struct Usage {
+    pub prompt: Option<usize>,
+    pub generated: Option<usize>,
+}
+
 pub trait Provider {
+    fn context_window(&self) -> Option<usize> {
+        None
+    }
+    fn num_predict(&self) -> usize {
+        DEFAULT_NUM_PREDICT
+    }
+    fn last_usage(&self) -> Usage {
+        Usage::default()
+    }
+
+    /// Return `Error::Context` only when the provider rejects an oversized prompt.
     fn chat(
         &mut self,
         messages: &[Value],
@@ -43,10 +62,17 @@ pub fn normalize(mut message: Value) -> Result<Value, Error> {
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 
+// Ollama 0.40.22's promptTooLongMessage from llm/llama_server.go.
+const PROMPT_TOO_LONG: &str = "the prompt is longer than the context length currently available \
+    to the model; shorten the prompt, adjust the context length in settings, or use a model with \
+    a longer context length";
+
 pub struct Ollama {
     pub model: String,
     pub version: String,
     pub num_ctx: usize,
+    pub num_predict: usize,
+    usage: Usage,
     url: String,
     client: reqwest::Client,
     timeout: Duration,
@@ -231,6 +257,8 @@ impl Ollama {
             model: model.into(),
             version: "unknown".into(),
             num_ctx,
+            num_predict: DEFAULT_NUM_PREDICT,
+            usage: Usage::default(),
             url,
             client,
             timeout,
@@ -317,7 +345,12 @@ impl Ollama {
 
     pub async fn probe_tool_calls(&mut self, cancel: &Cancellation) -> Result<(), Error> {
         let tools = json!([{"type":"function","function":{"name":"cognix_probe","description":"Compatibility probe; call with value='ok'.","parameters":{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}}}]);
-        let message=self.chat(&[json!({"role":"user","content":"Call cognix_probe with value ok now. Do not answer with prose."})],&tools,cancel).await?;
+        let messages = [
+            json!({"role":"user","content":"Call cognix_probe with value ok now. Do not answer with prose."}),
+        ];
+        let mut context = crate::context::Context::new(&tools, self.num_ctx, self.num_predict);
+        context.prepare(&messages, 0)?;
+        let message = self.chat(&messages, &tools, cancel).await?;
         if message["tool_calls"]
             .as_array()
             .is_none_or(|v| v.len() != 1)
@@ -476,21 +509,82 @@ impl Ollama {
     }
 }
 impl Provider for Ollama {
+    fn context_window(&self) -> Option<usize> {
+        Some(self.num_ctx)
+    }
+    fn num_predict(&self) -> usize {
+        self.num_predict
+    }
+    fn last_usage(&self) -> Usage {
+        self.usage
+    }
+
     async fn chat(
         &mut self,
         messages: &[Value],
         tools: &Value,
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
-        let response=self.request("/api/chat",Some(json!({"model":self.model,"messages":messages,"tools":tools,"stream":false,"options":{"num_ctx":self.num_ctx,"num_predict":2048,"temperature":0}})),cancel).await?;
+        self.usage = Usage::default();
+        if self.num_predict == 0 || self.num_predict >= self.num_ctx {
+            return Err(Error::Provider(
+                "Reserve a positive --num-predict below --num-ctx".into(),
+            ));
+        }
+        let (status, response) = self.request_json("/api/chat", Some(json!({
+            "model":self.model, "messages":messages, "tools":tools, "stream":false,
+            "truncate":false, "shift":false,
+            "options":{"num_ctx":self.num_ctx,"num_predict":self.num_predict,"temperature":0}
+        })), cancel).await?;
+        // Chat errors can echo private prompt text. Never infer truncation from free text.
+        if !status.is_success() || response.get("error").is_some() {
+            let detail = response["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_lowercase();
+            if status == StatusCode::TOO_MANY_REQUESTS || detail.contains("usage limit") {
+                return Err(Error::Limit("Ollama usage or rate limit reached".into()));
+            }
+            // Only explicit input overflows warrant resubmitting a shorter prompt.
+            // Errors such as "context deadline exceeded" must remain terminal.
+            if (status == StatusCode::BAD_REQUEST || status.is_success())
+                && matches!(
+                    detail.trim(),
+                    PROMPT_TOO_LONG
+                        | "input length exceeds maximum context length"
+                        | "context length exceeded"
+                        | "context overflow"
+                )
+            {
+                return Err(Error::Context(format!(
+                    "Ollama rejected an oversized prompt (HTTP {status})"
+                )));
+            }
+            return Err(Error::Provider(format!(
+                "Ollama chat failed (HTTP {status})"
+            )));
+        }
+        let count = |key: &str| response[key].as_u64().and_then(|n| usize::try_from(n).ok());
+        self.usage = Usage {
+            prompt: count("prompt_eval_count").filter(|n| *n > 0),
+            generated: count("eval_count"),
+        };
         if response["done"] != true {
             return Err(Error::Provider(
                 "Incomplete non-streaming Ollama response".into(),
             ));
         }
         if response["done_reason"] == "length" {
-            return Err(Error::Context(
-                "Ollama exhausted generation/context budget; no partial calls executed".into(),
+            return Err(Error::Length(
+                "Ollama stopped for length. The incomplete response was discarded".into(),
+            ));
+        }
+        if response
+            .get("done_reason")
+            .is_some_and(|reason| reason != "stop")
+        {
+            return Err(Error::Provider(
+                "Unexpected Ollama termination reason".into(),
             ));
         }
         normalize(response["message"].clone())

@@ -38,6 +38,9 @@ async fn readiness_and_native_roundtrip() {
     let body = &requests.last().unwrap()["body"];
     assert_eq!(body["model"], "deepseek-local:test");
     assert_eq!(body["options"]["num_ctx"], 16384);
+    assert_eq!(body["options"]["num_predict"], 2048);
+    assert_eq!(body["truncate"], false);
+    assert_eq!(body["shift"], false);
     assert_eq!(body["stream"], false);
     let names: Vec<_> = body["tools"]
         .as_array()

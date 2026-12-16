@@ -3,7 +3,7 @@ use crate::{
     action::{ApprovalMode, SandboxMode},
     commands::runtime_can_read,
     network::deny_origin,
-    provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
+    provider::{DEFAULT_NUM_PREDICT, DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
 };
 use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind, parser::ValueSource};
 use serde::Deserialize;
@@ -48,6 +48,7 @@ struct Config {
     ollama_url: Option<String>,
     max_steps: Option<usize>,
     num_ctx: Option<usize>,
+    num_predict: Option<usize>,
     model_timeout: Option<usize>,
     command_timeout: Option<usize>,
     output_limit: Option<usize>,
@@ -148,6 +149,7 @@ impl Config {
         for (key, value, validate) in [
             ("max_steps", config.max_steps, positive as fn(usize) -> _),
             ("num_ctx", config.num_ctx, context),
+            ("num_predict", config.num_predict, positive),
             ("model_timeout", config.model_timeout, seconds),
             ("command_timeout", config.command_timeout, seconds),
             ("output_limit", config.output_limit, positive),
@@ -208,6 +210,9 @@ pub struct Args {
     pub max_steps: usize,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
+    /// Working model response tokens reserved within --num-ctx.
+    #[arg(long, default_value_t = DEFAULT_NUM_PREDICT, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub num_predict: usize,
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
     #[arg(long, default_value = "30", value_parser = |s: &str| parse_number(s).and_then(seconds))]
@@ -266,6 +271,15 @@ impl Args {
         }
         if use_config("num_ctx") {
             args.num_ctx = config.num_ctx.unwrap_or(args.num_ctx);
+        }
+        if use_config("num_predict") {
+            args.num_predict = config.num_predict.unwrap_or(args.num_predict);
+        }
+        if args.num_predict >= args.num_ctx {
+            return Err(clap::Error::raw(
+                ErrorKind::ValueValidation,
+                "num_predict (--num-predict) must be smaller than num_ctx (--num-ctx)",
+            ));
         }
         if use_config("model_timeout") {
             args.model_timeout = config.model_timeout.unwrap_or(args.model_timeout);

@@ -3,6 +3,7 @@ mod action;
 pub mod agent;
 pub mod cli;
 pub mod commands;
+mod context;
 mod documentation;
 mod network;
 pub mod provider;
@@ -41,6 +42,7 @@ impl Cancellation {
 pub enum Error {
     Canceled,
     Limit(String),
+    Length(String),
     Context(String),
     Provider(String),
 }
@@ -48,7 +50,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Canceled => write!(f, "Interrupted; subsequent actions were not run"),
-            Self::Limit(s) | Self::Context(s) | Self::Provider(s) => f.write_str(s),
+            Self::Limit(s) | Self::Length(s) | Self::Context(s) | Self::Provider(s) => {
+                f.write_str(s)
+            }
         }
     }
 }

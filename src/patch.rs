@@ -943,6 +943,31 @@ fn lookup(parent: &File, name: &str, location: &str) -> Result<Option<Identity>>
     }
     component_identity(parent, name, location)
 }
+
+// Compare names for replay prevention only. Look up both names after any
+// replacement, since publishing a patch changes the inode.
+pub(super) fn same_entry(parent: &File, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        component_identity(parent, a, a),
+        component_identity(parent, b, b),
+    ) {
+        (Ok(Some(left)), Ok(Some(right))) => left == right,
+        // A denied creation has no inode. Ask the destination volume before
+        // folding absent names so case-sensitive projects keep distinct paths.
+        #[cfg(target_os = "macos")]
+        (Ok(None), Ok(None)) => {
+            // SAFETY: parent owns a live directory descriptor.
+            let sensitive =
+                unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+            sensitive == 0 && folded(a) == folded(b)
+        }
+        _ => false,
+    }
+}
+
 fn component_identity(parent: &File, name: &str, location: &str) -> Result<Option<Identity>> {
     let c = CString::new(name).map_err(|e| io(location, e))?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();

@@ -995,6 +995,11 @@ fn invalid_options_fail() {
     for (opts, detail) in [
         (vec!["--max-steps", "0"], "must be greater than zero"),
         (vec!["--num-ctx", "8191"], "must be at least 8192"),
+        (vec!["--num-predict", "0"], "must be greater than zero"),
+        (
+            vec!["--num-predict", "16384"],
+            "must be smaller than num_ctx",
+        ),
         (vec!["--task", " "], "--task must contain a request"),
         (vec!["--root", "/missing-cognix-root"], "No such file"),
         (
@@ -1058,6 +1063,7 @@ fn startup_configuration_precedence_from_a_project_directory() {
 model = "saved:local"
 ollama_url = "{} "
 num_ctx = 12288
+num_predict = 3072
 "#,
             config_server.url
         ),
@@ -1087,6 +1093,8 @@ num_ctx = 12288
                 &server.url,
                 "--num-ctx",
                 "16384",
+                "--num-predict",
+                "4096",
             ]);
         }
         let out = run(&mut command, "inspect\n/exit\n");
@@ -1108,6 +1116,10 @@ num_ctx = 12288
         let body = &requests.last().unwrap()["body"];
         assert_eq!(body["model"], model);
         assert_eq!(body["options"]["num_ctx"], ctx);
+        assert_eq!(
+            body["options"]["num_predict"],
+            if layer == "flag" { 4096 } else { 3072 }
+        );
         assert_eq!(body["messages"][1]["content"], "inspect");
     }
 }
@@ -1188,6 +1200,7 @@ fn invalid_user_configuration_names_the_file_and_setting() {
         ),
         ("max_steps = 0", "max_steps must be greater than zero"),
         ("num_ctx = 8191", "num_ctx must be at least 8192"),
+        ("num_predict = 0", "num_predict must be greater than zero"),
         (
             "model_timeout = 86401",
             "model_timeout must be at most 86400 seconds",

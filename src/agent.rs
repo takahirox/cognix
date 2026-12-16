@@ -1,5 +1,6 @@
 use crate::{
     Cancellation, Error,
+    context::Context,
     provider::{Provider, normalize},
     runtime::{ApprovalMode, Runtime, SandboxMode},
     schema,
@@ -16,6 +17,8 @@ pub struct Agent<P: Provider> {
     pub context_budget: usize,
     pub total_steps: usize,
     pub activity: Box<dyn FnMut(&str)>,
+    context: Context,
+    diagnostics: Vec<String>,
     call_ids: HashSet<String>,
 }
 impl<P: Provider> Agent<P> {
@@ -54,94 +57,131 @@ impl<P: Provider> Agent<P> {
             ));
         }
         let messages = vec![json!({"role":"system","content":system})];
+        let context_budget = provider.context_window().unwrap_or(16384);
         Self {
             provider,
             runtime,
             messages,
             max_steps: 16,
-            context_budget: 16384,
+            context_budget,
             total_steps: 0,
             activity: Box::new(|_| {}),
+            context: Context::default(),
+            diagnostics: Vec::new(),
             call_ids: HashSet::new(),
         }
     }
     pub fn report(&self, status: &str, error: Option<String>, reply: &str) -> Value {
-        json!({"status":status,"error":error,"model_reply":reply,"modified_files":self.runtime.modified,"checks":self.runtime.events.iter().filter(|e|e["tool"]=="run_command").collect::<Vec<_>>(),"events":self.runtime.events,"steps":self.total_steps})
+        json!({
+            "status":status, "error":error, "model_reply":reply,
+            "modified_files":self.runtime.modified,
+            "checks":self.runtime.events.iter().filter(|e|e["tool"]=="run_command").collect::<Vec<_>>(),
+            "events":self.runtime.events, "steps":self.total_steps,
+            "diagnostics":self.diagnostics
+        })
     }
     pub async fn run(&mut self, task: &str) -> Value {
+        self.diagnostics.clear();
         self.runtime.begin_task();
         self.messages.push(json!({"role":"user","content":task}));
-        match self.loop_task().await {
+        let result = self.loop_task().await;
+        self.context.set_retries(&self.messages, 0);
+        self.runtime.end_task();
+        match result {
             Ok(reply) => self.report("final_answer", None, &reply),
             Err(Error::Canceled) => self.report("canceled", Some(Error::Canceled.to_string()), ""),
             Err(Error::Limit(e)) => self.report("limit_reached", Some(e), ""),
+            Err(Error::Length(e)) => self.report("provider_length", Some(e), ""),
             Err(Error::Context(e)) => self.report("context_limit", Some(e), ""),
             Err(Error::Provider(e)) => self.report("error", Some(e), ""),
         }
     }
-    fn context_size(&self, tools: &Value) -> usize {
-        json!([self.messages, tools]).to_string().len() + 4096 + 64 * self.messages.len()
-    }
-
-    fn fit_html_redirects(&mut self, tools: &Value, redirects: &[(usize, usize)]) {
-        if redirects.is_empty() {
-            return;
-        }
-        let mut size = self.context_size(tools);
-        if size <= self.context_budget {
-            return;
-        }
-
-        // Reserve space for compact results across the entire tool-call batch.
-        // Only the content field changes, so measure it as serialized history JSON.
-        let mut alternatives = Vec::new();
-        for &(message_index, event_index) in redirects {
-            let mut result = self.runtime.events[event_index]["result"].clone();
-            let fields = result.as_object_mut().unwrap();
-            // The request URL already appears in the matching tool call.
-            fields.remove("source_url");
-            if fields.remove("redirect_location").is_some() {
-                if result["status"] == "passed" {
-                    result["status"] = json!("limit_reached");
-                    result["limit"] = json!("context");
-                }
-                result["error"] = json!("Redirect destination exceeds the remaining model context");
-            }
-            let content = json!(result.to_string());
-            let full_size = self.messages[message_index]["content"].to_string().len();
-            let compact_size = content.to_string().len();
-            if compact_size < full_size {
-                let saved = full_size - compact_size;
-                size -= saved;
-                alternatives.push((message_index, event_index, result, content, saved));
-            }
-        }
-        for (message_index, event_index, result, content, saved) in alternatives {
-            if size + saved <= self.context_budget {
-                size += saved;
-            } else {
-                self.messages[message_index]["content"] = content;
-                self.runtime.events[event_index]["result"] = result;
-            }
-        }
+    fn diagnostic(&mut self, message: String) {
+        (self.activity)(&message);
+        self.diagnostics.push(message);
     }
 
     async fn loop_task(&mut self) -> Result<String, Error> {
+        const MAX_RETRIES: usize = 2;
         let tools = schema::session_tools(self.runtime.search_providers());
-        for _ in 0..self.max_steps {
+        let capacity = self
+            .provider
+            .context_window()
+            .map_or(self.context_budget, |n| n.min(self.context_budget));
+        self.context.begin_turn(
+            &self.messages,
+            &tools,
+            capacity,
+            self.provider.num_predict(),
+        );
+        let mut retries = 0;
+        for step in 0..self.max_steps {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
-            if self.context_size(&tools) > self.context_budget {
-                return Err(Error::Context("Session context budget reached; history preserved. Start a new session or increase --num-ctx".into()));
+            let compacted = self.context.prepare(&self.messages, retries)?;
+            if compacted || retries > 0 {
+                self.runtime.mark_recovery();
             }
+            let label = if compacted {
+                "History compacted"
+            } else {
+                "Context"
+            };
+            self.diagnostic(format!("{label}: {}", self.context.budget()));
             (self.activity)("Waiting for model");
+            if self.runtime.cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
             self.total_steps += 1;
-            let mut message = normalize(
-                self.provider
-                    .chat(&self.messages, &tools, &self.runtime.cancel)
-                    .await?,
-            )?;
+            let response = self
+                .provider
+                .chat(&self.context.messages, &tools, &self.runtime.cancel)
+                .await;
+            if self.runtime.cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            let usage = self.provider.last_usage();
+            let counts = self.context.observe(usage);
+            let mut message = match response {
+                Err(Error::Context(reason)) => {
+                    let detail = format!("{reason}. {counts}");
+                    if step + 1 == self.max_steps {
+                        return Err(Error::Limit(format!(
+                            "{detail}. Maximum model steps reached"
+                        )));
+                    }
+                    if !self.context.compact_after_rejection() {
+                        return Err(Error::Context(format!(
+                            "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
+                        )));
+                    }
+                    self.runtime.mark_recovery();
+                    self.diagnostic(format!("{detail}. History compacted for retry"));
+                    continue;
+                }
+                Err(Error::Length(reason)) => {
+                    let detail = format!("{reason}. {counts}");
+                    if retries == MAX_RETRIES {
+                        return Err(Error::Length(format!(
+                            "{detail}. Stopped after {retries} retries. Try smaller actions or adjust --num-predict and --num-ctx."
+                        )));
+                    }
+                    if step + 1 == self.max_steps {
+                        return Err(Error::Limit(format!(
+                            "{detail}. Maximum model steps reached"
+                        )));
+                    }
+                    retries += 1;
+                    self.diagnostic(format!("{detail}. Requesting a smaller complete action (retry {retries}/{MAX_RETRIES})"));
+                    continue;
+                }
+                other => normalize(other?)?,
+            };
+            if usage.prompt.is_some() || usage.generated.is_some() {
+                self.diagnostic(format!("Model usage: {counts}"));
+            }
+            retries = 0;
             let mut batch = HashSet::new();
             if let Some(calls) = message["tool_calls"].as_array_mut() {
                 for (index, call) in calls.iter_mut().enumerate() {
@@ -165,6 +205,7 @@ impl<P: Provider> Agent<P> {
                 }
             }
             self.call_ids.extend(batch);
+            self.context.append(&message, usage.generated);
             self.messages.push(message.clone());
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
@@ -176,7 +217,6 @@ impl<P: Provider> Agent<P> {
             if calls.is_empty() {
                 return Ok(message["content"].as_str().unwrap().into());
             }
-            let mut redirects = Vec::new();
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap();
                 let arguments = call["function"]["arguments"].clone();
@@ -189,16 +229,12 @@ impl<P: Provider> Agent<P> {
                         .execute_with_history(name, arguments, &self.messages)
                         .await
                 };
-                if result["content_format"] == "html_redirect" {
-                    redirects.push((self.messages.len(), self.runtime.events.len() - 1));
-                }
                 self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
                 (self.activity)(&format!("Result: {}", result["status"]));
                 if result["status"] == "canceled" {
                     self.runtime.cancel.cancel();
                 }
             }
-            self.fit_html_redirects(&tools, &redirects);
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
