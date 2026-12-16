@@ -319,13 +319,12 @@ keeps the working history and uses Ollama's
 reply when available. It estimates new messages, missing counts and changed
 history from serialized JSON, counting one token per three ASCII characters
 (rounded up) and one per non-ASCII character, plus eight per message and 128
-for template overhead. After compaction it also checks the previous usage
-minus estimated savings and keeps the higher estimate. When Ollama reports
-less prompt growth than estimated, Cognix reduces the token costs assigned
-to new messages, newest first. Compaction replaces the shortened message's
-assigned cost with an estimate for the retained text, preserving the measured
-cost of the unchanged prompt prefix. Savings are capped at one token per
-removed JSON byte so a small deletion cannot erase a large measured cost.
+for template overhead. When Ollama reports less prompt growth than estimated,
+Cognix reduces the token costs assigned to new messages, newest first.
+Compaction keeps the measured cost of the unchanged prompt prefix and the
+charges for later messages. It replaces only the shortened message's assigned
+cost with an estimate for the retained text. Savings are capped at one token
+per removed JSON byte so a small deletion cannot erase a large measured cost.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
@@ -355,14 +354,19 @@ are allowed within the task's model step limit. Another length stop returns
 these retries. Recovery preserves call IDs and blocks replays of completed
 patches and commands that could have written to the workspace, even when the
 command exited with an error. In the workspace-write sandbox, simple system
-`cat file` and `grep [-n] pattern file` inspections can run again under normal
-approval after a successful patch to that file since the last inspection.
+`cat [--] file` and `grep [-n] [--] pattern file` inspections can run again
+under normal approval after a successful patch to that file since the last
+inspection.
 Denied actions stay blocked for the task. Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
-an optional `--` and no options or variable assignments. For edits to the
-same file, Cognix checks whether a different
-replacement span would produce the same result on the original file. It keeps
+an optional `--` and no options or variable assignments. For the inspections
+above and `sh [--] script [args...]`, replay checks compare the file operand
+across relative paths and absolute paths under the canonical project root.
+The optional `--` ends option parsing. Search patterns, the `-n` flag and
+script arguments must still match literally. Cognix does not interpret
+arbitrary shell syntax. For edits to the same file, Cognix checks whether a
+different replacement span would produce the same result on the original file. It keeps
 the source snapshot in memory for that task. Approval and the execution ledger
 retain the submitted arguments.
 

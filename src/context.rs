@@ -196,8 +196,6 @@ impl Context {
 
     fn compact_history(&mut self, exhaust_history: bool) -> bool {
         let mut shortened = false;
-        let mut adjusted = self.used;
-        let mut estimate = self.schemas + self.messages.iter().map(message_tokens).sum::<usize>();
         while self.next < self.messages.len() {
             let index = self.next;
             self.next += 1;
@@ -212,17 +210,17 @@ impl Context {
             }
             self.messages[index] = shorter;
             shortened = true;
-            // Replace only this message's assigned cost, even when generation
-            // exceeded its estimate. Cap savings at one token per removed byte
-            // so dropping a tiny field cannot erase a large measured reply.
+            // Keep the provider's count for the unchanged prefix and the
+            // costs already charged for later messages. Re-estimating either
+            // can reject a fitting request. Credit at most this message's
+            // assigned cost and one token per removed JSON byte.
             let cost = self.costs[index];
             let removed = original_bytes.saturating_sub(retained_bytes);
             self.costs[index] = after.max(cost.saturating_sub(removed));
-            adjusted = adjusted
+            self.used = self
+                .used
                 .saturating_sub(cost)
                 .saturating_add(self.costs[index]);
-            estimate -= before - after;
-            self.used = adjusted.max(estimate);
             if !exhaust_history && self.fits() {
                 break;
             }

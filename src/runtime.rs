@@ -1309,7 +1309,7 @@ impl Runtime {
         if name == "run_command" && command.is_none() {
             return None;
         }
-        let target = command.and_then(|(command, _)| command.inspection_target());
+        let target = command.and_then(|(command, identity)| command.inspection_target(identity));
         let mut edited = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
@@ -1370,9 +1370,40 @@ impl Runtime {
         None
     }
 
+    // For replay comparison only. Patch validation still requires relative
+    // paths with no parent traversal, and commands keep their literal argv.
+    fn replay_parts<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
+        if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
+            return None;
+        }
+        let relative = if Path::new(path).is_absolute() {
+            Path::new(path).strip_prefix(&self.root).ok()?.to_str()?
+        } else {
+            path
+        };
+        let mut parts = Vec::new();
+        for part in relative.split('/') {
+            match part {
+                "" | "." => continue,
+                ".." => {
+                    // Only cancel real in-project directories. A symlink
+                    // followed by .. can lead to a different parent.
+                    if parts.is_empty() || path.len() >= libc::PATH_MAX as usize {
+                        return None;
+                    }
+                    self.directory(&parts).ok()?;
+                    parts.pop();
+                }
+                _ if part.eq_ignore_ascii_case(".git") || part.contains('\0') => return None,
+                _ => parts.push(part),
+            }
+        }
+        (!parts.is_empty()).then_some(parts)
+    }
+
     fn same_project_file(&self, left: &str, right: &str) -> Option<bool> {
-        let left = Self::parts(left).ok()?;
-        let right = Self::parts(right).ok()?;
+        let left = self.replay_parts(left)?;
+        let right = self.replay_parts(right)?;
         if left == right {
             return Some(true);
         }

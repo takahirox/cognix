@@ -121,8 +121,43 @@ pub(crate) enum ExecutionPolicy {
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
-    // Index relative to the arguments after the resolved program.
-    file_operand: Option<usize>,
+    operand: Option<FileOperand>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileCommand {
+    Script,
+    Cat,
+    Grep { numbered: bool },
+}
+
+#[derive(Clone, Copy)]
+struct FileOperand {
+    command: FileCommand,
+    index: usize,
+}
+
+impl FileOperand {
+    // Parse only the known forms. A terminator is meaningful only before
+    // the first operand, never among arguments passed to a script.
+    fn parse(executable: &Path, args: &[String]) -> Option<Self> {
+        let program = executable.to_str()?;
+        let numbered = program == "/usr/bin/grep" && args.first()? == "-n";
+        let terminated = args.get(usize::from(numbered))? == "--";
+        let start = usize::from(numbered) + usize::from(terminated);
+        let (command, index) = match (program, &args[start..]) {
+            ("/bin/sh", [script, ..]) if terminated || !script.starts_with('+') => {
+                (FileCommand::Script, start)
+            }
+            ("/bin/cat", [_]) => (FileCommand::Cat, start),
+            ("/usr/bin/grep", [pattern, _]) if terminated || !pattern.starts_with('-') => {
+                (FileCommand::Grep { numbered }, start + 1)
+            }
+            _ => return None,
+        };
+        let file = &args[index];
+        (file != "-" && (terminated || !file.starts_with('-'))).then_some(Self { command, index })
+    }
 }
 
 pub(crate) struct PreparedCommand {
@@ -325,14 +360,10 @@ impl PreparedCommand {
     pub(crate) fn replay_identity(&self) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
             let args = &self.argv[program + 1..];
-            let file_operand = match (executable.to_str(), args) {
-                (Some("/bin/sh"), [script, ..]) if !script.starts_with(['-', '+']) => Some(0),
-                _ => Self::inspection_file(executable, args).map(|_| args.len() - 1),
-            };
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
-                file_operand,
+                operand: FileOperand::parse(executable, args),
             }
         };
         let mut identity = identify(0, &self.executable, &self.metadata);
@@ -385,41 +416,32 @@ impl PreparedCommand {
         if old == new {
             return true;
         }
-        // Only the known file operand may vary. Patterns, shell code and
-        // arguments passed to a script must still match literally.
-        let Some(i) = current.file_operand else {
+        let (Some(a), Some(b)) = (prior.operand, current.operand) else {
             return false;
         };
-        prior.file_operand == Some(i)
-            && old[..i] == new[..i]
-            && old[i + 1..] == new[i + 1..]
-            && old[i].as_str().is_some_and(|path| same_file(path, &new[i]))
+        // Keep the grep flag, pattern and all script arguments literal.
+        a.command == b.command
+            && (!matches!(a.command, FileCommand::Grep { .. })
+                || old[a.index - 1] == new[b.index - 1])
+            && old[a.index + 1..] == new[b.index + 1..]
+            && (old[a.index] == new[b.index]
+                || old[a.index]
+                    .as_str()
+                    .is_some_and(|path| same_file(path, &new[b.index])))
     }
 
     // Only for replay checks. These reads still require normal approval.
-    pub(crate) fn inspection_target(&self) -> Option<&str> {
-        if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+    pub(crate) fn inspection_target(&self, identity: ReplayIdentity) -> Option<&str> {
+        if identity.program != 0
+            || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.broker
             || self.loopback.is_some()
             || self.local_dev.is_some()
         {
             return None;
         }
-        Self::inspection_file(&self.executable, &self.argv[1..])
-    }
-
-    fn inspection_file<'a>(executable: &Path, args: &'a [String]) -> Option<&'a str> {
-        let file = match (executable.to_str()?, args) {
-            ("/bin/cat", [file]) => file,
-            ("/usr/bin/grep", [pattern, file]) if !pattern.starts_with('-') => file,
-            ("/usr/bin/grep", [flag, pattern, file])
-                if flag == "-n" && !pattern.starts_with('-') =>
-            {
-                file
-            }
-            _ => return None,
-        };
-        (!file.starts_with('-')).then_some(file)
+        let operand = identity.operand?;
+        (operand.command != FileCommand::Script).then_some(&self.argv[1 + operand.index])
     }
 
     pub(crate) fn low_risk(&self) -> bool {

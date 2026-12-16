@@ -836,6 +836,71 @@ fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recovery_compares_only_supported_file_operands() {
+    let project = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| panic!("unexpected approval")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(runtime.root.join("sub/nested")).unwrap();
+    std::os::unix::fs::symlink("sub/nested", runtime.root.join("link")).unwrap();
+    std::fs::write(runtime.root.join("task.sh"), "printf 'done\\n'").unwrap();
+    let script = runtime.root.join("task.sh");
+    let file = runtime.root.join("file");
+    runtime.begin_task();
+    // Seed the ledger through preparation without spawning a shell.
+    for (argv, status, executed) in [
+        (json!(["sh", "task.sh", "arg"]), "passed", true),
+        (json!(["cat", "--", "file"]), "denied", false),
+        (json!(["grep", "-n", "text", "file"]), "denied", false),
+    ] {
+        let args = json!({"argv":argv});
+        runtime.prepare("run_command", &args).unwrap();
+        runtime.record_result(
+            "run_command",
+            args,
+            json!({
+                "status":status, "executed":executed, "workspace_mutations_possible":true
+            }),
+        );
+    }
+    runtime.mark_recovery();
+    for (argv, reason) in [
+        (json!(["sh", "--", "task.sh", "arg"]), "already ran"),
+        (json!(["env", "--", "sh", script, "arg"]), "already ran"),
+        (json!(["cat", "./file"]), "already denied"),
+        (json!(["cat", "--", file]), "already denied"),
+        (
+            json!(["grep", "-n", "--", "text", "sub/../file"]),
+            "already denied",
+        ),
+    ] {
+        let result = runtime.execute("run_command", json!({"argv":argv}));
+        assert_eq!(result["status"], "not_run", "{argv}");
+        assert!(result["error"].as_str().unwrap().contains(reason), "{argv}");
+        assert_eq!(runtime.events.last().unwrap()["arguments"]["argv"], argv);
+    }
+    for argv in [
+        json!(["sh", "--", "./task.sh", "./arg"]),
+        json!(["sh", "task.sh", "--", "arg"]),
+        json!(["sh", "-c", "task.sh", "arg"]),
+        json!(["cat", "--", "sub/file"]),
+        json!(["cat", "link/../file"]), // Resolves to sub/file.
+        json!(["grep", "-n", "--", "./text", "file"]),
+        json!(["grep", "--", "text", "file"]),
+    ] {
+        let (action, _) = runtime
+            .prepare("run_command", &json!({"argv":argv}))
+            .unwrap();
+        assert!(runtime.needs_approval(&action), "{argv}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn interrupt_at_command_ownership_and_cleanup_boundaries() {
