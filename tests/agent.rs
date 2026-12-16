@@ -569,6 +569,55 @@ async fn interactive_turn_compacts_a_measured_reply_only_once() {
 }
 
 #[tokio::test]
+async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
+    // The fixture reports fewer tokens for whitespace than the JSON estimate.
+    // This whole answer belongs to the next measured prompt.
+    let prefix = format!("First line{}last line", " ".repeat(18_432));
+    let retained = json!({"role":"assistant","content":"Second answer","tool_calls":[]});
+    let follow_up = json!({"role":"user","content":"Continue"});
+    let suffix = [&retained, &follow_up]
+        .iter()
+        .map(|message| message.to_string().len().div_ceil(3) + 8)
+        .sum::<usize>();
+    for excess in [0, 1] {
+        let measured = 8192 - 2048 - suffix + excess;
+        let mut reply = retained.clone();
+        reply["thinking"] = json!("x".repeat(1800));
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"prompt_eval_count":5700,"eval_count":380,"message":answer(&prefix)}),
+            json!({"done":true,"prompt_eval_count":measured,"eval_count":600,"message":reply}),
+            json!({"done":true,"message":answer("done")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (_t, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        assert_eq!(agent.run("Start").await["status"], "final_answer");
+        assert_eq!(agent.run("Next").await["status"], "final_answer");
+        let report = agent.run("Continue").await;
+        let requests = server.requests.lock().unwrap();
+        if excess == 0 {
+            assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+            assert_eq!(requests.len(), 3);
+            let messages = &requests[2]["body"]["messages"];
+            assert_eq!(messages[2]["content"], prefix);
+            assert_eq!(messages[4], retained);
+            assert!(
+                report["diagnostics"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("0 remaining")
+            );
+        } else {
+            assert_eq!(report["status"], "context_limit");
+            assert!(report["error"].as_str().unwrap().contains("6145 tokens"));
+            assert_eq!(requests.len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
     let mut message = calls(vec![create("saved", "ok")]);
     message["thinking"] = json!("x".repeat(1950));
@@ -1003,18 +1052,28 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
     let (_t, mut agent) = setup(vec![]);
     let read = call("run_command", json!({"argv":["cat","./file"]}));
     let alias = call("run_command", json!({"argv":["cat","file"]}));
+    let absolute = json!(["cat", "--", agent.runtime.root.join("file")]);
+    let inspect = call("run_command", json!({"argv":absolute}));
     let patch = |old: &str, new: &str| {
         call(
             "apply_patch",
             json!({"path":"./file","old_text":old,"new_text":new}),
         )
     };
-    let mut approvals = [true, true, true, true, false].into_iter();
+    let mut inspections = [
+        (json!(["cat", "./file"]), true),
+        (json!(["cat", "./file"]), true),
+        (absolute.clone(), true),
+        (json!(["cat", "./file"]), false),
+    ]
+    .into_iter();
     agent.runtime.approve = Box::new(move |kind, preview| {
-        if kind == "command" {
-            assert!(preview.contains(r#"argv = ["cat","./file"]"#));
+        if kind != "command" {
+            return true;
         }
-        approvals.next().expect("unexpected reapproval")
+        let (argv, allow) = inspections.next().expect("unexpected inspection");
+        assert!(preview.contains(&format!("argv = {argv}")));
+        allow
     });
     agent.provider.0.extend([
         Ok(calls(vec![read.clone()])),
@@ -1024,7 +1083,12 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
             read.clone(),
             alias.clone(),
         ])),
-        Ok(calls(vec![patch("edited", "final"), read, alias])),
+        Ok(calls(vec![
+            patch("edited", "updated"),
+            inspect,
+            alias.clone(),
+        ])),
+        Ok(calls(vec![patch("updated", "final"), read, alias])),
         Ok(answer("done")),
     ]);
     let report = agent.run("Read and verify edits").await;
@@ -1035,8 +1099,11 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
     assert_eq!(checks[1]["result"]["output"], "edited");
     assert_eq!(checks[1]["arguments"]["argv"], json!(["cat", "./file"]));
     assert_eq!(checks[2]["result"]["status"], "not_run");
-    assert_eq!(checks[3]["result"]["status"], "denied");
+    assert_eq!(checks[3]["result"]["output"], "updated");
+    assert_eq!(checks[3]["arguments"]["argv"], absolute);
     assert_eq!(checks[4]["result"]["status"], "not_run");
+    assert_eq!(checks[5]["result"]["status"], "denied");
+    assert_eq!(checks[6]["result"]["status"], "not_run");
 }
 
 #[cfg(target_os = "macos")]
