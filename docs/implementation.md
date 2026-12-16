@@ -135,6 +135,9 @@ live workspace writes and subprocesses under the same Seatbelt policy.
 It also allows reads from macOS's system Ruby gem directory for local build and
 test tasks. LibreSSL sees its optional system configuration as absent in this
 profile and in sandboxed broker clients.
+Processes in one `workspace-write` command can signal each other without a
+network grant. Seatbelt blocks signals to host processes and other command
+sandboxes.
 `read-only` keeps the workspace read-only to commands and disallows descendants.
 Approved patch publication uses its own descriptor-relative boundary in both
 profiles.

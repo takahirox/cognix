@@ -50,7 +50,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'hello from the project')
 if __name__ == '__main__':
-    HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
+    with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
+        print('ready', flush=True)
+        server.serve_forever()
 "#;
     const TEST: &str = r#"
 from app import Handler, HTTPServer
@@ -176,6 +178,40 @@ except ConnectionRefusedError:
             assert_eq!(fs::read_to_string(root.join(name)).unwrap(), text);
         }
     }
+
+    #[test]
+    fn approved_http_test_stops_and_reaps_its_child_server() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let port = port();
+        fs::write(root.join("app.py"), APP).unwrap();
+        let test = r#"
+from http.client import HTTPConnection
+import signal, subprocess, sys
+child = subprocess.Popen([sys.executable, 'app.py', sys.argv[1]], stdout=subprocess.PIPE)
+assert child.stdout.readline() == b'ready\n'
+client = HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=2)
+client.request('GET', '/ready')
+response = client.getresponse()
+assert response.status == 200 and response.read() == b'hello from the project'
+child.terminate()
+assert child.wait(timeout=2) == -signal.SIGTERM
+print('HTTP 200 and child reaped')
+"#;
+        let argv = json!([PYTHON, "-c", test, port.to_string()]);
+        let mut rt = runtime(root, &json!({"argv":argv,"port":port,"mode":"test"}));
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["exit_code"], 0);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("HTTP 200 and child reaped")
+        );
+        assert_port_reusable(port);
+    }
+
     #[test]
     fn unchanged_node_server_uses_the_bound_socket() {
         if !Path::new("/opt/homebrew/bin/npm").is_file() {
@@ -184,9 +220,14 @@ except ConnectionRefusedError:
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         let port = port();
-        let package = r#"{"scripts":{"dev":"node server.cjs"}}"#;
+        let package = r#"{"scripts":{"dev":"exec node server.cjs"}}"#;
         let server = format!(
             r#"
+// Keep npm's child alive briefly while npm forwards the host's SIGTERM.
+process.on('SIGTERM', () => {{
+    console.log('server stopping');
+    setTimeout(() => process.exit(0), 50);
+}});
 require('node:http').createServer((req, res) => {{
     res.end('hello from the project');
 }}).listen({port}, '127.0.0.1');
@@ -199,6 +240,10 @@ require('node:http').createServer((req, res) => {{
         assert_eq!(result["status"], "passed", "{result}");
         assert_eq!(result["http_status"], 200);
         assert_eq!(result["body_matched"], true);
+        assert_eq!(result["server_stopped"], true, "{result}");
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("server stopping"), "{result}");
+        assert!(!output.contains("EPERM"), "{result}");
         assert_eq!(
             fs::read_to_string(root.join("package.json")).unwrap(),
             package
