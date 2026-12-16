@@ -1,6 +1,7 @@
 //! A task-local view for inference. The original transcript remains the source for review.
 use crate::{Error, provider::Usage};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, repeat completed work or retry a denial.";
 const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
@@ -29,9 +30,8 @@ pub(crate) struct Context {
     capacity: usize,
     reserve: usize,
     schemas: usize,
-    // Provider counts cover the previous request and, only on success, its reply.
-    prefix: usize,
-    counted: usize,
+    // Keep measured replies separate so shortening one cannot spend the prompt.
+    reply_costs: HashMap<usize, usize>,
     used: usize,
     next: usize,
     retries: usize,
@@ -45,8 +45,7 @@ impl Context {
             capacity,
             reserve,
             schemas,
-            prefix: 0,
-            counted: schemas,
+            reply_costs: HashMap::new(),
             used: schemas,
             next: 0,
             retries: 0,
@@ -66,23 +65,22 @@ impl Context {
     }
 
     pub fn observe(&mut self, usage: Usage, accepted: bool) -> String {
-        self.prefix = self.messages.len();
-        self.counted = usage.prompt.unwrap_or(self.used);
+        self.used = usage.prompt.unwrap_or(self.used);
         if let (true, Some(generated)) = (accepted, usage.generated) {
-            self.prefix += 1;
-            self.counted = self.counted.saturating_add(generated).saturating_add(8);
+            self.reply_costs
+                .insert(self.messages.len(), generated.saturating_add(8));
         }
         let prompt = usage
             .prompt
             .map_or_else(|| format!("{} (estimated)", self.used), |n| n.to_string());
         let Some(generated) = usage.generated else {
-            let remaining = self.capacity.saturating_sub(self.counted);
+            let remaining = self.capacity.saturating_sub(self.used);
             return format!(
                 "prompt {prompt} tokens, {remaining} of {} remaining before generation. Generated count unavailable",
                 self.capacity
             );
         };
-        let used = usage.prompt.unwrap_or(self.used).saturating_add(generated);
+        let used = self.used.saturating_add(generated);
         format!(
             "prompt {prompt}, generated {generated}, used {used}, remaining {} of {} tokens{}",
             self.capacity.saturating_sub(used),
@@ -101,14 +99,15 @@ impl Context {
 
     // One oldest-first pass at most per step. Each message is shortened at most once.
     pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
-        self.messages
-            .extend_from_slice(&history[self.messages.len()..]);
-        self.used = self.counted.saturating_add(
-            self.messages[self.prefix..]
-                .iter()
-                .map(message_tokens)
-                .sum(),
-        );
+        for message in &history[self.messages.len()..] {
+            let cost = self
+                .reply_costs
+                .get(&self.messages.len())
+                .copied()
+                .unwrap_or_else(|| message_tokens(message));
+            self.used = self.used.saturating_add(cost);
+            self.messages.push(message.clone());
+        }
         if retries != self.retries {
             self.retries = retries;
             let previous = message_tokens(&self.messages[0]);
@@ -127,6 +126,8 @@ impl Context {
             return Ok(false);
         }
 
+        let mut adjusted = self.used;
+        let mut estimate = self.schemas + self.messages.iter().map(message_tokens).sum::<usize>();
         while self.next < self.messages.len() {
             let index = self.next;
             self.next += 1;
@@ -140,16 +141,14 @@ impl Context {
                 continue;
             }
             self.messages[index] = shorter;
-            self.used = self.used.saturating_sub(before - after);
-            if index < self.prefix {
-                // Re-estimate the changed prefix. Removing a tiny field must not
-                // erase a much larger previously measured prompt cost.
-                self.prefix = 0;
-                self.counted = self.schemas;
-                let estimate =
-                    self.schemas + self.messages.iter().map(message_tokens).sum::<usize>();
-                self.used = self.used.max(estimate);
-            }
+            // Credit at most the original contribution, then charge the retained
+            // message. Check the full estimate independently across the pass.
+            let cost = self.reply_costs.remove(&index).unwrap_or(before);
+            adjusted = adjusted
+                .saturating_sub(before.min(cost))
+                .saturating_add(after);
+            estimate -= before - after;
+            self.used = adjusted.max(estimate);
             if self.fits() {
                 return Ok(true);
             }

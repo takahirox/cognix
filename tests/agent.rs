@@ -508,6 +508,95 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
 }
 
 #[tokio::test]
+async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
+    let patch = "a".repeat(2400);
+    let server = common::Server::new(move |_, request| {
+        let message = if request["messages"].as_array().unwrap().len() == 2 {
+            calls(vec![create("sample", &patch)])
+        } else {
+            answer("unexpected request")
+        };
+        common::Reply::json(json!({
+            "done":true,"prompt_eval_count":6130,"eval_count":435,"message":message
+        }))
+    });
+    let (t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Create sample").await;
+    assert_eq!(report["status"], "context_limit");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        fs::read_to_string(t.path().join("sample")).unwrap(),
+        "a".repeat(2400)
+    );
+}
+
+#[tokio::test]
+async fn recovery_recognizes_equivalent_denied_and_completed_patch_paths() {
+    let (t, mut agent) = setup(vec![]);
+    fs::write(t.path().join("sample"), "a").unwrap();
+    let replace = |path: &str| {
+        call(
+            "apply_patch",
+            json!({"path":path,"old_text":"a","new_text":"ab"}),
+        )
+    };
+    let mut approvals = [false, true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
+    agent.provider.0.extend([
+        Ok(calls(vec![create("denied", "no"), replace("sample")])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![create("./denied", "no"), replace(".//sample")])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit sample").await;
+    assert_eq!(report["status"], "final_answer");
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "denied");
+    assert_eq!(events[1]["result"]["status"], "ok");
+    assert_eq!(events[2]["result"]["status"], "not_run");
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert_eq!(events[3]["arguments"]["path"], ".//sample");
+    assert!(!t.path().join("denied").exists());
+    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn recovery_allows_a_failed_check_only_after_a_committed_edit() {
+    let (_t, mut agent) = setup(vec![]);
+    let check = call("run_command", json!({"argv":["grep","fixed","file"]}));
+    let explicit = call(
+        "run_command",
+        json!({"argv":["grep","fixed","file"],"http_get":false}),
+    );
+    agent.provider.0.extend([
+        Ok(calls(vec![check.clone()])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![
+            explicit.clone(),
+            call(
+                "apply_patch",
+                json!({"path":"file","old_text":"content","new_text":"fixed"}),
+            ),
+            check,
+        ])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![create("another", "edit"), explicit])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Verify and fix file").await;
+    assert_eq!(report["status"], "final_answer");
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "failed");
+    assert_eq!(checks[0]["result"]["workspace_mutations_possible"], true);
+    assert_eq!(checks[1]["result"]["status"], "not_run");
+    assert_eq!(checks[2]["result"]["status"], "passed");
+    assert_eq!(checks[2]["result"]["exit_code"], 0);
+    assert_eq!(checks[3]["result"]["status"], "not_run");
+}
+
+#[tokio::test]
 async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
