@@ -1342,7 +1342,10 @@ impl Runtime {
                     identity,
                     previous,
                     task.executables.get(&index).copied(),
-                    |left, right| self.same_project_file(left, right) == Some(true),
+                    |left, right, script| {
+                        self.same_project_file(left, right) == Some(true)
+                            || (script && self.same_script_target(left, right) == Some(true))
+                    },
                 ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
@@ -1399,6 +1402,16 @@ impl Runtime {
             }
         }
         (!parts.is_empty()).then_some(parts)
+    }
+
+    // sh follows symlinks. Resolve only for replay comparison, checking both
+    // submitted and resolved paths against the project boundary.
+    fn same_script_target(&self, left: &str, right: &str) -> Option<bool> {
+        let resolve = |path: &str| {
+            self.replay_parts(path)?;
+            self.root.join(path).canonicalize().ok()
+        };
+        self.same_project_file(resolve(left)?.to_str()?, resolve(right)?.to_str()?)
     }
 
     fn same_project_file(&self, left: &str, right: &str) -> Option<bool> {

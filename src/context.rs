@@ -111,15 +111,26 @@ impl Context {
 
     pub fn observe(&mut self, usage: Usage) -> String {
         if let Some(prompt) = usage.prompt {
-            // The temporary retry instruction is the newest addition. Limit
-            // its removal and any compaction to the measured prompt growth.
-            let mut excess = self.used.saturating_sub(prompt);
-            for cost in std::iter::once(&mut self.retry_cost)
-                .chain(self.costs[self.measured_len..].iter_mut().rev())
-            {
-                let reduction = excess.min(*cost);
-                *cost -= reduction;
-                excess -= reduction;
+            let added = &mut self.costs[self.measured_len..];
+            if prompt > self.used {
+                // Ollama measures the whole prompt. Apportion extra growth
+                // by the new messages' costs, leaving the prefix untouched.
+                let mut extra = prompt - self.used;
+                let mut remaining: usize = added.iter().sum();
+                for cost in added {
+                    let share = (extra as u128 * *cost as u128 / remaining as u128) as usize;
+                    remaining -= *cost;
+                    *cost += share;
+                    extra -= share;
+                }
+            } else {
+                // The temporary retry instruction is the newest addition.
+                let mut excess = self.used - prompt;
+                for cost in std::iter::once(&mut self.retry_cost).chain(added.iter_mut().rev()) {
+                    let reduction = excess.min(*cost);
+                    *cost -= reduction;
+                    excess -= reduction;
+                }
             }
             self.measured_len = self.messages.len();
             self.used = prompt;
