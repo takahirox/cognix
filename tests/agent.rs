@@ -630,6 +630,25 @@ fn replace(path: &str) -> Value {
 }
 
 #[tokio::test]
+async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
+    let (t, mut agent) = setup(vec![]);
+    fs::write(t.path().join("sample"), "a").unwrap();
+    agent.provider.0.extend([
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![replace("sample"), replace("sample")])),
+        Ok(calls(vec![replace("sample")])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit sample once").await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "ok");
+    assert_eq!(events[1]["result"]["status"], "not_run");
+    assert_eq!(events[2]["result"]["status"], "not_run");
+}
+
+#[tokio::test]
 async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     let (t, mut agent) = setup(vec![]);
     let original = "let a = 1;\nlet c = 2;";
@@ -946,6 +965,31 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
         "content"
     );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"done_reason":"length","prompt_eval_count":5970}),
+        json!({"done":true,"prompt_eval_count":6015,"eval_count":95,
+            "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+        json!({"done":true,"message":answer("unexpected request")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Create saved").await;
+    // Removing the retry instruction frees only 45 tokens. The original
+    // prompt, reply and tool result together exceed the 6144-token budget.
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(
+        report["status"], "context_limit",
+        "{}",
+        report["diagnostics"]
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

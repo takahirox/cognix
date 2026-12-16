@@ -36,6 +36,7 @@ pub(crate) struct Context {
     used: usize,
     next: usize,
     retries: usize,
+    retry_cost: usize,
 }
 
 impl Context {
@@ -105,11 +106,12 @@ impl Context {
 
     pub fn observe(&mut self, usage: Usage) -> String {
         if let Some(prompt) = usage.prompt {
-            // If the prompt grew less than estimated, remove the overestimate
-            // from the new messages only, starting with the trailing tool data.
-            // Their combined compaction credit cannot reach into the old prompt.
+            // The temporary retry instruction is the newest addition. Limit
+            // its removal and any compaction to the measured prompt growth.
             let mut excess = self.used.saturating_sub(prompt);
-            for cost in self.costs[self.measured_len..].iter_mut().rev() {
+            for cost in std::iter::once(&mut self.retry_cost)
+                .chain(self.costs[self.measured_len..].iter_mut().rev())
+            {
                 let reduction = excess.min(*cost);
                 *cost -= reduction;
                 excess -= reduction;
@@ -153,11 +155,13 @@ impl Context {
                 let system = history[0]["content"].as_str().unwrap();
                 let extra = if retries > 1 { LAST_RETRY } else { "" };
                 self.messages[0]["content"] = json!(format!("{system}{RECOVERY}{extra}"));
+                let added = message_tokens(&self.messages[0]) - previous;
+                self.retry_cost += added;
+                self.used = self.used.saturating_add(added);
+            } else {
+                self.used = self.used.saturating_sub(self.retry_cost);
+                self.retry_cost = 0;
             }
-            self.used = self
-                .used
-                .saturating_sub(previous)
-                .saturating_add(message_tokens(&self.messages[0]));
         }
     }
 

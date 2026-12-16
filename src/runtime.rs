@@ -75,7 +75,7 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    recovered_until: usize,
+    recovering: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
     executables: HashMap<usize, (u64, u64)>,
     edits: HashMap<usize, EditEffect>,
@@ -1288,7 +1288,8 @@ impl Runtime {
 
     pub(crate) fn mark_recovery(&mut self) {
         if let Some(history) = &mut self.task_history {
-            history.recovered_until = self.events.len();
+            // Include actions executed in the retry batch and later steps too.
+            history.recovering = true;
         }
     }
 
@@ -1324,10 +1325,10 @@ impl Runtime {
             if event["tool"] != name {
                 continue;
             }
-            // Only denials and attempts preceding recovery can block a patch.
+            // Before recovery only denials can block a patch.
             if name == "apply_patch"
                 && result["status"] != "denied"
-                && (index >= task.recovered_until || result["executed"] != true)
+                && (!task.recovering || result["executed"] != true)
             {
                 continue;
             }
@@ -1350,7 +1351,7 @@ impl Runtime {
             seen_execution = true;
             // A failed command may already have written files. Only a known
             // inspection of a file patched since its latest run can repeat.
-            if index < task.recovered_until
+            if task.recovering
                 && !edited
                 && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
             {
