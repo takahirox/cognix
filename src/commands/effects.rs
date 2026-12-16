@@ -18,6 +18,11 @@ pub(crate) struct CommandEffects {
     pub targets: Vec<(String, Option<ResolvedOperand>)>,
     pub requests: Vec<Fetch>,
     pub registry_ping: bool,
+    pub node_version: bool,
+}
+
+fn version_flag(arg: &str) -> bool {
+    matches!(arg, "--version" | "-v")
 }
 
 impl PreparedCommand {
@@ -26,6 +31,16 @@ impl PreparedCommand {
     // with known operands. In particular, don't accept recursive searches.
     fn inspection_files(&self) -> Option<&[String]> {
         let args = &self.argv[1..];
+        // Only the installed Node binary with a single version switch.
+        // A wrapper or additional option can run project code.
+        if self.executable.starts_with("/opt/homebrew/Cellar/node")
+            && self.executable.ends_with("bin/node")
+            && (self.invocation == Path::new("/opt/homebrew/bin/node")
+                || self.invocation == self.executable)
+            && matches!(args, [flag] if version_flag(flag))
+        {
+            return Some(&[]);
+        }
         let flags: &[u8] = match self.executable.to_str()? {
             "/bin/echo" | "/bin/pwd" | "/usr/bin/true" | "/usr/bin/false" => return Some(&[]),
             "/bin/cat" => b"benstuv",
@@ -104,6 +119,8 @@ impl PreparedCommand {
                 .find(|s| !s.starts_with('-'))
                 .is_some_and(|s| s == "ping");
         effects.registry_ping = npm && argv.iter().any(|s| s == "ping");
+        effects.node_version = Path::new(&argv[0]).ends_with("node")
+            && argv.get(1).is_some_and(|arg| version_flag(arg));
         for path in paths {
             if kind == Effect::Opaque {
                 if effects.record_url(path) || ping {
@@ -125,7 +142,18 @@ impl CommandEffects {
     }
 
     fn record_url(&mut self, word: &str) -> bool {
-        let value = word.strip_prefix("--url=").unwrap_or(word);
+        // Split only a literal shell assignment or curl's URL option.
+        // An '=' inside a URL (including its query) belongs to the request.
+        let value = match word.split_once('=') {
+            Some((name, value))
+                if name == "--url"
+                    || (name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                        && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())) =>
+            {
+                value
+            }
+            _ => word,
+        };
         if let Ok(url) = Fetch::parse(value) {
             self.requests.push(url);
             return true;
@@ -137,6 +165,7 @@ impl CommandEffects {
     // code, expand variables or change the submitted argv.
     fn record_words(&mut self, arg: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) {
         let mut npm = false;
+        let mut node = false;
         for word in shlex::split(arg).unwrap_or_default() {
             // Preserve complete quoted URLs as well as words next to shell
             // separators, which shlex leaves attached.
@@ -147,10 +176,13 @@ impl CommandEffects {
                 }
                 if npm && part == "ping" {
                     self.registry_ping = true;
+                } else if node && version_flag(part) {
+                    self.node_version = true;
                 } else if part != arg && !part.starts_with('-') && !part.contains("://") {
                     self.record_file(part, resolve);
                 }
                 npm = Path::new(part).ends_with("npm");
+                node = Path::new(part).ends_with("node");
             }
         }
     }

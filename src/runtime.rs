@@ -89,6 +89,13 @@ impl From<&str> for PrepareError {
     }
 }
 
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Failed(error) | Self::Refused(error)) = self;
+        f.write_str(error)
+    }
+}
+
 impl PrepareError {
     fn result(self, name: &str, cancel: &Cancellation) -> Value {
         let refused = matches!(self, Self::Refused(_));
@@ -158,7 +165,24 @@ fn err(e: impl std::fmt::Display) -> String {
 fn cstring(s: &str) -> Result<CString, String> {
     CString::new(s).map_err(err)
 }
-fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, String> {
+fn entry_mode(parent: &File, name: &CString) -> std::io::Result<libc::mode_t> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: live descriptor, NUL-terminated name and valid stat output storage.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        Ok(unsafe { st.assume_init() }.st_mode & libc::S_IFMT)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, PrepareError> {
     let name = cstring(name)?;
     // SAFETY: live parent descriptor and NUL-terminated name; returned fd is owned once.
     let fd = unsafe {
@@ -170,7 +194,18 @@ fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, Stri
         )
     };
     if fd < 0 {
-        Err(err(std::io::Error::last_os_error()))
+        let error = std::io::Error::last_os_error();
+        // O_DIRECTORY with O_NOFOLLOW can report ENOTDIR for a symlink.
+        // Inspect the rejected component only to classify the failure.
+        if error.raw_os_error() == Some(libc::ELOOP)
+            || (error.raw_os_error() == Some(libc::ENOTDIR)
+                && matches!(entry_mode(parent, &name), Ok(libc::S_IFLNK)))
+        {
+            return Err(PrepareError::Refused(
+                "Patch paths cannot follow symlinks".into(),
+            ));
+        }
+        Err(error.to_string().into())
     } else {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
@@ -470,15 +505,20 @@ impl Runtime {
         Some(json!({"query":args["query"],"provider":"brave"}))
     }
 
-    fn parts(path: &str) -> Result<Vec<&str>, String> {
-        if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
+    fn parts(path: &str) -> Result<Vec<&str>, PrepareError> {
+        if Path::new(path).is_absolute() {
+            return Err(PrepareError::Refused("Use a relative project path".into()));
+        }
+        if path.is_empty() || path.contains('\0') {
             return Err("Use a relative project path".into());
         }
         if path
             .split('/')
             .any(|p| p == ".." || p.eq_ignore_ascii_case(".git"))
         {
-            return Err("Parent traversal and .git access are denied".into());
+            return Err(PrepareError::Refused(
+                "Parent traversal and .git access are denied".into(),
+            ));
         }
         let parts: Vec<_> = path
             .split('/')
@@ -489,18 +529,20 @@ impl Runtime {
         }
         Ok(parts)
     }
-    fn directory(&self, parts: &[&str]) -> Result<File, String> {
+    fn directory(&self, parts: &[&str]) -> Result<File, PrepareError> {
         let mut fd = self.root_fd.try_clone().map_err(err)?;
         for part in parts {
             fd = openat(&fd, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         }
         Ok(fd)
     }
-    fn read(parent: &File, name: &str) -> Result<PatchSource, String> {
+    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
         let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let info = file.metadata().map_err(err)?;
         if !info.is_file() || info.nlink() != 1 {
-            return Err("Only regular files with one hard link are supported".into());
+            return Err(PrepareError::Refused(
+                "Only regular files with one hard link are supported".into(),
+            ));
         }
         if info.len() > schema::PATCH_FILE_BYTES as u64 {
             return Err("File exceeds 64 KiB".into());
@@ -524,7 +566,7 @@ impl Runtime {
         })
     }
     #[cfg(test)]
-    fn observe_patch_source(&mut self, path: &str) -> Result<String, String> {
+    fn observe_patch_source(&mut self, path: &str) -> Result<String, PrepareError> {
         let parts = Self::parts(path)?;
         let (name, parent_parts) = parts.split_last().unwrap();
         let parent = self.directory(parent_parts)?;
@@ -546,7 +588,7 @@ impl Runtime {
         if !root.is_dir() || !identity(&root, &self.root_fd.metadata().map_err(err)?) {
             return Err("Project root changed during session".into());
         }
-        let fresh = self.directory(parts)?;
+        let fresh = self.directory(parts).map_err(err)?;
         if !identity(
             &fresh.metadata().map_err(err)?,
             &parent.metadata().map_err(err)?,
@@ -555,24 +597,15 @@ impl Runtime {
         }
         Ok(())
     }
-    fn destination_absent(parent: &File, name: &CString) -> Result<(), String> {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        {
-            return Err("Destination already exists; creation never overwrites".into());
+    fn destination_absent(parent: &File, name: &CString) -> Result<(), PrepareError> {
+        match entry_mode(parent, name) {
+            Ok(libc::S_IFLNK) => Err(PrepareError::Refused(
+                "Patch paths cannot follow symlinks".into(),
+            )),
+            Ok(_) => Err("Destination already exists; creation never overwrites".into()),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            Err(error) => Err(error.to_string().into()),
         }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOENT) {
-            return Err(err(error));
-        }
-        Ok(())
     }
     fn check_patch_target(
         parent: &File,
@@ -581,7 +614,7 @@ impl Runtime {
         before: Option<&PatchSource>,
     ) -> Result<(), String> {
         let Some(before) = before else {
-            return Self::destination_absent(parent, target);
+            return Self::destination_absent(parent, target).map_err(err);
         };
         let current = Self::read(parent, name).map_err(|_| STALE_PATCH)?;
         if current.bytes != before.bytes
@@ -649,7 +682,10 @@ impl Runtime {
         self.seen.remove(path);
         self.patch_reads.remove(path);
     }
-    fn prepare_patch(&mut self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare_patch(
+        &mut self,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
         let parts = Self::parts(args["path"].as_str().unwrap())?;
         let normalized = parts.join("/");
         let (name, parent_parts) = parts.split_last().unwrap();
@@ -706,7 +742,7 @@ impl Runtime {
             before,
             after,
         } = patch;
-        let parts = Self::parts(&normalized)?;
+        let parts = Self::parts(&normalized).map_err(err)?;
         let (name, parent_parts) = parts.split_last().unwrap();
         self.patch_parent_unchanged(parent_parts, &parent)?;
         Self::check_patch_target(&parent, name, &target, before.as_ref())?;
@@ -722,7 +758,8 @@ impl Runtime {
             &staging,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
-        )?;
+        )
+        .map_err(err)?;
         let mut temporary = PatchTemporary {
             parent: &parent,
             name: cstring(&staging)?,
@@ -797,7 +834,7 @@ impl Runtime {
     ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
         schema::validate(name, args)?;
         if name == "apply_patch" {
-            return self.prepare_patch(args).map_err(PrepareError::Failed);
+            return self.prepare_patch(args);
         }
         if name == "web_search" {
             if let Some(reason) = self.search_unavailability() {
@@ -1424,7 +1461,9 @@ impl Runtime {
         if name == "run_command" && command.is_none() {
             return None;
         }
-        let target = command.and_then(|(command, identity)| command.inspection_target(identity));
+        let targets = command
+            .map(|(command, identity)| command.inspection_targets(identity))
+            .unwrap_or_default();
         let mut edited = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
@@ -1433,11 +1472,11 @@ impl Runtime {
                 && event["tool"] == "apply_patch"
                 && result["status"] == "ok"
                 && result["executed"] == true
-                && target
-                    .zip(result["path"].as_str())
-                    .is_some_and(|(file, edited)| {
-                        self.same_project_file(file, edited) == Some(true)
-                    })
+                && result["path"].as_str().is_some_and(|edited| {
+                    targets
+                        .iter()
+                        .any(|file| self.same_project_file(file, edited) == Some(true))
+                })
             {
                 edited = true;
             }
@@ -1501,6 +1540,9 @@ impl Runtime {
                 return Some(
                     "This command could repeat an action already denied in this task. Use a direct local check, an independent patch or a scoped GET",
                 );
+            }
+            if effects.node_version && self.refused_commands().any(|old| old.node_version) {
+                return Some("This Node version check was already denied in this task");
             }
             if effects
                 .targets
@@ -1569,6 +1611,9 @@ impl Runtime {
     // For replay comparison only. Patch validation still requires relative
     // paths with no parent traversal, and commands keep their literal argv.
     fn replay_parts<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
+        // A refused directory may not exist yet, so canonicalization alone
+        // cannot equate "out/" with the operand of "mkdir -p out".
+        let path = path.trim_end_matches('/');
         if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
             return None;
         }

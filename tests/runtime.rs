@@ -143,6 +143,7 @@ fn root_symlink_hardlink_and_git_boundaries() {
             json!({"path":p,"old_text":"outside","new_text":"bad"}),
         );
         assert_eq!(result["status"], "failed", "{p}: {result}");
+        assert_eq!(result["policy_refusal"], true, "{p}: {result}");
     }
     assert_eq!(fs::read_to_string(target).unwrap(), "outside");
 }
