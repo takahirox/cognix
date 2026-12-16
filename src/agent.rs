@@ -17,6 +17,7 @@ pub struct Agent<P: Provider> {
     pub context_budget: usize,
     pub total_steps: usize,
     pub activity: Box<dyn FnMut(&str)>,
+    context: Context,
     diagnostics: Vec<String>,
     call_ids: HashSet<String>,
 }
@@ -65,6 +66,7 @@ impl<P: Provider> Agent<P> {
             context_budget,
             total_steps: 0,
             activity: Box::new(|_| {}),
+            context: Context::default(),
             diagnostics: Vec::new(),
             call_ids: HashSet::new(),
         }
@@ -83,6 +85,7 @@ impl<P: Provider> Agent<P> {
         self.runtime.begin_task();
         self.messages.push(json!({"role":"user","content":task}));
         let result = self.loop_task().await;
+        self.context.set_retries(&self.messages, 0);
         self.runtime.end_task();
         match result {
             Ok(reply) => self.report("final_answer", None, &reply),
@@ -105,13 +108,18 @@ impl<P: Provider> Agent<P> {
             .provider
             .context_window()
             .map_or(self.context_budget, |n| n.min(self.context_budget));
-        let mut context = Context::new(&tools, capacity, self.provider.num_predict());
+        self.context.begin_turn(
+            &self.messages,
+            &tools,
+            capacity,
+            self.provider.num_predict(),
+        );
         let mut retries = 0;
         for step in 0..self.max_steps {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
-            let compacted = context.prepare(&self.messages, retries)?;
+            let compacted = self.context.prepare(&self.messages, retries)?;
             if compacted || retries > 0 {
                 self.runtime.mark_recovery();
             }
@@ -120,7 +128,7 @@ impl<P: Provider> Agent<P> {
             } else {
                 "Context"
             };
-            self.diagnostic(format!("{label}: {}", context.budget()));
+            self.diagnostic(format!("{label}: {}", self.context.budget()));
             (self.activity)("Waiting for model");
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
@@ -128,13 +136,13 @@ impl<P: Provider> Agent<P> {
             self.total_steps += 1;
             let response = self
                 .provider
-                .chat(&context.messages, &tools, &self.runtime.cancel)
+                .chat(&self.context.messages, &tools, &self.runtime.cancel)
                 .await;
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
             let usage = self.provider.last_usage();
-            let counts = context.observe(usage, response.is_ok());
+            let counts = self.context.observe(usage);
             let mut message = match response {
                 Err(Error::Length(reason)) => {
                     let detail = format!("{reason}. {counts}");
@@ -181,6 +189,7 @@ impl<P: Provider> Agent<P> {
                 }
             }
             self.call_ids.extend(batch);
+            self.context.append(&message, usage.generated);
             self.messages.push(message.clone());
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);

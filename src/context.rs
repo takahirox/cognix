@@ -1,4 +1,4 @@
-//! A task-local view for inference. The original transcript remains the source for review.
+//! A session-local view for inference. The original transcript remains the source for review.
 use crate::{Error, provider::Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -25,6 +25,7 @@ fn message_tokens(message: &Value) -> usize {
     tokens(message) + 8
 }
 
+#[derive(Default)]
 pub(crate) struct Context {
     pub messages: Vec<Value>,
     capacity: usize,
@@ -41,15 +42,46 @@ impl Context {
     pub fn new(tools: &Value, capacity: usize, reserve: usize) -> Self {
         let schemas = tokens(tools) + 128;
         Self {
-            messages: Vec::new(),
             capacity,
             reserve,
             schemas,
-            reply_costs: HashMap::new(),
             used: schemas,
-            next: 0,
-            retries: 0,
+            ..Self::default()
         }
+    }
+
+    pub fn begin_turn(
+        &mut self,
+        history: &[Value],
+        tools: &Value,
+        capacity: usize,
+        reserve: usize,
+    ) {
+        // Agent callers can replace the transcript. Reuse measurements only for
+        // the same working prefix, including messages shortened on earlier turns.
+        if history.len() < self.messages.len()
+            || self
+                .messages
+                .iter()
+                .zip(history)
+                .enumerate()
+                .any(|(i, (view, original))| {
+                    view != original && (i >= self.next || compact(original).as_ref() != Some(view))
+                })
+        {
+            *self = Self::new(tools, capacity, reserve);
+            return;
+        }
+        let schemas = tokens(tools) + 128;
+        if schemas != self.schemas {
+            self.used = self
+                .used
+                .saturating_sub(self.schemas)
+                .saturating_add(schemas);
+            self.schemas = schemas;
+        }
+        self.capacity = capacity;
+        self.reserve = reserve;
     }
 
     pub fn budget(&self) -> String {
@@ -64,12 +96,20 @@ impl Context {
         )
     }
 
-    pub fn observe(&mut self, usage: Usage, accepted: bool) -> String {
+    pub fn append(&mut self, message: &Value, generated: Option<usize>) {
+        let cost = if let Some(generated) = generated {
+            let cost = generated.saturating_add(8);
+            self.reply_costs.insert(self.messages.len(), cost);
+            cost
+        } else {
+            message_tokens(message)
+        };
+        self.used = self.used.saturating_add(cost);
+        self.messages.push(message.clone());
+    }
+
+    pub fn observe(&mut self, usage: Usage) -> String {
         self.used = usage.prompt.unwrap_or(self.used);
-        if let (true, Some(generated)) = (accepted, usage.generated) {
-            self.reply_costs
-                .insert(self.messages.len(), generated.saturating_add(8));
-        }
         let prompt = usage
             .prompt
             .map_or_else(|| format!("{} (estimated)", self.used), |n| n.to_string());
@@ -97,17 +137,7 @@ impl Context {
         self.used <= self.capacity && self.reserve <= self.capacity - self.used
     }
 
-    // One oldest-first pass at most per step. Each message is shortened at most once.
-    pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
-        for message in &history[self.messages.len()..] {
-            let cost = self
-                .reply_costs
-                .get(&self.messages.len())
-                .copied()
-                .unwrap_or_else(|| message_tokens(message));
-            self.used = self.used.saturating_add(cost);
-            self.messages.push(message.clone());
-        }
+    pub fn set_retries(&mut self, history: &[Value], retries: usize) {
         if retries != self.retries {
             self.retries = retries;
             let previous = message_tokens(&self.messages[0]);
@@ -122,6 +152,14 @@ impl Context {
                 .saturating_sub(previous)
                 .saturating_add(message_tokens(&self.messages[0]));
         }
+    }
+
+    // One oldest-first pass at most per step. Each message is shortened at most once.
+    pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
+        for message in &history[self.messages.len()..] {
+            self.append(message, None);
+        }
+        self.set_retries(history, retries);
         if self.fits() {
             return Ok(false);
         }

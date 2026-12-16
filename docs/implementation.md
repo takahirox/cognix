@@ -313,7 +313,8 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
 
 Working requests reserve the full output limit inside the context window and
-ask Ollama to disable silent truncation. Within a task, Cognix uses Ollama's
+ask Ollama to disable silent truncation. Across interactive turns, Cognix
+keeps the working history and uses Ollama's
 `prompt_eval_count` for the previous prompt and `eval_count` for an accepted
 reply when available. It estimates new messages, missing counts and changed
 history from serialized JSON, counting one token per three ASCII characters
@@ -327,7 +328,7 @@ after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
 When the next request would overflow, Cognix makes one oldest-first pass,
-shortening each message at most once per task until the request fits. It
+shortening each message at most once per session until the request fits. It
 preserves user instructions and corrections, assistant plans, tool names, IDs,
 result order, statuses and verification metadata. It can omit thinking, long
 patch text or command arguments, search results and URLs, and keep only the
@@ -349,7 +350,10 @@ command exited with an error. In the workspace-write sandbox, simple system
 approval after a successful patch to that file since the last inspection.
 Denied actions stay blocked for the task. Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
-same arguments. Approval and the execution ledger retain the submitted argv.
+same arguments. For edits to the same file, Cognix checks whether a different
+replacement span would produce the same result on the original file. It keeps
+the source snapshot in memory for that task. Approval and the execution ledger
+retain the submitted arguments.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may

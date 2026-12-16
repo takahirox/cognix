@@ -508,6 +508,67 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
 }
 
 #[tokio::test]
+async fn interactive_turn_reserves_output_after_measured_prompt_and_reply() {
+    let server = common::Server::new(|_, _| {
+        common::Reply::json(json!({
+            "done":true,"prompt_eval_count":6130,"eval_count":40,"message":answer("done")
+        }))
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let first = agent.run("Start").await;
+    assert_eq!(first["status"], "final_answer");
+    assert!(
+        first["diagnostics"]
+            .to_string()
+            .contains("remaining 2022 of 8192")
+    );
+    let next = agent.run("Continue").await;
+    assert_eq!(next["status"], "context_limit");
+    assert!(next["error"].as_str().unwrap().contains("2048 reserved"));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    // Replacing the transcript invalidates both the view and its measurements.
+    agent.messages.truncate(1);
+    assert_eq!(agent.run("Fresh task").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["body"]["messages"], json!(&agent.messages[..2]));
+}
+
+#[tokio::test]
+async fn interactive_turn_compacts_a_measured_reply_only_once() {
+    let server = common::Server::new(|_, request| {
+        let response = if request["messages"].as_array().unwrap().len() == 2 {
+            let mut message = answer("First answer");
+            message["thinking"] = json!("x".repeat(2400));
+            // Only the next user message puts the measured history over budget.
+            json!({"done":true,"prompt_eval_count":5500,"eval_count":620,"message":message})
+        } else {
+            json!({"done":true,"prompt_eval_count":6130,"eval_count":40,"message":answer("done")})
+        };
+        common::Reply::json(response)
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    assert_eq!(agent.run("Start").await["status"], "final_answer");
+    let next = agent.run("Continue").await;
+    assert_eq!(next["status"], "final_answer");
+    assert!(
+        next["diagnostics"]
+            .to_string()
+            .contains("History compacted")
+    );
+    assert_eq!(agent.run("More").await["status"], "context_limit");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let reply = &requests[1]["body"]["messages"][2];
+    assert_eq!(reply["content"], "First answer");
+    assert!(reply.get("thinking").is_none());
+    assert!(agent.messages[2].get("thinking").is_some());
+}
+
+#[tokio::test]
 async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     let patch = "a".repeat(2400);
     let server = common::Server::new(move |_, request| {
@@ -537,6 +598,52 @@ fn replace(path: &str) -> Value {
         "apply_patch",
         json!({"path":path,"old_text":"a","new_text":"ab"}),
     )
+}
+
+#[tokio::test]
+async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
+    let (t, mut agent) = setup(vec![]);
+    let original = "let a = 1;\nlet c = 2;";
+    for path in ["saved", "denied"] {
+        fs::write(t.path().join(path), original).unwrap();
+    }
+    let edit = |path: &str, old: &str, new: &str| {
+        call(
+            "apply_patch",
+            json!({"path":path,"old_text":old,"new_text":new}),
+        )
+    };
+    let mut approvals = [true, false, true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
+    agent.provider.0.extend([
+        Ok(calls(vec![
+            edit("saved", "let a", "let ab"),
+            edit("denied", "let a", "let ab"),
+        ])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![
+            replace("saved"),
+            replace("denied"),
+            edit("saved", "c", "cb"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit both files").await;
+    assert_eq!(report["status"], "final_answer");
+    for (index, status) in ["ok", "denied", "not_run", "not_run", "ok"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(report["events"][index]["result"]["status"], *status);
+    }
+    assert_eq!(
+        fs::read_to_string(t.path().join("saved")).unwrap(),
+        "let ab = 1;\nlet cb = 2;"
+    );
+    assert_eq!(
+        fs::read_to_string(t.path().join("denied")).unwrap(),
+        original
+    );
 }
 
 #[tokio::test]

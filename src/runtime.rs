@@ -78,6 +78,43 @@ struct TaskHistory {
     recovered_until: usize,
     // Keep the identity at preparation time even if an alias is later retargeted.
     executables: HashMap<usize, (u64, u64)>,
+    edits: HashMap<usize, EditEffect>,
+}
+
+// Compare alternative spans against the file as previewed, even after a write.
+// The bounded source snapshot stays private to this task.
+struct EditEffect {
+    before: String,
+    after_sha256: String,
+}
+
+impl EditEffect {
+    fn matches(&self, args: &Value) -> bool {
+        let (Some(old), Some(new)) = (args["old_text"].as_str(), args["new_text"].as_str()) else {
+            return false;
+        };
+        replacement(&self.before, old, new)
+            .is_ok_and(|after| hash(after.as_bytes()) == self.after_sha256)
+    }
+}
+
+fn replacement(text: &str, old: &str, new: &str) -> Result<String, String> {
+    let mut after = text.to_owned();
+    if old.is_empty() && text.is_empty() {
+        after.push_str(new);
+    } else {
+        let mismatch = "old_text must match exactly once (use empty text only for an empty file)";
+        let first = old.chars().next().ok_or(mismatch)?;
+        let start = text.find(old).ok_or(mismatch)?;
+        if text[start + first.len_utf8()..].contains(old) {
+            return Err(mismatch.into());
+        }
+        after.replace_range(start..start + old.len(), new);
+    }
+    if after.len() > schema::PATCH_FILE_BYTES {
+        return Err("Patched file exceeds 64 KiB".into());
+    }
+    Ok(after)
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -580,7 +617,7 @@ impl Runtime {
         self.seen.remove(path);
         self.patch_reads.remove(path);
     }
-    fn prepare_patch(&self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare_patch(&mut self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
         let parts = Self::parts(args["path"].as_str().unwrap())?;
         let normalized = parts.join("/");
         let (name, parent_parts) = parts.split_last().unwrap();
@@ -598,25 +635,20 @@ impl Runtime {
             if text.contains('\0') {
                 return Err("Binary files are unsupported".into());
             }
-            let mut after = text.to_owned();
-            if old.is_empty() && text.is_empty() {
-                after.push_str(new);
-            } else {
-                let mismatch =
-                    "old_text must match exactly once (use empty text only for an empty file)";
-                let first = old.chars().next().ok_or(mismatch)?;
-                let start = text.find(old).ok_or(mismatch)?;
-                if text[start + first.len_utf8()..].contains(old) {
-                    return Err(mismatch.into());
-                }
-                after.replace_range(start..start + old.len(), new);
-            }
-            if after.len() > schema::PATCH_FILE_BYTES {
-                return Err("Patched file exceeds 64 KiB".into());
-            }
+            let after = replacement(text, old, new)?;
             let mut plan = ActionPlan::patch(&normalized, text, &after, old, new);
             plan.evidence["mode"] = json!(snapshot.info.mode() & 0o777);
-            plan.evidence["after_sha256"] = json!(hash(after.as_bytes()));
+            let after_sha256 = hash(after.as_bytes());
+            if let Some(task) = &mut self.task_history {
+                task.edits.insert(
+                    self.events.len(),
+                    EditEffect {
+                        before: text.to_owned(),
+                        after_sha256: after_sha256.clone(),
+                    },
+                );
+            }
+            plan.evidence["after_sha256"] = json!(after_sha256);
             (Some(snapshot), after, plan)
         } else {
             Self::destination_absent(&parent, &target)?;
@@ -1292,12 +1324,19 @@ impl Runtime {
             if event["tool"] != name {
                 continue;
             }
+            // Only denials and attempts preceding recovery can block a patch.
+            if name == "apply_patch"
+                && result["status"] != "denied"
+                && (index >= task.recovered_until || result["executed"] != true)
+            {
+                continue;
+            }
             let previous = &event["arguments"];
             let same = match command {
                 Some(command) => {
                     command.matches_replay(previous, task.executables.get(&index).copied())
                 }
-                None => self.same_action(name, previous, args),
+                None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
             if !same {
                 continue;
@@ -1342,15 +1381,22 @@ impl Runtime {
     }
 
     // Compare effective arguments without changing the proposal or approval evidence.
-    fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
+    fn same_action(
+        &self,
+        name: &str,
+        left: &Value,
+        right: &Value,
+        edit: Option<&EditEffect>,
+    ) -> bool {
         if left == right {
             return true;
         }
         match name {
             "apply_patch" => {
-                left.get("old_text") == right.get("old_text")
-                    && left.get("new_text") == right.get("new_text")
-                    && self.same_patch_target(left, right) == Some(true)
+                self.same_patch_target(left, right) == Some(true)
+                    && ((left.get("old_text") == right.get("old_text")
+                        && left.get("new_text") == right.get("new_text"))
+                        || edit.is_some_and(|effect| effect.matches(right)))
             }
             "web_search" => {
                 left["query"] == right["query"]
