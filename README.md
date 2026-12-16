@@ -88,6 +88,7 @@ example lists the built-in defaults. Both timeouts are in seconds, and
 model = "qwen3-coder:30b"
 ollama_url = "http://127.0.0.1:11434"
 num_ctx = 16384
+num_predict = 2048
 max_steps = 16
 model_timeout = 120
 command_timeout = 30
@@ -100,6 +101,22 @@ Explicit CLI flags take priority over `COGNIX_MODEL` and `COGNIX_OLLAMA_URL`,
 then the config file, then the built-in defaults. For example, run
 `cognix --model qwen3.8:27b` to override a saved model for one session.
 Configuration errors identify the file and the problem.
+
+`num_predict` sets the working model's maximum response in tokens. For example,
+`cognix --num-ctx 32768 --num-predict 4096` reserves 4,096 of the 32,768 tokens
+for each response. Use a positive value below `num_ctx` and a context size the
+model supports. A larger reserve leaves less room for instructions, history and
+tool schemas. The automatic reviewer keeps its separate 256-token output limit.
+
+Cognix reports estimated space before each request and Ollama token counts
+when available. If space runs low, it shortens older tool data in the working
+model's history and keeps the original execution records. If Ollama stops for
+length, Cognix discards the response and asks for a smaller complete step up to
+twice. Each request counts toward `--max-steps`. A repeated `provider_length`
+stop can mean the response or the context was too long. A local `context_limit`
+means the prompt and response reserve still could not fit. Check the recorded
+progress before continuing. See [limits and recovery](docs/implementation.md#limits-cancellation-and-reporting)
+for the accounting method and safeguards.
 
 To enable automatic review, add these settings. `review_model` is optional.
 When omitted it inherits the effective working model, including a `--model`

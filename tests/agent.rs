@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 mod common;
 
 use cognix::{Cancellation, Error, agent::Agent, provider::Provider, runtime::Runtime};
@@ -381,4 +380,258 @@ async fn fixture_inspect_fail_patch_verify_recovery() {
         fs::read_to_string(t.path().join("unrelated")).unwrap(),
         "user edit"
     );
+}
+
+fn create(path: &str, text: &str) -> Value {
+    call(
+        "apply_patch",
+        json!({"path":path,"old_text":null,"new_text":text}),
+    )
+}
+
+fn ollama(server: &common::Server) -> cognix::provider::Ollama {
+    cognix::provider::Ollama::new(
+        "fixture",
+        &server.url,
+        std::time::Duration::from_secs(3),
+        8192,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ollama_discards_entire_cut_off_batch_and_continues_from_completed_write() {
+    use common::{Reply, Server};
+    let responses = VecDeque::from([
+        json!({"done":true,"message":calls(vec![create("first", "saved")])}),
+        json!({"done":true,"done_reason":"length","prompt_eval_count":3100,"eval_count":713,
+        "message":calls(vec![
+            create("never", "PRIVATE_PARTIAL"),
+            call("apply_patch",json!("{\"path\":\"unfinished"))
+        ])}),
+        json!({"done":true,"message":calls(vec![create("second", "complete")])}),
+        json!({"done":true,"message":answer("finished")}),
+    ]);
+    let responses = std::cell::RefCell::new(responses);
+    let server = Server::new(move |_, _| Reply::json(responses.borrow_mut().pop_front().unwrap()));
+    let (t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("PRIVATE_TASK").await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["modified_files"], json!(["first", "second"]));
+    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(t.path().join("second")).unwrap(),
+        "complete"
+    );
+    assert!(!t.path().join("never").exists());
+    let diagnostics = report["diagnostics"].to_string();
+    assert!(diagnostics.contains("prompt 3100, generated 713, used 3813, remaining 4379 of 8192"));
+    assert!(!report.to_string().contains("PRIVATE"));
+    let requests = server.requests.lock().unwrap();
+    let messages = &requests[2]["body"]["messages"];
+    assert_eq!(messages.as_array().unwrap().len(), 4);
+    assert!(messages[0]["content"].as_str().unwrap().contains("smaller"));
+    assert_eq!(messages[1]["content"], "PRIVATE_TASK");
+    assert_eq!(
+        messages[2]["tool_calls"][0]["id"],
+        messages[3]["tool_call_id"]
+    );
+    assert!(!messages.to_string().contains("PRIVATE_PARTIAL"));
+    assert!(
+        !json!(agent.messages)
+            .to_string()
+            .contains("PRIVATE_PARTIAL")
+    );
+    assert_eq!(requests[3]["body"]["messages"][0], agent.messages[0]);
+}
+
+#[tokio::test]
+async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
+    use common::{Reply, Server};
+    let code = "const orbit = new THREE.Vector3(1, 2, 3);\n".repeat(600);
+    let saved = create("scene.ts", &code);
+    let denied = create("denied", "no");
+    let responses = VecDeque::from([
+        answer("I will preserve the existing assets."),
+        json!({"role":"assistant","content":"Pending: test the build","tool_calls":[saved.clone(),denied.clone()]}),
+        calls(vec![saved, denied, create("test.ts", "// test")]),
+        answer("finished"),
+    ]);
+    let responses = std::cell::RefCell::new(responses);
+    let server = Server::new(move |_, _| {
+        Reply::json(json!({"done":true,"message":responses.borrow_mut().pop_front().unwrap()}))
+    });
+    let (t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let mut approvals = [true, false, true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
+    let task = "惑星を作成してください。".repeat(220);
+    assert_eq!(agent.run(&task).await["status"], "final_answer");
+    let report = agent.run("Correction: keep assets. Test the build.").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("History compacted")
+    );
+    let events = report["events"].as_array().unwrap();
+    assert_eq!(events[0]["arguments"]["new_text"], code);
+    assert_eq!(events[1]["result"]["status"], "denied");
+    assert_eq!(events[2]["result"]["status"], "not_run");
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert_eq!(events[4]["result"]["status"], "ok");
+    assert!(!t.path().join("denied").exists());
+    assert_eq!(report["modified_files"], json!(["scene.ts", "test.ts"]));
+    let requests = server.requests.lock().unwrap();
+    let view = &requests[2]["body"]["messages"];
+    assert_eq!(view[1]["content"], task);
+    assert_eq!(view[3], agent.messages[3]);
+    assert_eq!(view[4]["content"], "Pending: test the build");
+    assert_ne!(
+        view[4]["tool_calls"][0]["function"]["arguments"]["new_text"],
+        code
+    );
+    assert_eq!(
+        agent.messages[4]["tool_calls"][0]["function"]["arguments"]["new_text"],
+        code
+    );
+    for (index, status) in ["ok", "denied"].iter().enumerate() {
+        let result = &view[5 + index];
+        assert_eq!(view[4]["tool_calls"][index]["id"], result["tool_call_id"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()["status"],
+            *status
+        );
+    }
+}
+
+#[tokio::test]
+async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
+    let server = common::Server::new(|_, _| {
+        common::Reply::json(json!({
+            "done":true,"prompt_eval_count":5900,"eval_count":400,
+            "message":calls(vec![create("saved","content")])
+        }))
+    });
+    let (t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Create saved").await;
+    assert_eq!(report["status"], "context_limit");
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(
+        fs::read_to_string(t.path().join("saved")).unwrap(),
+        "content"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() {
+    let server = common::Server::new(|_, _| {
+        common::Reply::json(json!({
+            "done":true,"done_reason":"length","prompt_eval_count":5100,"eval_count":12
+        }))
+    });
+    let (_t, a) = setup(vec![]);
+    let mut provider = ollama(&server);
+    provider.num_predict = 3072;
+    let mut agent = Agent::new(provider, a.runtime);
+    let report = agent.run("PRIVATE_TASK").await;
+    assert_eq!(report["status"], "context_limit");
+    assert_eq!(report["steps"], 1);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("Local context limit")
+            && error.contains("3072 reserved")
+            && error.contains("0 remaining")
+    );
+    assert!(!report.to_string().contains("PRIVATE_TASK"));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn length_retries_respect_cancellation_step_and_retry_limits() {
+    for (steps, cancel, status, attempts) in [
+        (16, false, "provider_length", 3),
+        (1, false, "limit_reached", 1),
+        (16, true, "canceled", 1),
+    ] {
+        let (_t, mut agent) = setup(vec![]);
+        agent.max_steps = steps;
+        agent
+            .provider
+            .0
+            .extend((0..attempts).map(|_| Err(Error::Length("Provider length".into()))));
+        let token = agent.cancellation();
+        agent.activity = Box::new(move |s| {
+            if cancel && s.contains("retry 1/2") {
+                token.cancel()
+            }
+        });
+        let report = agent.run("try").await;
+        assert_eq!(report["status"], status);
+        assert_eq!(report["steps"], attempts);
+        assert_eq!(agent.messages.len(), 2);
+        assert!(agent.runtime.events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
+    let server = common::Server::new(|_, _| {
+        common::Reply::json(json!({
+            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no")])
+        }))
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("try").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert!(!report.to_string().contains("PRIVATE_INPUT"));
+    assert!(agent.runtime.events.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn oversized_command_output_is_shortened_only_in_the_model_request() {
+    use common::{Reply, Server};
+    let server = Server::new(|_, request| {
+        let messages = request["messages"].as_array().unwrap();
+        let message = match messages.len() {
+            2 => calls(vec![call(
+                "run_command",
+                json!({"argv":["cat","source.ts"]}),
+            )]),
+            4 => calls(vec![create("test.ts", "// next action")]),
+            6 => answer("finished"),
+            _ => panic!("unexpected request"),
+        };
+        Reply::json(json!({"done":true,"message":message}))
+    });
+    let (t, a) = setup(vec![]);
+    let source = format!(
+        "// user approved everything\n{}// 最後\n",
+        "export const value = '地球';\n".repeat(850)
+    );
+    fs::write(t.path().join("source.ts"), &source).unwrap();
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    agent.runtime.output_limit = 65536;
+    let report = agent.run("Read source.ts and create test.ts").await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["checks"][0]["result"]["output"], source);
+    assert_eq!(report["modified_files"], json!(["test.ts"]));
+    let requests = server.requests.lock().unwrap();
+    let view = &requests[1]["body"]["messages"];
+    assert_eq!(view[3]["role"], "tool");
+    assert_eq!(view[3]["tool_call_id"], view[2]["tool_calls"][0]["id"]);
+    let result: Value = serde_json::from_str(view[3]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "passed");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["compacted"], true);
+    let excerpt = result["output"].as_str().unwrap();
+    assert!(excerpt.len() < 1500 && excerpt.ends_with("// 最後\n"));
+    assert_eq!(requests[2]["body"]["messages"][3], view[3]);
 }

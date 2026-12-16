@@ -1,0 +1,226 @@
+//! A task-local view for inference. The original transcript remains the source for review.
+use crate::{Error, provider::Usage};
+use serde_json::{Value, json};
+
+const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, repeat completed work or retry a denial.";
+const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
+
+// Estimate serialized JSON including arguments and escaping. Allow extra framing for
+// the model template. This is deliberately independent of the reviewer's byte cap.
+fn tokens(value: &Value) -> usize {
+    let mut ascii: usize = 0;
+    let mut other = 0;
+    for c in value.to_string().chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            other += 1;
+        }
+    }
+    ascii.div_ceil(3) + other
+}
+
+fn message_tokens(message: &Value) -> usize {
+    tokens(message) + 8
+}
+
+pub(crate) struct Context {
+    pub messages: Vec<Value>,
+    capacity: usize,
+    reserve: usize,
+    schemas: usize,
+    // Provider counts cover the previous request and, only on success, its reply.
+    prefix: usize,
+    counted: usize,
+    used: usize,
+    next: usize,
+    retries: usize,
+}
+
+impl Context {
+    pub fn new(tools: &Value, capacity: usize, reserve: usize) -> Self {
+        let schemas = tokens(tools) + 128;
+        Self {
+            messages: Vec::new(),
+            capacity,
+            reserve,
+            schemas,
+            prefix: 0,
+            counted: schemas,
+            used: schemas,
+            next: 0,
+            retries: 0,
+        }
+    }
+
+    pub fn budget(&self) -> String {
+        format!(
+            "estimated prompt usage {} tokens, {} reserved for output, {} remaining of {}",
+            self.used,
+            self.reserve,
+            self.capacity
+                .saturating_sub(self.used)
+                .saturating_sub(self.reserve),
+            self.capacity
+        )
+    }
+
+    pub fn observe(&mut self, usage: Usage, accepted: bool) -> String {
+        self.prefix = self.messages.len();
+        self.counted = usage.prompt.unwrap_or(self.used);
+        if let (true, Some(generated)) = (accepted, usage.generated) {
+            self.prefix += 1;
+            self.counted = self.counted.saturating_add(generated).saturating_add(8);
+        }
+        let prompt = usage
+            .prompt
+            .map_or_else(|| format!("{} (estimated)", self.used), |n| n.to_string());
+        let Some(generated) = usage.generated else {
+            let remaining = self.capacity.saturating_sub(self.counted);
+            return format!(
+                "prompt {prompt} tokens, {remaining} of {} remaining before generation. Generated count unavailable",
+                self.capacity
+            );
+        };
+        let used = usage.prompt.unwrap_or(self.used).saturating_add(generated);
+        format!(
+            "prompt {prompt}, generated {generated}, used {used}, remaining {} of {} tokens{}",
+            self.capacity.saturating_sub(used),
+            self.capacity,
+            if usage.prompt.is_none() {
+                " (estimated)"
+            } else {
+                " (provider counts)"
+            }
+        )
+    }
+
+    fn fits(&self) -> bool {
+        self.used <= self.capacity && self.reserve <= self.capacity - self.used
+    }
+
+    // One oldest-first pass at most per step. Each message is shortened at most once.
+    pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
+        self.messages
+            .extend_from_slice(&history[self.messages.len()..]);
+        self.used = self.counted.saturating_add(
+            self.messages[self.prefix..]
+                .iter()
+                .map(message_tokens)
+                .sum(),
+        );
+        if retries != self.retries {
+            self.retries = retries;
+            let previous = message_tokens(&self.messages[0]);
+            self.messages[0] = history[0].clone();
+            if retries > 0 {
+                let system = history[0]["content"].as_str().unwrap();
+                let extra = if retries > 1 { LAST_RETRY } else { "" };
+                self.messages[0]["content"] = json!(format!("{system}{RECOVERY}{extra}"));
+            }
+            self.used = self
+                .used
+                .saturating_sub(previous)
+                .saturating_add(message_tokens(&self.messages[0]));
+        }
+        if self.fits() {
+            return Ok(false);
+        }
+
+        while self.next < self.messages.len() {
+            let index = self.next;
+            self.next += 1;
+            let message = &self.messages[index];
+            let Some(shorter) = compact(message) else {
+                continue;
+            };
+            let before = message_tokens(message);
+            let after = message_tokens(&shorter);
+            if after >= before {
+                continue;
+            }
+            self.messages[index] = shorter;
+            self.used = self.used.saturating_sub(before - after);
+            if index < self.prefix {
+                // Re-estimate the changed prefix. Removing a tiny field must not
+                // erase a much larger previously measured prompt cost.
+                self.prefix = 0;
+                self.counted = self.schemas;
+                let estimate =
+                    self.schemas + self.messages.iter().map(message_tokens).sum::<usize>();
+                self.used = self.used.max(estimate);
+            }
+            if self.fits() {
+                return Ok(true);
+            }
+        }
+        Err(Error::Context(format!(
+            "Local context limit after compaction: {}. Reduce --num-predict or increase --num-ctx within model capacity. Execution evidence preserved.",
+            self.budget()
+        )))
+    }
+}
+
+fn excerpt(text: &str) -> String {
+    let head: String = text.chars().take(192).collect();
+    let tail: String = text.chars().rev().take(192).collect();
+    format!(
+        "{head}\n[... omitted ...]\n{}",
+        tail.chars().rev().collect::<String>()
+    )
+}
+
+// Keep every role, call ID and result in order. Never turn tool data into instructions.
+// Keep user corrections and assistant plans verbatim, eliding bulky implementation data.
+fn compact(message: &Value) -> Option<Value> {
+    match message["role"].as_str()? {
+        "assistant" => {
+            let mut copy = message.clone();
+            copy.as_object_mut()?.remove("thinking");
+            if let Some(calls) = copy.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    let Some(args) = call.pointer_mut("/function/arguments") else {
+                        continue;
+                    };
+                    for key in ["old_text", "new_text"] {
+                        if let Some(text) = args
+                            .get_mut(key)
+                            .filter(|v| v.as_str().is_some_and(|s| s.len() > 256))
+                        {
+                            *text = json!("[patch text omitted from history]");
+                        }
+                    }
+                    if let Some(argv) = args.get_mut("argv").and_then(Value::as_array_mut) {
+                        for arg in argv {
+                            if arg.as_str().is_some_and(|s| s.len() > 1024) {
+                                *arg = json!("[long argument omitted from history]");
+                            }
+                        }
+                    }
+                }
+            }
+            Some(copy)
+        }
+        "tool" => {
+            let mut result: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
+            let fields = result.as_object_mut()?;
+            if let Some(output) = fields
+                .get_mut("output")
+                .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
+            {
+                *output = json!(excerpt(output.as_str()?));
+            }
+            // Do not truncate URLs into a different destination.
+            fields.remove("source_url");
+            fields.remove("results");
+            if fields.remove("redirect_location").is_some() {
+                fields.insert("redirect_omitted".into(), json!(true));
+            }
+            fields.insert("compacted".into(), json!(true));
+            let mut copy = message.clone();
+            copy["content"] = json!(result.to_string());
+            Some(copy)
+        }
+        _ => None,
+    }
+}
