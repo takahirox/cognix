@@ -110,13 +110,15 @@ A root change also prevents command execution.
 
 In manual and auto modes, bare names resolve in the fixed order `/usr/bin`,
 `/bin`, `/opt/homebrew/bin`. Absolute invocations must resolve to installed
-executables under a trusted runtime directory. The readable runtime directories
-are `/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`,
+executables under a trusted runtime directory. Cognix selects executable
+roots and Seatbelt read permissions independently. Both currently include
+`/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`,
 `/Library/Frameworks`, `/Library/Developer/CommandLineTools`,
-`/Applications/Xcode.app/Contents/Developer`, and Homebrew's `Cellar`, `opt`,
-`lib`, and `bin`, when present. Workspace-write sets `DEVELOPER_DIR` to the
-standalone Apple Command Line Tools when they are installed. Developer-tool
-shims can depend on Xcode services or frameworks outside the readable paths.
+`/Applications/Xcode.app/Contents/Developer`, and `Cellar`, `opt`, `lib` and
+`bin` under `/opt/homebrew`, when present. Workspace-write sets `DEVELOPER_DIR`
+to the standalone Apple Command Line Tools when they are installed.
+Developer-tool shims can depend on Xcode services or frameworks outside
+the readable paths.
 
 The optional `--allow-command` policy checks the full submitted argv before
 review. The runtime binds approval to the exact prepared action and effective
@@ -132,9 +134,23 @@ private scratch for HOME and temporary files. Commands receive a rebuilt
 environment and inherit no Cognix application descriptors. Both profiles
 protect Git metadata and outside files. `workspace-write` additionally permits
 live workspace writes and subprocesses under the same Seatbelt policy.
-It also allows reads from macOS's system Ruby gem directory for local build and
-test tasks. LibreSSL sees its optional system configuration as absent in this
-profile and in sandboxed broker clients.
+Two additional runtime reads apply only to `workspace-write` commands and
+their children. Neither expands writable paths or trusted executable roots.
+
+- System Ruby loads build and test gems from `/Library/Ruby/Gems/2.6.0`.
+- Homebrew Node.js initializes OpenSSL before running JavaScript, including
+  npm. Cognix grants a literal read for each installed
+  `/opt/homebrew/etc/openssl/openssl.cnf` or
+  `/opt/homebrew/etc/openssl@<version>/openssl.cnf`. Versions use digits
+  with optional dot-separated numeric components. Cognix skips symlinked
+  directories, symlinked files and files with multiple hard links. The rule
+  leaves neighboring keys, credentials and other configuration files outside
+  the read scope. Ordinary commands need no OpenSSL override or network grant.
+
+The saved search key check covers all these readable runtime paths. LibreSSL
+still sees its optional `/private/etc/ssl/openssl.cnf` as absent in
+`workspace-write` and in sandboxed broker clients.
+
 Processes in one `workspace-write` command can signal each other without a
 network grant. Seatbelt blocks signals to host processes and other command
 sandboxes.

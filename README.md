@@ -211,14 +211,20 @@ In the default `workspace-write` profile, commands and their children can
 write directly to the live project and private scratch space. The sandbox
 blocks external file data apart from installed runtimes, protects `.git`, and
 blocks direct network access by default. Workspace-write supports Homebrew
-Cargo, Apple Make and system Ruby. It uses a temporary macOS launchd job and
+Node.js, npm and Cargo, Apple Make and system Ruby. To let Node and npm
+start, workspace commands can read the installed `openssl.cnf` in
+`/opt/homebrew/etc/openssl` and its versioned counterparts such as
+`/opt/homebrew/etc/openssl@4`. This permission excludes neighboring files
+and grants no writes or executable trust there.
+
+Cognix uses a temporary macOS launchd job for workspace commands and
 tracks the job's resource coalition so process group and session changes stay
 within cleanup scope. Apple developer tool shims use the standalone Command
 Line Tools when installed. Workspace commands stop before launch if the macOS
 job or identity-based process signaling is unavailable.
-`read-only` permits command writes only to scratch and prevents child
-processes. Approved `apply_patch` calls can write
-in either profile. Check
+`read-only` excludes these Homebrew configuration reads, permits command
+writes only to scratch and prevents child processes. Approved `apply_patch`
+calls can write in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
 for the readable runtime paths and process limits.
 
@@ -360,12 +366,10 @@ try {
 ```
 
 From that project, select an available port and run the following command.
-The Node option avoids loading a Homebrew OpenSSL configuration outside the
-sandbox's readable paths.
 
 ```sh
 cognix --sandbox-mode workspace-write --approval-mode manual \
-  --allow-loopback '{"argv":["node","--openssl-config=/dev/null","http-test.mjs"],"address":"127.0.0.1","port":3000,"operation":"both"}' \
+  --allow-loopback '{"argv":["node","http-test.mjs"],"address":"127.0.0.1","port":3000,"operation":"both"}' \
   --task 'Run the configured loopback test once and report its output.'
 ```
 
@@ -411,7 +415,7 @@ and manage spending in your dashboard. Cognix does not enforce a quota.
 
 Add one or both top-level settings to `~/.cognix/config.toml` and restrict
 the file to your account. With a saved key, Cognix refuses to start if the
-config file is inside the project or a sandbox-readable runtime directory.
+config file is inside the project or on a sandbox-readable runtime path.
 Use a narrower `--root` or remove the saved key and use the environment override.
 
 ```toml
@@ -507,9 +511,9 @@ cargo build --locked --release
 
 Deterministic tests use scripted providers and loopback HTTP fixtures; no model
 is needed. macOS integration tests execute real sandboxed subprocesses using
-Homebrew Python, Homebrew Cargo, Apple Command Line Tools and system
-executables. They cover
-SIGINT in the CLI, model waits, committed patches, and running commands. Tests
+Homebrew Python, Cargo, Node.js, npm and OpenSSL, Apple Command Line Tools
+and system executables. They cover SIGINT in the CLI, model waits, committed
+patches, and running commands. Tests
 for macOS execution are compiled only on macOS; their absence on another host is
 not evidence of isolation. See the validation record for coverage and timings.
 No CI or deployment workflow is established.
