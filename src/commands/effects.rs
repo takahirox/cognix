@@ -1,6 +1,7 @@
 //! Task-local refusal comparisons. These classifications never grant approval.
-use super::{Fetch, FileOperand, PreparedCommand, ReplayIdentity, ResolvedOperand};
+use super::{Fetch, FileCommand, FileOperand, PreparedCommand, ReplayIdentity, ResolvedOperand};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ffi::CString,
     path::{Path, PathBuf},
@@ -25,6 +26,8 @@ pub(crate) struct CommandEffects {
     pub registry_ping: bool,
     pub node_version: bool,
     pub clang_version: bool,
+    pub compiler: bool,
+    pub unresolved_shell: bool,
     pub uname: bool,
     pub root_pwd: bool,
 }
@@ -37,9 +40,32 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 struct ShellCommand {
-    directory: Option<PathBuf>,
+    directories: Vec<Option<PathBuf>>,
     words: Vec<String>,
     redirects: Vec<String>,
+}
+
+struct ShellContext<'a> {
+    positional: &'a [String],
+    directories: Vec<Option<PathBuf>>,
+    depth: usize,
+}
+
+// Keep both outcomes of cd without enumerating exponentially many paths.
+// An unknown directory falls back to filename matching across directories.
+fn merge_directories(
+    mut paths: Vec<Option<PathBuf>>,
+    other: Vec<Option<PathBuf>>,
+) -> Vec<Option<PathBuf>> {
+    for path in other {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.len() > 8 || paths.contains(&None) {
+        return vec![None];
+    }
+    paths
 }
 
 // Separate operators before shlex removes quoting. NUL cannot appear in
@@ -47,18 +73,19 @@ struct ShellCommand {
 fn shell_commands<'a>(
     arg: &'a str,
     positional: &'a [String],
-    root: &Path,
+    mut directories: Vec<Option<PathBuf>>,
+    remaining: &'a Cell<usize>,
 ) -> impl Iterator<Item = ShellCommand> + 'a {
     let mut chars = arg.chars().peekable();
     let mut values = HashMap::new();
-    let mut directory = Some(root.to_owned());
-    values.insert("PWD".to_owned(), root.to_str().unwrap().to_owned());
-    // Bound cumulative substitutions to the tool argument size limit.
-    let mut budget: usize = 1024 * 1024;
+    let mut skipped_success = Vec::new();
+    let mut skipped_failure = Vec::new();
     std::iter::from_fn(move || {
         chars.peek()?;
+        let mut budget = remaining.get();
         let mut command = String::new();
         let mut quote = None;
+        let mut conditional = None;
         while let Some(c) = chars.next() {
             match c {
                 '\\' if quote != Some('\'') => {
@@ -69,7 +96,13 @@ fn shell_commands<'a>(
                     quote = if quote.is_none() { Some(c) } else { None };
                     command.push(c);
                 }
-                ';' | '\n' | '&' | '|' if quote.is_none() => break,
+                ';' | '\n' | '&' | '|' if quote.is_none() => {
+                    if matches!(c, '&' | '|') && chars.next_if_eq(&c).is_some() {
+                        conditional = Some(c);
+                        while chars.next_if(|c| matches!(c, ' ' | '\t' | '\n')).is_some() {}
+                    }
+                    break;
+                }
                 '>' | '<' if quote.is_none() => command.push_str(" \0> "),
                 '$' if quote != Some('\'') => command.push('\0'),
                 _ => command.push(c),
@@ -79,6 +112,10 @@ fn shell_commands<'a>(
         let mut redirects = Vec::new();
         let mut redirect = false;
         let mut assigning = true;
+        values.remove("PWD");
+        if let [Some(path)] = directories.as_slice() {
+            values.insert("PWD".to_owned(), path.to_str().unwrap().to_owned());
+        }
         for mut word in shlex::split(&command).unwrap_or_default() {
             if word == "\0>" {
                 redirect = true;
@@ -124,19 +161,36 @@ fn shell_commands<'a>(
             }
             words.push(word);
         }
-        let command = ShellCommand {
-            directory: directory.clone(),
+        // A failed cd leaves the directory unchanged. Short-circuited
+        // branches rejoin at the next applicable operator or list boundary.
+        remaining.set(budget);
+        let before = std::mem::take(&mut directories);
+        let success = if words.first().is_some_and(|word| word == "cd") {
+            before
+                .iter()
+                .map(|dir| change_directory(dir.as_deref(), &words[1..]))
+                .collect()
+        } else {
+            before.clone()
+        };
+        let success = merge_directories(success, std::mem::take(&mut skipped_success));
+        let failure = merge_directories(before.clone(), std::mem::take(&mut skipped_failure));
+        directories = match conditional {
+            Some('&') => {
+                skipped_failure = failure;
+                success
+            }
+            Some('|') => {
+                skipped_success = success;
+                failure
+            }
+            _ => merge_directories(success, failure),
+        };
+        Some(ShellCommand {
+            directories: before,
             words,
             redirects,
-        };
-        if command.words.first().is_some_and(|word| word == "cd") {
-            directory = change_directory(directory.as_deref(), &command.words[1..]);
-            values.remove("PWD");
-            if let Some(path) = &directory {
-                values.insert("PWD".to_owned(), path.to_str().unwrap().to_owned());
-            }
-        }
-        Some(command)
+        })
     })
 }
 
@@ -292,9 +346,26 @@ impl PreparedCommand {
             ..Default::default()
         };
         let argv = &self.argv[identity.program..];
+        // Use the same source/output positions for a new object and a
+        // reviewed overwrite. Neither -c nor -o denotes a file.
+        if let Some(build) = identity
+            .operand
+            .as_ref()
+            .filter(|op| op.command == FileCommand::ObjectBuild)
+        {
+            effects.compiler = true;
+            effects.record_file(&argv[1 + build.index], &resolve);
+            effects.record_file(&argv[3 + build.index], &resolve);
+            return effects;
+        }
+        effects.compiler = kind == Effect::Inspect
+            && self.executable == Path::new("/usr/bin/clang")
+            && argv.get(1).is_some_and(|arg| arg == "-fsyntax-only");
         // The positional arguments are data for this script. Recording each
         // independently would apply it in the launch directory even after cd.
         let mut wrapped_npm = false;
+        // Share the tool argument size limit across nested substitutions.
+        let remaining = Cell::new(1024 * 1024);
         if let Some((script, positional)) = identity
             .shell
             .as_ref()
@@ -303,9 +374,14 @@ impl PreparedCommand {
         {
             effects.record_words(
                 script,
-                Some((positional, &self.root)),
+                Some(ShellContext {
+                    positional,
+                    directories: vec![Some(self.root.clone())],
+                    depth: 0,
+                }),
                 &resolve,
                 &mut wrapped_npm,
+                &remaining,
             );
             return effects;
         }
@@ -329,7 +405,7 @@ impl PreparedCommand {
                 if effects.record_url(path) || ping {
                     continue;
                 }
-                effects.record_words(path, None, &resolve, &mut wrapped_npm);
+                effects.record_words(path, None, &resolve, &mut wrapped_npm, &remaining);
             }
             effects.record_file(path, &resolve);
         }
@@ -338,6 +414,14 @@ impl PreparedCommand {
 }
 
 impl CommandEffects {
+    pub(crate) fn may_read_files(&self) -> bool {
+        // A refused object build protects its explicit operands. A refused
+        // inspection or unknown script can instead prohibit a file read.
+        self.unresolved_shell
+            || (self.kind == Effect::Inspect || self.kind == Effect::Opaque && !self.compiler)
+                && (!self.targets.is_empty() || !self.patterns.is_empty())
+    }
+
     fn shell_program(mut words: &[String]) -> &[String] {
         while let Some((word, rest)) = words.split_first() {
             if assignment(word).is_none()
@@ -460,28 +544,64 @@ impl CommandEffects {
     fn record_words(
         &mut self,
         arg: &str,
-        shell: Option<(&[String], &Path)>,
+        shell: Option<ShellContext<'_>>,
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
         npm: &mut bool,
+        remaining: &Cell<usize>,
     ) {
-        let (positional, root) = shell.unwrap_or((&[], Path::new("")));
-        for (i, command) in shell_commands(arg, positional, root).enumerate() {
+        let in_shell = shell.is_some();
+        let ShellContext {
+            positional,
+            directories,
+            depth,
+        } = shell.unwrap_or_else(|| ShellContext {
+            positional: &[],
+            directories: vec![Some(PathBuf::new())],
+            depth: 0,
+        });
+        for (i, command) in shell_commands(arg, positional, directories, remaining).enumerate() {
             if i > 0 {
                 *npm = false;
             }
-            let directory = command.directory.as_deref();
+            let record_file = |effects: &mut Self, file: &str| {
+                for directory in &command.directories {
+                    effects.record_shell_file(directory.as_deref(), file, resolve);
+                }
+            };
             for path in command.redirects {
-                self.record_shell_file(directory, &path, resolve);
+                record_file(self, &path);
             }
             let words = command.words;
             if words.first().is_some_and(|word| word == "cd") {
                 continue;
             }
-            if shell.is_some() {
-                self.record_directory_inspection(&words, directory, resolve);
+            if in_shell {
+                for directory in &command.directories {
+                    self.record_directory_inspection(&words, directory.as_deref(), resolve);
+                }
                 let Some((program, args)) = Self::shell_program(&words).split_first() else {
                     continue;
                 };
+                let executable = match program.as_str() {
+                    "sh" | "bash" | "zsh" => Path::new("/bin/sh"),
+                    _ => Path::new(program),
+                };
+                if let Some((script, positional)) = FileOperand::shell_options(executable, args)
+                    .and_then(|shell| shell.command)
+                    .and_then(|index| args.get(index..)?.split_first())
+                {
+                    if depth >= 16 {
+                        self.unresolved_shell = true;
+                        return;
+                    }
+                    let child = ShellContext {
+                        positional,
+                        directories: command.directories,
+                        depth: depth + 1,
+                    };
+                    self.record_words(script, Some(child), resolve, &mut false, remaining);
+                    continue;
+                }
                 // Redirections are already recorded. Separate printed data
                 // and search patterns from known file operands.
                 let files = match program.as_str() {
@@ -492,7 +612,7 @@ impl CommandEffects {
                 };
                 if let Some(files) = files {
                     for file in files {
-                        self.record_shell_file(directory, file, resolve);
+                        record_file(self, file);
                     }
                     continue;
                 }
@@ -511,8 +631,8 @@ impl CommandEffects {
                     self.clang_version = true;
                 } else if !word.starts_with('-') && !word.contains("://") {
                     let file = assignment(&word).map_or(word.as_str(), |(_, value)| value);
-                    if shell.is_some() || file != arg {
-                        self.record_shell_file(directory, file, resolve);
+                    if in_shell || file != arg {
+                        record_file(self, file);
                     }
                 }
                 // Options and their values may separate npm from its subcommand,

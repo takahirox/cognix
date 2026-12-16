@@ -925,10 +925,11 @@ impl Runtime {
             return Err("This HTTP(S) request was previously refused in this session".into());
         }
         if self.refused_commands().any(|effects| {
-            effects
-                .requests
-                .iter()
-                .any(|url| url.request_id() == fetch.request_id())
+            effects.unresolved_shell
+                || effects
+                    .requests
+                    .iter()
+                    .any(|url| url.request_id() == fetch.request_id())
                 || effects.registry_ping && fetch.registry_ping()
         }) {
             return Err("This network operation was already denied in this task".into());
@@ -1504,6 +1505,16 @@ impl Runtime {
                     "This command could repeat an action already denied in this task. Use a direct local check, an independent patch or a scoped GET",
                 );
             }
+            // Includes and other compiler inputs need not appear in argv.
+            if effects.compiler
+                && self
+                    .refused_commands()
+                    .any(commands::CommandEffects::may_read_files)
+            {
+                return Some(
+                    "Compilation could read a file already denied in this task. Use a direct check of an independent file",
+                );
+            }
             if effects.node_version && self.refused_commands().any(|old| old.node_version) {
                 return Some("This Node version check was already denied in this task");
             }
@@ -1568,7 +1579,8 @@ impl Runtime {
             if effect == Effect::Inspect && old.kind == Effect::Delete {
                 return false;
             }
-            if old.matches_pattern(&self.root.join(target))
+            if old.unresolved_shell
+                || old.matches_pattern(&self.root.join(target))
                 || resolved.is_some_and(|file| old.matches_pattern(Path::new(&file.path)))
             {
                 return true;

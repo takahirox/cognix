@@ -254,6 +254,48 @@ struct ShellOptions {
     command: Option<usize>,
 }
 
+// Compare shell formatting without stripping quotes, expanding words or
+// changing the command submitted for review and execution.
+fn shell_replay_key(script: &str) -> String {
+    // Here-document bodies can contain significant unquoted whitespace.
+    if script.contains("<<") {
+        return script.trim_end_matches('\n').to_owned();
+    }
+    let mut key = String::new();
+    let mut chars = script.chars();
+    let mut quote = None;
+    let mut pending = None;
+    while let Some(c) = chars.next() {
+        if quote.is_none() {
+            match c {
+                ' ' | '\t' => {
+                    pending.get_or_insert(' ');
+                    continue;
+                }
+                '\n' | ';' => {
+                    pending = Some(';');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(separator) = pending.take() {
+            if !key.is_empty() {
+                key.push(separator);
+            }
+        }
+        key.push(c);
+        if c == '\\' && quote != Some('\'') {
+            key.extend(chars.next());
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+        }
+    }
+    key
+}
+
 struct FileOperand {
     command: FileCommand,
     options: usize,
@@ -641,7 +683,13 @@ impl PreparedCommand {
         let shell_options = match (&prior.shell, &current.shell) {
             (Some(a), Some(b)) if a.flags == b.flags => {
                 if let (Some(i), Some(j)) = (a.command, b.command) {
-                    return old[i..] == new[j..];
+                    let ([Value::String(left), left_args @ ..], [right, right_args @ ..]) =
+                        (&old[i..], &new[j..])
+                    else {
+                        return old[i..] == new[j..];
+                    };
+                    return left_args == right_args
+                        && (left == right || shell_replay_key(left) == shell_replay_key(right));
                 }
                 true
             }
@@ -1636,6 +1684,23 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
+}
+
+#[test]
+fn shell_replay_ignores_formatting_but_preserves_data() {
+    let script = "printf 'x  y' >> runs; exit 1";
+    assert_eq!(
+        shell_replay_key(script),
+        shell_replay_key("  printf\t'x  y'  >> runs\n exit 1\n")
+    );
+    for (left, right) in [
+        (script, "printf 'x y' >> runs; exit 1"),
+        ("printf \"a\nb\"", "printf \"a;b\""),
+        ("printf x\\ ", "printf x"),
+        ("cat <<EOF\na  b\nEOF", "cat <<EOF\na b\nEOF"),
+    ] {
+        assert_ne!(shell_replay_key(left), shell_replay_key(right));
+    }
 }
 
 #[test]
