@@ -12,6 +12,29 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Homebrew runtime reads (Issue #66)
+
+Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, source tree
+`d3fc204dc6ef` and test tree `3586c81f445a`. Before the change,
+`node -p process.version` exited 1 when Seatbelt denied the OpenSSL 4
+configuration read.
+
+- **AC1 and AC3 passed.** The [runtime read tests](../src/commands/runtime_read_tests.rs)
+  exercised version selection, read-only exclusion and executable trust.
+  Sandboxed `wc -l` read both installed Homebrew OpenSSL 3 and 4 configurations.
+  All write probes used disposable files. Seatbelt denied creation, modification,
+  deletion and access to adjacent keys, Git metadata and symlinked credentials.
+- **AC2 passed.** The [command regression](../tests/commands.rs) and a release
+  build probe ran all four commands in ordinary `workspace-write` without a
+  network grant or OpenSSL override. Each exited 0. The release probe returned
+  `v26.12.1` for `node -p process.version`, `11.20.0` for `npm --version` and
+  `ok` from both `node hello.js` and the Node child of `npm run check`.
+- **AC4 passed.** The all-target suite passed 210 tests, including the approval,
+  patch, network, relay and local server checks. One local model evaluation
+  remained ignored. The [README relay example](../README.md#test-a-loopback-server-on-macos)
+  separately printed `HTTP OK` and exited 0 with its exact loopback grant.
+  Formatting, Clippy with warnings denied and the locked release build passed.
+
 ## Direct local TCP (Issue #60)
 
 ### One-shot HTTP servers in PR #61

@@ -27,6 +27,8 @@ use std::{
 
 mod local_dev;
 mod loopback;
+#[cfg(test)]
+mod runtime_read_tests;
 #[cfg(target_os = "macos")]
 mod workspace;
 pub use local_dev::LocalDevPolicy;
@@ -47,6 +49,22 @@ fn boundary(phase: &str) {
     });
 }
 
+// Executable resolution and Seatbelt reads are independent policies, even
+// where the same installation supplies both programs and libraries.
+const TRUSTED_EXECUTABLE_DIRS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Apple",
+    "/Library/Frameworks",
+    COMMAND_LINE_TOOLS,
+    "/Applications/Xcode.app/Contents/Developer",
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/opt",
+    "/opt/homebrew/lib",
+    "/opt/homebrew/bin",
+];
 pub const RUNTIME_DIRS: &[&str] = &[
     "/usr",
     "/bin",
@@ -64,7 +82,75 @@ pub const RUNTIME_DIRS: &[&str] = &[
 const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 // macOS system Ruby loads Rake, Minitest and other runtime gems from here.
-pub(crate) const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
+const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
+const HOMEBREW_ETC: &str = "/opt/homebrew/etc";
+
+struct RuntimeReads {
+    directories: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+impl RuntimeReads {
+    fn new(mode: SandboxMode, homebrew_etc: &Path) -> Self {
+        let workspace = mode == SandboxMode::WorkspaceWrite;
+        let directories = RUNTIME_DIRS
+            .iter()
+            .copied()
+            .chain(workspace.then_some(SYSTEM_RUBY_GEMS))
+            .filter_map(|dir| fs::canonicalize(dir).ok())
+            .collect();
+        let files = if workspace {
+            openssl_configs(homebrew_etc)
+        } else {
+            Vec::new()
+        };
+        Self { directories, files }
+    }
+
+    fn contains(&self, file: &Path) -> bool {
+        self.directories.iter().any(|dir| file.starts_with(dir))
+            || self.files.iter().any(|path| path == file)
+    }
+}
+
+// Check saved credentials against the widest sandbox read policy.
+pub(crate) fn runtime_can_read(file: &Path) -> bool {
+    RuntimeReads::new(SandboxMode::WorkspaceWrite, Path::new(HOMEBREW_ETC)).contains(file)
+}
+
+// Homebrew Node loads this file before running JavaScript. Grant only an
+// installed regular file, never a directory or an alias to unrelated data.
+fn openssl_configs(etc: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if etc.canonicalize().ok().as_deref() != Some(etc) {
+        return files;
+    }
+    let Ok(entries) = fs::read_dir(etc) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let versioned = name.strip_prefix("openssl@").is_some_and(|version| {
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !(name == "openssl" || versioned) || !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
+        let file = entry.path().join("openssl.cnf");
+        // Keep the literal and the canonical path checked for saved keys identical.
+        if file
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+            && file.canonicalize().as_ref().ok() == Some(&file)
+        {
+            files.push(file);
+        }
+    }
+    files
+}
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -95,15 +181,19 @@ fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata),
     )
 }
 
+fn trusted_executable_path(canonical: &Path) -> bool {
+    TRUSTED_EXECUTABLE_DIRS
+        .iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .any(|dir| canonical.starts_with(dir))
+}
+
 fn installed_executable(path: &Path) -> Option<(PathBuf, fs::Metadata)> {
     let canonical = path.canonicalize().ok()?;
     let metadata = canonical.symlink_metadata().ok()?;
     if metadata.is_file()
         && metadata.permissions().mode() & 0o111 != 0
-        && RUNTIME_DIRS
-            .iter()
-            .filter_map(|s| Path::new(s).canonicalize().ok())
-            .any(|dir| canonical.starts_with(dir))
+        && trusted_executable_path(&canonical)
     {
         Some((canonical, metadata))
     } else {
@@ -356,36 +446,32 @@ pub fn sandbox_argv(root: &Path, scratch: &Path, argv: &[String]) -> Result<Vec<
     wrap_sandbox(root, scratch, argv, SandboxMode::ReadOnly, None, None, None)
 }
 
-fn wrap_sandbox(
+fn quote(path: &Path) -> String {
+    serde_json::to_string(path.to_str().expect("validated sandbox path")).unwrap()
+}
+
+fn sandbox_profile(
     root: &Path,
     scratch: &Path,
-    argv: &[String],
     mode: SandboxMode,
-    socket: Option<&Path>,
-    loopback: Option<&loopback::Paths>,
-    direct: Option<&str>,
-) -> Result<Vec<String>, String> {
-    sandbox_available()?;
-    let quote =
-        |p: &Path| serde_json::to_string(p.to_str().expect("validated sandbox path")).unwrap();
+    homebrew_etc: &Path,
+    extensions: &str,
+) -> Result<String, String> {
     for path in [root, scratch] {
         path.to_str().ok_or("Sandbox paths must be UTF-8")?;
     }
-    let workspace_runtime = (mode == SandboxMode::WorkspaceWrite).then_some(SYSTEM_RUBY_GEMS);
-    let readable: Vec<PathBuf> = std::iter::once(root.to_owned())
-        .chain(std::iter::once(scratch.to_owned()))
-        .chain(
-            RUNTIME_DIRS
-                .iter()
-                .copied()
-                .chain(workspace_runtime)
-                .filter_map(|p| Path::new(p).canonicalize().ok())
-                .filter(|p| p.to_str().is_some()),
-        )
-        .collect();
-    let reads = readable
-        .iter()
+    let runtime = RuntimeReads::new(mode, homebrew_etc);
+    let reads = [root, scratch]
+        .into_iter()
+        .chain(runtime.directories.iter().map(PathBuf::as_path))
+        .filter(|p| p.to_str().is_some())
         .map(|p| format!("(subpath {})", quote(p)))
+        .chain(
+            runtime
+                .files
+                .iter()
+                .map(|p| format!("(literal {})", quote(p))),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     let workspace = match mode {
@@ -398,6 +484,26 @@ fn wrap_sandbox(
             quote(root)
         ),
     };
+    Ok(format!(
+        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata)
+           (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld"))
+           (allow file-write* (subpath {}) (literal "/dev/null")) {workspace}
+           {extensions}
+           (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+        quote(scratch)
+    ))
+}
+
+fn wrap_sandbox(
+    root: &Path,
+    scratch: &Path,
+    argv: &[String],
+    mode: SandboxMode,
+    socket: Option<&Path>,
+    loopback: Option<&loopback::Paths>,
+    direct: Option<&str>,
+) -> Result<Vec<String>, String> {
+    sandbox_available()?;
     let broker = socket.map_or_else(String::new, |path| {
         format!(
             "(allow network-outbound (remote unix-socket (path {})))",
@@ -413,10 +519,13 @@ fn wrap_sandbox(
     } else {
         ""
     };
-    let profile = format!(
-        r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata) (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld")) (allow file-write* (subpath {}) (literal "/dev/null")) {workspace} {broker} {relay} {direct} {tls_config} (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
-        quote(scratch)
-    );
+    let profile = sandbox_profile(
+        root,
+        scratch,
+        mode,
+        Path::new(HOMEBREW_ETC),
+        &format!("{broker} {relay} {direct} {tls_config}"),
+    )?;
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
     out.extend_from_slice(argv);
     Ok(out)
@@ -892,8 +1001,7 @@ fn capture(
         #[cfg(target_os = "macos")]
         if let Some(session) = &local_dev {
             session.configure(&mut command);
-            // Homebrew Node otherwise tries to read a host OpenSSL config
-            // outside the sandbox before npm can start the project script.
+            // Preserve the exact local-dev command's existing startup environment.
             command.env("OPENSSL_CONF", "/dev/null");
         }
         if let Some(paths) = &paths {

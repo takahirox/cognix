@@ -309,7 +309,7 @@ session-wide choice.
 | Profile | Command permissions |
 | --- | --- |
 | `read-only` | Runtime and project reads, scratch writes, and no child processes. |
-| `workspace-write` | Project and runtime reads, including macOS system Ruby gems, with live project writes and subprocess cleanup scoped to a dedicated macOS resource coalition. |
+| `workspace-write` | Project and runtime reads, including macOS system Ruby gems and [Homebrew OpenSSL configuration files](implementation.md#verification-policy-and-isolation), with live project and scratch writes and subprocess cleanup scoped to a dedicated macOS resource coalition. |
 | Full access approval mode | Commands use ordinary OS access and the inherited environment without a Cognix sandbox or approval. |
 
 In the sandboxed profiles, the selected command starts from the project root,
