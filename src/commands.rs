@@ -117,7 +117,6 @@ pub(crate) enum ExecutionPolicy {
     FullAccess,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
@@ -131,16 +130,31 @@ enum FileCommand {
     Grep { numbered: bool },
 }
 
-#[derive(Clone, Copy)]
+pub(crate) struct ResolvedOperand {
+    pub path: String,
+    pub file: (u64, u64),
+}
+
 struct FileOperand {
     command: FileCommand,
     index: usize,
+    resolved: Option<ResolvedOperand>,
 }
 
 impl FileOperand {
+    fn target<'a>(&'a self, submitted: &'a str) -> &'a str {
+        self.resolved
+            .as_ref()
+            .map_or(submitted, |target| &target.path)
+    }
+
     // Parse only the known forms. A terminator is meaningful only before
     // the first operand, never among arguments passed to a script.
-    fn parse(executable: &Path, args: &[String]) -> Option<Self> {
+    fn parse(
+        executable: &Path,
+        args: &[String],
+        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
+    ) -> Option<Self> {
         let program = executable.to_str()?;
         let numbered = program == "/usr/bin/grep" && args.first()? == "-n";
         let terminated = args.get(usize::from(numbered))? == "--";
@@ -156,7 +170,11 @@ impl FileOperand {
             _ => return None,
         };
         let file = &args[index];
-        (file != "-" && (terminated || !file.starts_with('-'))).then_some(Self { command, index })
+        (file != "-" && (terminated || !file.starts_with('-'))).then(|| Self {
+            command,
+            index,
+            resolved: resolve(file),
+        })
     }
 }
 
@@ -357,13 +375,16 @@ impl PreparedCommand {
 
     // Only for replay comparisons. Approval, policy and execution always use
     // the submitted argv, including any wrappers.
-    pub(crate) fn replay_identity(&self) -> ReplayIdentity {
+    pub(crate) fn replay_identity(
+        &self,
+        resolve: impl Fn(&str) -> Option<ResolvedOperand>,
+    ) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
             let args = &self.argv[program + 1..];
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
-                operand: FileOperand::parse(executable, args),
+                operand: FileOperand::parse(executable, args, &resolve),
             }
         };
         let mut identity = identify(0, &self.executable, &self.metadata);
@@ -392,9 +413,9 @@ impl PreparedCommand {
 
     pub(crate) fn matches_replay(
         &self,
-        current: ReplayIdentity,
+        current: &ReplayIdentity,
         previous: &Value,
-        prior: Option<ReplayIdentity>,
+        prior: Option<&ReplayIdentity>,
         same_file: impl Fn(&str, &str) -> bool,
     ) -> bool {
         let Some(argv) = previous["argv"].as_array() else {
@@ -416,22 +437,33 @@ impl PreparedCommand {
         if old == new {
             return true;
         }
-        let (Some(a), Some(b)) = (prior.operand, current.operand) else {
+        let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
         // Keep the grep flag, pattern and all script arguments literal.
-        a.command == b.command
-            && (!matches!(a.command, FileCommand::Grep { .. })
-                || old[a.index - 1] == new[b.index - 1])
-            && old[a.index + 1..] == new[b.index + 1..]
-            && (old[a.index] == new[b.index]
-                || old[a.index]
-                    .as_str()
-                    .is_some_and(|path| same_file(path, &new[b.index])))
+        if a.command != b.command
+            || (matches!(a.command, FileCommand::Grep { .. })
+                && old[a.index - 1] != new[b.index - 1])
+            || old[a.index + 1..] != new[b.index + 1..]
+        {
+            return false;
+        }
+        if let (Some(left), Some(right)) = (&a.resolved, &b.resolved) {
+            // A rename can preserve the inode, and a patch can replace it.
+            if left.file == right.file || left.path == right.path {
+                return true;
+            }
+        }
+        // Retain literal and normalized spelling checks without following
+        // the previous command's symlinks again.
+        old[a.index] == new[b.index]
+            || old[a.index]
+                .as_str()
+                .is_some_and(|path| same_file(path, &new[b.index]))
     }
 
     // Only for replay checks. These reads still require normal approval.
-    pub(crate) fn inspection_target(&self, identity: ReplayIdentity) -> Option<&str> {
+    pub(crate) fn inspection_target<'a>(&'a self, identity: &'a ReplayIdentity) -> Option<&'a str> {
         if identity.program != 0
             || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.broker
@@ -440,8 +472,9 @@ impl PreparedCommand {
         {
             return None;
         }
-        let operand = identity.operand?;
-        (operand.command != FileCommand::Script).then_some(&self.argv[1 + operand.index])
+        let operand = identity.operand.as_ref()?;
+        (operand.command != FileCommand::Script)
+            .then(|| operand.target(&self.argv[1 + operand.index]))
     }
 
     pub(crate) fn low_risk(&self) -> bool {
