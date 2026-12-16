@@ -165,7 +165,6 @@ impl Context {
         }
     }
 
-    // One oldest-first pass at most per step. Each message is shortened at most once.
     pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
         for message in &history[self.messages.len()..] {
             self.append(message, None);
@@ -174,7 +173,24 @@ impl Context {
         if self.fits() {
             return Ok(false);
         }
+        if self.compact_history(false) {
+            return Ok(true);
+        }
+        Err(Error::Context(format!(
+            "Local context limit after compaction: {}. Reduce --num-predict or increase --num-ctx within model capacity. Execution evidence preserved.",
+            self.budget()
+        )))
+    }
 
+    pub fn compact_after_rejection(&mut self) -> bool {
+        // The estimate already fit, so there is no reliable target. Shorten all
+        // remaining eligible messages once. A second rejection cannot retry
+        // without new history.
+        self.compact_history(true)
+    }
+
+    fn compact_history(&mut self, exhaust_history: bool) -> bool {
+        let mut shortened = false;
         let mut adjusted = self.used;
         let mut estimate = self.schemas + self.messages.iter().map(message_tokens).sum::<usize>();
         while self.next < self.messages.len() {
@@ -190,6 +206,7 @@ impl Context {
                 continue;
             }
             self.messages[index] = shorter;
+            shortened = true;
             // Credit at most the original contribution, then charge the retained
             // message. Check the full estimate independently across the pass.
             adjusted = adjusted
@@ -197,14 +214,11 @@ impl Context {
                 .saturating_add(after);
             estimate -= before - after;
             self.used = adjusted.max(estimate);
-            if self.fits() {
-                return Ok(true);
+            if !exhaust_history && self.fits() {
+                break;
             }
         }
-        Err(Error::Context(format!(
-            "Local context limit after compaction: {}. Reduce --num-predict or increase --num-ctx within model capacity. Execution evidence preserved.",
-            self.budget()
-        )))
+        shortened && self.fits()
     }
 }
 
