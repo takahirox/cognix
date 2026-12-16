@@ -1540,27 +1540,29 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 
 #[tokio::test]
 async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
-    let responses = std::cell::RefCell::new(VecDeque::from([
-        json!({"done":true,"done_reason":"length","prompt_eval_count":5970}),
-        json!({"done":true,"prompt_eval_count":6015,"eval_count":95,
-            "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
-        json!({"done":true,"message":answer("unexpected request")}),
-    ]));
-    let server = common::Server::new(move |_, _| {
-        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
-    });
-    let (_t, a) = setup(vec![]);
-    let mut agent = Agent::new(ollama(&server), a.runtime);
-    let report = agent.run("Create saved").await;
-    // Removing the retry instruction frees only 45 tokens. The original
-    // prompt, reply and tool result together exceed the 6144-token budget.
-    assert_eq!(report["modified_files"], json!(["saved"]));
-    assert_eq!(
-        report["status"], "context_limit",
-        "{}",
-        report["diagnostics"]
-    );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    // The instruction alone adds either 45 or 105 tokens. Once removed,
+    // only the shorter reply and its tool result fit alongside the 5970-token prefix.
+    for (retry_prompt, generated, expected, requests) in [
+        (6015, 95, "context_limit", 2),
+        (6075, 95, "context_limit", 2),
+        (6075, 65, "final_answer", 3),
+    ] {
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"done_reason":"length","prompt_eval_count":5970}),
+            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
+                "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+            json!({"done":true,"message":answer("finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (_t, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        let report = agent.run("Create saved").await;
+        assert_eq!(report["modified_files"], json!(["saved"]));
+        assert_eq!(report["status"], expected, "{}", report["diagnostics"]);
+        assert_eq!(server.requests.lock().unwrap().len(), requests);
+    }
 }
 
 #[tokio::test]
