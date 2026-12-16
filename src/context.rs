@@ -38,6 +38,7 @@ pub(crate) struct Context {
     // Maximum credit for each message if it is later shortened.
     costs: Vec<usize>,
     measured_len: usize,
+    compacted_since_measurement: bool,
     used: usize,
     next: usize,
     retries: usize,
@@ -112,7 +113,12 @@ impl Context {
     pub fn observe(&mut self, usage: Usage) -> String {
         if let Some(prompt) = usage.prompt {
             let added = &mut self.costs[self.measured_len..];
-            if prompt > self.used {
+            let retry_only =
+                self.retries > 0 && added.is_empty() && !self.compacted_since_measurement;
+            if prompt > self.used && retry_only {
+                // Removing the instruction must restore the measured prefix.
+                self.retry_cost += prompt - self.used;
+            } else if prompt > self.used {
                 // Ollama measures the whole prompt. Apportion extra growth
                 // by the new messages' costs, leaving the prefix untouched.
                 let mut extra = prompt - self.used;
@@ -133,6 +139,7 @@ impl Context {
                 }
             }
             self.measured_len = self.messages.len();
+            self.compacted_since_measurement = false;
             self.used = prompt;
         }
         let prompt = usage
@@ -222,6 +229,7 @@ impl Context {
                 continue;
             }
             self.messages[index] = shorter;
+            self.compacted_since_measurement = true;
             shortened = true;
             // Keep the provider's count for the unchanged prefix and the
             // costs already charged for later messages. Re-estimating either
