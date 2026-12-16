@@ -364,12 +364,12 @@ Denied actions stay blocked for the task. Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
 an optional `--` and no options or variable assignments. For the inspections
-above and `sh [--] script [args...]`, replay checks compare the file operand
-across relative paths and absolute paths under the canonical project root.
-For all three commands, the comparison also follows symlinks that resolve
-within the project.
-The optional `--` ends option parsing. Search patterns, the `-n` flag and
-script arguments must still match literally. Cognix does not interpret
+above and scripts run with `/bin/sh` or `/bin/bash`, replay checks compare the
+file operand across relative paths, absolute project paths and symlinks that
+resolve within the project. Before the script path, Cognix recognizes the
+short flags `e`, `f`, `n`, `u`, `v` and `x` with a `-` or `+` prefix, including
+groups such as `-eu`. The optional `--` ends option parsing. Options, search
+patterns and script arguments must still match literally. Cognix does not interpret
 arbitrary shell syntax. For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
 the source snapshot in memory for that task. Approval and the execution ledger
