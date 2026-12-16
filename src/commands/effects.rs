@@ -1,6 +1,9 @@
 //! Task-local refusal comparisons. These classifications never grant approval.
 use super::{Fetch, FileOperand, PreparedCommand, ResolvedOperand};
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Effect {
@@ -16,17 +19,115 @@ pub(crate) enum Effect {
 pub(crate) struct CommandEffects {
     pub kind: Effect,
     pub targets: Vec<(String, Option<ResolvedOperand>)>,
+    pub unlocated: Vec<String>,
     pub requests: Vec<Fetch>,
     pub registry_ping: bool,
     pub node_version: bool,
     pub uname: bool,
 }
 
-fn assignment_value(word: &str) -> Option<&str> {
+fn assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
     (name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
         && name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric()))
-    .then_some(value)
+    .then_some((name, value))
+}
+
+// Separate operators before shlex removes quoting. Keep quoted URL queries
+// intact. NUL cannot appear in argv, so use it to mark expandable dollars
+// while keeping escaped and single-quoted dollars literal.
+fn shell_commands(arg: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+    let mut chars = arg.chars().peekable();
+    let mut values = HashMap::new();
+    // Bound cumulative substitutions to the tool argument size limit.
+    let mut budget = 1024 * 1024;
+    std::iter::from_fn(move || {
+        chars.peek()?;
+        let mut command = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quote != Some('\'') => {
+                    command.push(c);
+                    command.push(chars.next()?);
+                }
+                '\'' | '"' if quote.is_none() || quote == Some(c) => {
+                    quote = if quote.is_none() { Some(c) } else { None };
+                    command.push(c);
+                }
+                ';' | '\n' | '&' | '|' if quote.is_none() => break,
+                '>' | '<' if quote.is_none() => command.push(' '),
+                '$' if quote != Some('\'') => command.push('\0'),
+                _ => command.push(c),
+            }
+        }
+        let mut words = shlex::split(&command).unwrap_or_default();
+        let mut assigning = true;
+        for word in &mut words {
+            if word.contains('\0') {
+                if let Some(expanded) = substitute(word, &values, &mut budget) {
+                    *word = expanded;
+                }
+            }
+            if assigning {
+                if let Some((name, value)) = assignment(word) {
+                    if value.contains(['\0', '`']) {
+                        values.remove(name);
+                    } else {
+                        values.insert(name.to_owned(), value.to_owned());
+                    }
+                } else {
+                    assigning = word == "export";
+                }
+            }
+        }
+        Some(words)
+    })
+}
+
+// Only substitute names with literal values from this command string.
+// Never consult the process environment or execute shell expressions.
+fn substitute(word: &str, values: &HashMap<String, String>, budget: &mut usize) -> Option<String> {
+    let mut rest = word;
+    let mut result = String::new();
+    while let Some((prefix, tail)) = rest.split_once('\0') {
+        result.push_str(prefix);
+        let (name, suffix) = if let Some(braced) = tail.strip_prefix('{') {
+            braced.split_once('}')?
+        } else {
+            let end = tail
+                .find(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+                .unwrap_or(tail.len());
+            tail.split_at(end)
+        };
+        let value = values.get(name)?;
+        *budget = budget.checked_sub(value.len())?;
+        result.push_str(value);
+        rest = suffix;
+    }
+    result.push_str(rest);
+    Some(result)
+}
+
+fn join_path(directory: Option<&Path>, file: &str) -> Option<PathBuf> {
+    let path = if Path::new(file).is_absolute() {
+        PathBuf::from(file)
+    } else {
+        directory?.join(file)
+    };
+    (path.as_os_str().len() < libc::PATH_MAX as usize).then_some(path)
+}
+
+fn change_directory(directory: Option<&Path>, args: &[String]) -> Option<PathBuf> {
+    let dir = match args {
+        [dir] => dir,
+        [option, dir] if matches!(option.as_str(), "--" | "-L" | "-P") => dir,
+        _ => return None,
+    };
+    if dir.is_empty() || dir.starts_with('-') || dir.contains(['\0', '~', '*', '?', '[', '`']) {
+        return None;
+    }
+    join_path(directory, dir)
 }
 
 fn version_flag(arg: &str) -> bool {
@@ -161,7 +262,7 @@ impl CommandEffects {
         // An '=' inside a URL (including its query) belongs to the request.
         let value = word
             .strip_prefix("--url=")
-            .or_else(|| assignment_value(word))
+            .or_else(|| assignment(word).map(|(_, value)| value))
             .unwrap_or(word);
         if let Ok(url) = Fetch::parse(value) {
             self.requests.push(url);
@@ -170,43 +271,52 @@ impl CommandEffects {
         false
     }
 
-    // Extract literal words for refusal matching only. Never evaluate shell
-    // code, expand variables or change the submitted argv.
+    // Extract literal effects for refusal matching only. The submitted
+    // argument and the directory used to launch the command never change.
     fn record_words(
         &mut self,
         arg: &str,
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
         npm: &mut bool,
     ) {
-        let mut node = false;
-        for word in shlex::split(arg).unwrap_or_default() {
-            // Preserve complete quoted URLs as well as words next to shell
-            // separators, which shlex leaves attached.
-            self.record_url(&word);
-            for (index, part) in word.split([';', '>', '<', '|']).enumerate() {
-                if index > 0 {
-                    *npm = false;
-                }
-                if part != word && self.record_url(part) {
+        let mut directory = Some(PathBuf::new());
+        for (i, words) in shell_commands(arg).enumerate() {
+            if i > 0 {
+                *npm = false;
+            }
+            if words.first().is_some_and(|word| word == "cd") {
+                directory = change_directory(directory.as_deref(), &words[1..]);
+                continue;
+            }
+            let mut node = false;
+            for word in words {
+                let word = word.replace('\0', "$");
+                if self.record_url(&word) {
                     continue;
                 }
-                if let Some(value) = assignment_value(part) {
-                    if !value.contains("://") {
-                        self.record_file(value, resolve);
-                    }
-                }
-                if *npm && part == "ping" {
+                if *npm && word == "ping" {
                     self.registry_ping = true;
-                } else if node && version_flag(part) {
+                } else if node && version_flag(&word) {
                     self.node_version = true;
-                } else if part != arg && !part.starts_with('-') && !part.contains("://") {
-                    self.record_file(part, resolve);
+                } else if !word.starts_with('-') && !word.contains("://") {
+                    let file = assignment(&word).map_or(word.as_str(), |(_, value)| value);
+                    match join_path(directory.as_deref(), file) {
+                        Some(path) if path != Path::new(arg) => {
+                            self.record_file(path.to_str().unwrap(), resolve);
+                        }
+                        None => {
+                            if let Some(name) = Path::new(file).file_name() {
+                                self.unlocated.push(name.to_string_lossy().into_owned());
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 // Options and their values may separate npm from its subcommand,
                 // in a shell string or across a wrapper's separate arguments.
-                *npm |= Path::new(part).ends_with("npm");
-                self.uname |= Path::new(part).ends_with("uname");
-                node = Path::new(part).ends_with("node");
+                *npm |= Path::new(&word).ends_with("npm");
+                self.uname |= Path::new(&word).ends_with("uname");
+                node = Path::new(&word).ends_with("node");
             }
         }
     }

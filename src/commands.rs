@@ -222,7 +222,7 @@ pub(crate) enum ExecutionPolicy {
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
-    shell_terminator: Option<usize>,
+    shell: Option<ShellOptions>,
     operand: Option<FileOperand>,
     pub effects: CommandEffects,
 }
@@ -236,7 +236,21 @@ enum FileCommand {
 
 pub(crate) struct ResolvedOperand {
     pub path: String,
-    pub file: (u64, u64),
+    pub existing: (u64, u64),
+    pub missing: PathBuf,
+}
+
+impl ResolvedOperand {
+    pub fn matches(&self, other: &Self) -> bool {
+        // A rename can preserve the inode, and a patch can replace it.
+        self.path == other.path
+            || (self.existing == other.existing && self.missing == other.missing)
+    }
+}
+
+struct ShellOptions {
+    flags: Vec<(u8, u8)>,
+    command: Option<usize>,
 }
 
 struct FileOperand {
@@ -259,9 +273,9 @@ impl FileOperand {
             .count()
     }
 
-    // In shell command mode, only a terminator between the options and
-    // the command string is optional. Preserve every positional argument.
-    fn shell_terminator(executable: &Path, args: &[String]) -> Option<usize> {
+    // Keep the sign and order of each flag, independent of grouping. Only
+    // skip a terminator before the command, never a positional argument.
+    fn shell_options(executable: &Path, args: &[String]) -> Option<ShellOptions> {
         if !matches!(
             executable.to_str(),
             Some("/bin/sh" | "/bin/bash" | "/bin/zsh")
@@ -269,11 +283,15 @@ impl FileOperand {
             return None;
         }
         let n = Self::short_options(args, &['-', '+'], b"cefnuvx");
-        (matches!(&args[n..], [end, _, ..] if end == "--" || end == "-")
-            && args[..n]
-                .iter()
-                .any(|s| s.starts_with('-') && s.contains('c')))
-        .then_some(n)
+        let flags: Vec<_> = args[..n]
+            .iter()
+            .flat_map(|arg| arg.bytes().skip(1).map(|flag| (arg.as_bytes()[0], flag)))
+            .collect();
+        let terminated = matches!(&args[n..], [end, _, ..] if end == "--" || end == "-");
+        let command = flags
+            .contains(&(b'-', b'c'))
+            .then_some(n + usize::from(terminated));
+        Some(ShellOptions { flags, command })
     }
 
     // Homebrew's python3 symlink resolves to a versioned binary.
@@ -544,7 +562,7 @@ impl PreparedCommand {
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
-                shell_terminator: FileOperand::shell_terminator(executable, args),
+                shell: FileOperand::shell_options(executable, args),
                 operand: FileOperand::parse(executable, args, &resolve),
                 effects: CommandEffects::default(),
             }
@@ -602,26 +620,28 @@ impl PreparedCommand {
         if old == new {
             return true;
         }
-        match (prior.shell_terminator, current.shell_terminator) {
-            (Some(i), None) => return old[..i].iter().chain(&old[i + 1..]).eq(new),
-            (None, Some(i)) => return new[..i].iter().chain(&new[i + 1..]).eq(old),
-            (Some(i), Some(j)) => return old[..i] == new[..j] && old[i + 1..] == new[j + 1..],
-            (None, None) => {}
-        }
+        let shell_options = match (&prior.shell, &current.shell) {
+            (Some(a), Some(b)) if a.flags == b.flags => {
+                if let (Some(i), Some(j)) = (a.command, b.command) {
+                    return old[i..] == new[j..];
+                }
+                true
+            }
+            _ => false,
+        };
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
-        // Only the optional terminator and file spelling may differ.
+        // Preserve options, patterns and all arguments following the file.
         if a.command != b.command
-            || old[..a.options] != new[..b.options]
+            || (!shell_options && old[..a.options] != new[..b.options])
             || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
             || old[a.index + 1..] != new[b.index + 1..]
         {
             return false;
         }
         if let (Some(left), Some(right)) = (&a.resolved, &b.resolved) {
-            // A rename can preserve the inode, and a patch can replace it.
-            if left.file == right.file || left.path == right.path {
+            if left.matches(right) {
                 return true;
             }
         }

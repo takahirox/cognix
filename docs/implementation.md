@@ -416,8 +416,11 @@ in the original execution ledger through compaction and length recovery.
 It includes refused arguments in subsequent reviews, blocks commands with
 opaque effects that might repeat a refusal, and checks direct operands and
 literal redirection targets for overlap. Refusal matching also accounts for
-trailing `/` and `/.` on directory names, literal paths and URLs in shell
-assignments, and wrapped `npm ping` probes with intervening options.
+trailing `/` and `/.` on directory names, paths and URLs assembled from
+literal shell assignments, and wrapped `npm ping` probes with intervening
+options. It tracks simple `cd` commands and compares filenames across
+directories when the destination cannot be determined. For missing targets
+it records the resolved existing ancestor and the remaining path before review.
 Independent local operations, separately reviewed edits and distinct scoped
 requests remain available. For example, after a refused `npm ping`, a direct
 Homebrew `node --version`, `node -v` or system `uname -s` still goes through review.
@@ -441,7 +444,8 @@ determines which options Cognix recognizes before a script path.
 
 The optional `--` ends option parsing. For shell `-c` invocations, replay
 checks also recognize an optional `--` or `-` before the command string.
-Options, command strings, search
+Grouping recognized shell flags together or separately preserves their
+meaning for replay checks. Flag signs and order, command strings, search
 patterns and script arguments must still match literally. Cognix does not interpret
 arbitrary shell syntax. For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
