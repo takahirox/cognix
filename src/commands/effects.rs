@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -39,15 +40,24 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     .then_some((name, value))
 }
 
-struct ShellCommand {
+const MAX_SHELL_DEPTH: usize = 16;
+const MAX_ALTERNATIVES: usize = 8;
+
+// Substitutions inherit bindings but cannot change the enclosing shell.
+type Variables = Rc<HashMap<String, Vec<String>>>;
+
+struct ShellCommand<'a> {
     directories: Vec<Option<PathBuf>>,
     words: Vec<String>,
     redirects: Vec<String>,
+    substitutions: Vec<(&'a str, Variables)>,
+    unresolved: bool,
 }
 
 struct ShellContext<'a> {
     positional: &'a [String],
     directories: Vec<Option<PathBuf>>,
+    values: Variables,
     depth: usize,
 }
 
@@ -62,10 +72,45 @@ fn merge_directories(
             paths.push(path);
         }
     }
-    if paths.len() > 8 || paths.contains(&None) {
+    if paths.len() > MAX_ALTERNATIVES || paths.contains(&None) {
         return vec![None];
     }
     paths
+}
+
+// A substitution starts its own quoting context, including inside double
+// quotes. Locate its end without treating inner operators as outer ones.
+fn substitution_end(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    end: char,
+    depth: usize,
+) -> Option<usize> {
+    if depth >= MAX_SHELL_DEPTH {
+        return None;
+    }
+    let mut quote = None;
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next()?;
+            }
+            _ if c == end && quote.is_none() => return Some(i),
+            '\'' | '"' if quote.is_none() || quote == Some(c) => {
+                quote = if quote.is_none() { Some(c) } else { None };
+            }
+            '$' if quote != Some('\'') && chars.next_if(|&(_, c)| c == '(').is_some() => {
+                substitution_end(chars, ')', depth + 1)?;
+            }
+            '(' if quote.is_none() => {
+                substitution_end(chars, ')', depth + 1)?;
+            }
+            '`' if quote != Some('\'') => {
+                substitution_end(chars, '`', depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 // Separate operators before shlex removes quoting. NUL cannot appear in
@@ -74,37 +119,58 @@ fn shell_commands<'a>(
     arg: &'a str,
     positional: &'a [String],
     mut directories: Vec<Option<PathBuf>>,
+    mut values: Variables,
     remaining: &'a Cell<usize>,
-) -> impl Iterator<Item = ShellCommand> + 'a {
-    let mut chars = arg.chars().peekable();
-    let mut values = HashMap::new();
+) -> impl Iterator<Item = ShellCommand<'a>> + 'a {
+    let mut chars = arg.char_indices().peekable();
     let mut skipped_success = Vec::new();
     let mut skipped_failure = Vec::new();
     std::iter::from_fn(move || {
         chars.peek()?;
         let mut budget = remaining.get();
         let mut command = String::new();
+        let mut substitutions = Vec::new();
+        let mut unresolved = false;
         let mut quote = None;
         let mut conditional = None;
-        while let Some(c) = chars.next() {
+        while let Some((i, c)) = chars.next() {
             match c {
                 '\\' if quote != Some('\'') => {
                     command.push(c);
-                    command.push(chars.next()?);
+                    command.push(chars.next()?.1);
                 }
                 '\'' | '"' if quote.is_none() || quote == Some(c) => {
                     quote = if quote.is_none() { Some(c) } else { None };
                     command.push(c);
                 }
                 ';' | '\n' | '&' | '|' if quote.is_none() => {
-                    if matches!(c, '&' | '|') && chars.next_if_eq(&c).is_some() {
+                    if matches!(c, '&' | '|') && chars.next_if(|&(_, next)| next == c).is_some() {
                         conditional = Some(c);
-                        while chars.next_if(|c| matches!(c, ' ' | '\t' | '\n')).is_some() {}
+                        while chars
+                            .next_if(|&(_, c)| matches!(c, ' ' | '\t' | '\n'))
+                            .is_some()
+                        {}
                     }
                     break;
                 }
                 '>' | '<' if quote.is_none() => command.push_str(" \0> "),
-                '$' if quote != Some('\'') => command.push('\0'),
+                '$' | '`' if quote != Some('\'') => {
+                    command.push('\0');
+                    let (start, end) = if c == '`' {
+                        (i + 1, '`')
+                    } else if chars.next_if(|&(_, next)| next == '(').is_some() {
+                        (i + 2, ')')
+                    } else {
+                        continue;
+                    };
+                    let Some(stop) = substitution_end(&mut chars, end, 0) else {
+                        unresolved = true;
+                        break;
+                    };
+                    substitutions.push((&arg[start..stop], values.clone()));
+                    // The output is unknown even when the effects are known.
+                    command.push_str("()");
+                }
                 _ => command.push(c),
             }
         }
@@ -112,11 +178,8 @@ fn shell_commands<'a>(
         let mut redirects = Vec::new();
         let mut redirect = false;
         let mut assigning = true;
-        values.remove("PWD");
-        if let [Some(path)] = directories.as_slice() {
-            values.insert("PWD".to_owned(), path.to_str().unwrap().to_owned());
-        }
-        for mut word in shlex::split(&command).unwrap_or_default() {
+        let conditional_assignment = !skipped_success.is_empty() || !skipped_failure.is_empty();
+        for word in shlex::split(&command).unwrap_or_default() {
             if word == "\0>" {
                 redirect = true;
                 continue;
@@ -139,27 +202,46 @@ fn shell_commands<'a>(
                 assigning = false;
                 continue;
             }
-            if word.contains('\0') {
-                if let Some(expanded) = substitute(&word, &values, positional, &mut budget) {
-                    word = expanded;
-                }
-            }
+            let expanded = if word.contains('\0') {
+                substitute(&word, &values, &directories, positional, &mut budget)
+            } else {
+                None
+            };
+            let variants = expanded.unwrap_or_else(|| vec![word]);
             if is_target {
-                redirects.push(word);
+                redirects.extend(variants);
                 continue;
             }
             if assigning {
-                if let Some((name, value)) = assignment(&word) {
-                    if value.contains(['\0', '`']) {
-                        values.remove(name);
-                    } else {
-                        values.insert(name.to_owned(), value.to_owned());
+                if let Some((name, _)) = assignment(&variants[0]) {
+                    // The short-circuited path retains the earlier binding.
+                    // A later unconditional assignment replaces both outcomes.
+                    let values = Rc::make_mut(&mut values);
+                    let possible = values.entry(name.to_owned()).or_default();
+                    if !conditional_assignment {
+                        possible.clear();
+                    }
+                    for word in &variants {
+                        let Some((_, value)) = assignment(word) else {
+                            continue;
+                        };
+                        if value.contains(['\0', '`']) {
+                            possible.clear();
+                            break;
+                        }
+                        if !possible.iter().any(|v| v == value) {
+                            if possible.len() >= MAX_ALTERNATIVES {
+                                unresolved = true;
+                                break;
+                            }
+                            possible.push(value.to_owned());
+                        }
                     }
                 } else {
-                    assigning = word == "export";
+                    assigning = variants[0] == "export";
                 }
             }
-            words.push(word);
+            words.extend(variants);
         }
         // A failed cd leaves the directory unchanged. Short-circuited
         // branches rejoin at the next applicable operator or list boundary.
@@ -190,6 +272,8 @@ fn shell_commands<'a>(
             directories: before,
             words,
             redirects,
+            substitutions,
+            unresolved,
         })
     })
 }
@@ -199,14 +283,14 @@ fn shell_commands<'a>(
 // Never consult the process environment or execute shell expressions.
 fn substitute(
     word: &str,
-    values: &HashMap<String, String>,
+    values: &Variables,
+    directories: &[Option<PathBuf>],
     positional: &[String],
     budget: &mut usize,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     let mut rest = word;
-    let mut result = String::new();
+    let mut results = vec![String::new()];
     while let Some((prefix, tail)) = rest.split_once('\0') {
-        result.push_str(prefix);
         let (name, suffix) = if let Some(braced) = tail.strip_prefix('{') {
             braced.split_once('}')?
         } else if tail.starts_with(|c: char| c.is_ascii_digit()) {
@@ -217,16 +301,40 @@ fn substitute(
                 .unwrap_or(tail.len());
             tail.split_at(end)
         };
-        let value = match name.parse::<usize>() {
-            Ok(index) => positional.get(index)?,
-            Err(_) => values.get(name)?,
+        let pwd;
+        let alternatives = match name.parse::<usize>() {
+            Ok(index) => std::slice::from_ref(positional.get(index)?),
+            Err(_) if name == "PWD" => {
+                let [Some(path)] = directories else {
+                    return None;
+                };
+                pwd = path.to_str()?.to_owned();
+                std::slice::from_ref(&pwd)
+            }
+            Err(_) => values.get(name)?.as_slice(),
         };
-        *budget = budget.checked_sub(value.len())?;
-        result.push_str(value);
+        if alternatives.is_empty() || results.len() * alternatives.len() > MAX_ALTERNATIVES {
+            return None;
+        }
+        // Bound both the number of combinations and the bytes copied.
+        let count = results.len();
+        for value in alternatives.iter().skip(1) {
+            for index in 0..count {
+                *budget = budget.checked_sub(results[index].len() + prefix.len() + value.len())?;
+                results.push(format!("{}{prefix}{value}", results[index]));
+            }
+        }
+        for result in &mut results[..count] {
+            *budget = budget.checked_sub(alternatives[0].len())?;
+            result.push_str(prefix);
+            result.push_str(&alternatives[0]);
+        }
         rest = suffix;
     }
-    result.push_str(rest);
-    Some(result)
+    for result in &mut results {
+        result.push_str(rest);
+    }
+    Some(results)
 }
 
 fn join_path(directory: Option<&Path>, file: &str) -> Option<PathBuf> {
@@ -377,6 +485,7 @@ impl PreparedCommand {
                 Some(ShellContext {
                     positional,
                     directories: vec![Some(self.root.clone())],
+                    values: Variables::default(),
                     depth: 0,
                 }),
                 &resolve,
@@ -386,15 +495,9 @@ impl PreparedCommand {
             return effects;
         }
         effects.record_directory_inspection(argv, Some(Path::new("")), &resolve);
-        // A probe has a network target. Its subcommand and retry options
-        // are not workspace paths, even if a file has the same spelling.
-        let npm = Path::new(&argv[0]).ends_with("npm");
-        let ping = npm
-            && argv[1..]
-                .iter()
-                .find(|s| !s.starts_with('-'))
-                .is_some_and(|s| s == "ping");
-        effects.registry_ping = npm && argv.iter().any(|s| s == "ping");
+        if effects.record_registry_probe(argv) {
+            return effects;
+        }
         effects.node_version = Path::new(&argv[0]).ends_with("node")
             && argv.get(1).is_some_and(|arg| version_flag(arg));
         effects.clang_version = Path::new(&argv[0]).ends_with("clang")
@@ -402,7 +505,7 @@ impl PreparedCommand {
         effects.uname = self.executable == Path::new("/usr/bin/uname");
         for path in paths {
             if kind == Effect::Opaque {
-                if effects.record_url(path) || ping {
+                if effects.record_url(path) {
                     continue;
                 }
                 effects.record_words(path, None, &resolve, &mut wrapped_npm, &remaining);
@@ -435,6 +538,33 @@ impl CommandEffects {
             words = rest;
         }
         words
+    }
+
+    // Direct and wrapped probes have a network target. Neither the program
+    // nor its subcommand and retry options are workspace file operands.
+    fn record_registry_probe(&mut self, words: &[String]) -> bool {
+        let Some((program, args)) = Self::shell_program(words).split_first() else {
+            return false;
+        };
+        if !Path::new(program).ends_with("npm") {
+            return false;
+        }
+        self.registry_ping |= args.iter().any(|arg| arg == "ping");
+        let mut options = args.iter();
+        while let Some(arg) = options.next() {
+            if arg == "--registry" {
+                options.next();
+            } else if !arg.starts_with('-') {
+                if arg != "ping" {
+                    return false;
+                }
+                for word in words {
+                    self.record_url(word);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     // Explicit ls operands are collected with the other files. For implicit
@@ -553,13 +683,33 @@ impl CommandEffects {
         let ShellContext {
             positional,
             directories,
+            values,
             depth,
         } = shell.unwrap_or_else(|| ShellContext {
             positional: &[],
             directories: vec![Some(PathBuf::new())],
+            values: Variables::default(),
             depth: 0,
         });
-        for (i, command) in shell_commands(arg, positional, directories, remaining).enumerate() {
+        for (i, command) in
+            shell_commands(arg, positional, directories, values, remaining).enumerate()
+        {
+            if in_shell {
+                self.unresolved_shell |= command.unresolved;
+                for (script, values) in command.substitutions {
+                    if depth >= MAX_SHELL_DEPTH {
+                        self.unresolved_shell = true;
+                        return;
+                    }
+                    let child = ShellContext {
+                        positional,
+                        directories: command.directories.clone(),
+                        values,
+                        depth: depth + 1,
+                    };
+                    self.record_words(script, Some(child), resolve, &mut false, remaining);
+                }
+            }
             if i > 0 {
                 *npm = false;
             }
@@ -579,6 +729,9 @@ impl CommandEffects {
                 for directory in &command.directories {
                     self.record_directory_inspection(&words, directory.as_deref(), resolve);
                 }
+                if self.record_registry_probe(&words) {
+                    continue;
+                }
                 let Some((program, args)) = Self::shell_program(&words).split_first() else {
                     continue;
                 };
@@ -590,13 +743,14 @@ impl CommandEffects {
                     .and_then(|shell| shell.command)
                     .and_then(|index| args.get(index..)?.split_first())
                 {
-                    if depth >= 16 {
+                    if depth >= MAX_SHELL_DEPTH {
                         self.unresolved_shell = true;
                         return;
                     }
                     let child = ShellContext {
                         positional,
                         directories: command.directories,
+                        values: Variables::default(),
                         depth: depth + 1,
                     };
                     self.record_words(script, Some(child), resolve, &mut false, remaining);

@@ -262,9 +262,10 @@ fn shell_replay_key(script: &str) -> String {
         return script.trim_end_matches('\n').to_owned();
     }
     let mut key = String::new();
-    let mut chars = script.chars();
+    let mut chars = script.chars().peekable();
     let mut quote = None;
     let mut pending = None;
+    let mut word_start = 0;
     while let Some(c) = chars.next() {
         if quote.is_none() {
             match c {
@@ -276,6 +277,15 @@ fn shell_replay_key(script: &str) -> String {
                     pending = Some(';');
                     continue;
                 }
+                '<' | '>' => {
+                    // Only an adjacent unquoted number selects a descriptor.
+                    // Keep "echo 2 >out" distinct from "echo 2>out".
+                    let word = &key[word_start..];
+                    if pending == Some(' ') && !word.bytes().all(|b| b.is_ascii_digit()) {
+                        pending = None;
+                    }
+                    while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+                }
                 _ => {}
             }
         }
@@ -283,8 +293,12 @@ fn shell_replay_key(script: &str) -> String {
             if !key.is_empty() {
                 key.push(separator);
             }
+            word_start = key.len();
         }
         key.push(c);
+        if quote.is_none() && matches!(c, '<' | '>' | '&' | '|') {
+            word_start = key.len();
+        }
         if c == '\\' && quote != Some('\'') {
             key.extend(chars.next());
         } else if quote == Some(c) {
@@ -890,7 +904,7 @@ fn validate_project_reads(
     root: &Path,
     cancel: &Cancellation,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<(), PrepareError> {
     // Seatbelt's subpath rules cannot distinguish an ordinary project file from
     // a hard link to outside data or .git. Reject the entire command rather than
     // trying to infer which paths an interpreter or test runner might open.
@@ -925,7 +939,7 @@ fn validate_project_reads(
             let info = fs::symlink_metadata(entry.path())
                 .map_err(|e| format!("Cannot inspect project entry: {e}"))?;
             if info.is_file() && info.nlink() != 1 {
-                return Err("Project contains a file with multiple hard links; command not run. Use an ordinary copy of the file instead".into());
+                return Err(PrepareError::Refused("Project contains a file with multiple hard links; command not run. Use an ordinary copy of the file instead".into()));
             }
             if info.is_dir() {
                 directories.push(entry.path());
@@ -1305,6 +1319,9 @@ fn capture(
             }
             if Instant::now() >= deadline {
                 return Ok((unexecuted("limit_reached"), Vec::new()));
+            }
+            if let Err(error @ PrepareError::Refused(_)) = validation {
+                return Ok((error.result("run_command", cancel), Vec::new()));
             }
             validation?;
             let mut argv = prepared.argv.clone();
@@ -1693,8 +1710,19 @@ fn shell_replay_ignores_formatting_but_preserves_data() {
         shell_replay_key(script),
         shell_replay_key("  printf\t'x  y'  >> runs\n exit 1\n")
     );
+    assert_eq!(
+        shell_replay_key(script),
+        shell_replay_key("printf 'x  y'>>runs; exit 1")
+    );
+    assert_eq!(
+        shell_replay_key("cat < in 2>> err"),
+        shell_replay_key("cat<in 2>>err")
+    );
     for (left, right) in [
         (script, "printf 'x y' >> runs; exit 1"),
+        ("echo 2 >out", "echo 2>out"),
+        ("echo '>> text'", "echo '>>text'"),
+        ("echo \\> text", "echo \\>text"),
         ("printf \"a\nb\"", "printf \"a;b\""),
         ("printf x\\ ", "printf x"),
         ("cat <<EOF\na  b\nEOF", "cat <<EOF\na b\nEOF"),
