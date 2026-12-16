@@ -1507,6 +1507,9 @@ impl Runtime {
             if effects.node_version && self.refused_commands().any(|old| old.node_version) {
                 return Some("This Node version check was already denied in this task");
             }
+            if effects.clang_version && self.refused_commands().any(|old| old.clang_version) {
+                return Some("This Clang version check was already denied in this task");
+            }
             if effects.uname && self.refused_commands().any(|old| old.uname) {
                 return Some("This system information check was already denied in this task");
             }
@@ -1565,12 +1568,9 @@ impl Runtime {
             if effect == Effect::Inspect && old.kind == Effect::Delete {
                 return false;
             }
-            // If a shell changed to an unknown directory, its relative
-            // operands could refer to these names anywhere in the project.
-            if old.unlocated.iter().any(|name| {
-                Path::new(target).ends_with(name)
-                    || resolved.is_some_and(|file| Path::new(&file.path).ends_with(name))
-            }) {
+            if old.matches_pattern(&self.root.join(target))
+                || resolved.is_some_and(|file| old.matches_pattern(Path::new(&file.path)))
+            {
                 return true;
             }
             old.targets.iter().any(|(path, prior)| {

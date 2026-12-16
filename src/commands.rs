@@ -232,6 +232,7 @@ enum FileCommand {
     Script,
     Cat,
     Grep,
+    ObjectBuild,
 }
 
 pub(crate) struct ResolvedOperand {
@@ -258,6 +259,7 @@ struct FileOperand {
     options: usize,
     index: usize,
     resolved: Option<ResolvedOperand>,
+    output: Option<ResolvedOperand>,
 }
 
 impl FileOperand {
@@ -288,6 +290,7 @@ impl FileOperand {
             .flat_map(|arg| arg.bytes().skip(1).map(|flag| (arg.as_bytes()[0], flag)))
             .collect();
         flags.sort_by_key(|&(_, flag)| flag);
+        flags.dedup();
         let terminated = matches!(&args[n..], [end, _, ..] if end == "--" || end == "-");
         let command = flags
             .contains(&(b'-', b'c'))
@@ -318,6 +321,7 @@ impl FileOperand {
             ),
             "/bin/cat" => (FileCommand::Cat, 0),
             "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
+            "/usr/bin/clang" if args.first()? == "-c" => (FileCommand::ObjectBuild, 1),
             _ if Self::is_python(name) => (
                 FileCommand::Script,
                 Self::short_options(args, &['-'], b"BEIOsSu"),
@@ -342,6 +346,14 @@ impl FileOperand {
             (FileCommand::Grep, [pattern, _]) if terminated || !pattern.starts_with('-') => {
                 start + 1
             }
+            (FileCommand::ObjectBuild, [source, flag, output])
+                if !terminated
+                    && flag == "-o"
+                    && !source.starts_with('@')
+                    && !output.starts_with('@') =>
+            {
+                start
+            }
             _ => return None,
         };
         let file = &args[index];
@@ -350,6 +362,11 @@ impl FileOperand {
             options,
             index,
             resolved: resolve(file),
+            output: if command == FileCommand::ObjectBuild {
+                resolve(&args[index + 2])
+            } else {
+                None
+            },
         })
     }
 }
@@ -633,25 +650,31 @@ impl PreparedCommand {
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
-        // Preserve options, patterns and all arguments following the file.
+        // Keep the original snapshots even if a patch replaced the input
+        // or the previous command created its output.
+        let matches_path = |i: usize,
+                            j: usize,
+                            left: &Option<ResolvedOperand>,
+                            right: &Option<ResolvedOperand>| {
+            old[i] == new[j]
+                || left
+                    .as_ref()
+                    .zip(right.as_ref())
+                    .is_some_and(|(l, r)| l.matches(r))
+                || old[i].as_str().is_some_and(|path| same_file(path, &new[j]))
+        };
+        // Preserve options, patterns and all arguments passed to a script.
         if a.command != b.command
             || (!shell_options && old[..a.options] != new[..b.options])
             || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
-            || old[a.index + 1..] != new[b.index + 1..]
+            || !matches_path(a.index, b.index, &a.resolved, &b.resolved)
         {
             return false;
         }
-        if let (Some(left), Some(right)) = (&a.resolved, &b.resolved) {
-            if left.matches(right) {
-                return true;
-            }
+        if a.command == FileCommand::ObjectBuild {
+            return matches_path(a.index + 2, b.index + 2, &a.output, &b.output);
         }
-        // Retain literal and normalized spelling checks without following
-        // the previous command's symlinks again.
-        old[a.index] == new[b.index]
-            || old[a.index]
-                .as_str()
-                .is_some_and(|path| same_file(path, &new[b.index]))
+        old[a.index + 1..] == new[b.index + 1..]
     }
 
     // Only for replay checks. These reads still require normal approval.
@@ -672,7 +695,7 @@ impl PreparedCommand {
             return self.routine().unwrap_or_default();
         }
         if let Some(operand) = &identity.operand {
-            if operand.command != FileCommand::Script {
+            if matches!(operand.command, FileCommand::Cat | FileCommand::Grep) {
                 let target = operand
                     .resolved
                     .as_ref()
@@ -1624,6 +1647,7 @@ fn replay_preserves_opposing_shell_switches() {
             .flags
     };
     assert_eq!(flags(&["-eu", "+e", "-c"]), flags(&["-ce", "+e", "-u"]));
+    assert_eq!(flags(&["-eu", "-e", "-c"]), flags(&["-ce", "-u"]));
     assert_ne!(flags(&["-e", "+e", "-c"]), flags(&["+e", "-e", "-c"]));
     assert_ne!(flags(&["-ec"]), flags(&["+e", "-c"]));
 }

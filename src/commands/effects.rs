@@ -2,6 +2,7 @@
 use super::{Fetch, FileOperand, PreparedCommand, ReplayIdentity, ResolvedOperand};
 use std::{
     collections::HashMap,
+    ffi::CString,
     path::{Path, PathBuf},
 };
 
@@ -19,10 +20,11 @@ pub(crate) enum Effect {
 pub(crate) struct CommandEffects {
     pub kind: Effect,
     pub targets: Vec<(String, Option<ResolvedOperand>)>,
-    pub unlocated: Vec<String>,
+    patterns: Vec<(Option<PathBuf>, CString)>,
     pub requests: Vec<Fetch>,
     pub registry_ping: bool,
     pub node_version: bool,
+    pub clang_version: bool,
     pub uname: bool,
     pub root_pwd: bool,
 }
@@ -34,15 +36,23 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
     .then_some((name, value))
 }
 
-// Separate operators before shlex removes quoting. Keep quoted URL queries
-// intact. NUL cannot appear in argv, so use it to mark expandable dollars
-// while keeping escaped and single-quoted dollars literal.
+struct ShellCommand {
+    directory: Option<PathBuf>,
+    words: Vec<String>,
+    redirects: Vec<String>,
+}
+
+// Separate operators before shlex removes quoting. NUL cannot appear in
+// argv, so it can mark expandable dollars and redirection operators.
 fn shell_commands<'a>(
     arg: &'a str,
     positional: &'a [String],
-) -> impl Iterator<Item = Vec<String>> + 'a {
+    root: &Path,
+) -> impl Iterator<Item = ShellCommand> + 'a {
     let mut chars = arg.chars().peekable();
     let mut values = HashMap::new();
+    let mut directory = Some(root.to_owned());
+    values.insert("PWD".to_owned(), root.to_str().unwrap().to_owned());
     // Bound cumulative substitutions to the tool argument size limit.
     let mut budget: usize = 1024 * 1024;
     std::iter::from_fn(move || {
@@ -60,14 +70,21 @@ fn shell_commands<'a>(
                     command.push(c);
                 }
                 ';' | '\n' | '&' | '|' if quote.is_none() => break,
-                '>' | '<' if quote.is_none() => command.push(' '),
+                '>' | '<' if quote.is_none() => command.push_str(" \0> "),
                 '$' if quote != Some('\'') => command.push('\0'),
                 _ => command.push(c),
             }
         }
         let mut words = Vec::new();
+        let mut redirects = Vec::new();
+        let mut redirect = false;
         let mut assigning = true;
         for mut word in shlex::split(&command).unwrap_or_default() {
+            if word == "\0>" {
+                redirect = true;
+                continue;
+            }
+            let is_target = std::mem::take(&mut redirect);
             if matches!(word.as_str(), "\0@" | "\0{@}" | "\0*" | "\0{*}") {
                 // Conservatively retain each forwarded operand, including
                 // when the shell may join them into a single word.
@@ -76,7 +93,11 @@ fn shell_commands<'a>(
                         break;
                     };
                     budget = remaining;
-                    words.push(value.clone());
+                    if is_target {
+                        redirects.push(value.clone());
+                    } else {
+                        words.push(value.clone());
+                    }
                 }
                 assigning = false;
                 continue;
@@ -85,6 +106,10 @@ fn shell_commands<'a>(
                 if let Some(expanded) = substitute(&word, &values, positional, &mut budget) {
                     word = expanded;
                 }
+            }
+            if is_target {
+                redirects.push(word);
+                continue;
             }
             if assigning {
                 if let Some((name, value)) = assignment(&word) {
@@ -99,12 +124,24 @@ fn shell_commands<'a>(
             }
             words.push(word);
         }
-        Some(words)
+        let command = ShellCommand {
+            directory: directory.clone(),
+            words,
+            redirects,
+        };
+        if command.words.first().is_some_and(|word| word == "cd") {
+            directory = change_directory(directory.as_deref(), &command.words[1..]);
+            values.remove("PWD");
+            if let Some(path) = &directory {
+                values.insert("PWD".to_owned(), path.to_str().unwrap().to_owned());
+            }
+        }
+        Some(command)
     })
 }
 
-// Only substitute literal assignments and arguments supplied after -c's
-// command string, starting with the shell's $0.
+// Only substitute the tracked PWD, literal assignments and arguments
+// supplied after -c's command string, starting with the shell's $0.
 // Never consult the process environment or execute shell expressions.
 fn substitute(
     word: &str,
@@ -163,6 +200,18 @@ fn version_flag(arg: &str) -> bool {
     matches!(arg, "--version" | "-v")
 }
 
+fn path_operands<'a>(args: &'a [String], flags: &[u8]) -> Option<&'a [String]> {
+    let n = FileOperand::short_options(args, &['-'], flags);
+    let terminated = args.get(n).is_some_and(|s| s == "--");
+    let files = &args[n + usize::from(terminated)..];
+    (terminated || files.iter().all(|s| !s.starts_with('-'))).then_some(files)
+}
+
+fn grep_files(args: &[String]) -> Option<&[String]> {
+    // The first operand is the pattern.
+    path_operands(args, b"EFGHiIlnosvwx")?.get(1..)
+}
+
 impl PreparedCommand {
     // A reviewed inspection can be independent of a denial even when its
     // flags or paths don't qualify for routine approval. Parse only forms
@@ -187,6 +236,8 @@ impl PreparedCommand {
                 return Some(&[]);
             }
             "/bin/cat" => b"benstuv",
+            "/usr/bin/stat" => b"",
+            "/usr/bin/clang" if matches!(args, [flag] if flag == "--version") => return Some(&[]),
             "/usr/bin/wc" => b"clmw",
             "/usr/bin/head" | "/usr/bin/tail" => {
                 if matches!(args, [flag, n, ..] if matches!(flag.as_str(), "-n" | "-c") && n.parse::<usize>().is_ok())
@@ -195,21 +246,12 @@ impl PreparedCommand {
                 }
                 b"qv"
             }
-            "/usr/bin/grep" => b"EFGHiIlnosvwx",
+            "/usr/bin/grep" => return grep_files(args),
             "/usr/bin/cmp" => b"lsx",
             "/bin/ls" => b"1alAFhd",
             _ => return None,
         };
-        let n = FileOperand::short_options(args, &['-'], flags);
-        let terminated = args.get(n).is_some_and(|s| s == "--");
-        let mut files = &args[n + usize::from(terminated)..];
-        if !terminated && files.iter().any(|s| s.starts_with('-')) {
-            return None;
-        }
-        if self.executable == Path::new("/usr/bin/grep") {
-            files = files.get(1..)?;
-        }
-        Some(files)
+        path_operands(args, flags)
     }
 
     fn file_effects(&self) -> (Effect, &[String]) {
@@ -231,15 +273,12 @@ impl PreparedCommand {
         if let Some(paths) = self.inspection_files() {
             return (Effect::Inspect, paths);
         }
-        if self.executable == Path::new("/bin/rm") {
-            let n = FileOperand::short_options(args, &['-'], b"fi");
-            let terminated = args.get(n).is_some_and(|s| s == "--");
-            let paths = &args[n + usize::from(terminated)..];
-            if terminated || paths.iter().all(|s| !s.starts_with('-')) {
-                return (Effect::Delete, paths);
-            }
-        }
-        (Effect::Opaque, args)
+        let (kind, flags): (_, &[u8]) = match self.executable.to_str() {
+            Some("/bin/rm") => (Effect::Delete, b"fi"),
+            Some("/bin/mkdir") => (Effect::Create, b"p"),
+            _ => return (Effect::Opaque, args),
+        };
+        path_operands(args, flags).map_or((Effect::Opaque, args), |paths| (kind, paths))
     }
 
     pub(super) fn command_effects(
@@ -262,7 +301,12 @@ impl PreparedCommand {
             .and_then(|shell| shell.command)
             .and_then(|index| argv[1 + index..].split_first())
         {
-            effects.record_words(script, Some(positional), &resolve, &mut wrapped_npm);
+            effects.record_words(
+                script,
+                Some((positional, &self.root)),
+                &resolve,
+                &mut wrapped_npm,
+            );
             return effects;
         }
         effects.record_directory_inspection(argv, Some(Path::new("")), &resolve);
@@ -277,6 +321,8 @@ impl PreparedCommand {
         effects.registry_ping = npm && argv.iter().any(|s| s == "ping");
         effects.node_version = Path::new(&argv[0]).ends_with("node")
             && argv.get(1).is_some_and(|arg| version_flag(arg));
+        effects.clang_version = Path::new(&argv[0]).ends_with("clang")
+            && argv.get(1).is_some_and(|arg| arg == "--version");
         effects.uname = self.executable == Path::new("/usr/bin/uname");
         for path in paths {
             if kind == Effect::Opaque {
@@ -292,15 +338,7 @@ impl PreparedCommand {
 }
 
 impl CommandEffects {
-    // Explicit ls operands are collected with the other files. For implicit
-    // listings snapshot the current directory, keeping pwd distinct from ls.
-    fn record_directory_inspection(
-        &mut self,
-        mut words: &[String],
-        directory: Option<&Path>,
-        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
-    ) {
-        let Some(directory) = directory else { return };
+    fn shell_program(mut words: &[String]) -> &[String] {
         while let Some((word, rest)) = words.split_first() {
             if assignment(word).is_none()
                 && !matches!(
@@ -312,7 +350,19 @@ impl CommandEffects {
             }
             words = rest;
         }
-        let Some((program, args)) = words.split_first() else {
+        words
+    }
+
+    // Explicit ls operands are collected with the other files. For implicit
+    // listings snapshot the current directory, keeping pwd distinct from ls.
+    fn record_directory_inspection(
+        &mut self,
+        words: &[String],
+        directory: Option<&Path>,
+        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
+    ) {
+        let Some(directory) = directory else { return };
+        let Some((program, args)) = Self::shell_program(words).split_first() else {
             return;
         };
         let program = Path::new(program);
@@ -329,6 +379,66 @@ impl CommandEffects {
         if !path.is_empty() && path.len() < libc::PATH_MAX as usize {
             self.targets.push((path.to_owned(), resolve(path)));
         }
+    }
+
+    // Never run a shell or enumerate the workspace to expand a refused
+    // operand. Retain a filename pattern and scope it to the known parent.
+    fn record_shell_file(
+        &mut self,
+        directory: Option<&Path>,
+        file: &str,
+        resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
+    ) {
+        let path = join_path(directory, file);
+        if let Some(path) = &path {
+            let path = path.to_str().unwrap();
+            if !path.contains(['\0', '`']) {
+                // Keep the literal identity too. Quotes or shell options
+                // may have suppressed filename expansion.
+                self.record_file(path, resolve);
+                if !file.contains(['*', '?', '[']) {
+                    return;
+                }
+            }
+        }
+        let Some(name) = Path::new(file).file_name().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let parent = path
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::to_str)
+            .filter(|p| !p.contains(['\0', '`', '*', '?', '[']))
+            .and_then(resolve)
+            .map(|p| PathBuf::from(p.path));
+        let pattern = if name.contains(['\0', '`']) || name.len() >= libc::PATH_MAX as usize {
+            "*"
+        } else {
+            name
+        };
+        self.patterns.push((parent, CString::new(pattern).unwrap()));
+    }
+
+    pub(crate) fn matches_pattern(&self, target: &Path) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let Some(name) = target
+            .file_name()
+            .and_then(|s| CString::new(s.as_encoded_bytes()).ok())
+        else {
+            return false;
+        };
+        self.patterns.iter().any(|(parent, pattern)| {
+            if parent
+                .as_deref()
+                .is_some_and(|dir| Some(dir) != target.parent())
+            {
+                return false;
+            }
+            // SAFETY: both strings remain NUL-terminated for the call.
+            unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), libc::FNM_NOESCAPE) == 0 }
+        })
     }
 
     fn record_url(&mut self, word: &str) -> bool {
@@ -350,25 +460,46 @@ impl CommandEffects {
     fn record_words(
         &mut self,
         arg: &str,
-        positional: Option<&[String]>,
+        shell: Option<(&[String], &Path)>,
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
         npm: &mut bool,
     ) {
-        let mut directory = Some(PathBuf::new());
-        for (i, words) in shell_commands(arg, positional.unwrap_or_default()).enumerate() {
+        let (positional, root) = shell.unwrap_or((&[], Path::new("")));
+        for (i, command) in shell_commands(arg, positional, root).enumerate() {
             if i > 0 {
                 *npm = false;
             }
+            let directory = command.directory.as_deref();
+            for path in command.redirects {
+                self.record_shell_file(directory, &path, resolve);
+            }
+            let words = command.words;
             if words.first().is_some_and(|word| word == "cd") {
-                directory = change_directory(directory.as_deref(), &words[1..]);
                 continue;
             }
-            if positional.is_some() {
-                self.record_directory_inspection(&words, directory.as_deref(), resolve);
+            if shell.is_some() {
+                self.record_directory_inspection(&words, directory, resolve);
+                let Some((program, args)) = Self::shell_program(&words).split_first() else {
+                    continue;
+                };
+                // Redirections are already recorded. Separate printed data
+                // and search patterns from known file operands.
+                let files = match program.as_str() {
+                    "printf" | "/usr/bin/printf" | "echo" | "/bin/echo" => continue,
+                    "cat" | "/bin/cat" => path_operands(args, b"benstuv"),
+                    "grep" | "/usr/bin/grep" => grep_files(args),
+                    _ => None,
+                };
+                if let Some(files) = files {
+                    for file in files {
+                        self.record_shell_file(directory, file, resolve);
+                    }
+                    continue;
+                }
             }
             let mut node = false;
+            let mut clang = false;
             for word in words {
-                let word = word.replace('\0', "$");
                 if self.record_url(&word) {
                     continue;
                 }
@@ -376,18 +507,12 @@ impl CommandEffects {
                     self.registry_ping = true;
                 } else if node && version_flag(&word) {
                     self.node_version = true;
+                } else if clang && word == "--version" {
+                    self.clang_version = true;
                 } else if !word.starts_with('-') && !word.contains("://") {
                     let file = assignment(&word).map_or(word.as_str(), |(_, value)| value);
-                    match join_path(directory.as_deref(), file) {
-                        Some(path) if path != Path::new(arg) => {
-                            self.record_file(path.to_str().unwrap(), resolve);
-                        }
-                        None => {
-                            if let Some(name) = Path::new(file).file_name() {
-                                self.unlocated.push(name.to_string_lossy().into_owned());
-                            }
-                        }
-                        _ => {}
+                    if shell.is_some() || file != arg {
+                        self.record_shell_file(directory, file, resolve);
                     }
                 }
                 // Options and their values may separate npm from its subcommand,
@@ -395,6 +520,7 @@ impl CommandEffects {
                 *npm |= Path::new(&word).ends_with("npm");
                 self.uname |= Path::new(&word).ends_with("uname");
                 node = Path::new(&word).ends_with("node");
+                clang = Path::new(&word).ends_with("clang");
             }
         }
     }
