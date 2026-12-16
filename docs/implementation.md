@@ -182,7 +182,7 @@ passes the normal policy and approval checks. Each command can submit up to 16
 requests and receive up to 4 MiB of body data per response. The broker caps
 upstream headers and trailers at 64 KiB combined.
 
-When approval mode is `auto`, the approval boundary prepares an independent
+For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or
 denies the prepared action, or sends it to the same default-No confirmation
@@ -206,6 +206,37 @@ before execution. Full-access commands use process-group cleanup and can detach.
 Seatbelt provides no total CPU, memory, disk or process quota.
 [Apple XNU resource coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
 
+### Routine commands in auto mode
+
+Manual and auto modes exempt system `pwd` and `ls` without arguments or
+additional permissions. Auto mode also checks the [resolved system program,
+literal arguments and project operands](../src/commands/routine.rs) for the
+following operations. The command must use the bare name or its exact system
+path. A GET, private broker, TCP relay or direct local TCP grant always goes
+through its own approval checks.
+
+| Operation | Eligible arguments |
+| --- | --- |
+| List | `ls` with short flags from `1alAFh` and at most one project directory |
+| Read or search | `cat [--] file` or `grep [-n] [--] pattern file` with a pattern that does not start with a dash |
+| Prepare directories | `mkdir -p dir ...` in workspace-write |
+| Compile | Apple Command Line Tools in workspace-write with `clang -fsyntax-only source.c` or `clang -c source.c -o new.o` and a previously absent object in an existing directory |
+| Check files | `test -f file`, `test -s file` or `cmp file file` |
+
+Paths must be ordinary relative names. Symlinks, hidden components, special
+files, response files and other ambiguous forms require review. Project
+scripts, interpreter and shell invocations, wrappers and general build and
+test runners can run arbitrary code even offline. They require review.
+The exemption skips only the approval step. All sandbox, exact argv, root,
+hard-link, executable identity and process checks remain in force.
+
+A pre-launch refusal records `denied`, `executed=false` and no process exit
+code. Hard command restrictions and blocked replays return `not_run`.
+A network probe that starts inside the sandbox and exits unsuccessfully
+records `failed`, `executed=true` and the actual exit code. A failed process
+may already have written files. Adding `http_get` cannot authorize a replay
+of those writes. Request a separate single GET for the specific URL instead.
+
 ### Loopback relay
 
 The optional [`--allow-loopback` rule and Node example](../README.md#test-a-loopback-server-on-macos)
@@ -215,7 +246,8 @@ use the existing `run_command` argv and approval flow. The
 ports are reserved. Since TCP carries no scheme, a denied HTTP or HTTPS
 origin for the port on `127.0.0.1`, its IPv4-mapped IPv6 spelling, `localhost`
 or `[::1]` blocks all three operations. This includes implicit ports 80 and
-443. No hostname lookup or proxy is involved.
+443. A session refusal also blocks relay connections on that port because
+raw TCP could reproduce the request. No hostname lookup or proxy is involved.
 
 On the tested Mac, Seatbelt rejected a numeric host in the TCP filter and
 a `localhost` rule permitted wildcard binding. The command therefore gets
@@ -376,7 +408,17 @@ command exited with an error. In the workspace-write sandbox, simple system
 `cat [--] file` and `grep [-n] [--] pattern file` inspections can run again
 under normal approval after a successful patch to that file since the last
 inspection.
-Denied actions stay blocked for the task. Replay checks recognize normalized
+Denied actions stay blocked for the task. Auto mode keeps local refusals
+in the original execution ledger through compaction and length recovery.
+It includes refused arguments in subsequent reviews, blocks commands with
+opaque effects that might repeat a refusal, and checks direct operands and
+literal redirection targets for overlap. Independent local operations,
+separately reviewed edits and distinct scoped requests remain available.
+HTTP refusals continue to apply across tasks in the session. Auto mode
+stops after three consecutive blocked batches without progress. A user can
+request an earlier stop with the standalone sentence `Stop on denial.`
+
+Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
 an optional `--` and no options or variable assignments. For the inspections

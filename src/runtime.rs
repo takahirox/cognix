@@ -58,7 +58,6 @@ pub struct Runtime {
     human_decisions: Vec<Value>,
     task_history: Option<TaskHistory>,
     denied_requests: HashMap<String, u16>,
-    auto_denied: bool,
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
     pub allowed_commands: Vec<Vec<String>>,
@@ -75,10 +74,13 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
+    stop_on_denial: bool,
     recovering: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
+    // Indices into the original ledger, independent of the model's context.
+    local_refusals: Vec<usize>,
 }
 
 // Compare alternative spans against the file as previewed, even after a write.
@@ -179,6 +181,7 @@ impl PreparedAction {
 }
 
 struct BrokerJob {
+    stop_on_denial: bool,
     broker: Broker,
     worker: Option<JoinHandle<Result<Value, String>>>,
     cancel: Cancellation,
@@ -325,7 +328,6 @@ impl Runtime {
             human_decisions: vec![],
             task_history: None,
             denied_requests: HashMap::new(),
-            auto_denied: false,
             cancel,
             allowed_commands: vec![],
             timeout: Duration::from_secs(30),
@@ -764,9 +766,6 @@ impl Runtime {
         args: &Value,
     ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
-        if self.auto_denied {
-            return Err("An action was denied. A new user request is required before proposing more actions".into());
-        }
         if name == "apply_patch" {
             return self.prepare_patch(args);
         }
@@ -841,12 +840,18 @@ impl Runtime {
             prepared.enable_local_dev(rule, self.timeout)?;
         }
         if let Some(grant) = grant {
-            grant.check(&self.denied_network_origins, self.ollama_port)?;
+            grant.check(
+                &self.denied_network_origins,
+                self.ollama_port,
+                self.denied_requests.values().copied(),
+            )?;
             prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
         }
+        prepared.routine_approved =
+            self.approval_mode == ApprovalMode::Auto && prepared.routine().is_some();
         if self.task_history.is_some() {
             let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
             if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
@@ -871,6 +876,21 @@ impl Runtime {
         }
         if self.denied_requests.contains_key(&fetch.request_id()) {
             return Err("This HTTP(S) request was previously refused in this session".into());
+        }
+        if self.local_refusals().any(|event| {
+            let Some(argv) = event["arguments"]["argv"].as_array() else {
+                return false;
+            };
+            // A denied probe cannot be converted to a host GET, including
+            // npm's implicit registry ping with different retry options.
+            let args = || argv.iter().filter_map(Value::as_str);
+            args().any(|arg| {
+                Fetch::parse(arg).is_ok_and(|url| url.request_id() == fetch.request_id())
+            }) || (args().any(|arg| Path::new(arg).ends_with("npm"))
+                && args().any(|arg| arg == "ping")
+                && fetch.registry_ping())
+        }) {
+            return Err("This network operation was already denied in this task".into());
         }
         Ok(())
     }
@@ -915,6 +935,10 @@ impl Runtime {
             })
             .map_err(err)?;
         Ok(BrokerJob {
+            stop_on_denial: self
+                .task_history
+                .as_ref()
+                .is_some_and(|task| task.stop_on_denial),
             broker,
             worker: Some(worker),
             cancel,
@@ -956,19 +980,31 @@ impl Runtime {
     ) {
         if !approved || !job.active() {
             event["status"] = json!(if job.active() { "denied" } else { "stopped" });
+            event["executed"] = json!(false);
+            if job.stop_on_denial {
+                job.cancel.cancel();
+            }
+            event["error"] =
+                json!("GET not approved for an active command. Do not retry a refusal.");
             request.respond(
                 403,
                 b"Network request was not approved for an active action",
                 None,
             );
         } else {
-            let outcome = commands::broker_get(
+            let outcome = commands::capture_response(
                 fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
+                None,
+            );
+            event["executed"] = json!(
+                outcome
+                    .as_ref()
+                    .is_ok_and(|(result, _)| result["executed"] == true)
             );
             match outcome {
-                Ok(reply) => {
+                Ok((_, Some(reply))) => {
                     event["status"] = json!(if reply.status >= 400 {
                         "failed"
                     } else {
@@ -980,8 +1016,12 @@ impl Runtime {
                     }
                     request.respond(reply.status, &reply.body, reply.location.as_ref());
                 }
-                Err(error) => {
+                other => {
+                    let error = other.err().unwrap_or_else(|| {
+                        "Upstream GET failed or exceeded its action limits".into()
+                    });
                     event["status"] = json!("failed");
+                    event["error"] = json!(error);
                     request.respond(502, error.as_bytes(), None);
                 }
             }
@@ -995,18 +1035,14 @@ impl Runtime {
         parent: &ActionPlan,
     ) -> Option<(Request, PreparedCommand, ActionPlan)> {
         let (request, fetch) = job.broker.next()?;
-        if self.auto_denied {
-            let error = "An automatic review denied an action in this task";
-            job.requests
-                .push(json!({"status":"denied","scope":fetch.scope(),"error":error}));
-            request.respond(403, error.as_bytes(), None);
-            return None;
-        }
         match self.prepare_broker_get(&fetch, parent) {
             Ok((prepared, plan)) => Some((request, prepared, plan)),
             Err(error) => {
+                if job.stop_on_denial {
+                    job.cancel.cancel();
+                }
                 job.requests
-                    .push(json!({"status":"not_run","scope":fetch.scope(),"error":error}));
+                    .push(json!({"status":"not_run","executed":false,"scope":fetch.scope(),"error":error}));
                 request.respond(403, error.as_bytes(), None);
                 None
             }
@@ -1063,7 +1099,7 @@ impl Runtime {
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
         self.approval_mode != ApprovalMode::FullAccess
-            && !matches!(action, PreparedAction::Command(command) if command.low_risk())
+            && !matches!(action, PreparedAction::Command(command) if command.low_risk() || command.routine_approved)
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
@@ -1084,7 +1120,8 @@ impl Runtime {
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
-                else { "This command is outside the fixed inspection exemption and can execute project code" }})
+                else if plan.evidence["http_get_broker"] == true { "This command requests the private GET broker. Each destination requires separate approval" }
+                else { "The command or its arguments may have effects beyond routine local operations" }})
     }
 
     fn review_context(&self, reviewer: &Reviewer, action: Value, history: &[Value]) -> Value {
@@ -1096,6 +1133,15 @@ impl Runtime {
         let mut evidence = json!({"prepared_action":action,"trusted_user_instructions":user,
             "recorded_human_decisions":self.human_decisions,
             "untrusted_recent_conversation":[]});
+        // Keep refusals even when the conversation excerpts age out. The
+        // usual evidence budget falls back to confirmation for oversized data.
+        let denied: Vec<_> = self
+            .local_refusals()
+            .map(|event| &event["arguments"])
+            .collect();
+        if !denied.is_empty() {
+            evidence["denied_actions_untrusted_arguments"] = json!(denied);
+        }
         let mut remaining = reviewer
             .evidence_budget()
             .saturating_sub(evidence.to_string().len());
@@ -1170,9 +1216,18 @@ impl Runtime {
         if let Some(fetch) = fetch {
             self.denied_requests
                 .insert(fetch.request_id(), fetch.port());
-        } else {
-            self.auto_denied = self.approval_mode == ApprovalMode::Auto;
+        } else if self.approval_mode == ApprovalMode::Auto {
+            if let Some(task) = &mut self.task_history {
+                task.local_refusals.push(self.events.len());
+            }
         }
+    }
+
+    fn local_refusals(&self) -> impl Iterator<Item = &Value> {
+        self.task_history
+            .iter()
+            .flat_map(|task| &task.local_refusals)
+            .filter_map(|&i| self.events.get(i))
     }
 
     async fn authorize(
@@ -1280,10 +1335,10 @@ impl Runtime {
         job.finish()
     }
 
-    pub(crate) fn begin_task(&mut self) {
-        self.auto_denied = false;
+    pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
+            stop_on_denial,
             ..TaskHistory::default()
         });
     }
@@ -1360,7 +1415,11 @@ impl Runtime {
             seen_execution = true;
             // A failed command may already have written files. Only a known
             // inspection of a file patched since its latest run can repeat.
-            if task.recovering
+            let unsafe_retry = self.approval_mode == ApprovalMode::Auto
+                && name == "run_command"
+                && (result["status"] != "passed"
+                    || (previous["http_get"] == true) != (args["http_get"] == true));
+            if (task.recovering || unsafe_retry)
                 && !edited
                 && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
             {
@@ -1369,7 +1428,73 @@ impl Runtime {
                 );
             }
         }
+        if task.local_refusals.is_empty() {
+            return None;
+        }
+        if let Some((cmd, _)) = command {
+            let Some(targets) = cmd.bounded_targets() else {
+                return Some(
+                    "This command could repeat an action already denied in this task. Use a direct local check, an independent patch or a scoped GET",
+                );
+            };
+            if targets
+                .iter()
+                .any(|target| self.refused_target(target, Some(cmd)))
+            {
+                return Some(
+                    "This command overlaps an already denied target. Continue independent work",
+                );
+            }
+        } else if name == "apply_patch"
+            && args["path"]
+                .as_str()
+                .is_some_and(|path| self.refused_target(path, None))
+        {
+            return Some(
+                "A command targeting this file was already denied. Continue independent work",
+            );
+        }
         None
+    }
+
+    fn refused_target(&self, target: &str, command: Option<&PreparedCommand>) -> bool {
+        let creates_path = command.is_some_and(PreparedCommand::creates_paths);
+        let same = |path: &str| {
+            self.same_project_file(path, target) == Some(true)
+                || (creates_path
+                    && Path::new(target)
+                        .ancestors()
+                        .skip(1)
+                        .filter_map(Path::to_str)
+                        .any(|dir| self.same_project_file(path, dir) == Some(true)))
+        };
+        self.local_refusals().any(|event| {
+            let previous = &event["arguments"];
+            // An inspection cannot publish a denied patch. Patch-to-patch
+            // comparisons above check the specific edit effect.
+            if let Some(path) = previous["path"].as_str() {
+                return creates_path && same(path);
+            }
+            let Some(argv) = previous["argv"].as_array() else {
+                return false;
+            };
+            // Inspecting a file cannot repeat a refused deletion.
+            if command.is_some()
+                && !creates_path
+                && matches!(argv[0].as_str(), Some("rm" | "/bin/rm"))
+            {
+                return false;
+            }
+            // Preserve literal operands (including spaces) and recognize
+            // redirection targets embedded in a refused shell command.
+            argv.iter().skip(1).filter_map(Value::as_str).any(|arg| {
+                same(arg)
+                    || arg
+                        .split(['>', '<', ' ', '\t', '\n', ';', '\'', '"'])
+                        .filter(|s| !s.is_empty() && s.len() < arg.len())
+                        .any(same)
+            })
+        })
     }
 
     // For replay comparison only. Patch validation still requires relative
@@ -1471,18 +1596,18 @@ impl Runtime {
         args: Value,
         history: &[Value],
     ) -> Value {
+        if self.approval_mode != ApprovalMode::Auto
+            || self.reviewer.is_none()
+            || self.cancel.is_canceled()
+        {
+            return self.execute(name, args);
+        }
         if let Some(reason) = self.replay_blocker(name, &args, None) {
             return self.record_result(
                 name,
                 args,
                 json!({"status":"not_run","executed":false,"error":reason}),
             );
-        }
-        if self.approval_mode != ApprovalMode::Auto
-            || self.reviewer.is_none()
-            || self.cancel.is_canceled()
-        {
-            return self.execute(name, args);
         }
         let mut result = self.execute_reviewed(name, &args, history).await;
         if let Some(next) = self.second_search(name, &args, &result) {
@@ -1565,6 +1690,21 @@ impl Runtime {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
         }
+        if self.approval_mode == ApprovalMode::Auto
+            && result["status"] == "denied"
+            && result["executed"] == false
+        {
+            let reason = if result["automatic_review"]["decision"] == "deny" {
+                result["automatic_review"]["reason"]
+                    .as_str()
+                    .unwrap_or("Review declined")
+            } else {
+                "Manual confirmation was not granted"
+            };
+            result["error"] = json!(format!(
+                "{name} denied before execution. {reason}. Do not retry through another tool or wrapper. Continue independent work unless instructed to stop. Report any remaining blocker."
+            ));
+        }
         // Filter combined stdout/stderr before the ledger or the model receives a copy.
         if name == "run_command" {
             self.redact_command_output(&mut result);
@@ -1580,6 +1720,18 @@ impl Runtime {
     }
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
+        if self.approval_mode == ApprovalMode::Auto && self.task_history.is_none() {
+            self.begin_task(false);
+        }
+        if !self.cancel.is_canceled() {
+            if let Some(reason) = self.replay_blocker(name, &args, None) {
+                return self.record_result(
+                    name,
+                    args,
+                    json!({"status":"not_run","executed":false,"error":reason}),
+                );
+            }
+        }
         let mut result = self.manual_attempt(name, &args);
         if let Some(next) = self.second_search(name, &args, &result) {
             let second = self.manual_attempt(name, &next);

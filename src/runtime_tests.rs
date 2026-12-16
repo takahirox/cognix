@@ -852,7 +852,7 @@ fn recovery_compares_only_supported_file_operands() {
     std::fs::write(runtime.root.join("task.sh"), "printf 'done\\n'").unwrap();
     let script = runtime.root.join("task.sh");
     let file = runtime.root.join("file");
-    runtime.begin_task();
+    runtime.begin_task(false);
     // Seed the ledger through preparation without spawning a shell.
     for (argv, status, executed) in [
         (json!(["sh", "task.sh", "arg"]), "passed", true),
