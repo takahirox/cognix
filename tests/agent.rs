@@ -1059,6 +1059,80 @@ async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
+const OVERFLOW: &str = "input length exceeds maximum context length";
+
+#[tokio::test]
+async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
+    for (http, error, steps, cancel, status, attempts) in [
+        (400, OVERFLOW, 16, false, "context_limit", 2),
+        (400, OVERFLOW, 1, false, "limit_reached", 1),
+        (400, OVERFLOW, 16, true, "canceled", 1),
+        (429, OVERFLOW, 16, false, "limit_reached", 1),
+        (400, "context deadline exceeded", 16, false, "error", 1),
+    ] {
+        let server = common::Server::new(move |_, _| common::Reply {
+            status: http,
+            ..common::Reply::json(json!({"error":error}))
+        });
+        let (_t, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        agent
+            .messages
+            .push(json!({"role":"assistant","content":"Plan","thinking":"long thought"}));
+        agent.max_steps = steps;
+        let token = agent.cancellation();
+        agent.activity = Box::new(move |s| {
+            if cancel && s.contains("History compacted") {
+                token.cancel();
+            }
+        });
+        let report = agent.run("Continue").await;
+        assert_eq!(report["status"], status, "{report}");
+        assert_eq!(report["steps"], attempts);
+        assert_eq!(server.requests.lock().unwrap().len(), attempts);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
+    use common::{Reply, Server};
+    let read = call("run_command", json!({"argv":["cat","file"]}));
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        Reply::json(json!({"done":true,"message":calls(vec![read.clone()])})),
+        Reply {
+            status: 400,
+            ..Reply::json(json!({"error":OVERFLOW}))
+        },
+        Reply::json(
+            json!({"done":true,"message":calls(vec![read, create("test.ts", "// next action")])}),
+        ),
+        Reply::json(json!({"done":true,"message":answer("finished")})),
+    ]));
+    let server = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
+    let (t, a) = setup(vec![]);
+    let output = "x".repeat(12_500);
+    fs::write(t.path().join("file"), &output).unwrap();
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Read file and create test.ts").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["checks"][0]["result"]["output"], output);
+    assert_eq!(report["checks"][1]["result"]["status"], "not_run");
+    assert_eq!(report["modified_files"], json!(["test.ts"]));
+    let requests = server.requests.lock().unwrap();
+    let rejected = &requests[1]["body"]["messages"];
+    assert_eq!(rejected, &json!(&agent.messages[..4]));
+    let retry = &requests[2]["body"]["messages"];
+    assert_eq!(retry[0], rejected[0]);
+    assert_eq!(retry[1], rejected[1]);
+    assert_eq!(retry[3]["tool_call_id"], retry[2]["tool_calls"][0]["id"]);
+    let result: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "passed");
+    assert_eq!(result["compacted"], true);
+    assert!(result["output"].as_str().unwrap().len() < 500);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn oversized_command_output_is_shortened_only_in_the_model_request() {

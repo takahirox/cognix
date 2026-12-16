@@ -144,6 +144,22 @@ impl<P: Provider> Agent<P> {
             let usage = self.provider.last_usage();
             let counts = self.context.observe(usage);
             let mut message = match response {
+                Err(Error::Context(reason)) => {
+                    let detail = format!("{reason}. {counts}");
+                    if step + 1 == self.max_steps {
+                        return Err(Error::Limit(format!(
+                            "{detail}. Maximum model steps reached"
+                        )));
+                    }
+                    if !self.context.compact_after_rejection() {
+                        return Err(Error::Context(format!(
+                            "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
+                        )));
+                    }
+                    self.runtime.mark_recovery();
+                    self.diagnostic(format!("{detail}. History compacted for retry"));
+                    continue;
+                }
                 Err(Error::Length(reason)) => {
                     let detail = format!("{reason}. {counts}");
                     if retries == MAX_RETRIES {

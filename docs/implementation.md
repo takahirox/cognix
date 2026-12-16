@@ -340,6 +340,12 @@ Tool content remains untrusted. Compaction grants no permissions. A local
 `context_limit` stops before another request if the retained history and reserve
 still exceed the window. Reduce the reserve or increase the supported context.
 
+Ollama can reject a prompt as too long even when the local estimate fits.
+On an explicit overflow, Cognix shortens all remaining eligible messages
+because the actual excess is unknown. It retries once within the model step
+limit if the history shrank and still fits the local budget. A second
+rejection stops the task.
+
 Ollama's `done_reason: "length"` does not identify which limit was hit. Cognix
 discards the entire response, including apparently complete calls, and requests
 a smaller self-contained step from the last valid state. Two consecutive retries

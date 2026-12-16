@@ -22,6 +22,7 @@ pub trait Provider {
         Usage::default()
     }
 
+    /// Return `Error::Context` only when the provider rejects an oversized prompt.
     fn chat(
         &mut self,
         messages: &[Value],
@@ -521,7 +522,7 @@ impl Provider for Ollama {
     ) -> Result<Value, Error> {
         self.usage = Usage::default();
         if self.num_predict == 0 || self.num_predict >= self.num_ctx {
-            return Err(Error::Context(
+            return Err(Error::Provider(
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));
         }
@@ -539,9 +540,18 @@ impl Provider for Ollama {
             if status == StatusCode::TOO_MANY_REQUESTS || detail.contains("usage limit") {
                 return Err(Error::Limit("Ollama usage or rate limit reached".into()));
             }
-            if detail.contains("context") {
+            // Only explicit input overflows warrant resubmitting a shorter prompt.
+            // Errors such as "context deadline exceeded" must remain terminal.
+            if (status == StatusCode::BAD_REQUEST || status.is_success())
+                && matches!(
+                    detail.trim(),
+                    "input length exceeds maximum context length"
+                        | "context length exceeded"
+                        | "context overflow"
+                )
+            {
                 return Err(Error::Context(format!(
-                    "Ollama rejected the request context (HTTP {status})"
+                    "Ollama rejected an oversized prompt (HTTP {status})"
                 )));
             }
             return Err(Error::Provider(format!(
