@@ -343,12 +343,13 @@ a smaller self-contained step from the last valid state. Two consecutive retries
 are allowed within the task's model step limit. Another length stop returns
 `provider_length`. Cancellation, provider errors and usage limits do not trigger
 these retries. Recovery preserves call IDs and blocks replays of completed
-patches and commands that could have written to the workspace. If a check
-exited with a failure code, a successful patch since its last execution lets
-the model propose it again under the usual approval policy. Denied actions
-stay blocked for the task, in addition to runtime refusal rules. Replay checks
-use normalized patch paths and effective argument defaults while the ledger
-keeps the submitted arguments.
+patches and commands that could have written to the workspace, even when the
+command exited with an error. In the workspace-write sandbox, simple system
+`cat file` and `grep [-n] pattern file` inspections can run again under normal
+approval after a successful patch to that file since the last inspection.
+Denied actions stay blocked for the task. Replay checks recognize normalized
+patch paths, argument defaults and aliases for the same executable with the
+same arguments. Approval and the execution ledger retain the submitted argv.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may

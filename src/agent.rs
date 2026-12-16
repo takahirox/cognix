@@ -82,7 +82,9 @@ impl<P: Provider> Agent<P> {
         self.diagnostics.clear();
         self.runtime.begin_task();
         self.messages.push(json!({"role":"user","content":task}));
-        match self.loop_task().await {
+        let result = self.loop_task().await;
+        self.runtime.end_task();
+        match result {
             Ok(reply) => self.report("final_answer", None, &reply),
             Err(Error::Canceled) => self.report("canceled", Some(Error::Canceled.to_string()), ""),
             Err(Error::Limit(e)) => self.report("limit_reached", Some(e), ""),
@@ -105,15 +107,13 @@ impl<P: Provider> Agent<P> {
             .map_or(self.context_budget, |n| n.min(self.context_budget));
         let mut context = Context::new(&tools, capacity, self.provider.num_predict());
         let mut retries = 0;
-        let task_start = self.runtime.events.len();
-        let mut recovered_events = 0;
         for step in 0..self.max_steps {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
             let compacted = context.prepare(&self.messages, retries)?;
             if compacted || retries > 0 {
-                recovered_events = self.runtime.events.len() - task_start;
+                self.runtime.mark_recovery();
             }
             let label = if compacted {
                 "History compacted"
@@ -198,18 +198,6 @@ impl<P: Provider> Agent<P> {
                 let result = if self.runtime.cancel.is_canceled() {
                     let result = json!({"status":"not_run","executed":false,"error":"Session canceled before this call"});
                     self.runtime.record_result(name, arguments, result)
-                } else if let Some(reason) = replay_blocker(
-                    &self.runtime,
-                    task_start,
-                    name,
-                    &arguments,
-                    recovered_events,
-                ) {
-                    self.runtime.record_result(
-                        name,
-                        arguments,
-                        json!({"status":"not_run","executed":false,"error":reason}),
-                    )
                 } else {
                     (self.activity)(&format!("Tool: {name}"));
                     self.runtime
@@ -232,52 +220,4 @@ impl<P: Provider> Agent<P> {
     pub fn cancellation(&self) -> Cancellation {
         self.runtime.cancel.clone()
     }
-}
-
-// A fresh call ID does not undo a refusal or make a completed write safe to replay.
-fn replay_blocker(
-    runtime: &Runtime,
-    task_start: usize,
-    name: &str,
-    args: &Value,
-    recovered: usize,
-) -> Option<&'static str> {
-    let mut edited = false;
-    let mut seen_execution = false;
-    for (index, event) in runtime.events[task_start..].iter().enumerate().rev() {
-        let result = &event["result"];
-        if !seen_execution
-            && event["tool"] == "apply_patch"
-            && result["status"] == "ok"
-            && result["executed"] == true
-        {
-            edited = true;
-        }
-        if event["tool"] != name || !runtime.same_action(name, &event["arguments"], args) {
-            continue;
-        }
-        if result["status"] == "denied" {
-            return Some("This action was already denied in this task");
-        }
-        if result["executed"] != true {
-            continue;
-        }
-        seen_execution = true;
-        if index >= recovered {
-            continue;
-        }
-        // A failed check can be proposed again through normal approval once
-        // a patch has changed the workspace since its most recent execution.
-        if name == "run_command"
-            && edited
-            && result["status"] == "failed"
-            && result["exit_code"].as_i64().is_some_and(|code| code > 0)
-        {
-            continue;
-        }
-        if name == "apply_patch" || result["workspace_mutations_possible"] == true {
-            return Some("This action already ran. Check the recorded result before continuing");
-        }
-    }
-    None
 }

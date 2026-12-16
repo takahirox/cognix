@@ -56,6 +56,7 @@ pub struct Runtime {
     #[cfg(test)]
     brave_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
+    task_history: Option<TaskHistory>,
     denied_requests: HashMap<String, u16>,
     auto_denied: bool,
     pub cancel: Cancellation,
@@ -70,6 +71,15 @@ pub struct Runtime {
     #[cfg(test)]
     pub hook: Option<CommitHook>,
 }
+
+#[derive(Default)]
+struct TaskHistory {
+    start: usize,
+    recovered_until: usize,
+    // Keep the identity at preparation time even if an alias is later retargeted.
+    executables: HashMap<usize, (u64, u64)>,
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -276,6 +286,7 @@ impl Runtime {
             #[cfg(test)]
             brave_fixture_endpoint: None,
             human_decisions: vec![],
+            task_history: None,
             denied_requests: HashMap::new(),
             auto_denied: false,
             cancel,
@@ -715,7 +726,11 @@ impl Runtime {
         }
         Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
-    fn prepare(&self, name: &str, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), String> {
         schema::validate(name, args)?;
         if self.auto_denied {
             return Err("An action was denied. A new user request is required before proposing more actions".into());
@@ -799,6 +814,13 @@ impl Runtime {
         }
         if let Some(fetch) = &prepared.fetch {
             self.check_network_request(fetch)?;
+        }
+        if let Some(reason) = self.replay_blocker(name, args, Some(&prepared)) {
+            return Err(reason.into());
+        }
+        if let Some(task) = &mut self.task_history {
+            task.executables
+                .insert(self.events.len(), prepared.executable_id());
         }
         let plan = prepared.plan();
         Ok((PreparedAction::Command(prepared), plan))
@@ -1226,10 +1248,83 @@ impl Runtime {
 
     pub(crate) fn begin_task(&mut self) {
         self.auto_denied = false;
+        self.task_history = Some(TaskHistory {
+            start: self.events.len(),
+            ..TaskHistory::default()
+        });
+    }
+
+    pub(crate) fn mark_recovery(&mut self) {
+        if let Some(history) = &mut self.task_history {
+            history.recovered_until = self.events.len();
+        }
+    }
+
+    pub(crate) fn end_task(&mut self) {
+        self.task_history = None;
+    }
+
+    // A fresh call ID does not undo a refusal or make a write safe to replay.
+    fn replay_blocker(
+        &self,
+        name: &str,
+        args: &Value,
+        command: Option<&PreparedCommand>,
+    ) -> Option<&'static str> {
+        let task = self.task_history.as_ref()?;
+        // Commands need the resolved executable, so preparation checks them instead.
+        if name == "run_command" && command.is_none() {
+            return None;
+        }
+        let target = command.and_then(PreparedCommand::inspection_target);
+        let mut edited = false;
+        let mut seen_execution = false;
+        for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
+            let result = &event["result"];
+            if !seen_execution
+                && event["tool"] == "apply_patch"
+                && result["status"] == "ok"
+                && result["executed"] == true
+                && target.is_some_and(|path| result["path"].as_str().map(Path::new) == Some(path))
+            {
+                edited = true;
+            }
+            if event["tool"] != name {
+                continue;
+            }
+            let previous = &event["arguments"];
+            let same = match command {
+                Some(command) => {
+                    command.matches_replay(previous, task.executables.get(&index).copied())
+                }
+                None => self.same_action(name, previous, args),
+            };
+            if !same {
+                continue;
+            }
+            if result["status"] == "denied" {
+                return Some("This action was already denied in this task");
+            }
+            if result["executed"] != true {
+                continue;
+            }
+            seen_execution = true;
+            // A failed command may already have written files. Only a known
+            // inspection of a file patched since its latest run can repeat.
+            if index < task.recovered_until
+                && !edited
+                && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
+            {
+                return Some(
+                    "This action already ran. Check the recorded result before continuing",
+                );
+            }
+        }
+        None
     }
 
     // Compare effective arguments without changing the proposal or approval evidence.
-    pub(crate) fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
+    fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
         if left == right {
             return true;
         }
@@ -1241,11 +1336,6 @@ impl Runtime {
                 left.get("old_text") == right.get("old_text")
                     && left.get("new_text") == right.get("new_text")
                     && parts(left).is_some_and(|path| Some(path) == parts(right))
-            }
-            "run_command" => {
-                left["argv"] == right["argv"]
-                    && left.get("http_get").unwrap_or(&Value::Bool(false))
-                        == right.get("http_get").unwrap_or(&Value::Bool(false))
             }
             "web_search" => {
                 left["query"] == right["query"]
@@ -1262,6 +1352,13 @@ impl Runtime {
         args: Value,
         history: &[Value],
     ) -> Value {
+        if let Some(reason) = self.replay_blocker(name, &args, None) {
+            return self.record_result(
+                name,
+                args,
+                json!({"status":"not_run","executed":false,"error":reason}),
+            );
+        }
         if self.approval_mode != ApprovalMode::Auto
             || self.reviewer.is_none()
             || self.cancel.is_canceled()
