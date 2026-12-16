@@ -221,9 +221,11 @@ fn all_existing_destination_types_and_duplicates_are_preserved() {
     r.approve = Box::new(|_, _| panic!("Existing destination must not reach approval"));
     for path in ["file", "dir", "hard", "link", "dangling", "fifo", "created"] {
         let before = fs::symlink_metadata(t.path().join(path)).unwrap();
+        let result = create(&mut r, path, "overwrite");
+        assert_eq!(result["status"], "failed", "{path}");
         assert_eq!(
-            create(&mut r, path, "overwrite")["status"],
-            "failed",
+            result["policy_refusal"] == true,
+            before.is_symlink(),
             "{path}"
         );
         let after = fs::symlink_metadata(t.path().join(path)).unwrap();

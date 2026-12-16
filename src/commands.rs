@@ -237,12 +237,6 @@ struct FileOperand {
 }
 
 impl FileOperand {
-    fn target<'a>(&'a self, submitted: &'a str) -> &'a str {
-        self.resolved
-            .as_ref()
-            .map_or(submitted, |target| &target.path)
-    }
-
     // Only consume flags that leave the next operand as a script path.
     // Shell -c/-s and Python -c/-m, for example, change how it is interpreted.
     fn short_options(args: &[String], prefixes: &[char], allowed: &[u8]) -> usize {
@@ -606,18 +600,28 @@ impl PreparedCommand {
     }
 
     // Only for replay checks. These reads still require normal approval.
-    pub(crate) fn inspection_target<'a>(&'a self, identity: &'a ReplayIdentity) -> Option<&'a str> {
+    pub(crate) fn inspection_targets<'a>(&'a self, identity: &'a ReplayIdentity) -> &'a [String] {
         if identity.program != 0
             || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.broker
             || self.loopback.is_some()
             || self.local_dev.is_some()
         {
-            return None;
+            return &[];
         }
-        let operand = identity.operand.as_ref()?;
-        (operand.command != FileCommand::Script)
-            .then(|| operand.target(&self.argv[1 + operand.index]))
+        if matches!(self.executable.to_str(), Some("/bin/test" | "/usr/bin/cmp")) {
+            return self.routine().unwrap_or_default();
+        }
+        if let Some(operand) = &identity.operand {
+            if operand.command != FileCommand::Script {
+                let target = operand
+                    .resolved
+                    .as_ref()
+                    .map_or(&self.argv[1 + operand.index], |file| &file.path);
+                return std::slice::from_ref(target);
+            }
+        }
+        &[]
     }
 
     pub(crate) fn low_risk(&self) -> bool {

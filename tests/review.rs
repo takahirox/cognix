@@ -1650,6 +1650,14 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
     for (proposal, retry) in [
         (
+            command(json!(["mkdir", "out/"])),
+            command(json!(["mkdir", "-p", "out"])),
+        ),
+        (
+            command(json!(["sh", "-c", "node -v"])),
+            command(json!(["node", "--version"])),
+        ),
+        (
             command(json!(["cat", "-n", "notes"])),
             command(json!(["cat", "./notes"])),
         ),
@@ -1674,7 +1682,8 @@ async fn refused_targets_cannot_be_retried_as_routine_reads_or_patches() {
             );
         }
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(!root.path().join("out").exists());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
 }
 
 #[cfg(target_os = "macos")]
@@ -1683,8 +1692,9 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     let root = tempfile::tempdir().unwrap();
     let destination = Server::new(|_, _| Reply::json(json!("unexpected")));
     let url = format!("{}/file?q=1&v=2", destination.url);
+    let assigned = format!("{}/other?q=1&v=2", destination.url);
     let script = format!(
-        "exec /usr/bin/curl -s '{}/dir/../file?q=1&v=2'",
+        r#"url='{assigned}'; exec /usr/bin/curl -s "$url" '{}/dir/../file?q=1&v=2'"#,
         destination.url
     );
     let reviewer = Server::new(|_, body| {
@@ -1701,6 +1711,7 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
         vec![propose(vec![
             command(json!(["sh", "-c", script])),
             command(json!(["curl", url])),
+            command(json!(["curl", assigned])),
             command(json!(["ls"])),
         ])],
     );
@@ -1709,9 +1720,11 @@ async fn refused_wrapped_get_blocks_the_same_destination_across_transports() {
     assert!(destination.requests.lock().unwrap().is_empty());
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "denied", "{report}");
-    assert_eq!(checks[1]["result"]["status"], "not_run");
-    assert_eq!(checks[1]["result"]["executed"], false);
-    assert_eq!(checks[2]["result"]["status"], "passed");
+    for index in [1, 2] {
+        assert_eq!(checks[index]["result"]["status"], "not_run");
+        assert_eq!(checks[index]["result"]["executed"], false);
+    }
+    assert_eq!(checks[3]["result"]["status"], "passed");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
@@ -1820,6 +1833,8 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
                 "apply_patch",
                 json!({"path":"ping","old_text":null,"new_text":"local"}),
             ),
+            command(json!(["node", "--version"])),
+            command(json!(["node", "-e", "process.exit(0)", "--version"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
@@ -1828,11 +1843,82 @@ async fn refused_probe_allows_independent_reviewed_inspection_and_patch() {
     assert_eq!(events[0]["result"]["status"], "denied", "{report}");
     assert_eq!(events[1]["result"]["status"], "passed", "{report}");
     assert_eq!(events[2]["result"]["status"], "ok");
+    assert_eq!(events[3]["result"]["status"], "passed", "{report}");
+    assert_eq!(events[3]["result"]["automatic_review"]["decision"], "allow");
+    assert_eq!(events[4]["result"]["status"], "not_run");
     assert_eq!(
         fs::read_to_string(root.path().join("ping")).unwrap(),
         "local"
     );
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn hard_patch_denial_stops_pending_actions_but_missing_files_do_not() {
+    let root = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| panic!("unexpected review"));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            call(
+                "apply_patch",
+                json!({"path":"missing","old_text":"old","new_text":"new"}),
+            ),
+            call(
+                "apply_patch",
+                json!({"path":".git/notes","old_text":null,"new_text":"secret"}),
+            ),
+            command(json!(["mkdir", "-p", "unexpected"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Edit the project. Stop on denial.").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "failed");
+    assert_eq!(events[1]["result"]["policy_refusal"], true, "{report}");
+    assert_eq!(events[1]["result"]["executed"], false);
+    assert_eq!(events[2]["result"]["status"], "not_run");
+    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+    assert!(!root.path().join("unexpected").exists());
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_routine_checks_can_verify_a_patched_input() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("sample"), "").unwrap();
+    fs::write(root.path().join("expected"), "fixed").unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let test = command(json!(["test", "-s", "sample"]));
+    let compare = command(json!(["cmp", "expected", "sample"]));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            test.clone(),
+            compare.clone(),
+            test.clone(),
+            call(
+                "apply_patch",
+                json!({"path":"sample","old_text":"","new_text":"fixed"}),
+            ),
+            test,
+            compare,
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Check and fix the sample").await;
+    for (index, status) in ["failed", "failed", "not_run", "ok", "passed", "passed"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            report["events"][index]["result"]["status"], *status,
+            "{report}"
+        );
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]

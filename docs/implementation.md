@@ -405,15 +405,18 @@ are allowed within the task's model step limit. Another length stop returns
 these retries. Recovery preserves call IDs and blocks replays of completed
 patches and commands that could have written to the workspace, even when the
 command exited with an error. In the workspace-write sandbox, simple system
-`cat [--] file` and `grep [-n] [--] pattern file` inspections can run again
-under normal approval after a successful patch to that file since the last
-inspection.
+`cat [--] file` and `grep [-n] [--] pattern file` inspections and routine
+`test` and `cmp` checks can run again under normal approval if a successful
+patch changed an input since the last run.
 Denied actions stay blocked for the task. Auto mode keeps local refusals
 in the original execution ledger through compaction and length recovery.
 It includes refused arguments in subsequent reviews, blocks commands with
 opaque effects that might repeat a refusal, and checks direct operands and
-literal redirection targets for overlap. Independent local operations,
-separately reviewed edits and distinct scoped requests remain available.
+literal redirection targets for overlap. Refusal matching also accounts for
+trailing slashes on directory names and literal URLs in shell assignments.
+Independent local operations, separately reviewed edits and distinct scoped
+requests remain available. For example, after a refused `npm ping`, a direct
+Homebrew `node --version` or `node -v` still goes through review.
 HTTP refusals continue to apply across tasks in the session. Auto mode
 stops after three consecutive blocked batches without progress. A user can
 request an earlier stop with the standalone sentence `Stop on denial.`
