@@ -1,7 +1,7 @@
 use crate::{
     Cancellation,
-    action::{ActionPlan, finish_result, unexecuted},
-    commands::{self, ExecutionPolicy, PreparedCommand},
+    action::{ActionPlan, finish_result, unexecuted, was_refused},
+    commands::{self, Effect, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
@@ -69,6 +69,36 @@ pub struct Runtime {
     pub events: Vec<Value>,
     #[cfg(test)]
     pub hook: Option<CommitHook>,
+}
+
+#[derive(Debug)]
+enum PrepareError {
+    Failed(String),
+    Refused(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(error: &str) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+impl PrepareError {
+    fn result(self, name: &str, cancel: &Cancellation) -> Value {
+        let refused = matches!(self, Self::Refused(_));
+        let (Self::Failed(error) | Self::Refused(error)) = self;
+        let mut result = finish_result(name, Err(error), cancel);
+        if refused {
+            result["policy_refusal"] = json!(true);
+        }
+        result
+    }
 }
 
 #[derive(Default)]
@@ -764,10 +794,10 @@ impl Runtime {
         &mut self,
         name: &str,
         args: &Value,
-    ) -> Result<(PreparedAction, ActionPlan), String> {
+    ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
         schema::validate(name, args)?;
         if name == "apply_patch" {
-            return self.prepare_patch(args);
+            return self.prepare_patch(args).map_err(PrepareError::Failed);
         }
         if name == "web_search" {
             if let Some(reason) = self.search_unavailability() {
@@ -779,7 +809,9 @@ impl Runtime {
                 self.search_key(Engine::Brave)?;
             }
             if self.sensitive_query(args) {
-                return Err("Refusing to search for a configured credential".into());
+                return Err(PrepareError::Refused(
+                    "Refusing to search for a configured credential".into(),
+                ));
             }
             let query = args["query"].as_str().unwrap();
             #[cfg(test)]
@@ -790,7 +822,8 @@ impl Runtime {
             #[cfg(not(test))]
             let endpoint = None;
             let fetch = engine.request(endpoint, query)?;
-            self.check_network_request(&fetch)?;
+            self.check_network_request(&fetch)
+                .map_err(PrepareError::Refused)?;
             let mut prepared = PreparedCommand::new(
                 &self.root,
                 vec!["curl".into(), fetch.url().into()],
@@ -815,12 +848,16 @@ impl Runtime {
             ExecutionPolicy::FullAccess
         } else {
             if !self.allowed_commands.is_empty() && !self.allowed_commands.contains(&argv) {
-                return Err("Command is outside the exact --allow-command policy".into());
+                return Err(PrepareError::Refused(
+                    "Command is outside the exact --allow-command policy".into(),
+                ));
             }
             ExecutionPolicy::Sandbox(self.sandbox_mode)
         };
         if self.loopback.is_some() && self.local_dev.is_some() {
-            return Err("Direct TCP and the loopback relay cannot be combined".into());
+            return Err(PrepareError::Refused(
+                "Direct TCP and the loopback relay cannot be combined".into(),
+            ));
         }
         let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
         let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
@@ -832,30 +869,40 @@ impl Runtime {
             rule.check(
                 &self.denied_network_origins,
                 self.ollama_port,
-                self.denied_requests.values().copied(),
-            )?;
+                self.refused_ports(),
+            )
+            .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
-                self.check_network_request(&probe)?;
+                self.check_network_request(&probe)
+                    .map_err(PrepareError::Refused)?;
             }
             prepared.enable_local_dev(rule, self.timeout)?;
         }
         if let Some(grant) = grant {
-            grant.check(
-                &self.denied_network_origins,
-                self.ollama_port,
-                self.denied_requests.values().copied(),
-            )?;
+            grant
+                .check(
+                    &self.denied_network_origins,
+                    self.ollama_port,
+                    self.refused_ports(),
+                )
+                .map_err(PrepareError::Refused)?;
             prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
-            self.check_network_request(fetch)?;
+            self.check_network_request(fetch)
+                .map_err(PrepareError::Refused)?;
         }
         prepared.routine_approved =
             self.approval_mode == ApprovalMode::Auto && prepared.routine().is_some();
-        if self.task_history.is_some() {
-            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
+        if let Some(task) = &self.task_history {
+            // Only auto mode records local refusals. Snapshot reviewable
+            // operands before the reviewer can observe or change an alias.
+            let compare_effects = self.approval_mode == ApprovalMode::Auto
+                && (!prepared.routine_approved || !task.local_refusals.is_empty());
+            let identity =
+                prepared.replay_identity(compare_effects, |path| self.resolve_command_file(path));
             if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
-                return Err(reason.into());
+                return Err(PrepareError::Refused(reason.into()));
             }
             if let Some(task) = &mut self.task_history {
                 task.commands.insert(self.events.len(), identity);
@@ -877,18 +924,12 @@ impl Runtime {
         if self.denied_requests.contains_key(&fetch.request_id()) {
             return Err("This HTTP(S) request was previously refused in this session".into());
         }
-        if self.local_refusals().any(|event| {
-            let Some(argv) = event["arguments"]["argv"].as_array() else {
-                return false;
-            };
-            // A denied probe cannot be converted to a host GET, including
-            // npm's implicit registry ping with different retry options.
-            let args = || argv.iter().filter_map(Value::as_str);
-            args().any(|arg| {
-                Fetch::parse(arg).is_ok_and(|url| url.request_id() == fetch.request_id())
-            }) || (args().any(|arg| Path::new(arg).ends_with("npm"))
-                && args().any(|arg| arg == "ping")
-                && fetch.registry_ping())
+        if self.refused_commands().any(|effects| {
+            effects
+                .requests
+                .iter()
+                .any(|url| url.request_id() == fetch.request_id())
+                || effects.registry_ping && fetch.registry_ping()
         }) {
             return Err("This network operation was already denied in this task".into());
         }
@@ -952,9 +993,10 @@ impl Runtime {
         &self,
         fetch: &Fetch,
         parent: &ActionPlan,
-    ) -> Result<(PreparedCommand, ActionPlan), String> {
+    ) -> Result<(PreparedCommand, ActionPlan), PrepareError> {
         let scope = fetch.scope();
-        self.check_network_request(fetch)?;
+        self.check_network_request(fetch)
+            .map_err(PrepareError::Refused)?;
         let prepared = PreparedCommand::new(
             &self.root,
             vec!["curl".into(), fetch.url().into()],
@@ -1038,12 +1080,13 @@ impl Runtime {
         match self.prepare_broker_get(&fetch, parent) {
             Ok((prepared, plan)) => Some((request, prepared, plan)),
             Err(error) => {
-                if job.stop_on_denial {
+                let mut event = error.result("run_command", &job.cancel);
+                if job.stop_on_denial && was_refused(&event) {
                     job.cancel.cancel();
                 }
-                job.requests
-                    .push(json!({"status":"not_run","executed":false,"scope":fetch.scope(),"error":error}));
-                request.respond(403, error.as_bytes(), None);
+                event["scope"] = fetch.scope();
+                request.respond(403, event["error"].as_str().unwrap().as_bytes(), None);
+                job.requests.push(event);
                 None
             }
         }
@@ -1230,6 +1273,21 @@ impl Runtime {
             .filter_map(|&i| self.events.get(i))
     }
 
+    fn refused_commands(&self) -> impl Iterator<Item = &commands::CommandEffects> {
+        self.task_history.iter().flat_map(|task| {
+            task.local_refusals
+                .iter()
+                .filter_map(|index| task.commands.get(index).map(|identity| &identity.effects))
+        })
+    }
+
+    fn refused_ports(&self) -> impl Iterator<Item = u16> {
+        self.denied_requests.values().copied().chain(
+            self.refused_commands()
+                .flat_map(|effects| effects.requests.iter().map(Fetch::port)),
+        )
+    }
+
     async fn authorize(
         &mut self,
         plan: &ActionPlan,
@@ -1413,10 +1471,16 @@ impl Runtime {
                 continue;
             }
             seen_execution = true;
+            let auto_command = self.approval_mode == ApprovalMode::Auto && name == "run_command";
+            // The parent may ignore a broker refusal and exit successfully.
+            if auto_command && was_refused(result) {
+                return Some(
+                    "This command already ran with a refused network request. Continue independent work",
+                );
+            }
             // A failed command may already have written files. Only a known
             // inspection of a file patched since its latest run can repeat.
-            let unsafe_retry = self.approval_mode == ApprovalMode::Auto
-                && name == "run_command"
+            let unsafe_retry = auto_command
                 && (result["status"] != "passed"
                     || (previous["http_get"] == true) != (args["http_get"] == true));
             if (task.recovering || unsafe_retry)
@@ -1431,24 +1495,30 @@ impl Runtime {
         if task.local_refusals.is_empty() {
             return None;
         }
-        if let Some((cmd, _)) = command {
-            let Some(targets) = cmd.bounded_targets() else {
+        if let Some((_, identity)) = command {
+            let effects = &identity.effects;
+            if effects.kind == Effect::Opaque {
                 return Some(
                     "This command could repeat an action already denied in this task. Use a direct local check, an independent patch or a scoped GET",
                 );
-            };
-            if targets
+            }
+            if effects
+                .targets
                 .iter()
-                .any(|target| self.refused_target(target, Some(cmd)))
+                .any(|(path, resolved)| self.refused_target(path, resolved.as_ref(), effects.kind))
             {
                 return Some(
                     "This command overlaps an already denied target. Continue independent work",
                 );
             }
         } else if name == "apply_patch"
-            && args["path"]
-                .as_str()
-                .is_some_and(|path| self.refused_target(path, None))
+            && args["path"].as_str().is_some_and(|path| {
+                self.refused_target(
+                    path,
+                    self.resolve_command_file(path).as_ref(),
+                    Effect::Patch,
+                )
+            })
         {
             return Some(
                 "A command targeting this file was already denied. Continue independent work",
@@ -1457,42 +1527,41 @@ impl Runtime {
         None
     }
 
-    fn refused_target(&self, target: &str, command: Option<&PreparedCommand>) -> bool {
-        let creates_path = command.is_some_and(PreparedCommand::creates_paths);
+    fn refused_target(
+        &self,
+        target: &str,
+        resolved: Option<&commands::ResolvedOperand>,
+        effect: Effect,
+    ) -> bool {
         let same = |path: &str| {
             self.same_project_file(path, target) == Some(true)
-                || (creates_path
+                || (effect == Effect::Create
                     && Path::new(target)
                         .ancestors()
                         .skip(1)
                         .filter_map(Path::to_str)
                         .any(|dir| self.same_project_file(path, dir) == Some(true)))
         };
-        self.local_refusals().any(|event| {
-            let previous = &event["arguments"];
-            // An inspection cannot publish a denied patch. Patch-to-patch
-            // comparisons above check the specific edit effect.
-            if let Some(path) = previous["path"].as_str() {
-                return creates_path && same(path);
-            }
-            let Some(argv) = previous["argv"].as_array() else {
-                return false;
-            };
-            // Inspecting a file cannot repeat a refused deletion.
-            if command.is_some()
-                && !creates_path
-                && matches!(argv[0].as_str(), Some("rm" | "/bin/rm"))
-            {
+        // Patch-to-patch replays are already compared by edit effect.
+        if matches!(effect, Effect::Create | Effect::Delete)
+            && self
+                .local_refusals()
+                .any(|event| event["arguments"]["path"].as_str().is_some_and(same))
+        {
+            return true;
+        }
+        self.refused_commands().any(|old| {
+            if effect == Effect::Inspect && old.kind == Effect::Delete {
                 return false;
             }
-            // Preserve literal operands (including spaces) and recognize
-            // redirection targets embedded in a refused shell command.
-            argv.iter().skip(1).filter_map(Value::as_str).any(|arg| {
-                same(arg)
-                    || arg
-                        .split(['>', '<', ' ', '\t', '\n', ';', '\'', '"'])
-                        .filter(|s| !s.is_empty() && s.len() < arg.len())
-                        .any(same)
+            old.targets.iter().any(|(path, prior)| {
+                same(path)
+                    || prior.as_ref().is_some_and(|left| {
+                        same(&left.path)
+                            || resolved.is_some_and(|right| {
+                                left.file == right.file || left.path == right.path
+                            })
+                    })
             })
         })
     }
@@ -1606,7 +1675,7 @@ impl Runtime {
             return self.record_result(
                 name,
                 args,
-                json!({"status":"not_run","executed":false,"error":reason}),
+                json!({"status":"not_run","executed":false,"error":reason,"policy_refusal":true}),
             );
         }
         let mut result = self.execute_reviewed(name, &args, history).await;
@@ -1620,7 +1689,7 @@ impl Runtime {
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
         let (action, plan) = match self.prepare(name, args) {
             Ok(prepared) => prepared,
-            Err(error) => return finish_result(name, Err(error), &self.cancel),
+            Err(error) => return error.result(name, &self.cancel),
         };
         if !self.needs_approval(&action) {
             let result = self.commit(action);
@@ -1728,7 +1797,7 @@ impl Runtime {
                 return self.record_result(
                     name,
                     args,
-                    json!({"status":"not_run","executed":false,"error":reason}),
+                    json!({"status":"not_run","executed":false,"error":reason,"policy_refusal":true}),
                 );
             }
         }
@@ -1744,33 +1813,44 @@ impl Runtime {
         let result = if self.cancel.is_canceled() {
             Ok(unexecuted("canceled"))
         } else {
-            self.prepare(name, args).and_then(|(action, plan)| {
-                if !self.needs_approval(&action) {
-                    return self.commit(action);
-                }
-                let digest = hash(
-                    self.action_evidence(name, args, &plan)
-                        .to_string()
-                        .as_bytes(),
-                );
-                let fallback =
-                    (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-                let cancel = self.cancel.clone();
-                let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
-                if cancel.is_canceled() {
-                    return Ok(plan.stopped("canceled"));
-                }
-                if !allowed {
-                    return Ok(plan.stopped("denied"));
-                }
-                match action {
-                    PreparedAction::Command(command) if command.broker => {
-                        self.serve_broker_sync(command, &plan, args)
-                    }
-                    _ => self.commit(action),
-                }
-            })
+            let (action, plan) = match self.prepare(name, args) {
+                Ok(prepared) => prepared,
+                Err(error) => return error.result(name, &self.cancel),
+            };
+            self.manual_commit(name, args, action, plan)
         };
         finish_result(name, result, &self.cancel)
+    }
+
+    fn manual_commit(
+        &mut self,
+        name: &str,
+        args: &Value,
+        action: PreparedAction,
+        plan: ActionPlan,
+    ) -> Result<Value, String> {
+        if !self.needs_approval(&action) {
+            return self.commit(action);
+        }
+        let digest = hash(
+            self.action_evidence(name, args, &plan)
+                .to_string()
+                .as_bytes(),
+        );
+        let fallback = (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
+        let cancel = self.cancel.clone();
+        let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
+        if cancel.is_canceled() {
+            return Ok(plan.stopped("canceled"));
+        }
+        if !allowed {
+            return Ok(plan.stopped("denied"));
+        }
+        match action {
+            PreparedAction::Command(command) if command.broker => {
+                self.serve_broker_sync(command, &plan, args)
+            }
+            _ => self.commit(action),
+        }
     }
 }

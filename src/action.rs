@@ -96,6 +96,18 @@ pub(crate) fn unexecuted(status: &str) -> Value {
     json!({"status":status,"executed":false})
 }
 
+// A command can exit successfully after a broker request was refused.
+// Ordinary launch and preparation failures also use not_run, but are not refusals.
+pub(crate) fn was_refused(result: &Value) -> bool {
+    let refused = |event: &Value| event["status"] == "denied" || event["policy_refusal"] == true;
+    refused(result)
+        || ["network_requests", "attempts"].iter().any(|key| {
+            result[*key]
+                .as_array()
+                .is_some_and(|events| events.iter().any(refused))
+        })
+}
+
 /// Normalize only reporting fields; never discard evidence of committed work.
 pub(crate) fn finish_result(
     name: &str,

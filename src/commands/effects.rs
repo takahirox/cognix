@@ -1,0 +1,157 @@
+//! Task-local refusal comparisons. These classifications never grant approval.
+use super::{Fetch, FileOperand, PreparedCommand, ResolvedOperand};
+use std::path::Path;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Inspect,
+    Create,
+    Delete,
+    Patch,
+    #[default]
+    Opaque,
+}
+
+#[derive(Default)]
+pub(crate) struct CommandEffects {
+    pub kind: Effect,
+    pub targets: Vec<(String, Option<ResolvedOperand>)>,
+    pub requests: Vec<Fetch>,
+    pub registry_ping: bool,
+}
+
+impl PreparedCommand {
+    // A reviewed inspection can be independent of a denial even when its
+    // flags or paths don't qualify for routine approval. Parse only forms
+    // with known operands. In particular, don't accept recursive searches.
+    fn inspection_files(&self) -> Option<&[String]> {
+        let args = &self.argv[1..];
+        let flags: &[u8] = match self.executable.to_str()? {
+            "/bin/echo" | "/bin/pwd" | "/usr/bin/true" | "/usr/bin/false" => return Some(&[]),
+            "/bin/cat" => b"benstuv",
+            "/usr/bin/wc" => b"clmw",
+            "/usr/bin/head" | "/usr/bin/tail" => {
+                if matches!(args, [flag, n, ..] if matches!(flag.as_str(), "-n" | "-c") && n.parse::<usize>().is_ok())
+                {
+                    return Some(&args[2..]);
+                }
+                b"qv"
+            }
+            "/usr/bin/grep" => b"EFGHiIlnosvwx",
+            "/usr/bin/cmp" => b"lsx",
+            "/bin/ls" => b"1alAFhd",
+            _ => return None,
+        };
+        let n = FileOperand::short_options(args, &['-'], flags);
+        let terminated = args.get(n).is_some_and(|s| s == "--");
+        let mut files = &args[n + usize::from(terminated)..];
+        if !terminated && files.iter().any(|s| s.starts_with('-')) {
+            return None;
+        }
+        if self.executable == Path::new("/usr/bin/grep") {
+            files = files.get(1..)?;
+        }
+        Some(files)
+    }
+
+    fn file_effects(&self) -> (Effect, &[String]) {
+        if self.fetch.is_some() {
+            return (Effect::Inspect, &[]);
+        }
+        let args = &self.argv[1..];
+        if self.broker || self.loopback.is_some() || self.local_dev.is_some() {
+            return (Effect::Opaque, args);
+        }
+        if let Some(paths) = self.routine() {
+            let kind = if self.creates_paths() {
+                Effect::Create
+            } else {
+                Effect::Inspect
+            };
+            return (kind, paths);
+        }
+        if let Some(paths) = self.inspection_files() {
+            return (Effect::Inspect, paths);
+        }
+        if self.executable == Path::new("/bin/rm") {
+            let n = FileOperand::short_options(args, &['-'], b"fi");
+            let terminated = args.get(n).is_some_and(|s| s == "--");
+            let paths = &args[n + usize::from(terminated)..];
+            if terminated || paths.iter().all(|s| !s.starts_with('-')) {
+                return (Effect::Delete, paths);
+            }
+        }
+        (Effect::Opaque, args)
+    }
+
+    pub(super) fn command_effects(
+        &self,
+        program: usize,
+        resolve: impl Fn(&str) -> Option<ResolvedOperand>,
+    ) -> CommandEffects {
+        let (kind, paths) = self.file_effects();
+        let mut effects = CommandEffects {
+            kind,
+            ..Default::default()
+        };
+        let argv = &self.argv[program..];
+        // A probe has a network target. Its subcommand and retry options
+        // are not workspace paths, even if a file has the same spelling.
+        let npm = Path::new(&argv[0]).ends_with("npm");
+        let ping = npm
+            && argv[1..]
+                .iter()
+                .find(|s| !s.starts_with('-'))
+                .is_some_and(|s| s == "ping");
+        effects.registry_ping = npm && argv.iter().any(|s| s == "ping");
+        for path in paths {
+            if kind == Effect::Opaque {
+                if effects.record_url(path) || ping {
+                    continue;
+                }
+                effects.record_words(path, &resolve);
+            }
+            effects.record_file(path, &resolve);
+        }
+        effects
+    }
+}
+
+impl CommandEffects {
+    fn record_file(&mut self, path: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) {
+        if !path.is_empty() && path.len() < libc::PATH_MAX as usize {
+            self.targets.push((path.to_owned(), resolve(path)));
+        }
+    }
+
+    fn record_url(&mut self, word: &str) -> bool {
+        let value = word.strip_prefix("--url=").unwrap_or(word);
+        if let Ok(url) = Fetch::parse(value) {
+            self.requests.push(url);
+            return true;
+        }
+        false
+    }
+
+    // Extract literal words for refusal matching only. Never evaluate shell
+    // code, expand variables or change the submitted argv.
+    fn record_words(&mut self, arg: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) {
+        let mut npm = false;
+        for word in shlex::split(arg).unwrap_or_default() {
+            // Preserve complete quoted URLs as well as words next to shell
+            // separators, which shlex leaves attached.
+            self.record_url(&word);
+            for part in word.split([';', '>', '<', '|']) {
+                if part != word && self.record_url(part) {
+                    continue;
+                }
+                if npm && part == "ping" {
+                    self.registry_ping = true;
+                } else if part != arg && !part.starts_with('-') && !part.contains("://") {
+                    self.record_file(part, resolve);
+                }
+                npm = Path::new(part).ends_with("npm");
+            }
+        }
+    }
+}

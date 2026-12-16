@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod effects;
 mod local_dev;
 mod loopback;
 mod routine;
@@ -32,6 +33,7 @@ mod routine;
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
 mod workspace;
+pub(crate) use effects::{CommandEffects, Effect};
 pub use local_dev::LocalDevPolicy;
 pub use loopback::LoopbackPolicy;
 
@@ -212,6 +214,7 @@ pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
     operand: Option<FileOperand>,
+    pub effects: CommandEffects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -512,6 +515,7 @@ impl PreparedCommand {
     // the submitted argv, including any wrappers.
     pub(crate) fn replay_identity(
         &self,
+        compare_effects: bool,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
@@ -520,6 +524,7 @@ impl PreparedCommand {
                 program,
                 file: (metadata.dev(), metadata.ino()),
                 operand: FileOperand::parse(executable, args, &resolve),
+                effects: CommandEffects::default(),
             }
         };
         let mut identity = identify(0, &self.executable, &self.metadata);
@@ -542,6 +547,9 @@ impl PreparedCommand {
             };
             identity = identify(next, &path, &metadata);
             is_env = path == Path::new("/usr/bin/env");
+        }
+        if compare_effects {
+            identity.effects = self.command_effects(identity.program, resolve);
         }
         identity
     }
