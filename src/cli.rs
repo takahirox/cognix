@@ -313,6 +313,7 @@ fn download_defaults_and_checked_decimal_gb() {
     for (settings, maximum, reserve) in [
         ("", None, 10_000_000_000_u64),
         ("[download]\nmax_size_gb = 0", None, 10_000_000_000),
+        ("download = { min_free_disk_gb = 1 }", None, 1_000_000_000),
         (
             "[download]\nmax_size_gb = 2\nmin_free_disk_gb = 0",
             Some(2_000_000_000_u64),
@@ -324,6 +325,13 @@ fn download_defaults_and_checked_decimal_gb() {
             json!(limits),
             json!({"max_size_bytes":maximum,"min_free_disk_bytes":reserve})
         );
+    }
+    for bad in [
+        "download = []",
+        "download = [0, 0]",
+        "[[download]]\nmax_size_gb = 1",
+    ] {
+        assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
     }
     for bad in [
         "max_size_gb = -1",

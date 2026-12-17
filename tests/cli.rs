@@ -1206,6 +1206,7 @@ fn invalid_user_configuration_names_the_file_and_setting() {
             "model_timeout must be at most 86400 seconds",
         ),
         ("command_timeout = '30'", "invalid type"),
+        ("download = [0, 0, 2]", "invalid type"),
         ("output_limit = 0", "output_limit must be greater than zero"),
     ] {
         fs::write(&config, contents).unwrap();

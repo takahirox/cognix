@@ -189,6 +189,22 @@ fn transfer(
 }
 
 #[test]
+fn connection_failure_and_empty_reply_have_distinct_causes() {
+    let (root, mut rt) = runtime();
+    // A closed loopback port can be claimed by another test. Check curl's
+    // connection failure code directly and exercise header EOF with a real GET.
+    assert!(curl_failure(7).contains("Could not connect"));
+    let empty = transfer(&mut rt, String::new(), |_| Ok(100));
+    assert_eq!(empty["status"], "failed", "{empty}");
+    assert_eq!(empty["exit_code"], 52, "{empty}");
+    assert!(
+        empty["error"].as_str().unwrap().contains("Empty reply"),
+        "{empty}"
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn limits_unknown_capacity_and_incomplete_responses_leave_no_files() {
     let (root, mut rt) = runtime();
     rt.download = DownloadLimits {
@@ -206,7 +222,16 @@ fn limits_unknown_capacity_and_incomplete_responses_leave_no_files() {
             100,
             "max_size_gb",
         ),
-        ("200 OK\r\nContent-Length: 5\r\n\r\nabc", 100, "incomplete"),
+        (
+            "200 OK\r\nContent-Length: 5\r\n\r\nabc",
+            100,
+            "Content-Length mismatch: received 3 of 5 bytes",
+        ),
+        (
+            "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n",
+            100,
+            "Incomplete download",
+        ),
         (
             "206 Partial Content\r\nContent-Length: 2\r\n\r\nab",
             100,
@@ -228,6 +253,7 @@ fn limits_unknown_capacity_and_incomplete_responses_leave_no_files() {
             assert_eq!(result["bytes"], 0);
         }
         assert!(!result.to_string().contains("secret"));
+        assert!(!result.to_string().contains("abc"));
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     }
     let result = transfer(&mut rt, "HTTP/1.1 200 OK\r\n\r\nabc".into(), |fd| {
