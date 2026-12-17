@@ -171,13 +171,73 @@ fn chunked_body_excludes_trailers_and_honors_exact_maximum() {
     assert_eq!(check["status"], "passed", "{check}");
 }
 
+#[test]
+fn auto_rechecks_build_and_matching_file_only_after_publication() {
+    let (root, mut rt) = runtime();
+    rt.approval_mode = crate::runtime::ApprovalMode::Auto;
+    fs::write(
+        root.path().join("main.c"),
+        "#include \"missing.h\"\nint x = VALUE;\n",
+    )
+    .unwrap();
+    let build = json!({"argv":["clang","-fsyntax-only","main.c"]});
+    let check = json!({"argv":["test","-s","missing.h"]});
+    let unrelated = json!({"argv":["test","-s","other.h"]});
+    for args in [&build, &check, &unrelated] {
+        let result = rt.execute("run_command", args.clone());
+        assert_eq!(result["status"], "failed", "{result}");
+    }
+    let header = "#define VALUE 1\n";
+    for (body, status) in [("short", "failed"), (header, "passed")] {
+        let (addr, worker) = raw_get(
+            "/",
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                header.len()
+            ),
+        );
+        let result = rt.execute(
+            "run_command",
+            request("missing.h", &format!("http://{addr}/")),
+        );
+        worker.join().unwrap();
+        assert_eq!(result["status"], status, "{result}");
+        if status == "failed" {
+            for args in [&build, &check] {
+                assert_eq!(
+                    rt.execute("run_command", args.clone())["policy_refusal"],
+                    true
+                );
+            }
+        }
+    }
+    let mut elevated = build.clone();
+    elevated["http_get"] = json!(true);
+    for args in [elevated, unrelated] {
+        assert_eq!(rt.execute("run_command", args)["policy_refusal"], true);
+    }
+    for args in [build, check] {
+        let result = rt.execute("run_command", args);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+}
+
 fn transfer(
     rt: &mut Runtime,
     response: String,
     capacity: impl FnMut(&File) -> Result<u64, String>,
 ) -> Value {
+    transfer_to(rt, "asset", response, capacity)
+}
+
+fn transfer_to(
+    rt: &mut Runtime,
+    path: &str,
+    response: String,
+    capacity: impl FnMut(&File) -> Result<u64, String>,
+) -> Value {
     let (addr, worker) = raw_get("/", response);
-    let args = request("asset", &format!("http://{addr}/"));
+    let args = request(path, &format!("http://{addr}/"));
     let (PreparedAction::Download(command, destination), _) =
         rt.prepare("run_command", &args).unwrap()
     else {
@@ -186,6 +246,69 @@ fn transfer(
     let result = rt.commit_download(command, destination, capacity);
     worker.join().unwrap();
     result
+}
+
+#[test]
+fn truncated_download_reports_staging_cleanup_failure_and_recovery_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (root, mut rt) = runtime();
+    let vendor = root.path().join("vendor");
+    fs::create_dir(&vendor).unwrap();
+    let original = vendor.metadata().unwrap().permissions();
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc".into();
+    let result = transfer_to(&mut rt, "vendor/asset", response, |file| {
+        if file.metadata().unwrap().is_file() {
+            // Keep the staged descriptor writable but prevent unlinkat.
+            fs::set_permissions(&vendor, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        Ok(100)
+    });
+    fs::set_permissions(&vendor, original).unwrap();
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["download_published"], false);
+    let error = result["error"].as_str().unwrap();
+    assert!(error.contains("Content-Length mismatch: received 3 of 5 bytes"));
+    assert!(error.contains("cleanup failed"), "{result}");
+    let recovery = result["recovery_path"].as_str().unwrap();
+    assert!(recovery.starts_with("vendor/.cognix-download-"));
+    assert!(error.contains(recovery) && error.contains("Inspect"));
+    let remaining = root.path().join(recovery);
+    assert_eq!(fs::read(&remaining).unwrap(), b"abc");
+    assert!(error.contains(&format!("inode {}", remaining.metadata().unwrap().ino())));
+    assert!(rt.modified.contains(recovery));
+    assert!(!vendor.join("asset").exists());
+    assert!(!rt.modified.contains("vendor/asset"));
+}
+
+#[test]
+fn cleanup_leaves_a_replacement_at_the_staging_name_alone() {
+    let (root, mut rt) = runtime();
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc".into();
+    let result = transfer(&mut rt, response, |file| {
+        let info = file.metadata().unwrap();
+        if info.is_file() && info.len() == 3 {
+            let staging = fs::read_dir(root.path())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::remove_file(&staging).unwrap();
+            fs::write(staging, "user").unwrap();
+        }
+        Ok(100)
+    });
+    assert_eq!(result["status"], "failed", "{result}");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Staging name was replaced")
+    );
+    let recovery = result["recovery_path"].as_str().unwrap();
+    assert_eq!(fs::read(root.path().join(recovery)).unwrap(), b"user");
+    assert!(rt.modified.is_empty());
 }
 
 #[test]

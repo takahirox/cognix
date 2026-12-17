@@ -308,10 +308,12 @@ impl<'a> StagedFile<'a> {
     }
 
     fn file_at(&self, name: &CString) -> bool {
+        self.checked_file_at(name).unwrap_or(false)
+    }
+
+    fn checked_file_at(&self, name: &CString) -> std::io::Result<bool> {
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let Ok(info) = self.file.metadata() else {
-            return false;
-        };
+        let info = self.file.metadata()?;
         // SAFETY: live descriptors/name and valid stat output storage.
         if unsafe {
             libc::fstatat(
@@ -322,13 +324,35 @@ impl<'a> StagedFile<'a> {
             )
         } < 0
         {
-            return false;
+            return Err(std::io::Error::last_os_error());
         }
         let st = unsafe { st.assume_init() };
         // dev_t is signed on macOS and u64 on Linux.
         #[allow(clippy::unnecessary_cast)]
         let device = st.st_dev as u64;
-        device == info.dev() && st.st_ino == info.ino()
+        Ok(device == info.dev() && st.st_ino == info.ino())
+    }
+
+    fn cleanup(&mut self) -> std::io::Result<()> {
+        if self.preserve {
+            return Ok(());
+        }
+        // Never retry in Drop after reporting a name for manual recovery.
+        self.preserve = true;
+        match self.checked_file_at(&self.name) {
+            Ok(true) => {}
+            Ok(false) => return Err(std::io::Error::other("Staging name was replaced")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        // SAFETY: the checked name is relative to the live parent descriptor.
+        if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn exchange(&self, target: &CString) -> std::io::Result<()> {
@@ -356,11 +380,7 @@ impl<'a> StagedFile<'a> {
 }
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
-        if !self.preserve && self.owns_name() {
-            unsafe {
-                libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
-            }
-        }
+        let _ = self.cleanup();
     }
 }
 
@@ -1451,16 +1471,16 @@ impl Runtime {
             && !task.recovering
             && targets.is_empty()
             && command.is_some_and(|(cmd, _)| !cmd.needs_approval(true));
-        let mut patched = false;
+        let mut file_changed = false;
         let mut inspection_input_changed = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             let result = &event["result"];
-            if event["tool"] == "apply_patch"
-                && result["status"] == "ok"
-                && result["executed"] == true
+            if result["executed"] == true
+                && ((event["tool"] == "apply_patch" && result["status"] == "ok")
+                    || (event["tool"] == "run_command" && result["download_published"] == true))
             {
-                patched = true;
+                file_changed = true;
                 if !seen_execution {
                     inspection_input_changed |= result["path"].as_str().is_some_and(|edited| {
                         targets
@@ -1509,10 +1529,10 @@ impl Runtime {
                 continue;
             }
             // A failed build may have written files. Outside recovery, allow
-            // a fresh proposal of the same ordinary command after a patch.
+            // a fresh proposal of the same ordinary command after a file change.
             // Never infer its dependencies or retry it with more authority.
             let recheck = ordinary_command
-                && patched
+                && file_changed
                 && result["status"] == "failed"
                 && result["exit_code"].as_i64().is_some_and(|code| code > 0)
                 && previous["argv"] == args["argv"];

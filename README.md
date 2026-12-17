@@ -321,7 +321,9 @@ without returning the body. Only a complete HTTP 200 response is published.
 A redirect needs a new request and approval. Check the source and verify the
 saved file before using it in a build. For large transfers, raise
 `--command-timeout` from the 30-second default as needed. Ctrl-C, a timeout,
-low or unavailable free space, or a failed transfer discards the staged file.
+low or unavailable free space, or a failed transfer triggers staging cleanup.
+If cleanup fails, inspect the reported recovery path. Remove the file only
+after verifying that it still belongs to the download.
 
 ### Request a bounded response from a running script
 

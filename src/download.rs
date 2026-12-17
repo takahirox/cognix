@@ -14,6 +14,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
     process::Child,
     time::{Duration, Instant},
 };
@@ -181,6 +182,9 @@ impl Runtime {
             total: None,
             progress: self.download_progress,
         };
+        // Keep the staging guard across every early return so cleanup can
+        // report its own failure alongside the transfer outcome.
+        let mut staging = None;
         let run = (|| -> Result<(), String> {
             let parts = Self::parts(&path)?;
             let dirs = &parts[..parts.len() - 1];
@@ -189,8 +193,10 @@ impl Runtime {
             transfer.check_active()?;
             let initial = capacity(&parent)?;
             self.download.check(0, 0, initial)?;
-            let (_, mut staged) = StagedFile::create(&parent, "download")
-                .map_err(|e| format!("Cannot create download staging file: {e}"))?;
+            let (_, staged) = staging.insert(
+                StagedFile::create(&parent, "download")
+                    .map_err(|e| format!("Cannot create download staging file: {e}"))?,
+            );
             // The proposed name must not alias even our own staging entry.
             Self::destination_absent(&parent, &name)?;
             transfer.check_active()?;
@@ -250,7 +256,8 @@ impl Runtime {
         })();
         result["bytes"] = json!(transfer.bytes);
         result["total_bytes"] = json!(transfer.total);
-        if let Err(error) = run {
+        result["download_published"] = json!(run.is_ok());
+        if let Err(error) = &run {
             result["status"] = json!(if self.cancel.is_canceled() {
                 "canceled"
             } else if transfer.expired() {
@@ -265,6 +272,31 @@ impl Runtime {
             (self.download_progress)(transfer.bytes, transfer.total);
             result["status"] = json!("passed");
             self.record_file_change(&path);
+        }
+        let Some((staging, mut staged)) = staging else {
+            return result;
+        };
+        if let Err(error) = staged.cleanup() {
+            let recovery = Path::new(&path).with_file_name(staging);
+            let recovery = recovery.to_str().unwrap();
+            if staged.owns_name() {
+                self.record_file_change(recovery);
+            }
+            result["recovery_path"] = json!(recovery);
+            let outcome = match run {
+                Err(reason) => reason,
+                Ok(()) => {
+                    result["status"] = json!("partial");
+                    "Download published".into()
+                }
+            };
+            let identity = staged.file.metadata().map_or_else(
+                |_| String::new(),
+                |info| format!(" (device {}, inode {})", info.dev(), info.ino()),
+            );
+            result["error"] = json!(format!(
+                "{outcome}. Download staging cleanup failed ({error}). Inspect {recovery:?} and remove it only if it is the original staging file{identity}."
+            ));
         }
         result
     }
