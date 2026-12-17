@@ -995,6 +995,10 @@ fn component_identity(parent: &File, name: &str, location: &str) -> Result<Optio
         Err(io(location, e))
     }
 }
+pub(super) fn exact_directory_name(parent: &File, name: &str) -> bool {
+    directory_names(parent, name).is_ok_and(|names| names.iter().any(|actual| actual == name))
+}
+
 fn directory_names(parent: &File, location: &str) -> Result<Vec<String>> {
     let fd = openat(parent, ".", libc::O_RDONLY | libc::O_DIRECTORY, 0)
         .map_err(|e| io(location, e))?

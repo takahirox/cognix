@@ -26,6 +26,10 @@ use std::{
 #[path = "runtime_tests.rs"]
 mod tests;
 
+#[path = "download.rs"]
+mod download;
+pub use download::DownloadLimits;
+
 // Internal milestone-2 preparation only; deliberately absent from tool dispatch.
 #[allow(dead_code)]
 #[path = "patch.rs"]
@@ -43,6 +47,8 @@ pub struct Runtime {
     pub approval_mode: ApprovalMode,
     pub sandbox_mode: SandboxMode,
     pub reviewer: Option<Reviewer>,
+    pub download: DownloadLimits,
+    pub download_progress: fn(u64, Option<u64>),
     pub denied_network_origins: Vec<String>,
     pub loopback: Option<commands::LoopbackPolicy>,
     pub local_dev: Option<commands::LocalDevPolicy>,
@@ -165,7 +171,7 @@ fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, Prep
                 && matches!(entry_mode(parent, &name), Ok(libc::S_IFLNK)))
         {
             return Err(PrepareError::Refused(
-                "Patch paths cannot follow symlinks".into(),
+                "Project paths cannot follow symlinks".into(),
             ));
         }
         Err(error.to_string().into())
@@ -197,12 +203,15 @@ enum PreparedAction {
     Patch(PreparedPatch),
     Command(PreparedCommand),
     Search(Engine, PreparedCommand),
+    Download(PreparedCommand, download::Destination),
 }
 
 impl PreparedAction {
     fn fetch(&self) -> Option<&Fetch> {
         match self {
-            Self::Command(command) | Self::Search(_, command) => command.fetch.as_ref(),
+            Self::Command(command) | Self::Search(_, command) | Self::Download(command, _) => {
+                command.fetch.as_ref()
+            }
             Self::Patch(_) => None,
         }
     }
@@ -255,13 +264,45 @@ enum PatchPublication {
 }
 
 // Own both the inode and its staging name so cleanup can check identity.
-struct PatchTemporary<'a> {
+struct StagedFile<'a> {
     parent: &'a File,
     name: CString,
     file: File,
     preserve: bool,
 }
-impl PatchTemporary<'_> {
+impl<'a> StagedFile<'a> {
+    fn create(parent: &'a File, kind: &str) -> Result<(String, Self), String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let staging = format!(
+            ".cognix-{kind}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let file = openat(
+            parent,
+            &staging,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+        .map_err(err)?;
+        let temporary = Self {
+            parent,
+            name: cstring(&staging)?,
+            file,
+            preserve: false,
+        };
+        Ok((staging, temporary))
+    }
+
+    fn publish_new(&self, target: &CString) -> Result<(), String> {
+        let fd = self.parent.as_raw_fd();
+        // linkat enforces destination absence, including dangling links.
+        if unsafe { libc::linkat(fd, self.name.as_ptr(), fd, target.as_ptr(), 0) } < 0 {
+            return Err(err(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     fn owns_name(&self) -> bool {
         self.file_at(&self.name)
     }
@@ -313,7 +354,7 @@ impl PatchTemporary<'_> {
         ))
     }
 }
-impl Drop for PatchTemporary<'_> {
+impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
         if !self.preserve && self.owns_name() {
             unsafe {
@@ -341,6 +382,8 @@ impl Runtime {
             approval_mode: ApprovalMode::default(),
             sandbox_mode: SandboxMode::default(),
             reviewer: None,
+            download: DownloadLimits::default(),
+            download_progress: |_, _| {},
             denied_network_origins: vec![],
             loopback: None,
             local_dev: None,
@@ -546,7 +589,7 @@ impl Runtime {
         self.seen.insert(parts.join("/"), digest.clone());
         Ok(digest)
     }
-    fn patch_parent_unchanged(&self, parts: &[&str], parent: &File) -> Result<(), String> {
+    fn parent_unchanged(&self, parts: &[&str], parent: &File) -> Result<(), String> {
         let root = self.root.symlink_metadata().map_err(err)?;
         if !root.is_dir() || !identity(&root, &self.root_fd.metadata().map_err(err)?) {
             return Err("Project root changed during session".into());
@@ -556,14 +599,14 @@ impl Runtime {
             &fresh.metadata().map_err(err)?,
             &parent.metadata().map_err(err)?,
         ) {
-            return Err("Parent directory changed during patch".into());
+            return Err("Parent directory changed during action".into());
         }
         Ok(())
     }
     fn destination_absent(parent: &File, name: &CString) -> Result<(), PrepareError> {
         match entry_mode(parent, name) {
             Ok(libc::S_IFLNK) => Err(PrepareError::Refused(
-                "Patch paths cannot follow symlinks".into(),
+                "Project paths cannot follow symlinks".into(),
             )),
             Ok(_) => Err("Destination already exists; creation never overwrites".into()),
             Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
@@ -589,7 +632,7 @@ impl Runtime {
     }
     fn publish_update(
         &mut self,
-        temporary: &mut PatchTemporary<'_>,
+        temporary: &mut StagedFile<'_>,
         staging: &str,
         target: &CString,
         before: &PatchSource,
@@ -608,7 +651,7 @@ impl Runtime {
             h("after_exchange");
         }
         let staged_fingerprint = patch::Fingerprint::new(&staged_info);
-        let staged_unchanged = |temporary: &PatchTemporary<'_>| {
+        let staged_unchanged = |temporary: &StagedFile<'_>| {
             temporary.file.metadata().is_ok_and(|info| {
                 patch::Fingerprint::new(&info).matches_after_rename(&staged_fingerprint)
             })
@@ -640,7 +683,7 @@ impl Runtime {
         temporary.preserve = true;
         Ok(PatchPublication::RecoveryRequired)
     }
-    fn record_patch_effect(&mut self, path: &str) {
+    fn record_file_change(&mut self, path: &str) {
         self.modified.insert(path.to_owned());
         self.seen.remove(path);
         self.patch_reads.remove(path);
@@ -655,7 +698,7 @@ impl Runtime {
         let parent = self.directory(parent_parts)?;
         let target = cstring(name)?;
         let new = args["new_text"].as_str().unwrap();
-        self.patch_parent_unchanged(parent_parts, &parent)?;
+        self.parent_unchanged(parent_parts, &parent)?;
 
         let (before, after, plan) = if let Some(old) = args["old_text"].as_str() {
             if old == new {
@@ -707,28 +750,10 @@ impl Runtime {
         } = patch;
         let parts = Self::parts(&normalized).map_err(err)?;
         let (name, parent_parts) = parts.split_last().unwrap();
-        self.patch_parent_unchanged(parent_parts, &parent)?;
+        self.parent_unchanged(parent_parts, &parent)?;
         Self::check_patch_target(&parent, name, &target, before.as_ref())?;
 
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let staging = format!(
-            ".cognix-patch-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let file = openat(
-            &parent,
-            &staging,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )
-        .map_err(err)?;
-        let mut temporary = PatchTemporary {
-            parent: &parent,
-            name: cstring(&staging)?,
-            file,
-            preserve: false,
-        };
+        let (staging, mut temporary) = StagedFile::create(&parent, "patch")?;
         temporary.file.write_all(after.as_bytes()).map_err(err)?;
         if let Some(source) = &before {
             temporary
@@ -744,7 +769,7 @@ impl Runtime {
         if self.cancel.is_canceled() {
             return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
         }
-        self.patch_parent_unchanged(parent_parts, &parent)?;
+        self.parent_unchanged(parent_parts, &parent)?;
         if !temporary.owns_name() || temporary.file.metadata().map_err(err)?.nlink() != 1 {
             return Err("Patch staging file changed before commit".into());
         }
@@ -760,20 +785,16 @@ impl Runtime {
         let publication = if let Some(before) = &before {
             self.publish_update(&mut temporary, &staging, &target, before)?
         } else {
-            let fd = parent.as_raw_fd();
-            // linkat enforces destination absence, including dangling links.
-            if unsafe { libc::linkat(fd, temporary.name.as_ptr(), fd, target.as_ptr(), 0) } < 0 {
-                return Err(err(std::io::Error::last_os_error()));
-            }
+            temporary.publish_new(&target)?;
             PatchPublication::Applied
         };
         // Own the evidence before cleanup or reporting cancellation.
-        self.record_patch_effect(&normalized);
+        self.record_file_change(&normalized);
         if let PatchPublication::RecoveryRequired = publication {
             // Both names were affected by the exchange and require inspection.
             let recovery_path = Path::new(&normalized).with_file_name(&staging);
             let recovery_path = recovery_path.to_str().unwrap();
-            self.record_patch_effect(recovery_path);
+            self.record_file_change(recovery_path);
             return Ok(json!({
                 "status": "partial",
                 "executed": true,
@@ -889,10 +910,12 @@ impl Runtime {
             prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
-            // The fixed GET runs in private scratch. Its replay boundary is
-            // the request, even if a workspace shell invoked curl verbatim.
+            // All fixed GETs share the same URL refusal boundary.
             self.check_network_request(fetch)
                 .map_err(PrepareError::Refused)?;
+            if prepared.download_path().is_some() {
+                return self.prepare_download(prepared);
+            }
         } else if self.task_history.is_some() {
             let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
             prepared.check_sensitive_command(&identity);
@@ -1100,6 +1123,9 @@ impl Runtime {
         }
         match action {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
+            PreparedAction::Download(command, destination) => {
+                Ok(self.commit_download(command, destination, download::available_bytes))
+            }
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
                 commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
@@ -1166,7 +1192,8 @@ impl Runtime {
                 "exact_argv_restricted":!self.allowed_commands.is_empty(),"command_timeout_ms":self.timeout.as_millis(),
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
-            "approval_required_because": if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+            "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
+                else if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }

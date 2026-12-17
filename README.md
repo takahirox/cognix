@@ -95,7 +95,28 @@ command_timeout = 30
 approval_mode = "manual"
 sandbox_mode = "workspace-write"
 output_limit = 16384
+
+[download]
+max_size_gb = 0
+min_free_disk_gb = 10
 ```
+
+Put top-level settings before `[download]`. Both download values are
+nonnegative whole decimal GB (1 GB = 1,000,000,000 bytes). A positive
+`max_size_gb` caps each file. Zero leaves its size unlimited. The default
+reserve keeps 10 GB available on the destination volume. Setting
+`min_free_disk_gb = 0` removes the reserve. For example, use the following
+section to cap each download at 2 GB and leave 5 GB free.
+
+```toml
+[download]
+max_size_gb = 2
+min_free_disk_gb = 5
+```
+
+These settings apply to [streamed project files](#download-a-file-for-an-offline-build).
+They leave model-facing text, search, local HTTP verification, the private
+socket broker and Ollama provisioning unchanged.
 
 Explicit CLI flags take priority over `COGNIX_MODEL` and `COGNIX_OLLAMA_URL`,
 then the config file, then the built-in defaults. For example, run
@@ -277,13 +298,40 @@ Other URLs, including those on the same origin, receive their own approval
 checks. The broker returns redirect responses for inspection and leaves the
 redirected URL unrequested.
 
-Build and test scripts that fetch files can opt in to the private broker with
+### Download a file for an offline build
+
+In a manual or auto `workspace-write` session, ask the agent to download the
+dependency first, then build using the saved file. For example, with a
+`vendor` directory already in the project, the agent can call `run_command`
+with these arguments.
+
+```json
+{"argv":["curl","-o","vendor/typescript.js","https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/typescript.js"]}
+```
+
+Use this exact order, with `curl` or `/usr/bin/curl`, and omit `http_get`.
+Use a new project-relative filename under existing directories with exact
+spelling. Symlinks, parent traversal, `.git` and overwrites are refused.
+An exact command allowlist must include this argv when configured. Full
+access runs ordinary curl outside these safeguards.
+
+Review covers the URL, output path and effective limits. Cognix streams the
+file to disk, shows bytes and the total when available, and reports metadata
+without returning the body. Only a complete HTTP 200 response is published.
+A redirect needs a new request and approval. Check the source and verify the
+saved file before using it in a build. For large transfers, raise
+`--command-timeout` from the 30-second default as needed. Ctrl-C, a timeout,
+low or unavailable free space, or a failed transfer discards the staged file.
+
+### Request a bounded response from a running script
+
+Build and test scripts that need small responses can opt in to the private broker with
 `"http_get": true` alongside the command's `argv`. A running script can request
 an exact URL through the Unix socket identified by `COGNIX_HTTP_SOCKET`.
 
 ```sh
 /usr/bin/curl --disable --fail --unix-socket "$COGNIX_HTTP_SOCKET" \
-  --request-target "$artifact_url" http://localhost/ -o artifact
+  --request-target "$metadata_url" http://localhost/
 ```
 
 Each GET has its own confirmation in manual mode or review in auto mode.

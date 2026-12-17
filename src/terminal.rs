@@ -97,7 +97,7 @@ pub fn render(report: &Value) -> String {
         .iter()
         .any(|event| event["result"]["workspace_mutations_possible"] == true)
     {
-        out.push_str("Commands may have changed project files directly. The listed paths come from patches.\n");
+        out.push_str("Commands may have changed project files directly. The listed paths come from patches and approved file downloads.\n");
     }
     if checks.is_empty() {
         out.push_str("Verification: not run (no command executed)\n");
@@ -108,6 +108,21 @@ pub fn render(report: &Value) -> String {
             "Command argv: {}\n  {}; executed={}; exit={}\n",
             event["arguments"]["argv"], r["status"], r["executed"], r["exit_code"]
         ));
+        if let Some(limits) = r.get("download_limits") {
+            let maximum = limits["max_size_bytes"]
+                .as_u64()
+                .map_or_else(|| "unlimited".into(), |n| format!("{n} bytes"));
+            out.push_str(&format!(
+                "  Download {}. Maximum size = {maximum}. Keep {} bytes free.\n",
+                r["path"], limits["min_free_disk_bytes"]
+            ));
+            if let Some(bytes) = r["bytes"].as_u64() {
+                let total = r["total_bytes"]
+                    .as_u64()
+                    .map_or_else(String::new, |n| format!(" / {n}"));
+                out.push_str(&format!("  Transferred {bytes}{total} bytes\n"));
+            }
+        }
         if let Some(scope) = r.get("local_dev") {
             out.push_str(&format!("  Direct local TCP: {scope}\n"));
             if let Some(matched) = r.get("body_matched") {
