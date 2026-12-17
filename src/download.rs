@@ -7,7 +7,7 @@ use crate::{
     Cancellation,
     network::{Fetch, MAX_BROKER_HEADERS, response_head},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::Error};
 use serde_json::{Value, json};
 use std::{
     ffi::CString,
@@ -26,7 +26,7 @@ struct Settings {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(try_from = "Settings")]
+#[serde(try_from = "toml::Table")]
 pub struct DownloadLimits {
     max_size_bytes: Option<u64>,
     min_free_disk_bytes: u64,
@@ -43,11 +43,16 @@ impl Default for DownloadLimits {
     }
 }
 
-impl TryFrom<Settings> for DownloadLimits {
-    type Error = &'static str;
+impl TryFrom<toml::Table> for DownloadLimits {
+    type Error = toml::de::Error;
 
-    fn try_from(settings: Settings) -> Result<Self, Self::Error> {
-        let bytes = |gb: u64| gb.checked_mul(GB).ok_or("download limit overflows bytes");
+    fn try_from(table: toml::Table) -> Result<Self, Self::Error> {
+        // Require named settings. A derived struct alone also accepts positional arrays.
+        let settings: Settings = table.try_into()?;
+        let bytes = |gb: u64| {
+            gb.checked_mul(GB)
+                .ok_or_else(|| Self::Error::custom("download limit overflows bytes"))
+        };
         Ok(Self {
             max_size_bytes: settings
                 .max_size_gb
@@ -207,12 +212,24 @@ impl Runtime {
                 .wait()
                 .map_err(|e| format!("Cannot reap download client: {e}"))?;
             result["exit_code"] = json!(exit.code());
-            copy?;
-            if !exit.success() {
-                return Err(format!("Upstream transfer failed or incomplete ({exit})"));
+            let received_headers = copy?;
+            let failure = match exit.code() {
+                Some(0) => None,
+                Some(code) => Some(curl_failure(code)),
+                None => Some("Download client terminated by signal"),
+            };
+            if let Some(expected) = transfer.total.filter(|&len| len != transfer.bytes) {
+                return Err(format!(
+                    "{}. Content-Length mismatch: received {} of {expected} bytes",
+                    failure.unwrap_or("Incomplete download"),
+                    transfer.bytes
+                ));
             }
-            if transfer.total.is_some_and(|len| len != transfer.bytes) {
-                return Err("Incomplete download: Content-Length mismatch".into());
+            if let Some(reason) = failure {
+                return Err(format!("{reason} ({exit})"));
+            }
+            if !received_headers {
+                return Err("Upstream response ended before complete HTTP headers".into());
             }
             transfer.check_active()?;
             staged
@@ -250,6 +267,27 @@ impl Runtime {
             self.record_file_change(&path);
         }
         result
+    }
+}
+
+// stderr carries untrusted headers. Report only curl's documented exit codes.
+fn curl_failure(code: i32) -> &'static str {
+    match code {
+        6 => "Could not resolve the upstream hostname",
+        7 => "Could not connect to the upstream host and port",
+        8 => "Malformed upstream response",
+        16 | 92 => "Upstream HTTP/2 protocol error",
+        18 => "Incomplete download. The upstream response ended early",
+        23 => "Download client could not write the response to the local pipe",
+        28 => "Upstream request timed out",
+        35 => "TLS handshake with the upstream server failed",
+        52 => "Empty reply from the upstream server",
+        55 => "Failed to send the upstream request",
+        56 => "Failed to receive data from the upstream server",
+        60 => "Could not verify the upstream TLS certificate",
+        61 => "Unsupported upstream transfer encoding",
+        77 => "Download client could not read the local CA certificates",
+        _ => "Download client failed",
     }
 }
 
@@ -303,7 +341,7 @@ impl Transfer<'_> {
         file: &mut File,
         capacity: &mut impl FnMut(&File) -> Result<u64, String>,
         output_limit: usize,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut headers = child.stderr.take().unwrap();
         let mut body = child.stdout.take().unwrap();
         // curl flushes --dump-header separately. Wait for its final head
@@ -334,9 +372,8 @@ impl Transfer<'_> {
                 let n = headers.read(&mut buffer).map_err(err)?;
                 if n == 0 {
                     pipes[0].fd = -1;
-                    if !ready {
-                        return Err("Upstream transfer failed before complete headers".into());
-                    }
+                    // Even before a response, let curl exit with its transport error.
+                    continue;
                 }
                 if head.len() + n > MAX_BROKER_HEADERS {
                     return Err("Download headers and trailers exceed 64 KiB".into());
@@ -393,7 +430,7 @@ impl Transfer<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(ready)
     }
 }
 
