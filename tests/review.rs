@@ -1662,6 +1662,53 @@ async fn refused_get_cannot_be_replayed_by_raw_relay() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn stop_on_denial_preserves_parent_exit_when_get_confirmation_expires() {
+    let destination = Server::new(|_, _| panic!("expired GET was sent"));
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"/usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/ &
+        until test -f prompt-open; do /bin/sleep 0.01; done
+        exit 0"#;
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            call(
+                "run_command",
+                json!({"argv":["bash","-c",script,"get",destination.url],"http_get":true}),
+            ),
+            command(json!(["pwd"])),
+        ])],
+    );
+    let marker = root.path().join("prompt-open");
+    agent.runtime.timeout = Duration::from_secs(5);
+    agent.runtime = agent
+        .runtime
+        .with_cancellable_approval(Box::new(move |_, preview, cancel| {
+            if preview.starts_with("Requested network destination") {
+                // Let the parent exit while its background curl still awaits approval.
+                fs::write(&marker, "").unwrap();
+                let start = std::time::Instant::now();
+                while !cancel.is_canceled() {
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    std::thread::yield_now();
+                }
+                return false;
+            }
+            true
+        }));
+    let report = agent.run("Get files. Stop on denial.").await;
+    let parent = &report["checks"][0]["result"];
+    let request = &parent["network_requests"][0];
+    assert_eq!(request["status"], "stopped", "{report}");
+    assert_eq!(request["executed"], false);
+    assert_eq!(parent["exit_code"], 0);
+    assert_eq!(parent["status"], "passed", "{report}");
+    assert_eq!(report["checks"][1]["result"]["status"], "passed");
+    assert_eq!(report["status"], "final_answer");
+    assert!(destination.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn stop_on_denial_ends_the_broker_and_skips_pending_actions() {
     let destination = Server::new(|_, _| panic!("denied or subsequent GET was sent"));
     let root = tempfile::tempdir().unwrap();

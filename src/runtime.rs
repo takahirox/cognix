@@ -1016,14 +1016,20 @@ impl Runtime {
         mut event: Value,
         approved: bool,
     ) {
-        if !approved || !job.active() {
-            event["status"] = json!(if job.active() { "denied" } else { "stopped" });
+        let active = job.active();
+        if !approved || !active {
             event["executed"] = json!(false);
-            if job.stop_on_denial {
-                job.cancel.cancel();
+            if active {
+                event["status"] = json!("denied");
+                event["error"] =
+                    json!("GET not approved for an active command. Do not retry a refusal.");
+                if job.stop_on_denial {
+                    job.cancel.cancel();
+                }
+            } else {
+                event["status"] = json!("stopped");
+                event["error"] = json!("GET stopped because the command is no longer active.");
             }
-            event["error"] =
-                json!("GET not approved for an active command. Do not retry a refusal.");
             request.respond(
                 403,
                 b"Network request was not approved for an active action",
