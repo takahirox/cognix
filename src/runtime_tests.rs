@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(target_os = "macos")]
 #[path = "../tests/common/mod.rs"]
-mod http_fixture;
+pub(super) mod http_fixture;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]

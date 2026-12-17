@@ -449,6 +449,13 @@ impl PreparedCommand {
         })
     }
 
+    pub(crate) fn download_path(&self) -> Option<&str> {
+        match self.argv.as_slice() {
+            [_, flag, path, _] if self.fetch.is_some() && flag == "-o" => Some(path),
+            _ => None,
+        }
+    }
+
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
         if self.policy == ExecutionPolicy::FullAccess
             || self.fetch.is_some()
@@ -1057,6 +1064,11 @@ fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), Strin
     command
         .stdout(writer.try_clone().map_err(|e| e.to_string())?)
         .stderr(writer);
+    let child = spawn_isolated(command)?;
+    Ok((OwnedFd::from(reader).into(), RunningCommand::Local(child)))
+}
+
+fn spawn_isolated(mut command: Command) -> Result<Child, String> {
     #[cfg(target_os = "macos")]
     let mut descriptors = descriptor_buffer(std::process::id() as i32)
         .map_err(|e| format!("Cannot prepare descriptor isolation; command not run: {e}"))?;
@@ -1071,10 +1083,9 @@ fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), Strin
             Ok(())
         });
     }
-    let child = command
+    command
         .spawn()
-        .map_err(|e| format!("Command launch failed: {e}"))?;
-    Ok((OwnedFd::from(reader).into(), RunningCommand::Local(child)))
+        .map_err(|e| format!("Command launch failed: {e}"))
 }
 
 pub fn run(
@@ -1234,6 +1245,58 @@ pub(crate) fn capture_response(
     Ok((result, None))
 }
 
+fn private_scratch(root: &Path) -> Result<(PathBuf, tempfile::TempDir, PathBuf), String> {
+    let scratch_parent = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if scratch_parent.starts_with(root) {
+        return Err("Command scratch directory would be inside the project".into());
+    }
+    let temp = tempfile::Builder::new()
+        .prefix("cognix-check-")
+        .tempdir_in(&scratch_parent)
+        .map_err(|e| e.to_string())?;
+    let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
+    Ok((scratch_parent, temp, scratch))
+}
+
+fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), String> {
+    let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
+    command.env_clear().envs([
+        ("PATH", COMMAND_PATH),
+        ("HOME", scratch_str),
+        ("TMPDIR", scratch_str),
+        ("TMP", scratch_str),
+        ("TEMP", scratch_str),
+        ("LANG", "en_US.UTF-8"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+        ("PYTHONNOUSERSITE", "1"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ]);
+    Ok(())
+}
+
+/// Only the fixed client runs here. It never receives a project path, a
+/// writable project descriptor, or any command-supplied options.
+pub(crate) fn start_download(
+    prepared: &PreparedCommand,
+) -> Result<(Child, tempfile::TempDir), String> {
+    let fetch = prepared.fetch.as_ref().ok_or("Missing approved download")?;
+    let (_, temp, scratch) = private_scratch(&prepared.root)?;
+    let mut command = Command::new(&prepared.invocation);
+    sandbox_environment(&mut command, &scratch)?;
+    command
+        .current_dir(scratch)
+        .args(fetch.download_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepared.check_executable()?;
+    Ok((spawn_isolated(command)?, temp))
+}
+
 fn capture(
     prepared: &PreparedCommand,
     cancel: &Cancellation,
@@ -1272,18 +1335,9 @@ fn capture(
     let mut command = Command::new(&prepared.invocation);
     command.current_dir(root).stdin(Stdio::null());
     if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
-        let scratch_parent = std::env::temp_dir()
-            .canonicalize()
-            .map_err(|e| e.to_string())?;
-        if scratch_parent.starts_with(root) {
-            return Err("Command scratch directory would be inside the project".into());
-        }
-        let temp = tempfile::Builder::new()
-            .prefix("cognix-check-")
-            .tempdir_in(&scratch_parent)
-            .map_err(|e| e.to_string())?;
-        let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
-        let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
+        let (scratch_parent, temp, scratch) = private_scratch(root)?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = scratch_parent;
         if let Some(fetch) = &prepared.fetch {
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
@@ -1338,19 +1392,7 @@ fn capture(
                 .stdin(Stdio::null())
                 .args(&wrapped[1..]);
         }
-        command.env_clear().envs([
-            ("PATH", COMMAND_PATH),
-            ("HOME", scratch_str),
-            ("TMPDIR", scratch_str),
-            ("TMP", scratch_str),
-            ("TEMP", scratch_str),
-            ("LANG", "en_US.UTF-8"),
-            ("PYTHONDONTWRITEBYTECODE", "1"),
-            ("PYTHONNOUSERSITE", "1"),
-            ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-        ]);
+        sandbox_environment(&mut command, &scratch)?;
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
         }

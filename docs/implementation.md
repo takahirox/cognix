@@ -182,6 +182,38 @@ passes the normal policy and approval checks. Each command can submit up to 16
 requests and receive up to 4 MiB of body data per response. The broker caps
 upstream headers and trailers at 64 KiB combined.
 
+For a [file download](../README.md#download-a-file-for-an-offline-build), a
+sandboxed `run_command` with exactly `["curl", "-o", "relative/file", URL]`
+(or `/usr/bin/curl`) uses the same scoped GET as a separate workspace-write
+step before the build. The host validates the original argv against the
+allowlist and checks the canonical request against origin and session denials.
+Approval binds the destination and effective byte limits too. The operation
+cannot be combined with `http_get`, a relay or direct TCP. The socket broker
+has no reliable knowledge of the script's output path or filesystem.
+
+Cognix runs the fixed client in private scratch with separate pipes for
+response headers (including trailers) and body. The client never receives
+the destination path. The host polls for cancellation and the command
+deadline, bounds headers and trailers together at 64 KiB, and drains body
+data synchronously in blocks of at most 64 KiB. Slow writes backpressure the
+client. The ledger records the URL, path, limits, HTTP status when received,
+byte counts and outcome. Only byte progress is displayed during the transfer.
+A validated redirect location may be returned for independent review.
+
+The sink pins the existing parent under the project root using no-follow
+directory descriptors and stages a private file there with exclusive creation.
+It checks available space with `fstatvfs` on the parent before launch and on
+the staged file for the declared length, before each write and after sync.
+The host also deducts its writes from the last observed budget to guard against
+delayed filesystem accounting. These checks cannot reserve space against
+concurrent writers between samples. A missing length still requires every
+block to fit the actual byte cap and free-space reserve. The settings use
+checked decimal GB conversion, defaulting to no file cap and 10 GB free.
+Only a complete HTTP 200, successful client exit, matching length when known,
+sync and final directory and staging checks allow create-only publication
+with `linkat`. Identity-checked cleanup removes the staging name on failure or
+success. This path grants no network permissions to build processes.
+
 For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or

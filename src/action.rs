@@ -88,6 +88,9 @@ impl ActionPlan {
         if let Some(path) = &self.path {
             result["path"] = json!(path);
         }
+        if let Some(download) = self.evidence.get("download") {
+            result["download_limits"] = download["limits"].clone();
+        }
         result
     }
 }
