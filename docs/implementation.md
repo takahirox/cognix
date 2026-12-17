@@ -182,7 +182,7 @@ passes the normal policy and approval checks. Each command can submit up to 16
 requests and receive up to 4 MiB of body data per response. The broker caps
 upstream headers and trailers at 64 KiB combined.
 
-When approval mode is `auto`, the approval boundary prepares an independent
+For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or
 denies the prepared action, or sends it to the same default-No confirmation
@@ -206,6 +206,37 @@ before execution. Full-access commands use process-group cleanup and can detach.
 Seatbelt provides no total CPU, memory, disk or process quota.
 [Apple XNU resource coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
 
+### Routine commands in auto mode
+
+In manual mode only no-argument system `pwd` and `ls` without additional
+permissions skip confirmation. In auto mode the [command policy](../src/commands.rs)
+runs ordinary commands under the selected sandbox without model review.
+This includes inspections, directory creation, shell scripts, interpreters,
+package managers, builds and tests. In workspace-write mode these programs
+and their children can change or delete project files. The exact argv
+restriction applies to the submitted command. Seatbelt enforces the same
+filesystem, process and network restrictions on its descendants.
+
+Patches, search, single GETs, access to the private broker and local TCP
+grants still require approval. Each broker GET has its own decision.
+Auto mode also reviews a narrow set of sensitive commands such as `rm`,
+`chmod` and `git reset`. These checks can recognize simple invocations.
+They cannot predict what scripts or build systems will do. Hard restrictions,
+root and executable identity checks, the hard-link scan and process cleanup
+apply regardless of the reviewer decision.
+
+A pre-launch refusal records `denied`, `executed=false` and no process exit
+code. Hard command restrictions and blocked replays return `not_run` with
+`policy_refusal=true`. Sandbox setup errors before launch return `not_run`
+with the failure reason. A process exit alone does not establish which
+sandbox rule, if any, caused the failure.
+An executable outside the trusted runtime directories triggers `Stop on denial.`
+A missing executable also returns `not_run` but does not trigger that stop.
+A network probe that starts inside the sandbox and exits unsuccessfully
+records `failed`, `executed=true` and the actual exit code. A failed process
+may already have written files. Adding `http_get` cannot authorize a replay
+of those writes. Request a separate single GET for the specific URL instead.
+
 ### Loopback relay
 
 The optional [`--allow-loopback` rule and Node example](../README.md#test-a-loopback-server-on-macos)
@@ -215,7 +246,8 @@ use the existing `run_command` argv and approval flow. The
 ports are reserved. Since TCP carries no scheme, a denied HTTP or HTTPS
 origin for the port on `127.0.0.1`, its IPv4-mapped IPv6 spelling, `localhost`
 or `[::1]` blocks all three operations. This includes implicit ports 80 and
-443. No hostname lookup or proxy is involved.
+443. A session refusal also blocks relay connections on that port because
+raw TCP could reproduce the request. No hostname lookup or proxy is involved.
 
 On the tested Mac, Seatbelt rejected a numeric host in the TCP filter and
 a `localhost` rule permitted wildcard binding. The command therefore gets
@@ -373,14 +405,38 @@ are allowed within the task's model step limit. Another length stop returns
 these retries. Recovery preserves call IDs and blocks replays of completed
 patches and commands that could have written to the workspace, even when the
 command exited with an error. In the workspace-write sandbox, simple system
-`cat [--] file` and `grep [-n] [--] pattern file` inspections can run again
-under normal approval after a successful patch to that file since the last
-inspection.
-Denied actions stay blocked for the task. Replay checks recognize normalized
+`cat [--] file`, `grep [-n] [--] pattern file`, `test -f file`, `test -s file`
+and two-file `cmp` inspections can run again under the selected approval
+mode after a successful patch changes an input since their last run.
+
+### Continuing after a refusal
+
+The original ledger retains approval decisions, refusal reasons and
+execution results through compaction and length recovery. Auto mode
+includes refused local proposals in later review evidence. A refused patch
+also adds a Seatbelt write denial for its literal project path to subsequent
+workspace commands and their children for this task. A different proposed
+patch still needs its own approval. A refused HTTP request remains blocked
+for the session across direct and brokered requests. Raw TCP client grants
+cannot reopen a refused port. A successful parent exit does not erase a
+refused child request or make replaying the parent safe.
+
+The model receives the reason and instructions to avoid reproducing the
+outcome via another tool or workaround. It can continue authorized independent
+steps or a materially safer alternative. When unsure it should stop that
+operation, explain the blocker and ask the user for guidance. For example,
+a refused registry GET leaves offline setup, editing, building and testing
+available. This guidance complements the enforced permission and replay
+checks. Cognix cannot recognize all programs with equivalent effects.
+Auto mode stops after three consecutive blocked batches without progress.
+The standalone user instruction `Stop on denial.` also stops pending calls
+in the current batch.
+
+Replay checks recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
-an optional `--` and no options or variable assignments. For the inspections
-above and recognized scripts, replay checks compare relative paths, absolute
+an optional `--` and no options or variable assignments. For supported `cat` and `grep`
+forms and recognized scripts, replay checks compare relative paths, absolute
 project paths and symlinks that resolve within the project. The interpreter
 determines which options Cognix recognizes before a script path.
 
@@ -390,9 +446,15 @@ determines which options Cognix recognizes before a script path.
 - `python`, `python3` and versioned Python 3 binaries support `-B`, `-E`, `-I`,
   `-O`, `-s`, `-S` and `-u`, separately or grouped.
 
-The optional `--` ends option parsing. Options, search
-patterns and script arguments must still match literally. Cognix does not interpret
-arbitrary shell syntax. For edits to the same file, Cognix checks whether a
+The optional `--` ends option parsing. For shell `-c` invocations, replay
+checks also recognize an optional `--` or `-` before the command string.
+Replay checks ignore grouping and the order of independent shell flags
+such as `-ec` and `-ce`. A single literal command without positional
+arguments can match direct argv after word splitting and executable
+resolution. For complex scripts Cognix compares the command string literally.
+It does not analyze shell branches, redirections, compiler inputs or child
+process behavior. Search patterns and script arguments remain significant.
+For edits to the same file, Cognix checks whether a
 different replacement span would produce the same result on the original file. It keeps
 the source snapshot in memory for that task. Approval and the execution ledger
 retain the submitted arguments.

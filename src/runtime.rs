@@ -1,6 +1,6 @@
 use crate::{
     Cancellation,
-    action::{ActionPlan, finish_result, unexecuted},
+    action::{ActionPlan, PrepareError, finish_result, unexecuted, was_refused},
     commands::{self, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
@@ -58,7 +58,6 @@ pub struct Runtime {
     human_decisions: Vec<Value>,
     task_history: Option<TaskHistory>,
     denied_requests: HashMap<String, u16>,
-    auto_denied: bool,
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
     pub allowed_commands: Vec<Vec<String>>,
@@ -75,10 +74,13 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
+    stop_on_denial: bool,
     recovering: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
+    // Indices into the original ledger, independent of the model's context.
+    local_refusals: Vec<usize>,
 }
 
 // Compare alternative spans against the file as previewed, even after a write.
@@ -126,7 +128,24 @@ fn err(e: impl std::fmt::Display) -> String {
 fn cstring(s: &str) -> Result<CString, String> {
     CString::new(s).map_err(err)
 }
-fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, String> {
+fn entry_mode(parent: &File, name: &CString) -> std::io::Result<libc::mode_t> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: live descriptor, NUL-terminated name and valid stat output storage.
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        Ok(unsafe { st.assume_init() }.st_mode & libc::S_IFMT)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, PrepareError> {
     let name = cstring(name)?;
     // SAFETY: live parent descriptor and NUL-terminated name; returned fd is owned once.
     let fd = unsafe {
@@ -138,7 +157,18 @@ fn openat(parent: &File, name: &str, flags: i32, mode: u32) -> Result<File, Stri
         )
     };
     if fd < 0 {
-        Err(err(std::io::Error::last_os_error()))
+        let error = std::io::Error::last_os_error();
+        // O_DIRECTORY with O_NOFOLLOW can report ENOTDIR for a symlink.
+        // Inspect the rejected component only to classify the failure.
+        if error.raw_os_error() == Some(libc::ELOOP)
+            || (error.raw_os_error() == Some(libc::ENOTDIR)
+                && matches!(entry_mode(parent, &name), Ok(libc::S_IFLNK)))
+        {
+            return Err(PrepareError::Refused(
+                "Patch paths cannot follow symlinks".into(),
+            ));
+        }
+        Err(error.to_string().into())
     } else {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
@@ -179,6 +209,7 @@ impl PreparedAction {
 }
 
 struct BrokerJob {
+    stop_on_denial: bool,
     broker: Broker,
     worker: Option<JoinHandle<Result<Value, String>>>,
     cancel: Cancellation,
@@ -325,7 +356,6 @@ impl Runtime {
             human_decisions: vec![],
             task_history: None,
             denied_requests: HashMap::new(),
-            auto_denied: false,
             cancel,
             allowed_commands: vec![],
             timeout: Duration::from_secs(30),
@@ -438,15 +468,20 @@ impl Runtime {
         Some(json!({"query":args["query"],"provider":"brave"}))
     }
 
-    fn parts(path: &str) -> Result<Vec<&str>, String> {
-        if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
+    fn parts(path: &str) -> Result<Vec<&str>, PrepareError> {
+        if Path::new(path).is_absolute() {
+            return Err(PrepareError::Refused("Use a relative project path".into()));
+        }
+        if path.is_empty() || path.contains('\0') {
             return Err("Use a relative project path".into());
         }
         if path
             .split('/')
             .any(|p| p == ".." || p.eq_ignore_ascii_case(".git"))
         {
-            return Err("Parent traversal and .git access are denied".into());
+            return Err(PrepareError::Refused(
+                "Parent traversal and .git access are denied".into(),
+            ));
         }
         let parts: Vec<_> = path
             .split('/')
@@ -457,18 +492,20 @@ impl Runtime {
         }
         Ok(parts)
     }
-    fn directory(&self, parts: &[&str]) -> Result<File, String> {
+    fn directory(&self, parts: &[&str]) -> Result<File, PrepareError> {
         let mut fd = self.root_fd.try_clone().map_err(err)?;
         for part in parts {
             fd = openat(&fd, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         }
         Ok(fd)
     }
-    fn read(parent: &File, name: &str) -> Result<PatchSource, String> {
+    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
         let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let info = file.metadata().map_err(err)?;
         if !info.is_file() || info.nlink() != 1 {
-            return Err("Only regular files with one hard link are supported".into());
+            return Err(PrepareError::Refused(
+                "Only regular files with one hard link are supported".into(),
+            ));
         }
         if info.len() > schema::PATCH_FILE_BYTES as u64 {
             return Err("File exceeds 64 KiB".into());
@@ -492,7 +529,7 @@ impl Runtime {
         })
     }
     #[cfg(test)]
-    fn observe_patch_source(&mut self, path: &str) -> Result<String, String> {
+    fn observe_patch_source(&mut self, path: &str) -> Result<String, PrepareError> {
         let parts = Self::parts(path)?;
         let (name, parent_parts) = parts.split_last().unwrap();
         let parent = self.directory(parent_parts)?;
@@ -514,7 +551,7 @@ impl Runtime {
         if !root.is_dir() || !identity(&root, &self.root_fd.metadata().map_err(err)?) {
             return Err("Project root changed during session".into());
         }
-        let fresh = self.directory(parts)?;
+        let fresh = self.directory(parts).map_err(err)?;
         if !identity(
             &fresh.metadata().map_err(err)?,
             &parent.metadata().map_err(err)?,
@@ -523,24 +560,15 @@ impl Runtime {
         }
         Ok(())
     }
-    fn destination_absent(parent: &File, name: &CString) -> Result<(), String> {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                st.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } == 0
-        {
-            return Err("Destination already exists; creation never overwrites".into());
+    fn destination_absent(parent: &File, name: &CString) -> Result<(), PrepareError> {
+        match entry_mode(parent, name) {
+            Ok(libc::S_IFLNK) => Err(PrepareError::Refused(
+                "Patch paths cannot follow symlinks".into(),
+            )),
+            Ok(_) => Err("Destination already exists; creation never overwrites".into()),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            Err(error) => Err(error.to_string().into()),
         }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENOENT) {
-            return Err(err(error));
-        }
-        Ok(())
     }
     fn check_patch_target(
         parent: &File,
@@ -549,7 +577,7 @@ impl Runtime {
         before: Option<&PatchSource>,
     ) -> Result<(), String> {
         let Some(before) = before else {
-            return Self::destination_absent(parent, target);
+            return Self::destination_absent(parent, target).map_err(err);
         };
         let current = Self::read(parent, name).map_err(|_| STALE_PATCH)?;
         if current.bytes != before.bytes
@@ -617,7 +645,10 @@ impl Runtime {
         self.seen.remove(path);
         self.patch_reads.remove(path);
     }
-    fn prepare_patch(&mut self, args: &Value) -> Result<(PreparedAction, ActionPlan), String> {
+    fn prepare_patch(
+        &mut self,
+        args: &Value,
+    ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
         let parts = Self::parts(args["path"].as_str().unwrap())?;
         let normalized = parts.join("/");
         let (name, parent_parts) = parts.split_last().unwrap();
@@ -674,7 +705,7 @@ impl Runtime {
             before,
             after,
         } = patch;
-        let parts = Self::parts(&normalized)?;
+        let parts = Self::parts(&normalized).map_err(err)?;
         let (name, parent_parts) = parts.split_last().unwrap();
         self.patch_parent_unchanged(parent_parts, &parent)?;
         Self::check_patch_target(&parent, name, &target, before.as_ref())?;
@@ -690,7 +721,8 @@ impl Runtime {
             &staging,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
-        )?;
+        )
+        .map_err(err)?;
         let mut temporary = PatchTemporary {
             parent: &parent,
             name: cstring(&staging)?,
@@ -762,11 +794,8 @@ impl Runtime {
         &mut self,
         name: &str,
         args: &Value,
-    ) -> Result<(PreparedAction, ActionPlan), String> {
+    ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
         schema::validate(name, args)?;
-        if self.auto_denied {
-            return Err("An action was denied. A new user request is required before proposing more actions".into());
-        }
         if name == "apply_patch" {
             return self.prepare_patch(args);
         }
@@ -780,7 +809,9 @@ impl Runtime {
                 self.search_key(Engine::Brave)?;
             }
             if self.sensitive_query(args) {
-                return Err("Refusing to search for a configured credential".into());
+                return Err(PrepareError::Refused(
+                    "Refusing to search for a configured credential".into(),
+                ));
             }
             let query = args["query"].as_str().unwrap();
             #[cfg(test)]
@@ -791,7 +822,8 @@ impl Runtime {
             #[cfg(not(test))]
             let endpoint = None;
             let fetch = engine.request(endpoint, query)?;
-            self.check_network_request(&fetch)?;
+            self.check_network_request(&fetch)
+                .map_err(PrepareError::Refused)?;
             let mut prepared = PreparedCommand::new(
                 &self.root,
                 vec!["curl".into(), fetch.url().into()],
@@ -816,12 +848,16 @@ impl Runtime {
             ExecutionPolicy::FullAccess
         } else {
             if !self.allowed_commands.is_empty() && !self.allowed_commands.contains(&argv) {
-                return Err("Command is outside the exact --allow-command policy".into());
+                return Err(PrepareError::Refused(
+                    "Command is outside the exact --allow-command policy".into(),
+                ));
             }
             ExecutionPolicy::Sandbox(self.sandbox_mode)
         };
         if self.loopback.is_some() && self.local_dev.is_some() {
-            return Err("Direct TCP and the loopback relay cannot be combined".into());
+            return Err(PrepareError::Refused(
+                "Direct TCP and the loopback relay cannot be combined".into(),
+            ));
         }
         let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
         let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
@@ -834,23 +870,44 @@ impl Runtime {
                 &self.denied_network_origins,
                 self.ollama_port,
                 self.denied_requests.values().copied(),
-            )?;
+            )
+            .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
-                self.check_network_request(&probe)?;
+                self.check_network_request(&probe)
+                    .map_err(PrepareError::Refused)?;
             }
             prepared.enable_local_dev(rule, self.timeout)?;
         }
         if let Some(grant) = grant {
-            grant.check(&self.denied_network_origins, self.ollama_port)?;
+            grant
+                .check(
+                    &self.denied_network_origins,
+                    self.ollama_port,
+                    self.denied_requests.values().copied(),
+                )
+                .map_err(PrepareError::Refused)?;
             prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
-            self.check_network_request(fetch)?;
-        }
-        if self.task_history.is_some() {
+            // The fixed GET runs in private scratch. Its replay boundary is
+            // the request, even if a workspace shell invoked curl verbatim.
+            self.check_network_request(fetch)
+                .map_err(PrepareError::Refused)?;
+        } else if self.task_history.is_some() {
             let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
+            prepared.check_sensitive_command(&identity);
+            if policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) {
+                // A refused patch has an exact, validated project path. Protect
+                // it from command writes without interpreting command text.
+                prepared.denied_writes = self
+                    .local_refusals()
+                    .filter(|event| event["tool"] == "apply_patch")
+                    .filter_map(|event| event["result"]["path"].as_str())
+                    .map(|path| self.root.join(path))
+                    .collect();
+            }
             if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
-                return Err(reason.into());
+                return Err(PrepareError::Refused(reason.into()));
             }
             if let Some(task) = &mut self.task_history {
                 task.commands.insert(self.events.len(), identity);
@@ -915,6 +972,10 @@ impl Runtime {
             })
             .map_err(err)?;
         Ok(BrokerJob {
+            stop_on_denial: self
+                .task_history
+                .as_ref()
+                .is_some_and(|task| task.stop_on_denial),
             broker,
             worker: Some(worker),
             cancel,
@@ -928,9 +989,10 @@ impl Runtime {
         &self,
         fetch: &Fetch,
         parent: &ActionPlan,
-    ) -> Result<(PreparedCommand, ActionPlan), String> {
+    ) -> Result<(PreparedCommand, ActionPlan), PrepareError> {
         let scope = fetch.scope();
-        self.check_network_request(fetch)?;
+        self.check_network_request(fetch)
+            .map_err(PrepareError::Refused)?;
         let prepared = PreparedCommand::new(
             &self.root,
             vec!["curl".into(), fetch.url().into()],
@@ -954,21 +1016,39 @@ impl Runtime {
         mut event: Value,
         approved: bool,
     ) {
-        if !approved || !job.active() {
-            event["status"] = json!(if job.active() { "denied" } else { "stopped" });
+        let active = job.active();
+        if !approved || !active {
+            event["executed"] = json!(false);
+            if active {
+                event["status"] = json!("denied");
+                event["error"] =
+                    json!("GET not approved for an active command. Do not retry a refusal.");
+                if job.stop_on_denial {
+                    job.cancel.cancel();
+                }
+            } else {
+                event["status"] = json!("stopped");
+                event["error"] = json!("GET stopped because the command is no longer active.");
+            }
             request.respond(
                 403,
                 b"Network request was not approved for an active action",
                 None,
             );
         } else {
-            let outcome = commands::broker_get(
+            let outcome = commands::capture_response(
                 fetch,
                 &job.network_lifetime,
                 job.deadline.saturating_duration_since(Instant::now()),
+                None,
+            );
+            event["executed"] = json!(
+                outcome
+                    .as_ref()
+                    .is_ok_and(|(result, _)| result["executed"] == true)
             );
             match outcome {
-                Ok(reply) => {
+                Ok((_, Some(reply))) => {
                     event["status"] = json!(if reply.status >= 400 {
                         "failed"
                     } else {
@@ -980,8 +1060,12 @@ impl Runtime {
                     }
                     request.respond(reply.status, &reply.body, reply.location.as_ref());
                 }
-                Err(error) => {
+                other => {
+                    let error = other.err().unwrap_or_else(|| {
+                        "Upstream GET failed or exceeded its action limits".into()
+                    });
                     event["status"] = json!("failed");
+                    event["error"] = json!(error);
                     request.respond(502, error.as_bytes(), None);
                 }
             }
@@ -995,19 +1079,16 @@ impl Runtime {
         parent: &ActionPlan,
     ) -> Option<(Request, PreparedCommand, ActionPlan)> {
         let (request, fetch) = job.broker.next()?;
-        if self.auto_denied {
-            let error = "An automatic review denied an action in this task";
-            job.requests
-                .push(json!({"status":"denied","scope":fetch.scope(),"error":error}));
-            request.respond(403, error.as_bytes(), None);
-            return None;
-        }
         match self.prepare_broker_get(&fetch, parent) {
             Ok((prepared, plan)) => Some((request, prepared, plan)),
             Err(error) => {
-                job.requests
-                    .push(json!({"status":"not_run","scope":fetch.scope(),"error":error}));
-                request.respond(403, error.as_bytes(), None);
+                let mut event = error.result("run_command", &job.cancel);
+                if job.stop_on_denial && was_refused(&event) {
+                    job.cancel.cancel();
+                }
+                event["scope"] = fetch.scope();
+                request.respond(403, event["error"].as_str().unwrap().as_bytes(), None);
+                job.requests.push(event);
                 None
             }
         }
@@ -1062,8 +1143,13 @@ impl Runtime {
     }
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
-        self.approval_mode != ApprovalMode::FullAccess
-            && !matches!(action, PreparedAction::Command(command) if command.low_risk())
+        match (self.approval_mode, action) {
+            (ApprovalMode::FullAccess, _) => false,
+            (mode, PreparedAction::Command(command)) => {
+                command.needs_approval(mode == ApprovalMode::Auto)
+            }
+            _ => true,
+        }
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
@@ -1084,7 +1170,8 @@ impl Runtime {
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
-                else { "This command is outside the fixed inspection exemption and can execute project code" }})
+                else if plan.evidence["http_get_broker"] == true { "This command requests the private GET broker. Each destination requires separate approval" }
+                else { "The command matches a destructive or sensitive operation requiring review" }})
     }
 
     fn review_context(&self, reviewer: &Reviewer, action: Value, history: &[Value]) -> Value {
@@ -1096,6 +1183,15 @@ impl Runtime {
         let mut evidence = json!({"prepared_action":action,"trusted_user_instructions":user,
             "recorded_human_decisions":self.human_decisions,
             "untrusted_recent_conversation":[]});
+        // Keep refusals even when the conversation excerpts age out. The
+        // usual evidence budget falls back to confirmation for oversized data.
+        let denied: Vec<_> = self
+            .local_refusals()
+            .map(|event| &event["arguments"])
+            .collect();
+        if !denied.is_empty() {
+            evidence["denied_actions_untrusted_arguments"] = json!(denied);
+        }
         let mut remaining = reviewer
             .evidence_budget()
             .saturating_sub(evidence.to_string().len());
@@ -1170,9 +1266,18 @@ impl Runtime {
         if let Some(fetch) = fetch {
             self.denied_requests
                 .insert(fetch.request_id(), fetch.port());
-        } else {
-            self.auto_denied = self.approval_mode == ApprovalMode::Auto;
+        } else if self.approval_mode == ApprovalMode::Auto {
+            if let Some(task) = &mut self.task_history {
+                task.local_refusals.push(self.events.len());
+            }
         }
+    }
+
+    fn local_refusals(&self) -> impl Iterator<Item = &Value> {
+        self.task_history
+            .iter()
+            .flat_map(|task| &task.local_refusals)
+            .filter_map(|&i| self.events.get(i))
     }
 
     async fn authorize(
@@ -1280,10 +1385,10 @@ impl Runtime {
         job.finish()
     }
 
-    pub(crate) fn begin_task(&mut self) {
-        self.auto_denied = false;
+    pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
+            stop_on_denial,
             ..TaskHistory::default()
         });
     }
@@ -1311,22 +1416,31 @@ impl Runtime {
         if name == "run_command" && command.is_none() {
             return None;
         }
-        let target = command.and_then(|(command, identity)| command.inspection_target(identity));
-        let mut edited = false;
+        let targets = command
+            .map(|(command, identity)| command.inspection_targets(identity))
+            .unwrap_or_default();
+        let auto_command = self.approval_mode == ApprovalMode::Auto && command.is_some();
+        let ordinary_command = auto_command
+            && !task.recovering
+            && targets.is_empty()
+            && command.is_some_and(|(cmd, _)| !cmd.needs_approval(true));
+        let mut patched = false;
+        let mut inspection_input_changed = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             let result = &event["result"];
-            if !seen_execution
-                && event["tool"] == "apply_patch"
+            if event["tool"] == "apply_patch"
                 && result["status"] == "ok"
                 && result["executed"] == true
-                && target
-                    .zip(result["path"].as_str())
-                    .is_some_and(|(file, edited)| {
-                        self.same_project_file(file, edited) == Some(true)
-                    })
             {
-                edited = true;
+                patched = true;
+                if !seen_execution {
+                    inspection_input_changed |= result["path"].as_str().is_some_and(|edited| {
+                        targets
+                            .iter()
+                            .any(|file| self.same_project_file(file, edited) == Some(true))
+                    });
+                }
             }
             if event["tool"] != name {
                 continue;
@@ -1358,11 +1472,27 @@ impl Runtime {
                 continue;
             }
             seen_execution = true;
-            // A failed command may already have written files. Only a known
-            // inspection of a file patched since its latest run can repeat.
-            if task.recovering
-                && !edited
-                && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
+            // The parent may ignore a broker refusal and exit successfully.
+            if auto_command && was_refused(result) {
+                return Some(
+                    "This command already ran with a refused network request. Continue independent work",
+                );
+            }
+            if name != "apply_patch" && result["workspace_mutations_possible"] != true {
+                continue;
+            }
+            // A failed build may have written files. Outside recovery, allow
+            // a fresh proposal of the same ordinary command after a patch.
+            // Never infer its dependencies or retry it with more authority.
+            let recheck = ordinary_command
+                && patched
+                && result["status"] == "failed"
+                && result["exit_code"].as_i64().is_some_and(|code| code > 0)
+                && previous["argv"] == args["argv"];
+            let broker_changed = (previous["http_get"] == true) != (args["http_get"] == true);
+            let failed_retry = auto_command && result["status"] != "passed" && !recheck;
+            if (auto_command && broker_changed)
+                || ((task.recovering || failed_retry) && !inspection_input_changed)
             {
                 return Some(
                     "This action already ran. Check the recorded result before continuing",
@@ -1471,18 +1601,18 @@ impl Runtime {
         args: Value,
         history: &[Value],
     ) -> Value {
-        if let Some(reason) = self.replay_blocker(name, &args, None) {
-            return self.record_result(
-                name,
-                args,
-                json!({"status":"not_run","executed":false,"error":reason}),
-            );
-        }
         if self.approval_mode != ApprovalMode::Auto
             || self.reviewer.is_none()
             || self.cancel.is_canceled()
         {
             return self.execute(name, args);
+        }
+        if let Some(reason) = self.replay_blocker(name, &args, None) {
+            return self.record_result(
+                name,
+                args,
+                json!({"status":"not_run","executed":false,"error":reason,"policy_refusal":true}),
+            );
         }
         let mut result = self.execute_reviewed(name, &args, history).await;
         if let Some(next) = self.second_search(name, &args, &result) {
@@ -1495,7 +1625,7 @@ impl Runtime {
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
         let (action, plan) = match self.prepare(name, args) {
             Ok(prepared) => prepared,
-            Err(error) => return finish_result(name, Err(error), &self.cancel),
+            Err(error) => return error.result(name, &self.cancel),
         };
         if !self.needs_approval(&action) {
             let result = self.commit(action);
@@ -1565,6 +1695,21 @@ impl Runtime {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
         }
+        if self.approval_mode == ApprovalMode::Auto
+            && result["status"] == "denied"
+            && result["executed"] == false
+        {
+            let reason = if result["automatic_review"]["decision"] == "deny" {
+                result["automatic_review"]["reason"]
+                    .as_str()
+                    .unwrap_or("Review declined")
+            } else {
+                "Manual confirmation was not granted"
+            };
+            result["error"] = json!(format!(
+                "{name} denied before execution. {reason}. Do not reproduce this outcome through another tool or workaround. Continue independent work unless told to stop. If unsure, stop this operation and ask the user."
+            ));
+        }
         // Filter combined stdout/stderr before the ledger or the model receives a copy.
         if name == "run_command" {
             self.redact_command_output(&mut result);
@@ -1580,6 +1725,18 @@ impl Runtime {
     }
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
+        if self.approval_mode == ApprovalMode::Auto && self.task_history.is_none() {
+            self.begin_task(false);
+        }
+        if !self.cancel.is_canceled() {
+            if let Some(reason) = self.replay_blocker(name, &args, None) {
+                return self.record_result(
+                    name,
+                    args,
+                    json!({"status":"not_run","executed":false,"error":reason,"policy_refusal":true}),
+                );
+            }
+        }
         let mut result = self.manual_attempt(name, &args);
         if let Some(next) = self.second_search(name, &args, &result) {
             let second = self.manual_attempt(name, &next);
@@ -1592,33 +1749,44 @@ impl Runtime {
         let result = if self.cancel.is_canceled() {
             Ok(unexecuted("canceled"))
         } else {
-            self.prepare(name, args).and_then(|(action, plan)| {
-                if !self.needs_approval(&action) {
-                    return self.commit(action);
-                }
-                let digest = hash(
-                    self.action_evidence(name, args, &plan)
-                        .to_string()
-                        .as_bytes(),
-                );
-                let fallback =
-                    (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-                let cancel = self.cancel.clone();
-                let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
-                if cancel.is_canceled() {
-                    return Ok(plan.stopped("canceled"));
-                }
-                if !allowed {
-                    return Ok(plan.stopped("denied"));
-                }
-                match action {
-                    PreparedAction::Command(command) if command.broker => {
-                        self.serve_broker_sync(command, &plan, args)
-                    }
-                    _ => self.commit(action),
-                }
-            })
+            let (action, plan) = match self.prepare(name, args) {
+                Ok(prepared) => prepared,
+                Err(error) => return error.result(name, &self.cancel),
+            };
+            self.manual_commit(name, args, action, plan)
         };
         finish_result(name, result, &self.cancel)
+    }
+
+    fn manual_commit(
+        &mut self,
+        name: &str,
+        args: &Value,
+        action: PreparedAction,
+        plan: ActionPlan,
+    ) -> Result<Value, String> {
+        if !self.needs_approval(&action) {
+            return self.commit(action);
+        }
+        let digest = hash(
+            self.action_evidence(name, args, &plan)
+                .to_string()
+                .as_bytes(),
+        );
+        let fallback = (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
+        let cancel = self.cancel.clone();
+        let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
+        if cancel.is_canceled() {
+            return Ok(plan.stopped("canceled"));
+        }
+        if !allowed {
+            return Ok(plan.stopped("denied"));
+        }
+        match action {
+            PreparedAction::Command(command) if command.broker => {
+                self.serve_broker_sync(command, &plan, args)
+            }
+            _ => self.commit(action),
+        }
     }
 }

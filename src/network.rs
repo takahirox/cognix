@@ -198,7 +198,8 @@ impl Fetch {
 
     pub(crate) fn scope(&self) -> Value {
         json!({"url":self.url.as_str(),"protocol":self.url.scheme(),"host":self.url.host_str(),
-               "port":self.port(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false})
+               "port":self.port(),"method":if self.is_exa_search() {"POST"} else {"GET"},"redirects":false,
+               "duration":"one request within the action deadline"})
     }
 
     pub(crate) fn args(&self) -> Vec<String> {

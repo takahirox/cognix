@@ -204,11 +204,13 @@ moves, directory creation, and multi-file patches are unsupported.
 - **Manual (default).** Cognix shows the command and its scope or the patch
   preview. Type `y` at `Approve this action? [y/N]` to approve that action.
   Other responses and EOF leave the action unexecuted.
-- **Auto.** A separate local Ollama request reviews the exact prepared action.
+- **Auto.** For actions requiring approval, a separate local Ollama request
+  reviews the exact prepared action.
   It receives the user instructions, recorded human approvals, and labeled
   excerpts of untrusted conversation and tool output. An allow applies only
-  to that action within its enforced scope. A denial stops further tool actions
-  for the current task. Uncertain, invalid, unavailable, oversized, or timed-out
+  to that action within its enforced scope. Cognix records a refusal and
+  its reason, blocks straightforward retries and can continue independent work
+  in the same task. Uncertain, invalid, unavailable, oversized, or timed-out
   reviews ask for manual confirmation. The model can misjudge intent or risk.
   [Reviewer evaluation](docs/validation.md#issue-30-approval-and-sandbox-validation)
 - **Full access.** `--approval-mode full-access` or the corresponding saved
@@ -217,12 +219,27 @@ moves, directory creation, and multi-file patches are unsupported.
   The patch tool retains its project-relative contract. Full access is never
   selected by a reviewer or a fallback.
 
-In manual and auto modes, fixed no-argument system `ls` and `pwd` can run
-without a prompt unless they request a network capability. Other commands,
-including tests and builds, require approval.
-Repeat `--allow-command JSON_ARGV` to restrict commands to exact submitted
-arrays, including the executable spelling. An allowlist entry still follows
-the approval mode and sandbox policy.
+Manual mode exempts only fixed no-argument system `ls` and `pwd` without
+extra permissions. In auto mode, [ordinary commands](docs/implementation.md#routine-commands-in-auto-mode)
+run in the selected sandbox without a separate model review. This includes
+shells, interpreters, package managers and build and test scripts. **These
+can change or delete live project files in workspace-write mode.** Use manual
+approval to inspect each proposed script, or read-only mode to prevent command
+writes to the project. Auto mode still reviews patches, explicit network
+requests and selected sensitive commands such as `rm`.
+
+Repeat `--allow-command JSON_ARGV` to restrict command proposals to exact
+submitted arrays. This checks the top-level command. Its children inherit
+the sandbox, including filesystem and network restrictions.
+
+After a refusal, Cognix instructs the model to avoid workarounds, continue
+independent work and ask for guidance if unsure. The runtime enforces
+permission limits and checks for repeated actions. It cannot determine
+whether arbitrary programs have the same effect. Three consecutive blocked
+batches without progress end an auto task. Include the sentence
+`Stop on denial.` in your request to stop at the first refusal. Ctrl-C
+cancels the session. A later success does not clear a failure or refusal
+from the report or the `--task` exit code.
 
 In the default `workspace-write` profile, commands and their children can
 write directly to the live project and private scratch space. The sandbox
@@ -249,7 +266,9 @@ For dependency-backed offline Cargo builds, declare a project-local source
 such as a vendored directory in `.cargo/config.toml` and run
 `cargo build --offline`. The command uses a private home directory.
 
-In either profile, exactly `["curl","https://host/path"]` (or the equivalent
+If a command fails because it needs a download, leave its side effects in
+place for inspection. Request just the needed file separately. In either
+profile, exactly `["curl","https://host/path"]` (or the equivalent
 `/usr/bin/curl` invocation) requests one brokered HTTP(S) GET. Cognix shows or
 reviews the URL, host, port and protocol, including any query data sent by the
 request. A configured `deny_network` entry blocks the corresponding origin

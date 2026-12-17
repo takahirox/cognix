@@ -1,7 +1,7 @@
 //! Exact argv policy and macOS Seatbelt isolation. Never retry unsandboxed.
 use crate::{
     Cancellation,
-    action::{ActionPlan, SandboxMode, unexecuted},
+    action::{ActionPlan, PrepareError, SandboxMode, unexecuted},
     documentation,
     network::{
         BrokerResponse, CURL, Fetch, MAX_BROKER_HEADERS, MAX_BROKER_OUTPUT, final_response,
@@ -160,25 +160,47 @@ pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata), &'static str> {
+fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
     let path = Path::new(program);
-    if path.is_absolute() {
-        return installed_executable(path)
-            .map(|(canonical, metadata)| (path.to_owned(), canonical, metadata))
-            .ok_or("Absolute executable must resolve to a file in a documented system runtime directory");
-    }
-    if program.is_empty() || program.contains('/') || matches!(program, "." | "..") {
-        return Err("Use a bare command name or an absolute executable path");
-    }
-    for dir in COMMAND_PATH.split(':') {
-        let invocation = Path::new(dir).join(program);
-        if let Some((canonical, metadata)) = installed_executable(&invocation) {
+    let candidates = if path.is_absolute() {
+        vec![path.to_owned()]
+    } else if program.is_empty() || program.contains('/') || matches!(program, "." | "..") {
+        return Err(PrepareError::Refused(
+            "Use a bare command name or an absolute executable path".into(),
+        ));
+    } else {
+        COMMAND_PATH
+            .split(':')
+            .map(|dir| Path::new(dir).join(path))
+            .collect()
+    };
+    let mut untrusted = false;
+    for invocation in candidates {
+        let Ok(canonical) = invocation.canonicalize() else {
+            continue;
+        };
+        let Ok(metadata) = canonical.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+            continue;
+        }
+        if trusted_executable_path(&canonical) {
             return Ok((invocation, canonical, metadata));
         }
+        untrusted = true;
     }
-    Err(
-        "Command not found in /usr/bin, /bin or /opt/homebrew/bin. Use an installed command or an eligible absolute path",
-    )
+    if untrusted {
+        return Err(PrepareError::Refused(
+            "Executable must resolve to a file in a documented system runtime directory".into(),
+        ));
+    }
+    let missing = if path.is_absolute() {
+        "Command not found or not executable at the given absolute path"
+    } else {
+        "Command not found in /usr/bin, /bin or /opt/homebrew/bin. Use an installed command or an eligible absolute path"
+    };
+    Err(missing.into())
 }
 
 fn trusted_executable_path(canonical: &Path) -> bool {
@@ -186,19 +208,6 @@ fn trusted_executable_path(canonical: &Path) -> bool {
         .iter()
         .filter_map(|dir| fs::canonicalize(dir).ok())
         .any(|dir| canonical.starts_with(dir))
-}
-
-fn installed_executable(path: &Path) -> Option<(PathBuf, fs::Metadata)> {
-    let canonical = path.canonicalize().ok()?;
-    let metadata = canonical.symlink_metadata().ok()?;
-    if metadata.is_file()
-        && metadata.permissions().mode() & 0o111 != 0
-        && trusted_executable_path(&canonical)
-    {
-        Some((canonical, metadata))
-    } else {
-        None
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,6 +219,8 @@ pub(crate) enum ExecutionPolicy {
 pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
+    shell: Option<ShellOptions>,
+    simple: Vec<String>,
     operand: Option<FileOperand>,
 }
 
@@ -225,6 +236,57 @@ pub(crate) struct ResolvedOperand {
     pub file: (u64, u64),
 }
 
+struct ShellOptions {
+    flags: Vec<(u8, u8)>,
+    command: Option<usize>,
+}
+
+// A single literal shell command can share a replay key with direct argv.
+// Leave compound scripts, substitutions and positional arguments opaque.
+fn simple_shell_key(args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
+    let [script] = &args[shell.command?..] else {
+        return None;
+    };
+    if script.trim().contains([
+        '\n', ';', '&', '|', '<', '>', '(', ')', '$', '`', '*', '?', '[', '{', '~', '#', '\\',
+    ]) {
+        return None;
+    }
+    let words = shlex::split(script)?;
+    let (program, rest) = words.split_first()?;
+    let (_, path, _) = resolve_executable(program).ok()?;
+    Some(command_key(&path, rest))
+}
+
+fn command_key(executable: &Path, args: &[String]) -> Vec<String> {
+    let mut key = vec![executable.to_string_lossy().into_owned()];
+    if executable == Path::new("/bin/rm") {
+        let args = match args {
+            [end, path] if end == "--" && !path.starts_with('-') => &args[1..],
+            _ => args,
+        };
+        key.extend(
+            args.iter()
+                .map(|s| s.strip_prefix("./").unwrap_or(s).to_owned()),
+        );
+    } else {
+        key.extend_from_slice(args);
+    }
+    key
+}
+
+// Review obvious destructive operations without trying to determine what
+// their operands, expansions or child processes will affect.
+fn sensitive_command<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let program = words
+        .next()
+        .and_then(|s| Path::new(s).file_name()?.to_str());
+    matches!(
+        program,
+        Some("rm" | "rmdir" | "unlink" | "truncate" | "dd" | "chmod" | "chown" | "sudo")
+    ) || program == Some("git") && matches!(words.next(), Some("reset" | "clean"))
+}
+
 struct FileOperand {
     command: FileCommand,
     options: usize,
@@ -233,12 +295,6 @@ struct FileOperand {
 }
 
 impl FileOperand {
-    fn target<'a>(&'a self, submitted: &'a str) -> &'a str {
-        self.resolved
-            .as_ref()
-            .map_or(submitted, |target| &target.path)
-    }
-
     // Only consume flags that leave the next operand as a script path.
     // Shell -c/-s and Python -c/-m, for example, change how it is interpreted.
     fn short_options(args: &[String], prefixes: &[char], allowed: &[u8]) -> usize {
@@ -249,6 +305,29 @@ impl FileOperand {
                 })
             })
             .count()
+    }
+
+    // Independent switches commute. Stable sorting preserves the order of
+    // opposing signs on the same switch, e.g. -e +e versus +e -e.
+    fn shell_options(executable: &Path, args: &[String]) -> Option<ShellOptions> {
+        if !matches!(
+            executable.to_str(),
+            Some("/bin/sh" | "/bin/bash" | "/bin/zsh")
+        ) {
+            return None;
+        }
+        let n = Self::short_options(args, &['-', '+'], b"ceflnuvx");
+        let mut flags: Vec<_> = args[..n]
+            .iter()
+            .flat_map(|arg| arg.bytes().skip(1).map(|flag| (arg.as_bytes()[0], flag)))
+            .collect();
+        flags.sort_by_key(|&(_, flag)| flag);
+        flags.dedup();
+        let terminated = matches!(&args[n..], [end, _, ..] if end == "--" || end == "-");
+        let command = flags
+            .contains(&(b'-', b'c'))
+            .then_some(n + usize::from(terminated));
+        Some(ShellOptions { flags, command })
     }
 
     // Homebrew's python3 symlink resolves to a versioned binary.
@@ -320,6 +399,8 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    review_required: bool,
+    pub(crate) denied_writes: Vec<PathBuf>,
     loopback: Option<LoopbackPolicy>,
     local_dev: Option<(Box<LocalDevPolicy>, Duration)>,
 }
@@ -329,7 +410,7 @@ impl PreparedCommand {
         root: &Path,
         argv: Vec<String>,
         policy: ExecutionPolicy,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PrepareError> {
         let program = argv.first().ok_or("Command needs an executable")?;
         let fetch = match policy {
             ExecutionPolicy::Sandbox(_) => {
@@ -361,18 +442,22 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            review_required: true,
+            denied_writes: Vec::new(),
             loopback: None,
             local_dev: None,
         })
     }
 
-    pub(crate) fn enable_broker(&mut self) -> Result<(), String> {
+    pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
         if self.policy == ExecutionPolicy::FullAccess
             || self.fetch.is_some()
             || self.loopback.is_some()
             || self.local_dev.is_some()
         {
-            return Err("http_get requires an ordinary sandboxed command".into());
+            return Err(PrepareError::Refused(
+                "http_get requires an ordinary sandboxed command".into(),
+            ));
         }
         self.broker = true;
         Ok(())
@@ -382,29 +467,31 @@ impl PreparedCommand {
         &mut self,
         rule: &LocalDevPolicy,
         timeout: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), PrepareError> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || !rule.matches(&self.argv)
             || self.broker
             || self.fetch.is_some()
             || self.loopback.is_some()
         {
-            return Err("Direct TCP requires the exact workspace-write command without a GET broker or relay".into());
+            return Err(PrepareError::Refused(
+                "Direct TCP requires the exact workspace-write command without a GET broker or relay".into(),
+            ));
         }
         self.local_dev = Some((Box::new(rule.clone()), timeout));
         Ok(())
     }
 
-    pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), String> {
+    pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), PrepareError> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.local_dev.is_some()
             || !policy.matches(&self.argv)
             || self.broker
             || self.fetch.is_some()
         {
-            return Err(
+            return Err(PrepareError::Refused(
                 "Loopback requires the exact workspace-write command without a GET broker".into(),
-            );
+            ));
         }
         self.loopback = Some(policy.clone());
         Ok(())
@@ -415,9 +502,9 @@ impl PreparedCommand {
         policy: ExecutionPolicy,
         program: &str,
         fetch: bool,
-    ) -> Result<(PathBuf, PathBuf, fs::Metadata), String> {
+    ) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
         if let ExecutionPolicy::Sandbox(_) = policy {
-            return resolve_executable(if fetch { CURL } else { program }).map_err(str::to_owned);
+            return resolve_executable(if fetch { CURL } else { program });
         }
         let path = Path::new(program);
         let mut paths = Vec::new();
@@ -472,6 +559,12 @@ impl PreparedCommand {
             }
         };
         preview.push_str(restrictions);
+        if !self.denied_writes.is_empty() {
+            preview.push_str(&format!(
+                "\nCommand writes blocked at {:?}",
+                self.denied_writes
+            ));
+        }
         if self.broker {
             preview.push_str(
                 "\nProject requests to the private HTTP(S) GET broker require separate approval.",
@@ -499,23 +592,30 @@ impl PreparedCommand {
             preview,
             evidence: json!({"executable":self.executable,"invocation":self.invocation,
                 "project_root":self.root, "working_directory":if self.fetch.is_some() { json!("private scratch") } else { json!(self.root) },
-                "restrictions":restrictions,"requested_network":permissions,"http_get_broker":self.broker,
+                "restrictions":restrictions,"denied_writes":self.denied_writes,"requested_network":permissions,"http_get_broker":self.broker,
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
         }
     }
 
-    // Only for replay comparisons. Approval, policy and execution always use
-    // the submitted argv, including any wrappers.
+    // The normalized key can trigger review or block a replay. It never
+    // substitutes for the original argv in policy, approval or execution.
     pub(crate) fn replay_identity(
         &self,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
             let args = &self.argv[program + 1..];
+            let shell = FileOperand::shell_options(executable, args);
+            let simple = shell
+                .as_ref()
+                .and_then(|options| simple_shell_key(args, options))
+                .unwrap_or_else(|| command_key(executable, args));
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
+                shell,
+                simple,
                 operand: FileOperand::parse(executable, args, &resolve),
             }
         };
@@ -561,6 +661,9 @@ impl PreparedCommand {
         let Some(prior) = prior else {
             return false;
         };
+        if prior.simple == current.simple {
+            return true;
+        }
         if argv[prior.program] != self.argv[current.program] && prior.file != current.file {
             return false;
         }
@@ -569,12 +672,21 @@ impl PreparedCommand {
         if old == new {
             return true;
         }
+        let shell_options = match (&prior.shell, &current.shell) {
+            (Some(a), Some(b)) if a.flags == b.flags => {
+                if let (Some(i), Some(j)) = (a.command, b.command) {
+                    return old[i..] == new[j..];
+                }
+                true
+            }
+            _ => false,
+        };
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
         // Only the optional terminator and file spelling may differ.
         if a.command != b.command
-            || old[..a.options] != new[..b.options]
+            || (!shell_options && old[..a.options] != new[..b.options])
             || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
             || old[a.index + 1..] != new[b.index + 1..]
         {
@@ -594,22 +706,60 @@ impl PreparedCommand {
                 .is_some_and(|path| same_file(path, &new[b.index]))
     }
 
-    // Only for replay checks. These reads still require normal approval.
-    pub(crate) fn inspection_target<'a>(&'a self, identity: &'a ReplayIdentity) -> Option<&'a str> {
+    // Only for replay checks. These reads still follow the selected approval mode.
+    pub(crate) fn inspection_targets<'a>(&'a self, identity: &'a ReplayIdentity) -> &'a [String] {
         if identity.program != 0
             || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.broker
             || self.loopback.is_some()
             || self.local_dev.is_some()
         {
-            return None;
+            return &[];
         }
-        let operand = identity.operand.as_ref()?;
-        (operand.command != FileCommand::Script)
-            .then(|| operand.target(&self.argv[1 + operand.index]))
+        match (self.executable.to_str(), &self.argv[1..]) {
+            (Some("/bin/test"), [flag, _]) if matches!(flag.as_str(), "-s" | "-f") => {
+                return &self.argv[2..];
+            }
+            (Some("/usr/bin/cmp"), [a, b]) if !a.starts_with('-') && !b.starts_with('-') => {
+                return &self.argv[1..];
+            }
+            _ => {}
+        }
+        if let Some(operand) = &identity.operand {
+            if matches!(operand.command, FileCommand::Cat | FileCommand::Grep) {
+                let target = operand
+                    .resolved
+                    .as_ref()
+                    .map_or(&self.argv[1 + operand.index], |file| &file.path);
+                return std::slice::from_ref(target);
+            }
+        }
+        &[]
     }
 
-    pub(crate) fn low_risk(&self) -> bool {
+    pub(crate) fn needs_approval(&self, auto: bool) -> bool {
+        if !auto {
+            return !self.low_risk();
+        }
+        self.review_required
+            || self.fetch.is_some()
+            || self.broker
+            || self.loopback.is_some()
+            || self.local_dev.is_some()
+    }
+
+    pub(crate) fn check_sensitive_command(&mut self, identity: &ReplayIdentity) {
+        // A literal leading program can still require review when the script
+        // is too complex for a simple replay key, e.g. "rm -f *.o".
+        let script = identity
+            .shell
+            .as_ref()
+            .and_then(|shell| self.argv.get(identity.program + 1 + shell.command?));
+        self.review_required = sensitive_command(identity.simple.iter().map(String::as_str))
+            || script.is_some_and(|s| sensitive_command(s.split_ascii_whitespace()));
+    }
+
+    fn low_risk(&self) -> bool {
         // Only fixed argument shapes for known system binaries. An absolute alias,
         // command option, filename or wrapper never qualifies for this exemption.
         !self.broker
@@ -708,7 +858,7 @@ fn wrap_sandbox(
     mode: SandboxMode,
     socket: Option<&Path>,
     loopback: Option<&loopback::Paths>,
-    direct: Option<&str>,
+    restrictions: Option<&str>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let broker = socket.map_or_else(String::new, |path| {
@@ -718,7 +868,7 @@ fn wrap_sandbox(
         )
     });
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
-    let direct = direct.unwrap_or_default();
+    let restrictions = restrictions.unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
     // absent for workspace builds and the broker's sandboxed curl client.
     let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
@@ -731,7 +881,7 @@ fn wrap_sandbox(
         scratch,
         mode,
         Path::new(HOMEBREW_ETC),
-        &format!("{broker} {relay} {direct} {tls_config}"),
+        &format!("{broker} {relay} {restrictions} {tls_config}"),
     )?;
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
     out.extend_from_slice(argv);
@@ -742,7 +892,7 @@ fn validate_project_reads(
     root: &Path,
     cancel: &Cancellation,
     deadline: Instant,
-) -> Result<(), String> {
+) -> Result<(), PrepareError> {
     // Seatbelt's subpath rules cannot distinguish an ordinary project file from
     // a hard link to outside data or .git. Reject the entire command rather than
     // trying to infer which paths an interpreter or test runner might open.
@@ -777,7 +927,7 @@ fn validate_project_reads(
             let info = fs::symlink_metadata(entry.path())
                 .map_err(|e| format!("Cannot inspect project entry: {e}"))?;
             if info.is_file() && info.nlink() != 1 {
-                return Err("Project contains a file with multiple hard links; command not run. Use an ordinary copy of the file instead".into());
+                return Err(PrepareError::Refused("Project contains a file with multiple hard links; command not run. Use an ordinary copy of the file instead".into()));
             }
             if info.is_dir() {
                 directories.push(entry.path());
@@ -1049,15 +1199,6 @@ pub(crate) fn run_command(
     Ok(result)
 }
 
-pub(crate) fn broker_get(
-    prepared: PreparedCommand,
-    cancel: &Cancellation,
-    timeout: Duration,
-) -> Result<BrokerResponse, String> {
-    let (_, reply) = capture_response(prepared, cancel, timeout, None)?;
-    reply.ok_or_else(|| "Upstream GET failed or exceeded its action limits".into())
-}
-
 pub(crate) fn capture_response(
     prepared: PreparedCommand,
     cancel: &Cancellation,
@@ -1167,6 +1308,9 @@ fn capture(
             if Instant::now() >= deadline {
                 return Ok((unexecuted("limit_reached"), Vec::new()));
             }
+            if let Err(error @ PrepareError::Refused(_)) = validation {
+                return Ok((error.result("run_command", cancel), Vec::new()));
+            }
             validation?;
             let mut argv = prepared.argv.clone();
             argv[0] = prepared
@@ -1174,6 +1318,11 @@ fn capture(
                 .to_str()
                 .ok_or("Non-UTF8 command path")?
                 .into();
+            // Enforce the literal patch refusal for the entire process tree.
+            let mut restrictions = direct.unwrap_or_default();
+            for path in &prepared.denied_writes {
+                restrictions.push_str(&format!(" (deny file-write* (literal {}))", quote(path)));
+            }
             let wrapped = wrap_sandbox(
                 root,
                 &scratch,
@@ -1181,7 +1330,7 @@ fn capture(
                 mode,
                 broker.map(|(socket, _)| socket),
                 paths.as_ref(),
-                direct.as_deref(),
+                Some(&restrictions),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -1545,6 +1694,20 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
+}
+
+#[test]
+fn replay_preserves_opposing_shell_switches() {
+    let flags = |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+        FileOperand::shell_options(Path::new("/bin/sh"), &args)
+            .unwrap()
+            .flags
+    };
+    assert_eq!(flags(&["-eu", "+e", "-c"]), flags(&["-ce", "+e", "-u"]));
+    assert_eq!(flags(&["-eu", "-e", "-c"]), flags(&["-ce", "-u"]));
+    assert_ne!(flags(&["-e", "+e", "-c"]), flags(&["+e", "-e", "-c"]));
+    assert_ne!(flags(&["-ec"]), flags(&["+e", "-c"]));
 }
 
 #[test]

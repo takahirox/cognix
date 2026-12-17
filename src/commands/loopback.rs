@@ -80,10 +80,20 @@ impl LoopbackPolicy {
         self.argv == argv
     }
 
-    pub(crate) fn check(&self, denied: &[String], ollama_port: u16) -> Result<(), String> {
+    pub(crate) fn check(
+        &self,
+        denied: &[String],
+        ollama_port: u16,
+        mut refused_ports: impl Iterator<Item = u16>,
+    ) -> Result<(), String> {
         let port = self.port.get();
         if port == 11434 || port == ollama_port {
             return Err("Loopback access to the Ollama port is prohibited".into());
+        }
+        if !matches!(self.operation, Operation::Listen) && refused_ports.any(|p| p == port) {
+            return Err(format!(
+                "Loopback TCP port {port} conflicts with a previously refused request in this session"
+            ));
         }
         // Raw TCP has no scheme. Either HTTP or HTTPS denial blocks the port.
         for origin in denied {
