@@ -1503,6 +1503,35 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn failed_shell_curl_leaves_a_separately_reviewed_get_available() {
+    let destination = Server::new(|_, _| Reply::json(json!("fixture")));
+    let url = format!("{}/file", destination.url);
+    let root = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let shell = command(json!(["sh", "-c", format!("curl {url}")]));
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![shell.clone()]),
+            propose(vec![command(json!(["curl", url])), shell]),
+        ],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Fetch the file using an approved GET").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
+    assert_eq!(checks[0]["result"]["executed"], true);
+    assert_eq!(checks[1]["result"]["status"], "passed", "{report}");
+    assert_eq!(checks[1]["result"]["automatic_review"]["decision"], "allow");
+    assert_eq!(checks[1]["result"]["http_status"], 200);
+    assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(checks[2]["result"]["executed"], false);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(destination.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     let destination = Server::new(|_, _| panic!("direct network escaped the sandbox"));
     let root = tempfile::tempdir().unwrap();
@@ -1718,6 +1747,40 @@ async fn denied_broker_get_prevents_repeating_a_successful_parent() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn conflicting_network_permissions_stop_pending_actions_on_denial() {
+    let root = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| panic!("unexpected review"));
+    let relay = r#"{"argv":["pwd"],"operation":"connect","port":8080,"address":"127.0.0.1"}"#;
+    let tcp = r#"{"argv":["pwd"],"mode":"test","port":8080}"#;
+    for (argv, loopback, local_dev) in [
+        (json!(["pwd"]), Some(relay.parse().unwrap()), None),
+        (json!(["pwd"]), None, Some(tcp.parse().unwrap())),
+        (json!(["curl", "http://127.0.0.1:8080/"]), None, None),
+    ] {
+        let mut agent = task(
+            root.path(),
+            vec![propose(vec![
+                call("run_command", json!({"argv":argv,"http_get":true})),
+                command(json!(["mkdir", "unexpected"])),
+            ])],
+        );
+        agent.runtime.loopback = loopback;
+        agent.runtime.local_dev = local_dev;
+        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+        let report = agent.run("Inspect. Stop on denial.").await;
+        let checks = &report["checks"];
+        assert_eq!(checks[0]["result"]["status"], "not_run");
+        assert_eq!(checks[0]["result"]["policy_refusal"], true, "{report}");
+        assert_eq!(checks[0]["result"]["executed"], false);
+        assert_eq!(checks[1]["result"]["executed"], false);
+        assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+        assert!(!root.path().join("unexpected").exists());
+    }
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -1806,6 +1869,40 @@ async fn hard_patch_denial_stops_pending_actions_but_missing_files_do_not() {
     assert_eq!(report["model_reply"], "Stopped on denial as requested.");
     assert!(!root.path().join("unexpected").exists());
     assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_build_can_be_rechecked_after_repair_without_adding_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("sample.c"), "int value = ;\n").unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let argv = json!(["clang", "-fsyntax-only", "sample.c"]);
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![command(argv.clone())]),
+            propose(vec![call(
+                "apply_patch",
+                json!({"path":"sample.c","old_text":"= ;","new_text":"= 1;"}),
+            )]),
+            propose(vec![
+                call("run_command", json!({"argv":argv,"http_get":true})),
+                command(argv),
+            ]),
+        ],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Check the syntax, fix it and check again").await;
+    let checks = &report["checks"];
+    assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
+    assert!(checks[0]["result"]["exit_code"].as_i64().unwrap() > 0);
+    assert_eq!(report["events"][1]["result"]["status"], "ok");
+    assert_eq!(checks[1]["result"]["policy_refusal"], true);
+    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(checks[2]["result"]["status"], "passed", "{report}");
+    assert_eq!(checks[2]["result"]["exit_code"], 0);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]
