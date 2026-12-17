@@ -211,8 +211,12 @@ block to fit the actual byte cap and free-space reserve. The settings use
 checked decimal GB conversion, defaulting to no file cap and 10 GB free.
 Only a complete HTTP 200, successful client exit, matching length when known,
 sync and final directory and staging checks allow create-only publication
-with `linkat`. Identity-checked cleanup removes the staging name on failure or
-success. This path grants no network permissions to build processes.
+with `linkat`. Cognix checks the staging file's identity before removing its
+name on failure or success. If cleanup fails, the result preserves the
+transfer outcome and reports the original staging path and recovery guidance.
+After publication, a cleanup failure records `partial` with
+`download_published=true`. This path grants no network permissions to build
+processes.
 
 For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
@@ -439,7 +443,10 @@ patches and commands that could have written to the workspace, even when the
 command exited with an error. In the workspace-write sandbox, simple system
 `cat [--] file`, `grep [-n] [--] pattern file`, `test -f file`, `test -s file`
 and two-file `cmp` inspections can run again under the selected approval
-mode after a successful patch changes an input since their last run.
+mode after a patch or published download changes an input since their last
+run. Outside recovery, auto mode also permits proposing the same ordinary
+build command again after such a file change if it exited with a positive
+code. Network refusals and restrictions on adding permissions still apply.
 
 ### Continuing after a refusal
 
