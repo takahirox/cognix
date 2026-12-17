@@ -317,9 +317,13 @@ uses a rebuilt environment with private HOME/TMP, receives null stdin, and
 inherits no application descriptors. Seatbelt protects outside file data, Git
 metadata, network and service endpoints. An exact argv entry does not turn
 project code or an interpreter into a safe inspection. Manual mode exempts
-fixed no-argument system inspections. Auto mode also exempts
-[bounded local operations](implementation.md#routine-commands-in-auto-mode).
-Any additional network capability requires approval. Changes
+fixed no-argument system inspections. In auto mode,
+[ordinary commands](implementation.md#routine-commands-in-auto-mode) run
+under the selected sandbox without a separate review, including scripts
+and builds. Selected sensitive commands and additional network capabilities
+require approval. [Refusal handling](implementation.md#continuing-after-a-refusal)
+combines enforceable permission limits, bounded replay checks and guidance
+to avoid workarounds. Changes
 outside sandbox policy fail at execution even when a reviewer approves the
 command. Command results
 preserve exit/signal and bounded output. A project command can write directly

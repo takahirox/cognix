@@ -1792,9 +1792,12 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
             .to_string()
             .contains("History compacted")
     );
-    for (i, status) in ["denied", "not_run", "not_run", "ok"].iter().enumerate() {
+    for (i, status) in ["denied", "not_run", "failed", "ok"].iter().enumerate() {
         assert_eq!(report["events"][i]["result"]["status"], *status);
     }
+    let writer = &report["events"][2]["result"];
+    assert_eq!(writer["executed"], true);
+    assert_ne!(writer["exit_code"].as_i64().unwrap(), 0);
     assert!(!root.path().join("blocked").exists());
     assert_eq!(
         fs::read_to_string(root.path().join("unrelated")).unwrap(),

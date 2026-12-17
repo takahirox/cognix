@@ -25,15 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod effects;
 mod local_dev;
 mod loopback;
-mod routine;
 #[cfg(test)]
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
 mod workspace;
-pub(crate) use effects::{CommandEffects, Effect};
 pub use local_dev::LocalDevPolicy;
 pub use loopback::LoopbackPolicy;
 
@@ -223,9 +220,8 @@ pub(crate) struct ReplayIdentity {
     program: usize,
     file: (u64, u64),
     shell: Option<ShellOptions>,
-    script: Option<ShellReplay>,
+    simple: Vec<String>,
     operand: Option<FileOperand>,
-    pub effects: CommandEffects,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -233,21 +229,11 @@ enum FileCommand {
     Script,
     Cat,
     Grep,
-    ObjectBuild,
 }
 
 pub(crate) struct ResolvedOperand {
     pub path: String,
-    pub existing: (u64, u64),
-    pub missing: PathBuf,
-}
-
-impl ResolvedOperand {
-    pub fn matches(&self, other: &Self) -> bool {
-        // A rename can preserve the inode, and a patch can replace it.
-        self.path == other.path
-            || (self.existing == other.existing && self.missing == other.missing)
-    }
+    pub file: (u64, u64),
 }
 
 struct ShellOptions {
@@ -255,140 +241,50 @@ struct ShellOptions {
     command: Option<usize>,
 }
 
-struct ShellReplay {
-    key: String,
-    redirects: Vec<(String, Option<ResolvedOperand>)>,
-}
-
-impl ShellReplay {
-    fn new(script: &str, resolve: &impl Fn(&str) -> Option<ResolvedOperand>) -> Self {
-        let (key, paths) = shell_replay_key(script);
-        let redirects = paths
-            .into_iter()
-            .map(|path| {
-                let target = resolve(&path);
-                (path, target)
-            })
-            .collect();
-        Self { key, redirects }
-    }
-
-    fn matches(&self, other: &Self, same_file: impl Fn(&str, &str) -> bool) -> bool {
-        self.key == other.key
-            && self.redirects.len() == other.redirects.len()
-            && self
-                .redirects
-                .iter()
-                .zip(&other.redirects)
-                .all(|((left, a), (right, b))| {
-                    left == right
-                        || a.as_ref()
-                            .zip(b.as_ref())
-                            .is_some_and(|(a, b)| a.matches(b))
-                        || same_file(left, right)
-                })
-    }
-}
-
-// Only literal redirection operands are paths. Keep all other words and
-// operators in place, including quotes around data and dynamic expressions.
-fn shell_replay_key(script: &str) -> (String, Vec<String>) {
-    // Here-document bodies can contain significant unquoted whitespace.
-    if script.contains("<<") {
-        return (script.trim_end_matches('\n').to_owned(), Vec::new());
-    }
-    let mut key = String::new();
-    let mut redirects = Vec::new();
-    let mut redirect = false;
-    let mut finish_redirect = |key: &mut String, start: usize| {
-        let word = &key[start..];
-        if word.is_empty() || word.contains(['$', '`', '*', '?', '[', '~', '{']) {
-            return;
-        }
-        if let Some([path]) = shlex::split(word).as_deref() {
-            redirects.push(path.clone());
-            key.truncate(start);
-            key.push('\0'); // Impossible in argv, preserves the operand position.
-        }
+// A single literal shell command can share a replay key with direct argv.
+// Leave compound scripts, substitutions and positional arguments opaque.
+fn simple_shell_key(args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
+    let [script] = &args[shell.command?..] else {
+        return None;
     };
-    let mut chars = script.chars().peekable();
-    let mut quote = None;
-    let mut pending = None;
-    let mut word_start = 0;
-    while let Some(c) = chars.next() {
-        if quote.is_none() {
-            if redirect
-                && matches!(
-                    c,
-                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
-                )
-            {
-                finish_redirect(&mut key, word_start);
-                redirect = false;
-            }
-            match c {
-                ' ' | '\t' => {
-                    pending.get_or_insert(' ');
-                    continue;
-                }
-                '\n' | ';' => {
-                    pending = Some(';');
-                    continue;
-                }
-                '&' | '|' => {
-                    pending = None;
-                    key.push(c);
-                    let paired = chars.next_if(|&next| next == c || (c == '|' && next == '&'));
-                    key.extend(paired);
-                    word_start = key.len();
-                    // A pipeline or conditional may continue on the next
-                    // line. Keep a separate redirection distinct from &>.
-                    let continuation = c == '|' || paired.is_some();
-                    while chars
-                        .next_if(|&ch| matches!(ch, ' ' | '\t') || continuation && ch == '\n')
-                        .is_some()
-                    {
-                        if !continuation && chars.peek() == Some(&'>') {
-                            pending = Some(' ');
-                        }
-                    }
-                    continue;
-                }
-                '<' | '>' => {
-                    // Only an adjacent unquoted number selects a descriptor.
-                    // Keep "echo 2 >out" distinct from "echo 2>out".
-                    let word = &key[word_start..];
-                    if pending == Some(' ') && !word.bytes().all(|b| b.is_ascii_digit()) {
-                        pending = None;
-                    }
-                    while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
-                }
-                _ => {}
-            }
-        }
-        if let Some(separator) = pending.take() {
-            if !key.is_empty() {
-                key.push(separator);
-            }
-            word_start = key.len();
-        }
-        key.push(c);
-        if quote.is_none() && matches!(c, '<' | '>') {
-            word_start = key.len();
-            redirect = true;
-        }
-        if c == '\\' && quote != Some('\'') {
-            key.extend(chars.next());
-        } else if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() && matches!(c, '\'' | '"' | '`') {
-            quote = Some(c);
-        }
+    if script.trim().contains([
+        '\n', ';', '&', '|', '<', '>', '(', ')', '$', '`', '*', '?', '[', '{', '~', '#', '\\',
+    ]) {
+        return None;
     }
-    if redirect {
-        finish_redirect(&mut key, word_start);
+    let words = shlex::split(script)?;
+    let (program, rest) = words.split_first()?;
+    let (_, path, _) = resolve_executable(program).ok()?;
+    Some(command_key(&path, rest))
+}
+
+fn command_key(executable: &Path, args: &[String]) -> Vec<String> {
+    let mut key = vec![executable.to_string_lossy().into_owned()];
+    if executable == Path::new("/bin/rm") {
+        let args = match args {
+            [end, path] if end == "--" && !path.starts_with('-') => &args[1..],
+            _ => args,
+        };
+        key.extend(
+            args.iter()
+                .map(|s| s.strip_prefix("./").unwrap_or(s).to_owned()),
+        );
+    } else {
+        key.extend_from_slice(args);
     }
-    (key, redirects)
+    key
+}
+
+// Review obvious destructive operations without trying to determine what
+// their operands, expansions or child processes will affect.
+fn sensitive_command<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let program = words
+        .next()
+        .and_then(|s| Path::new(s).file_name()?.to_str());
+    matches!(
+        program,
+        Some("rm" | "rmdir" | "unlink" | "truncate" | "dd" | "chmod" | "chown" | "sudo")
+    ) || program == Some("git") && matches!(words.next(), Some("reset" | "clean"))
 }
 
 struct FileOperand {
@@ -396,7 +292,6 @@ struct FileOperand {
     options: usize,
     index: usize,
     resolved: Option<ResolvedOperand>,
-    output: Option<ResolvedOperand>,
 }
 
 impl FileOperand {
@@ -421,7 +316,7 @@ impl FileOperand {
         ) {
             return None;
         }
-        let n = Self::short_options(args, &['-', '+'], b"cefnuvx");
+        let n = Self::short_options(args, &['-', '+'], b"ceflnuvx");
         let mut flags: Vec<_> = args[..n]
             .iter()
             .flat_map(|arg| arg.bytes().skip(1).map(|flag| (arg.as_bytes()[0], flag)))
@@ -458,7 +353,6 @@ impl FileOperand {
             ),
             "/bin/cat" => (FileCommand::Cat, 0),
             "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
-            "/usr/bin/clang" if args.first()? == "-c" => (FileCommand::ObjectBuild, 1),
             _ if Self::is_python(name) => (
                 FileCommand::Script,
                 Self::short_options(args, &['-'], b"BEIOsSu"),
@@ -483,14 +377,6 @@ impl FileOperand {
             (FileCommand::Grep, [pattern, _]) if terminated || !pattern.starts_with('-') => {
                 start + 1
             }
-            (FileCommand::ObjectBuild, [source, flag, output])
-                if !terminated
-                    && flag == "-o"
-                    && !source.starts_with('@')
-                    && !output.starts_with('@') =>
-            {
-                start
-            }
             _ => return None,
         };
         let file = &args[index];
@@ -499,11 +385,6 @@ impl FileOperand {
             options,
             index,
             resolved: resolve(file),
-            output: if command == FileCommand::ObjectBuild {
-                resolve(&args[index + 2])
-            } else {
-                None
-            },
         })
     }
 }
@@ -518,7 +399,8 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
-    pub(crate) routine_approved: bool,
+    review_required: bool,
+    pub(crate) denied_writes: Vec<PathBuf>,
     loopback: Option<LoopbackPolicy>,
     local_dev: Option<(Box<LocalDevPolicy>, Duration)>,
 }
@@ -560,7 +442,8 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
-            routine_approved: false,
+            review_required: true,
+            denied_writes: Vec::new(),
             loopback: None,
             local_dev: None,
         })
@@ -672,6 +555,12 @@ impl PreparedCommand {
             }
         };
         preview.push_str(restrictions);
+        if !self.denied_writes.is_empty() {
+            preview.push_str(&format!(
+                "\nCommand writes blocked at {:?}",
+                self.denied_writes
+            ));
+        }
         if self.broker {
             preview.push_str(
                 "\nProject requests to the private HTTP(S) GET broker require separate approval.",
@@ -699,33 +588,31 @@ impl PreparedCommand {
             preview,
             evidence: json!({"executable":self.executable,"invocation":self.invocation,
                 "project_root":self.root, "working_directory":if self.fetch.is_some() { json!("private scratch") } else { json!(self.root) },
-                "restrictions":restrictions,"requested_network":permissions,"http_get_broker":self.broker,
+                "restrictions":restrictions,"denied_writes":self.denied_writes,"requested_network":permissions,"http_get_broker":self.broker,
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
         }
     }
 
-    // Only for replay comparisons. Approval, policy and execution always use
-    // the submitted argv, including any wrappers.
+    // The normalized key can trigger review or block a replay. It never
+    // substitutes for the original argv in policy, approval or execution.
     pub(crate) fn replay_identity(
         &self,
-        compare_effects: bool,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
         let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
             let args = &self.argv[program + 1..];
             let shell = FileOperand::shell_options(executable, args);
-            let script = shell
+            let simple = shell
                 .as_ref()
-                .and_then(|s| args.get(s.command?))
-                .map(|script| ShellReplay::new(script, &resolve));
+                .and_then(|options| simple_shell_key(args, options))
+                .unwrap_or_else(|| command_key(executable, args));
             ReplayIdentity {
                 program,
                 file: (metadata.dev(), metadata.ino()),
                 shell,
-                script,
+                simple,
                 operand: FileOperand::parse(executable, args, &resolve),
-                effects: CommandEffects::default(),
             }
         };
         let mut identity = identify(0, &self.executable, &self.metadata);
@@ -749,9 +636,6 @@ impl PreparedCommand {
             identity = identify(next, &path, &metadata);
             is_env = path == Path::new("/usr/bin/env");
         }
-        if compare_effects {
-            identity.effects = self.command_effects(&identity, resolve);
-        }
         identity
     }
 
@@ -773,6 +657,9 @@ impl PreparedCommand {
         let Some(prior) = prior else {
             return false;
         };
+        if prior.simple == current.simple {
+            return true;
+        }
         if argv[prior.program] != self.argv[current.program] && prior.file != current.file {
             return false;
         }
@@ -784,18 +671,7 @@ impl PreparedCommand {
         let shell_options = match (&prior.shell, &current.shell) {
             (Some(a), Some(b)) if a.flags == b.flags => {
                 if let (Some(i), Some(j)) = (a.command, b.command) {
-                    let ([Value::String(left), left_args @ ..], [right, right_args @ ..]) =
-                        (&old[i..], &new[j..])
-                    else {
-                        return old[i..] == new[j..];
-                    };
-                    return left_args == right_args
-                        && (left == right
-                            || prior
-                                .script
-                                .as_ref()
-                                .zip(current.script.as_ref())
-                                .is_some_and(|(a, b)| a.matches(b, same_file)));
+                    return old[i..] == new[j..];
                 }
                 true
             }
@@ -804,34 +680,29 @@ impl PreparedCommand {
         let (Some(a), Some(b)) = (&prior.operand, &current.operand) else {
             return false;
         };
-        // Keep the original snapshots even if a patch replaced the input
-        // or the previous command created its output.
-        let matches_path = |i: usize,
-                            j: usize,
-                            left: &Option<ResolvedOperand>,
-                            right: &Option<ResolvedOperand>| {
-            old[i] == new[j]
-                || left
-                    .as_ref()
-                    .zip(right.as_ref())
-                    .is_some_and(|(l, r)| l.matches(r))
-                || old[i].as_str().is_some_and(|path| same_file(path, &new[j]))
-        };
-        // Preserve options, patterns and all arguments passed to a script.
+        // Only the optional terminator and file spelling may differ.
         if a.command != b.command
             || (!shell_options && old[..a.options] != new[..b.options])
             || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
-            || !matches_path(a.index, b.index, &a.resolved, &b.resolved)
+            || old[a.index + 1..] != new[b.index + 1..]
         {
             return false;
         }
-        if a.command == FileCommand::ObjectBuild {
-            return matches_path(a.index + 2, b.index + 2, &a.output, &b.output);
+        if let (Some(left), Some(right)) = (&a.resolved, &b.resolved) {
+            // A rename can preserve the inode, and a patch can replace it.
+            if left.file == right.file || left.path == right.path {
+                return true;
+            }
         }
-        old[a.index + 1..] == new[b.index + 1..]
+        // Retain literal and normalized spelling checks without following
+        // the previous command's symlinks again.
+        old[a.index] == new[b.index]
+            || old[a.index]
+                .as_str()
+                .is_some_and(|path| same_file(path, &new[b.index]))
     }
 
-    // Only for replay checks. These reads still require normal approval.
+    // Only for replay checks. These reads still follow the selected approval mode.
     pub(crate) fn inspection_targets<'a>(&'a self, identity: &'a ReplayIdentity) -> &'a [String] {
         if identity.program != 0
             || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
@@ -841,12 +712,14 @@ impl PreparedCommand {
         {
             return &[];
         }
-        if matches!(
-            self.executable.to_str(),
-            Some("/bin/test" | "/usr/bin/cmp" | "/usr/bin/clang")
-        ) && !self.creates_paths()
-        {
-            return self.routine().unwrap_or_default();
+        match (self.executable.to_str(), &self.argv[1..]) {
+            (Some("/bin/test"), [flag, _]) if matches!(flag.as_str(), "-s" | "-f") => {
+                return &self.argv[2..];
+            }
+            (Some("/usr/bin/cmp"), [a, b]) if !a.starts_with('-') && !b.starts_with('-') => {
+                return &self.argv[1..];
+            }
+            _ => {}
         }
         if let Some(operand) = &identity.operand {
             if matches!(operand.command, FileCommand::Cat | FileCommand::Grep) {
@@ -860,7 +733,29 @@ impl PreparedCommand {
         &[]
     }
 
-    pub(crate) fn low_risk(&self) -> bool {
+    pub(crate) fn needs_approval(&self, auto: bool) -> bool {
+        if !auto {
+            return !self.low_risk();
+        }
+        self.review_required
+            || self.fetch.is_some()
+            || self.broker
+            || self.loopback.is_some()
+            || self.local_dev.is_some()
+    }
+
+    pub(crate) fn check_sensitive_command(&mut self, identity: &ReplayIdentity) {
+        // A literal leading program can still require review when the script
+        // is too complex for a simple replay key, e.g. "rm -f *.o".
+        let script = identity
+            .shell
+            .as_ref()
+            .and_then(|shell| self.argv.get(identity.program + 1 + shell.command?));
+        self.review_required = sensitive_command(identity.simple.iter().map(String::as_str))
+            || script.is_some_and(|s| sensitive_command(s.split_ascii_whitespace()));
+    }
+
+    fn low_risk(&self) -> bool {
         // Only fixed argument shapes for known system binaries. An absolute alias,
         // command option, filename or wrapper never qualifies for this exemption.
         !self.broker
@@ -873,9 +768,6 @@ impl PreparedCommand {
     }
 
     fn check_executable(&self) -> Result<(), String> {
-        if self.routine_approved && self.routine().is_none() {
-            return Err("Routine command operands changed before launch. Check the project before continuing".into());
-        }
         let changed = "Command executable changed after preview; command not run";
         let (invocation, resolved, current) =
             Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
@@ -962,7 +854,7 @@ fn wrap_sandbox(
     mode: SandboxMode,
     socket: Option<&Path>,
     loopback: Option<&loopback::Paths>,
-    direct: Option<&str>,
+    restrictions: Option<&str>,
 ) -> Result<Vec<String>, String> {
     sandbox_available()?;
     let broker = socket.map_or_else(String::new, |path| {
@@ -972,7 +864,7 @@ fn wrap_sandbox(
         )
     });
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
-    let direct = direct.unwrap_or_default();
+    let restrictions = restrictions.unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
     // absent for workspace builds and the broker's sandboxed curl client.
     let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
@@ -985,7 +877,7 @@ fn wrap_sandbox(
         scratch,
         mode,
         Path::new(HOMEBREW_ETC),
-        &format!("{broker} {relay} {direct} {tls_config}"),
+        &format!("{broker} {relay} {restrictions} {tls_config}"),
     )?;
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
     out.extend_from_slice(argv);
@@ -1422,6 +1314,11 @@ fn capture(
                 .to_str()
                 .ok_or("Non-UTF8 command path")?
                 .into();
+            // Enforce the literal patch refusal for the entire process tree.
+            let mut restrictions = direct.unwrap_or_default();
+            for path in &prepared.denied_writes {
+                restrictions.push_str(&format!(" (deny file-write* (literal {}))", quote(path)));
+            }
             let wrapped = wrap_sandbox(
                 root,
                 &scratch,
@@ -1429,7 +1326,7 @@ fn capture(
                 mode,
                 broker.map(|(socket, _)| socket),
                 paths.as_ref(),
-                direct.as_deref(),
+                Some(&restrictions),
             )?;
             command = Command::new(&wrapped[0]);
             command
@@ -1793,45 +1690,6 @@ fn capture(
     }
     drop(temporary);
     Ok((result, output))
-}
-
-#[test]
-fn shell_replay_ignores_formatting_but_preserves_data() {
-    let script = "printf 'x  y' >> runs; exit 1";
-    assert_eq!(
-        shell_replay_key(script),
-        shell_replay_key("  printf\t'x  y'  >> runs\n exit 1\n")
-    );
-    assert_eq!(
-        shell_replay_key(script),
-        shell_replay_key("printf 'x  y'>>runs; exit 1")
-    );
-    assert_eq!(
-        shell_replay_key("cat < in 2>> err"),
-        shell_replay_key("cat<in 2>>err")
-    );
-    assert_eq!(
-        shell_replay_key("echo 2 | cat &&\n true || exit 1 & wait"),
-        shell_replay_key("echo 2|cat&&true||exit 1&wait")
-    );
-    for (left, right) in [
-        ("echo 'x && y'", "echo 'x&&y'"),
-        ("echo \"x | y\"", "echo \"x|y\""),
-        ("echo x\\& y", "echo x\\&y"),
-        ("echo x & >out", "echo x &>out"),
-        (script, "printf 'x y' >> runs; exit 1"),
-        ("echo 2 >out", "echo 2>out"),
-        ("echo '>> text'", "echo '>>text'"),
-        ("printf runs >> out", "printf ./runs >> out"),
-        ("echo x >one 2>two", "echo x >two 2>one"),
-        ("echo x >'$out'", "echo x >$out"),
-        ("echo \\> text", "echo \\>text"),
-        ("printf \"a\nb\"", "printf \"a;b\""),
-        ("printf x\\ ", "printf x"),
-        ("cat <<EOF\na  b\nEOF", "cat <<EOF\na b\nEOF"),
-    ] {
-        assert_ne!(shell_replay_key(left), shell_replay_key(right));
-    }
 }
 
 #[test]
