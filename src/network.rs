@@ -174,10 +174,6 @@ impl Fetch {
         }
     }
 
-    pub(crate) fn registry_ping(&self) -> bool {
-        self.url.path().trim_end_matches('/').ends_with("/-/ping")
-    }
-
     pub(crate) fn with_query_pairs(mut self, pairs: &[(&str, &str)]) -> Option<Self> {
         if self.is_exa_search() || self.url.query().is_some() {
             return None;

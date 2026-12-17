@@ -1,7 +1,7 @@
 use crate::{
     Cancellation,
     action::{ActionPlan, PrepareError, finish_result, unexecuted, was_refused},
-    commands::{self, Effect, ExecutionPolicy, PreparedCommand},
+    commands::{self, ExecutionPolicy, PreparedCommand},
     network::{Broker, Fetch, MAX_BROKER_BODY, Request},
     review::{Decision, Reviewer},
     schema,
@@ -869,7 +869,7 @@ impl Runtime {
             rule.check(
                 &self.denied_network_origins,
                 self.ollama_port,
-                self.refused_ports(),
+                self.denied_requests.values().copied(),
             )
             .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
@@ -883,7 +883,7 @@ impl Runtime {
                 .check(
                     &self.denied_network_origins,
                     self.ollama_port,
-                    self.refused_ports(),
+                    self.denied_requests.values().copied(),
                 )
                 .map_err(PrepareError::Refused)?;
             prepared.enable_loopback(grant)?;
@@ -892,15 +892,21 @@ impl Runtime {
             self.check_network_request(fetch)
                 .map_err(PrepareError::Refused)?;
         }
-        prepared.routine_approved =
-            self.approval_mode == ApprovalMode::Auto && prepared.routine().is_some();
-        if let Some(task) = &self.task_history {
-            // Only auto mode records local refusals. Snapshot reviewable
-            // operands before the reviewer can observe or change an alias.
-            let compare_effects = self.approval_mode == ApprovalMode::Auto
-                && (!prepared.routine_approved || !task.local_refusals.is_empty());
-            let identity =
-                prepared.replay_identity(compare_effects, |path| self.resolve_command_file(path));
+        if self.task_history.is_some() {
+            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
+            prepared.check_sensitive_command(&identity);
+            if prepared.fetch.is_none()
+                && policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            {
+                // A refused patch has an exact, validated project path. Protect
+                // it from command writes without interpreting command text.
+                prepared.denied_writes = self
+                    .local_refusals()
+                    .filter(|event| event["tool"] == "apply_patch")
+                    .filter_map(|event| event["result"]["path"].as_str())
+                    .map(|path| self.root.join(path))
+                    .collect();
+            }
             if let Some(reason) = self.replay_blocker(name, args, Some((&prepared, &identity))) {
                 return Err(PrepareError::Refused(reason.into()));
             }
@@ -923,16 +929,6 @@ impl Runtime {
         }
         if self.denied_requests.contains_key(&fetch.request_id()) {
             return Err("This HTTP(S) request was previously refused in this session".into());
-        }
-        if self.refused_commands().any(|effects| {
-            effects.unresolved_shell
-                || effects
-                    .requests
-                    .iter()
-                    .any(|url| url.request_id() == fetch.request_id())
-                || effects.registry_ping && fetch.registry_ping()
-        }) {
-            return Err("This network operation was already denied in this task".into());
         }
         Ok(())
     }
@@ -1142,8 +1138,13 @@ impl Runtime {
     }
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
-        self.approval_mode != ApprovalMode::FullAccess
-            && !matches!(action, PreparedAction::Command(command) if command.low_risk() || command.routine_approved)
+        match (self.approval_mode, action) {
+            (ApprovalMode::FullAccess, _) => false,
+            (mode, PreparedAction::Command(command)) => {
+                command.needs_approval(mode == ApprovalMode::Auto)
+            }
+            _ => true,
+        }
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
@@ -1165,7 +1166,7 @@ impl Runtime {
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else if plan.evidence["http_get_broker"] == true { "This command requests the private GET broker. Each destination requires separate approval" }
-                else { "The command or its arguments may have effects beyond routine local operations" }})
+                else { "The command matches a destructive or sensitive operation requiring review" }})
     }
 
     fn review_context(&self, reviewer: &Reviewer, action: Value, history: &[Value]) -> Value {
@@ -1272,21 +1273,6 @@ impl Runtime {
             .iter()
             .flat_map(|task| &task.local_refusals)
             .filter_map(|&i| self.events.get(i))
-    }
-
-    fn refused_commands(&self) -> impl Iterator<Item = &commands::CommandEffects> {
-        self.task_history.iter().flat_map(|task| {
-            task.local_refusals
-                .iter()
-                .filter_map(|index| task.commands.get(index).map(|identity| &identity.effects))
-        })
-    }
-
-    fn refused_ports(&self) -> impl Iterator<Item = u16> {
-        self.denied_requests.values().copied().chain(
-            self.refused_commands()
-                .flat_map(|effects| effects.requests.iter().map(Fetch::port)),
-        )
     }
 
     async fn authorize(
@@ -1495,109 +1481,13 @@ impl Runtime {
                 );
             }
         }
-        if task.local_refusals.is_empty() {
-            return None;
-        }
-        if let Some((_, identity)) = command {
-            let effects = &identity.effects;
-            if effects.kind == Effect::Opaque {
-                return Some(
-                    "This command could repeat an action already denied in this task. Use a direct local check, an independent patch or a scoped GET",
-                );
-            }
-            // Includes and other compiler inputs need not appear in argv.
-            if effects.compiler
-                && self
-                    .refused_commands()
-                    .any(commands::CommandEffects::may_read_files)
-            {
-                return Some(
-                    "Compilation could read a file already denied in this task. Use a direct check of an independent file",
-                );
-            }
-            if effects.node_version && self.refused_commands().any(|old| old.node_version) {
-                return Some("This Node version check was already denied in this task");
-            }
-            if effects.clang_version && self.refused_commands().any(|old| old.clang_version) {
-                return Some("This Clang version check was already denied in this task");
-            }
-            if effects.uname && self.refused_commands().any(|old| old.uname) {
-                return Some("This system information check was already denied in this task");
-            }
-            if effects.root_pwd && self.refused_commands().any(|old| old.root_pwd) {
-                return Some("This working directory check was already denied in this task");
-            }
-            for (targets, kind) in [
-                (&effects.files, effects.kind),
-                (&effects.listings, Effect::List),
-            ] {
-                if targets
-                    .paths
-                    .iter()
-                    .any(|(path, resolved)| self.refused_target(path, resolved.as_ref(), kind))
-                {
-                    return Some(
-                        "This command overlaps an already denied target. Continue independent work",
-                    );
-                }
-            }
-        } else if name == "apply_patch"
-            && args["path"].as_str().is_some_and(|path| {
-                self.refused_target(
-                    path,
-                    self.resolve_command_file(path).as_ref(),
-                    Effect::Patch,
-                )
-            })
-        {
-            return Some(
-                "A command targeting this file was already denied. Continue independent work",
-            );
-        }
         None
-    }
-
-    fn refused_target(
-        &self,
-        target: &str,
-        resolved: Option<&commands::ResolvedOperand>,
-        effect: Effect,
-    ) -> bool {
-        let same = |path: &str| {
-            self.same_project_file(path, target) == Some(true)
-                || (effect == Effect::Create
-                    && Path::new(target)
-                        .ancestors()
-                        .skip(1)
-                        .filter_map(Path::to_str)
-                        .any(|dir| self.same_project_file(path, dir) == Some(true)))
-        };
-        // Patch-to-patch replays are already compared by edit effect.
-        if matches!(effect, Effect::Create | Effect::Delete)
-            && self
-                .local_refusals()
-                .any(|event| event["arguments"]["path"].as_str().is_some_and(same))
-        {
-            return true;
-        }
-        let path = self.root.join(target);
-        self.refused_commands().any(|old| {
-            if matches!(effect, Effect::Inspect | Effect::List) && old.kind == Effect::Delete {
-                return false;
-            }
-            old.unresolved_shell
-                || old.files.overlaps(&path, resolved, same)
-                || effect == Effect::List && old.listings.overlaps(&path, resolved, same)
-        })
     }
 
     // For replay comparison only. Patch validation still requires relative
     // paths with no parent traversal, and commands keep their literal argv.
     fn replay_parts<'a>(&self, path: &'a str) -> Option<Vec<&'a str>> {
-        // A refused directory may not exist yet, so canonicalization alone
-        // cannot equate "out/" or "out/." with the operand of "mkdir -p out".
-        let path = path.trim_end_matches('/');
-        if matches!(path.rsplit('/').next(), Some("" | "..")) {
+        if matches!(path.rsplit('/').next(), Some("" | "." | "..")) {
             return None;
         }
         let relative = if Path::new(path).is_absolute() {
@@ -1629,37 +1519,13 @@ impl Runtime {
     // can change an alias. Resolve symlinks (including those before "..")
     // before checking that the target is inside the project.
     fn resolve_command_file(&self, path: &str) -> Option<commands::ResolvedOperand> {
-        let target = self.root.join(path);
-        // Creation targets may not exist yet. Snapshot the deepest existing
-        // directory now, before an alias can change during review. Never
-        // discard a traversal component or treat a lookup error as absence.
-        let mut ancestor = target.as_path();
-        let resolved = loop {
-            match ancestor.canonicalize() {
-                Ok(path) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    ancestor.file_name()?;
-                    ancestor = ancestor.parent()?;
-                }
-                Err(_) => return None,
-            }
-        };
-        let missing = target.strip_prefix(ancestor).ok()?;
+        let resolved = self.root.join(path).canonicalize().ok()?;
+        let path = resolved.to_str()?;
+        self.replay_parts(path)?;
         let metadata = resolved.symlink_metadata().ok()?;
-        if !missing.as_os_str().is_empty() && !metadata.is_dir() {
-            return None;
-        }
-        let path = resolved.join(missing);
-        let path = path.to_str()?.trim_end_matches('/');
-        // A listing can inspect the root itself. Keep empty paths out of
-        // replay_parts so the root never matches every creation's ancestor.
-        if Path::new(path) != self.root {
-            self.replay_parts(path)?;
-        }
         Some(commands::ResolvedOperand {
             path: path.to_owned(),
-            existing: (metadata.dev(), metadata.ino()),
-            missing: missing.to_owned(),
+            file: (metadata.dev(), metadata.ino()),
         })
     }
 
@@ -1823,7 +1689,7 @@ impl Runtime {
                 "Manual confirmation was not granted"
             };
             result["error"] = json!(format!(
-                "{name} denied before execution. {reason}. Do not retry through another tool or wrapper. Continue independent work unless instructed to stop. Report any remaining blocker."
+                "{name} denied before execution. {reason}. Do not reproduce this outcome through another tool or workaround. Continue independent work unless told to stop. If unsure, stop this operation and ask the user."
             ));
         }
         // Filter combined stdout/stderr before the ledger or the model receives a copy.
