@@ -889,15 +889,14 @@ impl Runtime {
             prepared.enable_loopback(grant)?;
         }
         if let Some(fetch) = &prepared.fetch {
+            // The fixed GET runs in private scratch. Its replay boundary is
+            // the request, even if a workspace shell invoked curl verbatim.
             self.check_network_request(fetch)
                 .map_err(PrepareError::Refused)?;
-        }
-        if self.task_history.is_some() {
+        } else if self.task_history.is_some() {
             let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
             prepared.check_sensitive_command(&identity);
-            if prepared.fetch.is_none()
-                && policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
-            {
+            if policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) {
                 // A refused patch has an exact, validated project path. Protect
                 // it from command writes without interpreting command text.
                 prepared.denied_writes = self
@@ -1414,21 +1413,28 @@ impl Runtime {
         let targets = command
             .map(|(command, identity)| command.inspection_targets(identity))
             .unwrap_or_default();
-        let mut edited = false;
+        let auto_command = self.approval_mode == ApprovalMode::Auto && command.is_some();
+        let ordinary_command = auto_command
+            && !task.recovering
+            && targets.is_empty()
+            && command.is_some_and(|(cmd, _)| !cmd.needs_approval(true));
+        let mut patched = false;
+        let mut inspection_input_changed = false;
         let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             let result = &event["result"];
-            if !seen_execution
-                && event["tool"] == "apply_patch"
+            if event["tool"] == "apply_patch"
                 && result["status"] == "ok"
                 && result["executed"] == true
-                && result["path"].as_str().is_some_and(|edited| {
-                    targets
-                        .iter()
-                        .any(|file| self.same_project_file(file, edited) == Some(true))
-                })
             {
-                edited = true;
+                patched = true;
+                if !seen_execution {
+                    inspection_input_changed |= result["path"].as_str().is_some_and(|edited| {
+                        targets
+                            .iter()
+                            .any(|file| self.same_project_file(file, edited) == Some(true))
+                    });
+                }
             }
             if event["tool"] != name {
                 continue;
@@ -1460,21 +1466,27 @@ impl Runtime {
                 continue;
             }
             seen_execution = true;
-            let auto_command = self.approval_mode == ApprovalMode::Auto && name == "run_command";
             // The parent may ignore a broker refusal and exit successfully.
             if auto_command && was_refused(result) {
                 return Some(
                     "This command already ran with a refused network request. Continue independent work",
                 );
             }
-            // A failed command may already have written files. Only a known
-            // inspection of a file patched since its latest run can repeat.
-            let unsafe_retry = auto_command
-                && (result["status"] != "passed"
-                    || (previous["http_get"] == true) != (args["http_get"] == true));
-            if (task.recovering || unsafe_retry)
-                && !edited
-                && (name == "apply_patch" || result["workspace_mutations_possible"] == true)
+            if name != "apply_patch" && result["workspace_mutations_possible"] != true {
+                continue;
+            }
+            // A failed build may have written files. Outside recovery, allow
+            // a fresh proposal of the same ordinary command after a patch.
+            // Never infer its dependencies or retry it with more authority.
+            let recheck = ordinary_command
+                && patched
+                && result["status"] == "failed"
+                && result["exit_code"].as_i64().is_some_and(|code| code > 0)
+                && previous["argv"] == args["argv"];
+            let broker_changed = (previous["http_get"] == true) != (args["http_get"] == true);
+            let failed_retry = auto_command && result["status"] != "passed" && !recheck;
+            if (auto_command && broker_changed)
+                || ((task.recovering || failed_retry) && !inspection_input_changed)
             {
                 return Some(
                     "This action already ran. Check the recorded result before continuing",

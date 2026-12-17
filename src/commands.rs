@@ -449,13 +449,15 @@ impl PreparedCommand {
         })
     }
 
-    pub(crate) fn enable_broker(&mut self) -> Result<(), String> {
+    pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
         if self.policy == ExecutionPolicy::FullAccess
             || self.fetch.is_some()
             || self.loopback.is_some()
             || self.local_dev.is_some()
         {
-            return Err("http_get requires an ordinary sandboxed command".into());
+            return Err(PrepareError::Refused(
+                "http_get requires an ordinary sandboxed command".into(),
+            ));
         }
         self.broker = true;
         Ok(())
@@ -465,29 +467,31 @@ impl PreparedCommand {
         &mut self,
         rule: &LocalDevPolicy,
         timeout: Duration,
-    ) -> Result<(), String> {
+    ) -> Result<(), PrepareError> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || !rule.matches(&self.argv)
             || self.broker
             || self.fetch.is_some()
             || self.loopback.is_some()
         {
-            return Err("Direct TCP requires the exact workspace-write command without a GET broker or relay".into());
+            return Err(PrepareError::Refused(
+                "Direct TCP requires the exact workspace-write command without a GET broker or relay".into(),
+            ));
         }
         self.local_dev = Some((Box::new(rule.clone()), timeout));
         Ok(())
     }
 
-    pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), String> {
+    pub(crate) fn enable_loopback(&mut self, policy: &LoopbackPolicy) -> Result<(), PrepareError> {
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || self.local_dev.is_some()
             || !policy.matches(&self.argv)
             || self.broker
             || self.fetch.is_some()
         {
-            return Err(
+            return Err(PrepareError::Refused(
                 "Loopback requires the exact workspace-write command without a GET broker".into(),
-            );
+            ));
         }
         self.loopback = Some(policy.clone());
         Ok(())
