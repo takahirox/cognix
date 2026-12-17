@@ -32,12 +32,12 @@ impl<P: Provider> Agent<P> {
                 "The command sandbox keeps the project read-only and permits scratch writes. Project edits use apply_patch."
             }
             (_, SandboxMode::WorkspaceWrite) => {
-                "The command sandbox permits live project and scratch writes, plus sandboxed child processes for builds/tests. Use apply_patch for precise edits."
+                "The command sandbox permits live project and scratch writes, plus sandboxed child processes for builds/tests. Use apply_patch for precise edits. To download a file before a build, propose [\"curl\",\"-o\",\"new/filename\",URL] with an existing project directory and no http_get."
             }
         };
         system.push_str(&format!("\n{permissions}"));
         if runtime.approval_mode != ApprovalMode::FullAccess {
-            system.push_str(" Direct network is blocked by default. For a needed one-time GET propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Never rerun a failed command to add permissions.");
+            system.push_str(" Direct network is blocked by default. For a readable page propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Never rerun a failed command to add permissions.");
         }
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));

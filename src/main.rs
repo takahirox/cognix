@@ -111,6 +111,11 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
         }
     }
     runtime.sandbox_mode = args.sandbox_mode;
+    runtime.download = args.download;
+    runtime.download_progress = |bytes, total| match total {
+        Some(total) => show(&format!("Downloading {bytes} / {total} bytes")),
+        None => show(&format!("Downloading {bytes} bytes")),
+    };
     runtime.denied_network_origins = args.deny_network.clone();
     runtime.loopback = args.allow_loopback.take();
     runtime.local_dev = args.allow_local_dev.take();

@@ -36,6 +36,43 @@ impl ResponseHead<'_> {
         self.fields.split(|&byte| byte == b'\n')
     }
 
+    pub(crate) fn download_length(&self) -> Result<Option<u64>, String> {
+        let mut length = None;
+        let mut chunked = false;
+        for line in self.lines().filter(|line| !line.is_empty()) {
+            let mut parts = line.splitn(2, |&b| b == b':');
+            let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
+                return Err("Malformed download header".into());
+            };
+            if name.is_empty() || name.iter().any(u8::is_ascii_whitespace) {
+                return Err("Malformed download header name".into());
+            }
+            if name.eq_ignore_ascii_case(b"content-length") {
+                let value = value.trim_ascii();
+                if length.is_some() || !value.iter().all(u8::is_ascii_digit) {
+                    return Err("Invalid or duplicate Content-Length".into());
+                }
+                length = Some(
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or("Invalid Content-Length")?,
+                );
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                if chunked || !value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+                    return Err("Unsupported download transfer encoding".into());
+                }
+                chunked = true;
+            } else if name.eq_ignore_ascii_case(b"content-range") {
+                return Err("Refusing a partial download".into());
+            }
+        }
+        if chunked && length.is_some() {
+            return Err("Ambiguous download length".into());
+        }
+        Ok(length)
+    }
+
     pub(crate) fn is_successful_html(&self) -> bool {
         (200..300).contains(&self.status) && self.has_html_content_type()
     }
@@ -102,10 +139,13 @@ fn valid_url_characters(url: &str) -> bool {
 
 impl Fetch {
     pub(crate) fn from_argv(argv: &[String]) -> Result<Option<Self>, String> {
-        // Only this literal form requests network access. Other clients and curl
+        // Only these literal forms request network access. Other clients and curl
         // options retain the default-deny subprocess sandbox.
         match argv {
             [curl, url] if matches!(curl.as_str(), "curl" | CURL) && !url.starts_with('-') => {
+                Self::parse(url).map(Some)
+            }
+            [curl, flag, _, url] if matches!(curl.as_str(), "curl" | CURL) && flag == "-o" => {
                 Self::parse(url).map(Some)
             }
             _ => Ok(None),
@@ -225,6 +265,18 @@ impl Fetch {
         .into_iter()
         .map(str::to_owned)
         .collect()
+    }
+
+    pub(crate) fn download_args(&self) -> Vec<String> {
+        let mut args = self.args();
+        // Keep diagnostics out of the header pipe and trailers out of the file.
+        args.retain(|arg| !matches!(arg.as_str(), "--include" | "--fail" | "--show-error"));
+        args.extend([
+            "--no-buffer".into(),
+            "--dump-header".into(),
+            "/dev/fd/2".into(),
+        ]);
+        args
     }
 
     pub(crate) fn broker_args(&self, header_from_stdin: bool) -> Vec<String> {

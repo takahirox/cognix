@@ -4,6 +4,7 @@ use crate::{
     commands::runtime_can_read,
     network::deny_origin,
     provider::{DEFAULT_NUM_PREDICT, DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
+    runtime::DownloadLimits,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind, parser::ValueSource};
 use serde::Deserialize;
@@ -45,6 +46,8 @@ struct Config {
     approval_mode: Option<ApprovalMode>,
     sandbox_mode: Option<SandboxMode>,
     deny_network: Option<Vec<String>>,
+    #[serde(default)]
+    download: DownloadLimits,
     ollama_url: Option<String>,
     max_steps: Option<usize>,
     num_ctx: Option<usize>,
@@ -101,6 +104,8 @@ impl Config {
                 + 1;
             let detail = if e.message().starts_with("unknown field") {
                 "unknown field"
+            } else if e.message().starts_with("download limit overflows bytes") {
+                "download limit is too large to represent in bytes"
             } else if e.message().starts_with("invalid type") {
                 "invalid type"
             } else if e.message().starts_with("unknown variant") {
@@ -184,6 +189,8 @@ pub struct Args {
     #[arg(skip)]
     pub deny_network: Vec<String>,
     #[arg(skip)]
+    pub download: DownloadLimits,
+    #[arg(skip)]
     pub brave_api_key: Option<String>,
     #[arg(skip)]
     pub overridden_brave_api_key: Option<String>,
@@ -262,6 +269,7 @@ impl Args {
                 "--allow-loopback or --allow-local-dev requires workspace-write with manual or auto approval",
             ));
         }
+        args.download = config.download;
         args.deny_network = config.deny_network.unwrap_or_default();
         if use_config("ollama_url") {
             args.ollama_url = config.ollama_url.unwrap_or(args.ollama_url);
@@ -295,5 +303,46 @@ impl Args {
 
     pub fn reviewer_model(&self) -> &str {
         self.review_model.as_deref().unwrap_or(&self.model)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn download_defaults_and_checked_decimal_gb() {
+    use serde_json::json;
+    for (settings, maximum, reserve) in [
+        ("", None, 10_000_000_000_u64),
+        ("[download]\nmax_size_gb = 0", None, 10_000_000_000),
+        ("download = { min_free_disk_gb = 1 }", None, 1_000_000_000),
+        (
+            "[download]\nmax_size_gb = 2\nmin_free_disk_gb = 0",
+            Some(2_000_000_000_u64),
+            0,
+        ),
+    ] {
+        let limits = toml::from_str::<Config>(settings).unwrap().download;
+        assert_eq!(
+            json!(limits),
+            json!({"max_size_bytes":maximum,"min_free_disk_bytes":reserve})
+        );
+    }
+    for bad in [
+        "download = []",
+        "download = [0, 0]",
+        "[[download]]\nmax_size_gb = 1",
+    ] {
+        assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
+    }
+    for bad in [
+        "max_size_gb = -1",
+        "min_free_disk_gb = 0.5",
+        "max_size_gb = 18446744074",
+        "min_free_disk_gb = 18446744074",
+        "max_size_mb = 1",
+    ] {
+        assert!(
+            toml::from_str::<Config>(&format!("[download]\n{bad}")).is_err(),
+            "{bad}"
+        );
     }
 }
