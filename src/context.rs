@@ -2,7 +2,7 @@
 use crate::{Error, provider::Usage};
 use serde_json::{Value, json};
 
-const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, repeat completed work or retry a denial.";
+const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, replay completed side effects or retry a denial. You may request fresh checks.";
 const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
 
 // Estimate serialized JSON including arguments and escaping. Allow extra framing for

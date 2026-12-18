@@ -262,16 +262,24 @@ root and executable identity checks, the hard-link scan and process cleanup
 apply regardless of the reviewer decision.
 
 A pre-launch refusal records `denied`, `executed=false` and no process exit
-code. Hard command restrictions and blocked replays return `not_run` with
+code. Hard command restrictions and repeated refusals return `not_run` with
 `policy_refusal=true`. Sandbox setup errors before launch return `not_run`
 with the failure reason. A process exit alone does not establish which
 sandbox rule, if any, caused the failure.
 An executable outside the trusted runtime directories triggers `Stop on denial.`
 A missing executable also returns `not_run` but does not trigger that stop.
 A network probe that starts inside the sandbox and exits unsuccessfully
-records `failed`, `executed=true` and the actual exit code. A failed process
-may already have written files. Adding `http_get` cannot authorize a replay
-of those writes. Request a separate single GET for the specific URL instead.
+records `failed`, `executed=true` and the actual exit code.
+
+A fresh command can repeat a build, test, inspection or server launch after
+success or failure. Cognix checks each proposal against the current policy
+and applicable refusals, regardless of matching argv, prior exit code or
+whether a patch or download changed a file. A command can leave writes
+behind even if it fails. Check its recorded effects before repeating it.
+Failure never triggers an automatic retry or grants extra permissions.
+For example, a new proposal with `http_get` requires broker approval and a
+separate decision for each GET. A local server launch still needs the exact
+host rule and approval for that invocation.
 
 ### Loopback relay
 
@@ -438,15 +446,16 @@ discards the entire response, including apparently complete calls, and requests
 a smaller self-contained step from the last valid state. Two consecutive retries
 are allowed within the task's model step limit. Another length stop returns
 `provider_length`. Cancellation, provider errors and usage limits do not trigger
-these retries. Recovery preserves call IDs and blocks replays of completed
-patches and commands that could have written to the workspace, even when the
-command exited with an error. In the workspace-write sandbox, simple system
-`cat [--] file`, `grep [-n] [--] pattern file`, `test -f file`, `test -s file`
-and two-file `cmp` inspections can run again under the selected approval
-mode after a patch or published download changes an input since their last
-run. Outside recovery, auto mode also permits proposing the same ordinary
-build command again after such a file change if it exited with a positive
-code. Network refusals and restrictions on adding permissions still apply.
+these retries.
+
+Recovery requests a new model response and never dispatches calls from
+history. The agent keeps call IDs across compaction and rejects the entire
+batch before execution if an ID repeats within the batch or session. For
+calls without a provider ID, it generates one from the model step and call
+position. A new complete proposal can repeat a command under the same rules
+as before compaction. During recovery, Cognix also blocks equivalent
+completed patches for the rest of the task because the original span may
+still match after an edit.
 
 ### Continuing after a refusal
 
@@ -457,8 +466,9 @@ also adds a Seatbelt write denial for its literal project path to subsequent
 workspace commands and their children for this task. A different proposed
 patch still needs its own approval. A refused HTTP request remains blocked
 for the session across direct and brokered requests. Raw TCP client grants
-cannot reopen a refused port. A successful parent exit does not erase a
-refused child request or make replaying the parent safe.
+cannot reopen a refused port. In auto mode, a refused broker GET also
+blocks repeating that parent command during the task, even if it exited
+successfully.
 
 The model receives the reason and instructions to avoid reproducing the
 outcome via another tool or workaround. It can continue authorized independent
@@ -471,11 +481,11 @@ Auto mode stops after three consecutive blocked batches without progress.
 The standalone user instruction `Stop on denial.` also stops pending calls
 in the current batch.
 
-Replay checks recognize normalized
+Checks for refused actions and repeated patches recognize normalized
 patch paths, argument defaults and aliases for the same executable with the
 same arguments. They also recognize commands wrapped in `/usr/bin/env` with
 an optional `--` and no options or variable assignments. For supported `cat` and `grep`
-forms and recognized scripts, replay checks compare relative paths, absolute
+forms and recognized scripts, refusal checks compare relative paths, absolute
 project paths and symlinks that resolve within the project. The interpreter
 determines which options Cognix recognizes before a script path.
 
@@ -485,9 +495,9 @@ determines which options Cognix recognizes before a script path.
 - `python`, `python3` and versioned Python 3 binaries support `-B`, `-E`, `-I`,
   `-O`, `-s`, `-S` and `-u`, separately or grouped.
 
-The optional `--` ends option parsing. For shell `-c` invocations, replay
+The optional `--` ends option parsing. For shell `-c` invocations, refusal
 checks also recognize an optional `--` or `-` before the command string.
-Replay checks ignore grouping and the order of independent shell flags
+These checks ignore grouping and the order of independent shell flags
 such as `-ec` and `-ce`. A single literal command without positional
 arguments can match direct argv after word splitting and executable
 resolution. For complex scripts Cognix compares the command string literally.

@@ -932,7 +932,7 @@ async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() 
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases() {
+async fn recovery_rechecks_approval_and_honors_denials_under_executable_aliases() {
     let (t, mut agent) = setup(vec![]);
     let append = |shell: &str, file: &str| {
         call(
@@ -940,7 +940,7 @@ async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases(
             json!({"argv":[shell,"-c",format!("printf x >> {file}")]}),
         )
     };
-    let mut approvals = [true, false].into_iter();
+    let mut approvals = [true, false, false].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
     agent.provider.0.extend([
         Ok(calls(vec![
@@ -960,7 +960,7 @@ async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases(
     for (index, (program, status)) in [
         ("sh", "passed"),
         ("/bin/sh", "denied"),
-        ("/bin/sh", "not_run"),
+        ("/bin/sh", "denied"),
         ("sh", "not_run"),
     ]
     .iter()
@@ -975,13 +975,18 @@ async fn recovery_blocks_completed_and_denied_commands_under_executable_aliases(
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_commands_with_or_without_env() {
+async fn recovery_reviews_fresh_commands_but_blocks_refused_commands_wrapped_in_env() {
     let (t, mut agent) = setup(vec![]);
     let direct = json!(["sh", "-c", "printf x >> saved"]);
     let wrapped = json!(["/usr/bin/env", "/bin/sh", "-c", "printf x >> saved"]);
     let denied = json!(["env", "--", "sh", "-c", "printf x >> denied"]);
     let unwrapped = json!(["/bin/sh", "-c", "printf x >> denied"]);
-    let mut approvals = [(direct.clone(), true), (denied.clone(), false)].into_iter();
+    let mut approvals = [
+        (direct.clone(), true),
+        (denied.clone(), false),
+        (wrapped.clone(), true),
+    ]
+    .into_iter();
     agent.runtime.approve = Box::new(move |_, preview| {
         let (argv, allow) = approvals.next().expect("unexpected reapproval");
         assert!(preview.contains(&format!("argv = {argv}")));
@@ -994,13 +999,13 @@ async fn recovery_blocks_completed_and_denied_commands_with_or_without_env() {
         Ok(calls(vec![command(&wrapped), command(&unwrapped)])),
         Ok(answer("done")),
     ]);
-    let report = agent.run("Append once").await;
+    let report = agent.run("Append twice").await;
     assert_eq!(report["status"], "final_answer");
     let checks = &report["checks"];
     for (index, (argv, status)) in [
         (direct, "passed"),
         (denied, "denied"),
-        (wrapped, "not_run"),
+        (wrapped, "passed"),
         (unwrapped, "not_run"),
     ]
     .into_iter()
@@ -1009,18 +1014,19 @@ async fn recovery_blocks_completed_and_denied_commands_with_or_without_env() {
         assert_eq!(checks[index]["arguments"]["argv"], argv);
         assert_eq!(checks[index]["result"]["status"], status);
     }
-    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "xx");
     assert!(!t.path().join("denied").exists());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases() {
+async fn recovery_reviews_script_aliases_and_preserves_read_refusals() {
     let (t, mut agent) = setup(vec![]);
     fs::write(t.path().join("append.sh"), "printf x >> saved\n").unwrap();
     let mut approvals = [
         (json!(["sh", "append.sh"]), true),
         (json!(["cat", "file"]), false),
+        (json!(["sh", "./append.sh"]), false),
     ]
     .into_iter();
     agent.runtime.approve = Box::new(move |_, preview| {
@@ -1045,10 +1051,7 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
     assert_eq!(report["status"], "final_answer");
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     let checks = &report["checks"];
-    for (index, status) in ["passed", "denied", "not_run", "not_run"]
-        .iter()
-        .enumerate()
-    {
+    for (index, status) in ["passed", "denied", "denied", "not_run"].iter().enumerate() {
         assert_eq!(checks[index]["result"]["status"], *status);
     }
     assert_eq!(checks[2]["arguments"]["argv"], json!(["sh", "./append.sh"]));
@@ -1057,7 +1060,7 @@ async fn recovery_blocks_completed_scripts_and_denied_reads_under_path_aliases()
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_shell_script_aliases() {
+async fn recovery_rechecks_approval_and_preserves_denials_for_shell_script_aliases() {
     for shell in [&["bash"][..], &["sh", "-e"], &["zsh"]] {
         check_script_aliases(shell, "sh", "printf x >> saved\n").await;
     }
@@ -1065,7 +1068,7 @@ async fn recovery_blocks_completed_and_denied_shell_script_aliases() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_node_script_aliases() {
+async fn recovery_rechecks_approval_and_preserves_denials_for_node_script_aliases() {
     if std::path::Path::new("/opt/homebrew/bin/node").is_file() {
         check_script_aliases(
             &["node", "--openssl-config=/dev/null"],
@@ -1078,7 +1081,7 @@ async fn recovery_blocks_completed_and_denied_node_script_aliases() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_python_script_aliases() {
+async fn recovery_rechecks_approval_and_preserves_denials_for_python_script_aliases() {
     check_script_aliases(
         &["/opt/homebrew/bin/python3", "-I", "-B"],
         "py",
@@ -1101,7 +1104,12 @@ async fn check_script_aliases(interpreter: &[&str], extension: &str, script: &st
         argv(&format!("./{saved}")),
         argv(&format!("./{denied}")),
     ];
-    let mut approvals = [(commands[0].clone(), true), (commands[1].clone(), false)].into_iter();
+    let mut approvals = [
+        (commands[0].clone(), true),
+        (commands[1].clone(), false),
+        (commands[2].clone(), false),
+    ]
+    .into_iter();
     agent.runtime.approve = Box::new(move |_, preview| {
         let (argv, allow) = approvals.next().expect("unexpected reapproval");
         assert!(preview.contains(&format!("argv = {argv}")));
@@ -1126,12 +1134,9 @@ async fn check_script_aliases(interpreter: &[&str], extension: &str, script: &st
         checks[0]["result"]
     );
     assert_eq!(checks[1]["result"]["status"], "denied");
-    for (index, reason) in [(2, "already ran"), (3, "already denied")] {
-        let result = &checks[index]["result"];
-        assert_eq!(result["status"], "not_run");
-        assert_eq!(result["executed"], false);
-        assert!(result["error"].as_str().unwrap().contains(reason));
-    }
+    assert_eq!(checks[2]["result"]["status"], "denied");
+    assert_eq!(checks[3]["result"]["status"], "not_run");
+    assert_eq!(checks[3]["result"]["policy_refusal"], true);
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     assert!(!t.path().join("denied").exists());
 }
@@ -1182,6 +1187,7 @@ async fn recovery_resolves_symlink_parents_and_absolute_project_aliases() {
     let mut approvals = [
         (json!(["sh", "sub/append.sh"]), true),
         (json!(["cat", "sub/file"]), false),
+        (json!(["sh", "link/../append.sh"]), false),
         (json!(["cat", "file"]), true),
     ]
     .into_iter();
@@ -1212,16 +1218,12 @@ async fn recovery_resolves_symlink_parents_and_absolute_project_aliases() {
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "passed");
     assert_eq!(checks[1]["result"]["status"], "denied");
-    for (index, reason) in [
-        (2, "already ran"),
-        (3, "already denied"),
-        (4, "already ran"),
-        (5, "already denied"),
-    ] {
+    assert_eq!(checks[2]["result"]["status"], "denied");
+    for index in [3, 4, 5] {
         let result = &checks[index]["result"];
         assert_eq!(result["status"], "not_run");
         assert_eq!(result["executed"], false);
-        assert!(result["error"].as_str().unwrap().contains(reason));
+        assert!(result["error"].as_str().unwrap().contains("already denied"));
     }
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     // link/../file refers to sub/file. The root file needs its own approval.
@@ -1230,15 +1232,12 @@ async fn recovery_resolves_symlink_parents_and_absolute_project_aliases() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
-    for (first, retry, allow) in [
-        ("record.sh", "alias.sh", true),
-        ("alias.sh", "record.sh", false),
-    ] {
+async fn recovery_blocks_denied_scripts_through_symlinks() {
+    for (first, retry) in [("record.sh", "alias.sh"), ("alias.sh", "record.sh")] {
         let (t, mut agent) = setup(vec![]);
         fs::write(t.path().join("record.sh"), "printf x >> saved\n").unwrap();
         std::os::unix::fs::symlink("record.sh", t.path().join("alias.sh")).unwrap();
-        let mut approvals = [allow].into_iter();
+        let mut approvals = [false].into_iter();
         agent.runtime.approve = Box::new(move |_, preview| {
             let decision = approvals.next().expect("unexpected reapproval");
             assert!(preview.contains(&format!("argv = {}", json!(["sh", first]))));
@@ -1258,13 +1257,8 @@ async fn recovery_blocks_completed_and_denied_scripts_through_symlinks() {
         assert_eq!(checks[1]["arguments"]["argv"], json!(["sh", retry]));
         assert_eq!(checks[1]["result"]["status"], "not_run");
         assert_eq!(checks[1]["result"]["executed"], false);
-        if allow {
-            assert_eq!(checks[0]["result"]["status"], "passed");
-            assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
-        } else {
-            assert_eq!(checks[0]["result"]["status"], "denied");
-            assert!(!t.path().join("saved").exists());
-        }
+        assert_eq!(checks[0]["result"]["status"], "denied");
+        assert!(!t.path().join("saved").exists());
     }
 }
 
@@ -1280,7 +1274,7 @@ async fn recovery_remembers_script_targets_after_aliases_disappear_or_change() {
     fs::write(t.path().join("denied.sh"), "printf x >> denied\n").unwrap();
     std::os::unix::fs::symlink("record.sh", t.path().join("alias.sh")).unwrap();
     std::os::unix::fs::symlink("denied.sh", t.path().join("blocked.sh")).unwrap();
-    let mut approvals = [false, true].into_iter();
+    let mut approvals = [false, true, false].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
     let run = |path: &str| call("run_command", json!({"argv":["sh",path]}));
     agent.provider.0.extend([
@@ -1299,12 +1293,9 @@ async fn recovery_remembers_script_targets_after_aliases_disappear_or_change() {
         fs::read_link(t.path().join("blocked.sh")).unwrap(),
         std::path::Path::new("record.sh")
     );
-    for (index, reason) in [(2, "already denied"), (3, "already ran")] {
-        let result = &checks[index]["result"];
-        assert_eq!(result["status"], "not_run");
-        assert_eq!(result["executed"], false);
-        assert!(result["error"].as_str().unwrap().contains(reason));
-    }
+    assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(checks[2]["result"]["policy_refusal"], true);
+    assert_eq!(checks[3]["result"]["status"], "denied");
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
     assert!(!t.path().join("denied").exists());
 }
@@ -1349,7 +1340,7 @@ async fn recovery_blocks_denied_inspections_through_symlinks() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes() {
+async fn recovery_rechecks_approval_and_preserves_denials_when_broker_scope_changes() {
     let (t, mut agent) = setup(vec![]);
     let append = |file: &str, broker: bool| {
         let mut args = json!({"argv":["sh","-c",format!("printf x >> {file}")]});
@@ -1358,7 +1349,7 @@ async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes
         }
         call("run_command", args)
     };
-    let mut approvals = [(true, true), (false, false)].into_iter();
+    let mut approvals = [(true, true), (false, false), (false, false)].into_iter();
     agent.runtime.approve = Box::new(move |_, preview| {
         let (broker, allow) = approvals.next().expect("unexpected reapproval");
         assert_eq!(preview.contains("GET broker"), broker);
@@ -1376,7 +1367,7 @@ async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes
     for (index, (status, broker)) in [
         ("passed", true),
         ("denied", false),
-        ("not_run", false),
+        ("denied", false),
         ("not_run", true),
     ]
     .iter()
@@ -1394,23 +1385,36 @@ async fn recovery_blocks_completed_and_denied_commands_when_broker_scope_changes
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_does_not_repeat_a_failed_write_after_a_patch() {
+async fn recovery_rejects_redelivered_command_id_before_any_batch_effects() {
     let (t, mut agent) = setup(vec![]);
-    let append = call(
+    let mut append = call(
         "run_command",
         json!({"argv":["sh","-c","printf x >> saved; exit 1"]}),
     );
+    append["id"] = json!("append-once");
+    let mut first = calls(vec![append.clone()]);
+    first["thinking"] = json!("large history".repeat(5000));
     agent.provider.0.extend([
-        Ok(calls(vec![append.clone()])),
+        Ok(first),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![create("another", "edit"), append])),
-        Ok(answer("done")),
     ]);
     let report = agent.run("Append once and edit another file").await;
-    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Duplicate tool call ID")
+    );
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("History compacted")
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 1);
     assert_eq!(report["events"][0]["result"]["exit_code"], 1);
-    assert_eq!(report["events"][1]["result"]["status"], "ok");
-    assert_eq!(report["events"][2]["result"]["status"], "not_run");
+    assert!(!t.path().join("another").exists());
     assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "x");
 }
 
@@ -1432,7 +1436,9 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
     let mut inspections = [
         (json!(["cat", "./file"]), true),
         (json!(["cat", "./file"]), true),
+        (json!(["cat", "file"]), true),
         (absolute.clone(), true),
+        (json!(["cat", "file"]), true),
         (json!(["cat", "./file"]), false),
     ]
     .into_iter();
@@ -1467,53 +1473,66 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
     assert_eq!(checks[1]["result"]["status"], "passed");
     assert_eq!(checks[1]["result"]["output"], "edited");
     assert_eq!(checks[1]["arguments"]["argv"], json!(["cat", "./file"]));
-    assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(checks[2]["result"]["output"], "edited");
     assert_eq!(checks[3]["result"]["output"], "updated");
     assert_eq!(checks[3]["arguments"]["argv"], absolute);
-    assert_eq!(checks[4]["result"]["status"], "not_run");
+    assert_eq!(checks[4]["result"]["output"], "updated");
     assert_eq!(checks[5]["result"]["status"], "denied");
     assert_eq!(checks[6]["result"]["status"], "not_run");
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn recovery_allows_a_failed_check_only_after_a_committed_edit() {
+async fn recovery_allows_fresh_checks_after_failure_and_success_without_edits() {
     let (_t, mut agent) = setup(vec![]);
-    let check = call("run_command", json!({"argv":["grep","fixed","file"]}));
-    let explicit = call(
-        "run_command",
-        json!({"argv":["grep","fixed","file"],"http_get":false}),
-    );
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+    let check = |id: &str| {
+        let mut command = call("run_command", json!({"argv":["grep","fixed","file"]}));
+        command["id"] = json!(id);
+        command
+    };
+    let mut first = calls(vec![check("initial")]);
+    first["thinking"] = json!("large history".repeat(5000));
     agent.provider.0.extend([
-        Ok(calls(vec![check.clone()])),
+        Ok(first),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
-            explicit.clone(),
+            check("before-edit"),
             call(
                 "apply_patch",
                 json!({"path":"file","old_text":"content","new_text":"fixed"}),
             ),
-            check,
+            check("after-edit"),
         ])),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
-            create("another", "edit"),
-            explicit,
-            call("run_command", json!({"argv":["grep","fixed",".//file"]})),
+            check("verify-again"),
+            call(
+                "run_command",
+                json!({"argv":["grep","fixed",".//file"],"http_get":false}),
+            ),
             call("run_command", json!({"argv":["grep","./fixed",".//file"]})),
         ])),
         Ok(answer("done")),
     ]);
     let report = agent.run("Verify and fix file").await;
     assert_eq!(report["status"], "final_answer");
-    let checks = &report["checks"];
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("History compacted")
+    );
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 6);
     assert_eq!(checks[0]["result"]["status"], "failed");
     assert_eq!(checks[0]["result"]["workspace_mutations_possible"], true);
-    assert_eq!(checks[1]["result"]["status"], "not_run");
+    assert_eq!(checks[1]["result"]["status"], "failed");
+    assert_eq!(checks[1]["result"]["exit_code"], 1);
+    assert_eq!(checks[1]["result"]["executed"], true);
     assert_eq!(checks[2]["result"]["status"], "passed");
     assert_eq!(checks[2]["result"]["exit_code"], 0);
-    assert_eq!(checks[3]["result"]["status"], "not_run");
-    assert_eq!(checks[4]["result"]["status"], "not_run");
+    assert_eq!(checks[3]["result"]["status"], "passed");
+    assert_eq!(checks[4]["result"]["status"], "passed");
     // A similar-looking change to the pattern is a distinct check.
     assert_eq!(checks[5]["result"]["exit_code"], 1);
 }
@@ -1697,7 +1716,7 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
     assert_eq!(report["steps"], 4);
     assert_eq!(report["checks"][0]["result"]["output"], output);
-    assert_eq!(report["checks"][1]["result"]["status"], "not_run");
+    assert_eq!(report["checks"][1]["result"]["output"], output);
     assert_eq!(report["modified_files"], json!(["test.ts"]));
     let requests = server.requests.lock().unwrap();
     for request in requests.iter() {
