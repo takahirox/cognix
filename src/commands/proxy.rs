@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, broadcast, mpsc},
     time::timeout,
 };
 
@@ -191,11 +191,7 @@ pub(crate) enum Transport {
     Proxy,
     TcpRelay,
 }
-pub(crate) struct Event(
-    pub Destination,
-    pub Transport,
-    pub oneshot::Sender<Decision>,
-);
+pub(crate) struct Event(pub Destination, pub Transport);
 
 pub(crate) struct Policy {
     pub connections: Arc<Mutex<crate::runtime::Connections>>,
@@ -254,22 +250,45 @@ impl Policy {
         if let Some(reason) = refusal {
             return Err((StatusCode::FORBIDDEN, reason));
         }
-        let known = self.connections.lock().unwrap().known(dest, transport);
-        let decision = match known {
-            Some(decision) => decision,
-            None => {
-                let (reply, answer) = oneshot::channel();
-                self.events
-                    .send(Event(dest.clone(), transport, reply))
-                    .await
-                    .map_err(|_| UPSTREAM)?;
-                answer.await.map_err(|_| UPSTREAM)?
-            }
-        };
-        decision.map_err(|reason| (StatusCode::FORBIDDEN, reason))?;
+        self.decision(dest, transport).await?;
         timeout(Duration::from_secs(15), self.connect(dest))
             .await
             .unwrap_or(Err(TIMEOUT))
+    }
+
+    pub(crate) async fn decision(
+        &self,
+        dest: &Destination,
+        transport: Transport,
+    ) -> Result<(), Failure> {
+        let mut permit: Option<mpsc::Permit<'_, Event>> = None;
+        let mut answer = loop {
+            {
+                let mut connections = self.connections.lock().unwrap();
+                if let Some(decision) = connections.known(dest, transport) {
+                    return decision.map_err(|reason| (StatusCode::FORBIDDEN, reason));
+                }
+                if let Some(reply) = connections.pending.get(dest) {
+                    // Another request may have queued the review while we waited.
+                    drop(permit);
+                    break reply.subscribe();
+                }
+                if let Some(permit) = permit {
+                    let (reply, answer) = broadcast::channel(1);
+                    connections.pending.insert(dest.clone(), reply);
+                    permit.send(Event(dest.clone(), transport));
+                    break answer;
+                }
+            }
+            // Reserve outside the lock, then recheck before registering a new
+            // review so cancellation cannot strand waiters without an event.
+            permit = Some(self.events.reserve().await.map_err(|_| UPSTREAM)?);
+        };
+        answer
+            .recv()
+            .await
+            .map_err(|_| UPSTREAM)?
+            .map_err(|reason| (StatusCode::FORBIDDEN, reason))
     }
 
     async fn resolve(&self, dest: &Destination) -> Result<Vec<SocketAddr>, Failure> {

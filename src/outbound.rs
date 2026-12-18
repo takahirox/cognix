@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 
 #[derive(Default)]
 pub(super) struct Permissions {
@@ -97,6 +97,7 @@ pub(crate) struct Connections {
     grants: HashMap<Destination, Grant>,
     session: HashSet<Destination>,
     pub(crate) blocked: HashSet<Destination>,
+    pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
     report_truncated: bool,
@@ -114,7 +115,6 @@ impl Drop for Job {
 
 struct Review {
     dest: Destination,
-    reply: oneshot::Sender<proxy::Decision>,
     plan: ActionPlan,
 }
 
@@ -249,6 +249,67 @@ fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destinatio
     assert!(!can_retry(&connections));
 }
 
+#[test]
+fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
+    use std::task::{Context, Poll, Waker};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = ActionPlan {
+        kind: "command",
+        path: None,
+        preview: "test command".into(),
+        evidence: json!({}),
+    };
+    let a = Destination::parse("a.test:443", None).unwrap();
+    let b = Destination::parse("b.test:443", None).unwrap();
+    for allowed in [false, true] {
+        let mut runtime =
+            Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+        let (sender, events) = mpsc::channel(4);
+        let mut job = Job {
+            cancel: Cancellation::default(),
+            lifetime: Cancellation::default(),
+            worker: None,
+            events,
+            connections: Arc::default(),
+            session: false,
+        };
+        let policy = Policy {
+            connections: job.connections.clone(),
+            addresses: Default::default(),
+            lookups: Arc::default(),
+            events: sender,
+            lifetime: job.lifetime.clone(),
+            ollama: 11434,
+            fixtures: HashMap::new(),
+        };
+        // Poll each request to its wait point in order, with no scheduling races.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(policy.decision(&a, Transport::Proxy));
+        let mut other = Box::pin(policy.decision(&b, Transport::Proxy));
+        let mut second = Box::pin(policy.decision(&a, Transport::Proxy));
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let event = job.events.try_recv().unwrap();
+        let review = runtime.proxy_event(&job, event, &parent).unwrap();
+        assert_eq!(review.dest, a);
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        runtime.decide(&job, review, allowed, None);
+        let event = job.events.try_recv().unwrap();
+        let pending = runtime.proxy_event(&job, event, &parent).unwrap();
+        assert_eq!(pending.dest, b);
+        let expected = if allowed {
+            Ok(())
+        } else {
+            Err((hyper::StatusCode::FORBIDDEN, proxy::BLOCKED))
+        };
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(expected));
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(expected));
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        assert!(job.events.is_empty());
+    }
+}
+
 impl Job {
     fn finish(mut self) -> Result<Value, String> {
         let mut result = self
@@ -337,16 +398,15 @@ impl Runtime {
     fn proxy_event(
         &self,
         job: &Job,
-        Event(dest, transport, reply): Event,
+        Event(dest, transport): Event,
         parent: &ActionPlan,
     ) -> Option<Review> {
-        if job.lifetime.is_canceled() || reply.is_closed() {
-            return None;
-        }
-        // Concurrent requests can have queued before the first decision.
-        if let Some(decision) = job.connections.lock().unwrap().known(&dest, transport) {
-            let _ = reply.send(decision);
-            return None;
+        {
+            let mut connections = job.connections.lock().unwrap();
+            if job.lifetime.is_canceled() || connections.pending[&dest].receiver_count() == 0 {
+                connections.pending.remove(&dest);
+                return None;
+            }
         }
         let duration = if job.session {
             SESSION
@@ -363,12 +423,13 @@ impl Runtime {
             ),
             evidence: json!({"requested_network":scope,"parent":parent.evidence}),
         };
-        Some(Review { dest, reply, plan })
+        Some(Review { dest, plan })
     }
 
     fn decide(&mut self, job: &Job, review: Review, allowed: bool, audit: Option<Value>) {
-        let Review { dest, reply, plan } = review;
+        let Review { dest, plan } = review;
         let mut connections = job.connections.lock().unwrap();
+        let reply = connections.pending.remove(&dest).unwrap();
         if job.lifetime.is_canceled() {
             connections.record(
                 json!({"scope":plan.evidence["requested_network"],"status":"stopped",
