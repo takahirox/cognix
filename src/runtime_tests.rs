@@ -839,11 +839,11 @@ fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn recovery_compares_only_supported_file_operands() {
+fn command_refusals_compare_only_supported_file_operands() {
     let project = tempfile::tempdir().unwrap();
     let mut runtime = Runtime::new(
         project.path(),
-        Box::new(|_, _| panic!("unexpected approval")),
+        Box::new(|_, _| false),
         Cancellation::default(),
     )
     .unwrap();
@@ -853,39 +853,31 @@ fn recovery_compares_only_supported_file_operands() {
     let script = runtime.root.join("task.sh");
     let file = runtime.root.join("file");
     runtime.begin_task(false);
-    // Seed the ledger through preparation without spawning a shell.
-    for (argv, status, executed) in [
-        (json!(["sh", "task.sh", "arg"]), "passed", true),
-        (json!(["sh", "-ec", "--", "exit 1", "arg"]), "failed", true),
-        (json!(["cat", "--", "file"]), "denied", false),
-        (json!(["grep", "-n", "text", "file"]), "denied", false),
+    for argv in [
+        json!(["sh", "task.sh", "arg"]),
+        json!(["sh", "-ec", "--", "exit 1", "arg"]),
+        json!(["cat", "--", "file"]),
+        json!(["grep", "-n", "text", "file"]),
     ] {
-        let args = json!({"argv":argv});
-        runtime.prepare("run_command", &args).unwrap();
-        runtime.record_result(
-            "run_command",
-            args,
-            json!({
-                "status":status, "executed":executed, "workspace_mutations_possible":true
-            }),
-        );
+        let result = runtime.execute("run_command", json!({"argv":argv}));
+        assert_eq!(result["status"], "denied", "{argv}");
     }
-    runtime.mark_recovery();
-    for (argv, reason) in [
-        (json!(["sh", "--", "task.sh", "arg"]), "already ran"),
-        (json!(["env", "--", "sh", script, "arg"]), "already ran"),
-        (json!(["sh", "-ec", "exit 1", "arg"]), "already ran"),
-        (json!(["sh", "-ec", "-", "exit 1", "arg"]), "already ran"),
-        (json!(["cat", "./file"]), "already denied"),
-        (json!(["cat", "--", file]), "already denied"),
-        (
-            json!(["grep", "-n", "--", "text", "sub/../file"]),
-            "already denied",
-        ),
+    runtime.approve = Box::new(|_, _| panic!("unexpected reapproval"));
+    for argv in [
+        json!(["sh", "--", "task.sh", "arg"]),
+        json!(["env", "--", "sh", script, "arg"]),
+        json!(["sh", "-ec", "exit 1", "arg"]),
+        json!(["sh", "-ec", "-", "exit 1", "arg"]),
+        json!(["cat", "./file"]),
+        json!(["cat", "--", file]),
+        json!(["grep", "-n", "--", "text", "sub/../file"]),
     ] {
         let result = runtime.execute("run_command", json!({"argv":argv}));
         assert_eq!(result["status"], "not_run", "{argv}");
-        assert!(result["error"].as_str().unwrap().contains(reason), "{argv}");
+        assert!(
+            result["error"].as_str().unwrap().contains("already denied"),
+            "{argv}"
+        );
         assert_eq!(runtime.events.last().unwrap()["arguments"]["argv"], argv);
     }
     for argv in [

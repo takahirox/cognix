@@ -249,13 +249,19 @@ approval to inspect each proposed script, or read-only mode to prevent command
 writes to the project. Auto mode still reviews patches, explicit network
 requests and selected sensitive commands such as `rm`.
 
+The agent can request another build, test, inspection or server launch after
+success or failure, even without an edit or after history compaction. Each
+request uses the current sandbox and approval policy. A failed command may
+have changed files. Cognix keeps its result and never automatically reruns
+it or grants extra access.
+
 Repeat `--allow-command JSON_ARGV` to restrict command proposals to exact
 submitted arrays. This checks the top-level command. Its children inherit
 the sandbox, including filesystem and network restrictions.
 
 After a refusal, Cognix instructs the model to avoid workarounds, continue
 independent work and ask for guidance if unsure. The runtime enforces
-permission limits and checks for repeated actions. It cannot determine
+permission limits and checks for repeats of refused actions. It cannot determine
 whether arbitrary programs have the same effect. Three consecutive blocked
 batches without progress end an auto task. Include the sentence
 `Stop on denial.` in your request to stop at the first refusal. Ctrl-C

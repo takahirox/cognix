@@ -244,3 +244,38 @@ pub fn expect_request(
     });
     (addr, worker)
 }
+
+pub fn local_dev_port() -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // These ports must stay available between launches. Port zero picks
+    // from the same ephemeral range as parallel clients on macOS. Give
+    // each test a distinct candidate below that range, offset per run.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = (std::process::id() % 1000) * 20;
+    for _ in 0..100 {
+        let offset = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + ((start + offset) % 20_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && TcpListener::bind(("::1", port)).is_ok()
+        {
+            return port;
+        }
+    }
+    panic!("no available loopback test port");
+}
+
+#[track_caller]
+pub fn assert_port_reusable(port: u16) {
+    use std::net::{Ipv4Addr, TcpStream};
+
+    let address = (Ipv4Addr::LOCALHOST, port).into();
+    assert_eq!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(250))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "{address}"
+    );
+    TcpListener::bind(address).unwrap_or_else(|e| panic!("cannot reuse {address}: {e}"));
+}

@@ -81,7 +81,7 @@ pub struct Runtime {
 struct TaskHistory {
     start: usize,
     stop_on_denial: bool,
-    recovering: bool,
+    protect_completed_patches: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
@@ -1440,10 +1440,10 @@ impl Runtime {
         });
     }
 
-    pub(crate) fn mark_recovery(&mut self) {
+    pub(crate) fn protect_completed_patches(&mut self) {
         if let Some(history) = &mut self.task_history {
-            // Include actions executed in the retry batch and later steps too.
-            history.recovering = true;
+            // An edit can still match its original span after being applied.
+            history.protect_completed_patches = true;
         }
     }
 
@@ -1451,7 +1451,8 @@ impl Runtime {
         self.task_history = None;
     }
 
-    // A fresh call ID does not undo a refusal or make a write safe to replay.
+    // The agent rejects duplicate call IDs before dispatch. For fresh commands
+    // only refusals carry over, regardless of exit status or context compaction.
     fn replay_blocker(
         &self,
         name: &str,
@@ -1463,42 +1464,28 @@ impl Runtime {
         if name == "run_command" && command.is_none() {
             return None;
         }
-        let targets = command
-            .map(|(command, identity)| command.inspection_targets(identity))
-            .unwrap_or_default();
-        let auto_command = self.approval_mode == ApprovalMode::Auto && command.is_some();
-        let ordinary_command = auto_command
-            && !task.recovering
-            && targets.is_empty()
-            && command.is_some_and(|(cmd, _)| !cmd.needs_approval(true));
-        let mut file_changed = false;
-        let mut inspection_input_changed = false;
-        let mut seen_execution = false;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
-            let result = &event["result"];
-            if result["executed"] == true
-                && ((event["tool"] == "apply_patch" && result["status"] == "ok")
-                    || (event["tool"] == "run_command" && result["download_published"] == true))
-            {
-                file_changed = true;
-                if !seen_execution {
-                    inspection_input_changed |= result["path"].as_str().is_some_and(|edited| {
-                        targets
-                            .iter()
-                            .any(|file| self.same_project_file(file, edited) == Some(true))
-                    });
-                }
-            }
             if event["tool"] != name {
                 continue;
             }
-            // Before recovery only denials can block a patch.
-            if name == "apply_patch"
-                && result["status"] != "denied"
-                && (!task.recovering || result["executed"] != true)
+            let result = &event["result"];
+            let reason = if result["status"] == "denied" {
+                "This action was already denied in this task"
+            } else if name == "apply_patch"
+                && task.protect_completed_patches
+                && result["executed"] == true
             {
+                "This patch already ran. Check the recorded result before continuing"
+            } else if command.is_some()
+                && self.approval_mode == ApprovalMode::Auto
+                && result["executed"] == true
+                && was_refused(result)
+            {
+                // The parent can ignore a refused broker request and exit successfully.
+                "This command had a refused network request. Continue independent work"
+            } else {
                 continue;
-            }
+            };
             let previous = &event["arguments"];
             let same = match command {
                 Some((command, identity)) => command.matches_replay(
@@ -1509,41 +1496,8 @@ impl Runtime {
                 ),
                 None => self.same_action(name, previous, args, task.edits.get(&index)),
             };
-            if !same {
-                continue;
-            }
-            if result["status"] == "denied" {
-                return Some("This action was already denied in this task");
-            }
-            if result["executed"] != true {
-                continue;
-            }
-            seen_execution = true;
-            // The parent may ignore a broker refusal and exit successfully.
-            if auto_command && was_refused(result) {
-                return Some(
-                    "This command already ran with a refused network request. Continue independent work",
-                );
-            }
-            if name != "apply_patch" && result["workspace_mutations_possible"] != true {
-                continue;
-            }
-            // A failed build may have written files. Outside recovery, allow
-            // a fresh proposal of the same ordinary command after a file change.
-            // Never infer its dependencies or retry it with more authority.
-            let recheck = ordinary_command
-                && file_changed
-                && result["status"] == "failed"
-                && result["exit_code"].as_i64().is_some_and(|code| code > 0)
-                && previous["argv"] == args["argv"];
-            let broker_changed = (previous["http_get"] == true) != (args["http_get"] == true);
-            let failed_retry = auto_command && result["status"] != "passed" && !recheck;
-            if (auto_command && broker_changed)
-                || ((task.recovering || failed_retry) && !inspection_input_changed)
-            {
-                return Some(
-                    "This action already ran. Check the recorded result before continuing",
-                );
+            if same {
+                return Some(reason);
             }
         }
         None
