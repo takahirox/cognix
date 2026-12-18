@@ -1,7 +1,7 @@
 //! Serialize new approvals on the runtime thread. The proxy handles known
 //! decisions and reports failures independently of any pending approval.
 use super::*;
-use commands::proxy::{self, Destination, Event, Policy, Session};
+use commands::proxy::{self, Destination, Event, Policy, Session, Transport};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -18,6 +18,8 @@ pub(super) struct Permissions {
     pub(super) lookups: Arc<Mutex<Vec<Destination>>>,
     #[cfg(test)]
     pub(super) fixtures: HashMap<Destination, std::net::SocketAddr>,
+    #[cfg(test)]
+    pub(super) listener: Option<std::sync::Weak<tokio::net::TcpListener>>,
 }
 
 impl Permissions {
@@ -66,8 +68,11 @@ pub(super) fn changed_refused_relay(previous: &Value, args: &Value, result: &Val
     let mut refusals = events.iter().filter(|event| was_refused(event)).peekable();
     old != new
         && refusals.peek().is_some()
-        && refusals
-            .all(|event| event["scope"]["host"] == old.host && event["scope"]["port"] == old.port)
+        && refusals.all(|event| {
+            event["scope"]["transport"] == "tcp_relay"
+                && event["scope"]["host"] == old.host
+                && event["scope"]["port"] == old.port
+        })
 }
 
 struct Job {
@@ -81,6 +86,7 @@ struct Job {
 
 // Only new destinations go through the runtime's review queue. Never hold
 // this lock during a prompt, DNS lookup or upstream connection.
+#[derive(Default)]
 pub(crate) struct Connections {
     grants: HashSet<Destination>,
     session: HashSet<Destination>,
@@ -106,19 +112,24 @@ struct Review {
 }
 
 const SESSION: &str = "all ordinary sandboxed commands and children for this session";
+const MAX_REPORT: usize = 32;
 
-fn scope(dest: &Destination, duration: &str) -> Value {
-    json!({"protocol":"tcp","transport":"proxy","host":dest.host,"port":dest.port,
+fn scope(dest: &Destination, transport: Transport, duration: &str) -> Value {
+    json!({"protocol":"tcp","transport":transport,"host":dest.host,"port":dest.port,
         "duration":duration,"access":"Public TCP including HTTP and CONNECT, multiple requests and uploads, no path or TLS inspection"})
 }
 
 impl Connections {
-    pub(crate) fn known(&mut self, dest: &Destination) -> Option<proxy::Decision> {
+    pub(crate) fn known(
+        &mut self,
+        dest: &Destination,
+        transport: Transport,
+    ) -> Option<proxy::Decision> {
         if self.blocked.contains(dest) {
             return Some(Err(proxy::BLOCKED));
         }
         if self.session.remove(dest) {
-            self.record(json!({"scope":scope(dest, SESSION),"status":"reused"}));
+            self.record(json!({"scope":scope(dest, transport, SESSION),"status":"reused"}));
             self.grants.insert(dest.clone());
         }
         self.grants.contains(dest).then_some(Ok(()))
@@ -127,6 +138,7 @@ impl Connections {
     pub(crate) fn failure(
         &mut self,
         dest: Option<&Destination>,
+        transport: Transport,
         reason: &'static str,
         refusal: bool,
     ) {
@@ -134,6 +146,7 @@ impl Connections {
             && dest.is_some_and(|d| {
                 self.report.iter().any(|e| {
                     e["status"] == "denied"
+                        && e["scope"]["transport"] == json!(transport)
                         && e["scope"]["host"] == d.host
                         && e["scope"]["port"] == d.port
                 })
@@ -141,7 +154,8 @@ impl Connections {
         {
             return;
         }
-        let scope = dest.map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp"}));
+        let scope = dest
+            .map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp","transport":transport}));
         self.record(
             json!({"scope":scope,"status":if refusal {"not_run"} else {"failed"},
             "policy_refusal":refusal,"error":reason}),
@@ -154,23 +168,47 @@ impl Connections {
                 cancel.cancel();
             }
         }
-        // Bound evidence, never the number of transfers. Retain refusals
-        // even after a command has filled its ordinary diagnostic budget.
+        // A proxy refusal must survive even when the report is already full
+        // and contains a relay refusal, or changing the relay could allow replay.
+        fn priority(event: &Value) -> u8 {
+            if was_refused(event) {
+                if event["scope"]["transport"] == "tcp_relay" {
+                    2
+                } else {
+                    3
+                }
+            } else {
+                u8::from(event["status"] == "failed")
+            }
+        }
         if self.report.contains(&event) {
             return;
         }
-        if self.report.len() < 32 {
+        if self.report.len() < MAX_REPORT {
             self.report.push(event);
-        } else if was_refused(&event) && !self.report.iter().any(was_refused)
-            || event["status"] == "failed"
-                && !self
-                    .report
-                    .iter()
-                    .any(|e| was_refused(e) || e["status"] == "failed")
-        {
-            self.report[31] = event;
+        } else if self.report.iter().all(|e| priority(e) < priority(&event)) {
+            self.report[MAX_REPORT - 1] = event;
         }
     }
+}
+
+#[test]
+fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destination() {
+    let dest = Destination::parse("service.test:80", None).unwrap();
+    let mut connections = Connections {
+        report: vec![json!({"status":"approved"}); MAX_REPORT - 1],
+        ..Connections::default()
+    };
+    connections.record(json!({
+        "scope":scope(&dest, Transport::TcpRelay, SESSION),"status":"denied"
+    }));
+    let old = json!({"tcp_relay":"service.test:80"});
+    let new = json!({"tcp_relay":"other.test:80"});
+    let can_retry =
+        |c: &Connections| changed_refused_relay(&old, &new, &json!({"network_requests":c.report}));
+    assert!(can_retry(&connections));
+    connections.failure(Some(&dest), Transport::Proxy, proxy::BLOCKED, true);
+    assert!(!can_retry(&connections));
 }
 
 impl Job {
@@ -190,7 +228,7 @@ impl Job {
 }
 
 impl Runtime {
-    fn start_proxy(&self, mut command: PreparedCommand, args: &Value) -> Result<Job, String> {
+    fn start_proxy(&mut self, mut command: PreparedCommand, args: &Value) -> Result<Job, String> {
         self.check_command_root()?;
         let relay = args["tcp_relay"]
             .as_str()
@@ -212,7 +250,6 @@ impl Runtime {
         let cancel = self.cancel.child();
         let lifetime = cancel.child();
         let connections = Arc::new(Mutex::new(Connections {
-            grants: HashSet::new(),
             session: self.outbound.session.clone(),
             blocked,
             stop_on_refusal: self
@@ -220,7 +257,7 @@ impl Runtime {
                 .as_ref()
                 .filter(|t| t.stop_on_denial)
                 .map(|_| cancel.clone()),
-            report: Vec::new(),
+            ..Connections::default()
         }));
         let policy = Policy {
             connections: connections.clone(),
@@ -233,10 +270,13 @@ impl Runtime {
             #[cfg(test)]
             fixtures: self.outbound.fixtures.clone(),
         };
-        command.proxy =
-            Some(Session::new(policy, relay).map_err(|e| {
-                format!("Cannot set up sandboxed command proxy. Command not run: {e}")
-            })?);
+        let session = Session::new(policy, relay)
+            .map_err(|e| format!("Cannot set up sandboxed command proxy. Command not run: {e}"))?;
+        #[cfg(test)]
+        {
+            self.outbound.listener = Some(session.listener());
+        }
+        command.proxy = Some(session);
         let process = cancel.clone();
         let timeout = self.timeout;
         let limit = self.output_limit;
@@ -262,14 +302,14 @@ impl Runtime {
     fn proxy_event(
         &self,
         job: &Job,
-        Event(dest, reply): Event,
+        Event(dest, transport, reply): Event,
         parent: &ActionPlan,
     ) -> Option<Review> {
         if job.lifetime.is_canceled() || reply.is_closed() {
             return None;
         }
         // Concurrent requests can have queued before the first decision.
-        if let Some(decision) = job.connections.lock().unwrap().known(&dest) {
+        if let Some(decision) = job.connections.lock().unwrap().known(&dest, transport) {
             let _ = reply.send(decision);
             return None;
         }
@@ -278,7 +318,7 @@ impl Runtime {
         } else {
             "this command and children only"
         };
-        let scope = scope(&dest, duration);
+        let scope = scope(&dest, transport, duration);
         let plan = ActionPlan {
             kind: "network",
             path: None,
