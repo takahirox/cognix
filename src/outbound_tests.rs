@@ -24,6 +24,53 @@ fn assert_proxy_closed(rt: &Runtime) {
     assert!(listener.upgrade().is_none(), "proxy listener still alive");
 }
 
+#[tokio::test]
+async fn proxy_setup_failure_inside_async_runtime_leaves_command_unexecuted() {
+    // Descriptor limits are process-wide. Run this case alone in a child.
+    const CHILD: &str = "COGNIX_TEST_PROXY_FD_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let limit = libc::rlimit {
+        rlim_cur: 64,
+        rlim_max: 64,
+    };
+    // SAFETY: the limit is initialized and only affects this test subprocess.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let mut files = Vec::new();
+    while let Ok(file) = std::fs::File::open("/dev/null") {
+        files.push(file);
+    }
+    // Enough for the reactor, too few to reserve both endpoints.
+    files.truncate(files.len() - 6);
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["touch","side-effect"],"tcp_relay":"echo.test:10001"}),
+    );
+    drop(files);
+    assert_eq!(result["status"], "not_run", "{result}");
+    assert_eq!(result["executed"], false);
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("Cannot set up sandboxed command proxy"),
+        "{result}"
+    );
+    assert!(
+        error.contains(&std::io::Error::from_raw_os_error(libc::EMFILE).to_string()),
+        "{result}"
+    );
+    assert!(!dir.path().join("side-effect").exists());
+}
+
 #[test]
 fn proxy_forwards_concurrent_http_bodies_and_isolates_the_job() {
     let fixture = Server::new(|_, body| Reply::json(body.clone()));
@@ -250,7 +297,7 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
 }
 
 #[test]
-fn proxy_raw_relay_works_in_read_only_and_rejects_other_programs() {
+fn proxy_raw_relay_handles_write_shutdown_in_read_only_and_rejects_other_programs() {
     let fixture = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = fixture.local_addr().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -260,6 +307,9 @@ fn proxy_raw_relay_works_in_read_only_and_rejects_other_programs() {
     let echo = thread::spawn(move || {
         let (mut stream, _) = fixture.accept().unwrap();
         let mut buf = [0; 4];
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ping");
         let mut other = TcpStream::connect((
@@ -271,10 +321,13 @@ fn proxy_raw_relay_works_in_read_only_and_rejects_other_programs() {
             }),
         ))
         .unwrap();
+        // The upstream service waits for request EOF before responding.
+        assert_eq!(stream.read(&mut buf).unwrap(), 0);
         other
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let _ = other.write_all(b"oops");
+        let _ = other.shutdown(std::net::Shutdown::Write);
         match other.read(&mut buf) {
             Ok(0) => (),
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
@@ -290,17 +343,28 @@ port = int(os.environ['COGNIX_TCP_PORT'])
 os.environ.clear()
 s = socket.create_connection(('127.0.0.1',port),timeout=5)
 s.sendall(b'ping'+port.to_bytes(2,'big'))
-assert s.recv(4)==b'pong'
+s.shutdown(socket.SHUT_WR)
+assert s.makefile('rb').read(4)==b'pong'
 try: open('forbidden','w')
 except PermissionError: pass
 else: raise Exception('project writable')
 "#;
-    let result = rt.execute(
-        "run_command",
-        json!({"argv":["/opt/homebrew/bin/python3","-c",script],"tcp_relay":"echo.test:10001"}),
-    );
+    let command =
+        json!({"argv":["/opt/homebrew/bin/python3","-c",script],"tcp_relay":"echo.test:10001"});
+    let result = rt.execute("run_command", command.clone());
     assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "approved");
     echo.join().unwrap();
+
+    rt.denied_network_origins
+        .push("http://echo.test:10001".into());
+    let denied = rt.execute("run_command", command);
+    let event = &denied["network_requests"][0];
+    assert_eq!(event["policy_refusal"], true, "{denied}");
+    assert_eq!(event["error"], crate::commands::proxy::BLOCKED);
+    assert_eq!(event["scope"]["transport"], "tcp_relay");
+    assert_eq!(event["scope"]["host"], "echo.test");
+    assert_eq!(rt.outbound.lookups.lock().unwrap().len(), 1);
 }
 
 // A temporary self-signed fixture CA is trusted by the test project only.

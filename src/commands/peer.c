@@ -7,14 +7,19 @@
 #include <sys/un.h>
 #include <sys/proc_info.h>
 
-bool cognix_established_tcp(int pid, int fd, uint16_t local, uint16_t remote) {
+bool cognix_connected_tcp(int pid, int fd, uint16_t local, uint16_t remote, bool client) {
     struct socket_fdinfo info;
     if (proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info))
         return false;
     const struct socket_info *s = &info.psi;
     const struct tcp_sockinfo *tcp = &s->soi_proto.pri_tcp;
     const struct in_sockinfo *ip = &tcp->tcpsi_ini;
-    return s->soi_kind == SOCKINFO_TCP && tcp->tcpsi_state == TSI_S_ESTABLISHED &&
+    // A relay client may send its FIN immediately and still await a response.
+    // Keep local server probes restricted to established connections.
+    return s->soi_kind == SOCKINFO_TCP &&
+           (tcp->tcpsi_state == TSI_S_ESTABLISHED ||
+            (client && (tcp->tcpsi_state == TSI_S_FIN_WAIT_1 ||
+                        tcp->tcpsi_state == TSI_S_FIN_WAIT_2))) &&
            (ip->insi_vflag & INI_IPV4) &&
            ip->insi_lport == htons(local) && ip->insi_fport == htons(remote) &&
            ip->insi_laddr.ina_46.i46a_addr4.s_addr == htonl(INADDR_LOOPBACK) &&

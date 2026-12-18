@@ -434,22 +434,32 @@ fn members(coalition: u64) -> io::Result<impl Iterator<Item = i32>> {
 }
 
 unsafe extern "C" {
-    fn cognix_established_tcp(pid: i32, fd: i32, local: u16, remote: u16) -> bool;
+    fn cognix_connected_tcp(pid: i32, fd: i32, local: u16, remote: u16, client: bool) -> bool;
 }
 
 // Check the server end of this particular connection before writing any HTTP
 // bytes. Checking a listening PID alone would race port reuse or SO_REUSEPORT.
 pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::Result<bool> {
-    owns_tcp(Some(coalition), 0, server, client)
+    owns_tcp(Some(coalition), 0, server, client, false)
 }
 
 // A read-only child cannot fork and remains unreaped throughout the check.
 // Workspace commands may open a connection from any member of their job.
-pub(super) fn owns_tcp(
+pub(super) fn owns_tcp_client(
     coalition: Option<u64>,
     leader: i32,
     local: u16,
     remote: u16,
+) -> io::Result<bool> {
+    owns_tcp(coalition, leader, local, remote, true)
+}
+
+fn owns_tcp(
+    coalition: Option<u64>,
+    leader: i32,
+    local: u16,
+    remote: u16,
+    client: bool,
 ) -> io::Result<bool> {
     let processes = match coalition {
         Some(id) => members(id)?.collect(),
@@ -474,7 +484,7 @@ pub(super) fn owns_tcp(
             // SAFETY: the SDK helper accepts only integer identifiers, and
             // returns false for closed descriptors and incomplete results.
             if fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
-                && unsafe { cognix_established_tcp(pid, fd.proc_fd, local, remote) }
+                && unsafe { cognix_connected_tcp(pid, fd.proc_fd, local, remote, client) }
                 && coalition.is_none_or(|id| process_coalition(pid).ok() == Some(id))
             {
                 return Ok(true);
@@ -482,4 +492,19 @@ pub(super) fn owns_tcp(
         }
     }
     Ok(false)
+}
+
+#[test]
+fn only_client_checks_accept_a_write_shutdown_socket() {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    // Order the FIN before inspection regardless of proxy scheduling.
+    client.shutdown(Shutdown::Write).unwrap();
+    let (_stream, peer) = listener.accept().unwrap();
+    let pid = std::process::id() as i32;
+    assert!(owns_tcp_client(None, pid, peer.port(), addr.port()).unwrap());
+    assert!(!owns_tcp(None, pid, peer.port(), addr.port(), false).unwrap());
 }
