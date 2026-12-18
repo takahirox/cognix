@@ -178,6 +178,19 @@ pub fn render(report: &Value) -> String {
                 render_review(&mut out, request);
             }
         }
+        if r["network_requests_truncated"] == true {
+            out.push_str("  Network diagnostics truncated. Some events were omitted.\n");
+            if let Some(grants) = r.get("session_tcp_grants") {
+                for status in ["approved", "reused"] {
+                    if grants[status].as_array().is_some_and(|a| !a.is_empty()) {
+                        out.push_str(&format!(
+                            "  Session TCP grants {status} during this command\n    {}\n",
+                            grants[status]
+                        ));
+                    }
+                }
+            }
+        }
         for key in ["output", "error"] {
             if let Some(s) = r[key].as_str() {
                 out.push_str(s);

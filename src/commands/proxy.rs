@@ -474,10 +474,7 @@ async fn serve(
         let (mut stream, peer) = listener.accept().await?;
         // Match the *client* end of this connected four-tuple, before even
         // parsing a request. A local process knowing the port has no grant.
-        if !peer.ip().is_loopback()
-            || !workspace::owns_tcp_client(owner.coalition, owner.pid, peer.port(), port)
-                .unwrap_or(false)
-        {
+        if !workspace::owns_tcp_client(owner.coalition, owner.pid, peer, port).unwrap_or(false) {
             continue;
         }
         let policy = policy.clone();

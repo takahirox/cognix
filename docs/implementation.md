@@ -285,6 +285,8 @@ proxy diagnostics. Command previews, submitted arguments and captured
 output remain visible. Each listener allows 128 concurrent connections.
 The proxy bounds connection setup to 15 seconds after approval and reports
 up to 32 distinct network events per command, retaining refusal evidence.
+When the report omits events, the command result and terminal flag the
+truncation and list all session TCP grants approved or reused by that command.
 The ordinary command deadline, output ceiling and cancellation apply.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.

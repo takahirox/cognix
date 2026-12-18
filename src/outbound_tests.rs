@@ -126,6 +126,51 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
 }
 
 #[test]
+fn truncated_diagnostics_preserve_session_approvals_and_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let mut targets = BTreeSet::new();
+    let mut argv = vec!["curl".to_string(), "-sS".to_string()];
+    for i in 0..=outbound::MAX_REPORT {
+        let target = format!("pkg{i}.test:80");
+        // The final approval overflows the report. Leave that host out of
+        // fixture DNS so its failure also displaces an earlier approval.
+        if i < outbound::MAX_REPORT {
+            route(&mut rt, &target, fixture.url.trim_start_matches("http://"));
+        }
+        argv.push(format!("http://{target}/"));
+        targets.insert(target);
+    }
+    for (status, args) in [
+        ("approved", json!({"argv":argv,"network_scope":"session"})),
+        ("reused", json!({"argv":argv})),
+    ] {
+        let result = rt.execute("run_command", args);
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["network_requests_truncated"], true);
+        let events = result["network_requests"].as_array().unwrap();
+        assert_eq!(events.len(), outbound::MAX_REPORT);
+        assert_eq!(events.last().unwrap()["error"], "DNS resolution failed");
+        assert_eq!(result["session_tcp_grants"][status], json!(targets));
+        let rendered = crate::terminal::render(&json!({"checks":[rt.events.last()],"events":[]}));
+        assert!(rendered.contains("Network diagnostics truncated"));
+        assert!(rendered.contains(&format!(
+            "Session TCP grants {status} during this command\n    {}",
+            json!(targets)
+        )));
+        rt.approve = Box::new(|kind, _| {
+            assert_ne!(kind, "network", "session reuse should not prompt");
+            true
+        });
+    }
+    assert_eq!(
+        fixture.requests.lock().unwrap().len(),
+        2 * outbound::MAX_REPORT
+    );
+}
+
+#[test]
 fn proxy_known_decisions_do_not_wait_for_an_unrelated_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_owned();
