@@ -74,6 +74,149 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
 }
 
 #[test]
+fn proxy_known_decisions_do_not_wait_for_an_unrelated_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(move |kind, preview| {
+            if kind != "network" {
+                return true;
+            }
+            if preview.starts_with("Public TCP to pending.test:80") {
+                std::fs::write(root.join("pending"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !root.join("done").exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                return false;
+            }
+            assert!(
+                preview.starts_with("Public TCP to granted.test:80")
+                    || preview.starts_with("Public TCP to session.test:80"),
+                "{preview}"
+            );
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.denied_network_origins.push("http://blocked.test".into());
+    for target in ["granted.test:80", "session.test:80"] {
+        route(&mut rt, target, fixture.url.trim_start_matches("http://"));
+    }
+    let first = rt.execute(
+        "run_command",
+        json!({
+            "argv":["curl","-fsS","http://session.test/"],"network_scope":"session"
+        }),
+    );
+    assert_eq!(first["status"], "passed", "{first}");
+    let script = r#"
+import http.client, os, time, urllib.parse
+proxy = urllib.parse.urlsplit(os.environ['http_proxy'])
+def request(host):
+    c = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=3)
+    c.request('GET', 'http://' + host + '/')
+    return c
+assert request('granted.test').getresponse().status == 200
+pending = request('pending.test')
+deadline = time.monotonic() + 3
+while not os.path.exists('pending'):
+    assert time.monotonic() < deadline
+    time.sleep(.01)
+assert request('blocked.test').getresponse().status == 403
+assert request('granted.test').getresponse().status == 200
+assert request('session.test').getresponse().status == 200
+open('done', 'w').close()
+assert pending.getresponse().status == 403
+"#;
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",script]}),
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    let events = result["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 4, "{result}");
+    assert_eq!(events[0]["status"], "approved");
+    assert_eq!(events[1]["scope"]["host"], "blocked.test");
+    assert_eq!(events[1]["policy_refusal"], true);
+    assert_eq!(events[2]["status"], "reused");
+    assert_eq!(events[3]["status"], "denied");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let scope =
+            &evidence["prepared_action"]["effective_policy"]["additional_network_permission"];
+        let decision = if scope["host"] == "other.test" {
+            "allow"
+        } else {
+            "deny"
+        };
+        Reply::json(json!({"done":true,"message":{"role":"assistant",
+            "content":json!({"decision":decision,"reason":"fixture"}).to_string()}}))
+    });
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(|_, _| panic!("unexpected fallback")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.approval_mode = ApprovalMode::Auto;
+    rt.reviewer = Some(Reviewer::new(
+        crate::provider::Ollama::new(
+            "reviewer:local",
+            &reviewer.url,
+            Duration::from_secs(5),
+            16384,
+        )
+        .unwrap(),
+    ));
+    rt.begin_task(false);
+    route(
+        &mut rt,
+        "other.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    let relay = |target| json!({"argv":["sh","-c",r#"curl -fsS "http://127.0.0.1:$COGNIX_TCP_PORT/" --noproxy '*'"#],"tcp_relay":target});
+    let first = rt
+        .execute_with_history("run_command", relay("refused.test:80"), &[])
+        .await;
+    assert_eq!(first["network_requests"][0]["status"], "denied", "{first}");
+    let retry = rt
+        .execute_with_history("run_command", relay("REFUSED.test:80"), &[])
+        .await;
+    assert_eq!(retry["executed"], false, "{retry}");
+    assert_eq!(retry["policy_refusal"], true);
+    let other = rt
+        .execute_with_history("run_command", relay("other.test:80"), &[])
+        .await;
+    assert_eq!(other["status"], "passed", "{other}");
+    assert_eq!(other["network_requests"][0]["status"], "approved");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+
+    let command = |target| json!({"argv":["rm","-f","unused"],"tcp_relay":target});
+    let denied = rt
+        .execute_with_history("run_command", command("refused.test:80"), &[])
+        .await;
+    assert_eq!(denied["status"], "denied", "{denied}");
+    let changed = rt
+        .execute_with_history("run_command", command("other.test:80"), &[])
+        .await;
+    assert_eq!(changed["policy_refusal"], true, "{changed}");
+    assert_eq!(changed["executed"], false);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+}
+
+#[test]
 fn proxy_raw_relay_works_in_read_only_and_rejects_other_programs() {
     let fixture = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = fixture.local_addr().unwrap();
@@ -332,7 +475,8 @@ fn proxy_denials_precede_session_grants_and_leave_other_work_available() {
                 }
                 assert!(
                     preview.starts_with("Public TCP to allowed.test:80")
-                        || preview.starts_with("Public TCP to alias.test:443"),
+                        || preview.starts_with("Public TCP to alias.test:443")
+                        || preview.starts_with("Public TCP to refused.test:443"),
                     "{preview}"
                 );
             }
@@ -341,12 +485,7 @@ fn proxy_denials_precede_session_grants_and_leave_other_work_available() {
         Cancellation::default(),
     )
     .unwrap();
-    for host in [
-        "rejected.test:443",
-        "blocked.test:443",
-        "refused.test:443",
-        "alias.test:443",
-    ] {
+    for host in ["rejected.test:443", "blocked.test:443", "alias.test:443"] {
         route(&mut rt, host, &denied.local_addr().unwrap().to_string());
     }
     route(
@@ -356,6 +495,19 @@ fn proxy_denials_precede_session_grants_and_leave_other_work_available() {
     );
     rt.denied_network_origins
         .push("http://blocked.test:443".into());
+    // Learn the address from a previously approved connection. Refusing a
+    // subsequent GET must protect it without repeating the lookup.
+    let prior = Server::new(|_, _| Reply::json(json!("ok")));
+    route(
+        &mut rt,
+        "refused.test:443",
+        prior.url.trim_start_matches("http://"),
+    );
+    let approved = rt.execute(
+        "run_command",
+        json!({"argv":["curl","-fsS","http://refused.test:443/"]}),
+    );
+    assert_eq!(approved["status"], "passed", "{approved}");
     let get = rt.execute(
         "run_command",
         json!({"argv":["curl","https://refused.test/path"]}),
@@ -395,6 +547,13 @@ curl -fsS http://allowed.test/
             .any(|e| e["scope"]["host"] == "alias.test" && e["policy_refusal"] == true)
     );
     assert!(denied.accept().is_err());
+    assert_eq!(prior.requests.lock().unwrap().len(), 1);
+    let lookups = rt.outbound.lookups.lock().unwrap().clone();
+    assert_eq!(
+        lookups,
+        ["refused.test:443", "alias.test:443", "allowed.test:80"]
+            .map(|s| Destination::parse(s, None).unwrap())
+    );
     let refused = rt.execute(
         "run_command",
         json!({"argv":["curl","http://allowed.test/sensitive"]}),

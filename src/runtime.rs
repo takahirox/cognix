@@ -32,6 +32,8 @@ mod download;
 #[path = "outbound.rs"]
 mod outbound;
 pub use download::DownloadLimits;
+#[cfg(target_os = "macos")]
+pub(crate) use outbound::Connections;
 
 // Internal milestone-2 preparation only; deliberately absent from tool dispatch.
 #[allow(dead_code)]
@@ -1518,7 +1520,11 @@ impl Runtime {
                 && result["executed"] == true
                 && was_refused(result)
             {
-                // The parent can ignore a refused broker request and exit successfully.
+                #[cfg(target_os = "macos")]
+                if outbound::changed_refused_relay(&event["arguments"], args, result) {
+                    continue;
+                }
+                // The parent can ignore a refused network request and exit successfully.
                 "This command had a refused network request. Continue independent work"
             } else {
                 continue;

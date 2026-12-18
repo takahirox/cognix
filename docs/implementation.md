@@ -262,11 +262,16 @@ unreaped read-only process. Merely knowing a proxy port grants no access.
 
 [Runtime decisions](../src/outbound.rs) serialize prompts and bind the
 approval to a canonical host, effective TCP port and lifetime. Approval
-precedes DNS. Each connection checks configured denials, session refusals,
-the default and configured Ollama ports, and fresh resolver answers.
+precedes DNS. Known denials and existing grants take effect even while an
+unrelated approval is pending. Each connection checks configured denials,
+session refusals, the default and configured Ollama ports, and fresh
+resolver answers.
 Cognix rejects mixed public and nonpublic answers and addresses assigned
-to this Mac. It checks for overlap with resolvable denied destinations on
-the same port, which can block shared hosting. It connects only to the
+to this Mac. It compares fresh answers with denied IP literals and addresses
+observed during earlier approved proxy lookups of denied hosts, including
+mixed answers. Overlap on the same port can block shared hosting. Cognix
+never queries a refused name to discover aliases, so addresses it has never
+observed can escape this comparison. It connects only to the freshly
 checked numeric addresses. These are connection controls. A public service
 can relay traffic elsewhere, and an encrypted tunnel can reach other virtual
 hosts on the same endpoint. DNS and routing changes can affect later
@@ -518,7 +523,9 @@ host and port, even after a session grant. A refused public TCP destination
 also blocks fixed and brokered GETs to that endpoint. In auto mode, a
 refused proxy destination or broker GET also
 blocks repeating that parent command during the task, even if it exited
-successfully.
+successfully. When only the fixed relay was refused, a new proposal with
+the same arguments and a different relay destination can receive its own
+review. Changing the relay cannot override a command denial.
 
 The model receives the reason and instructions to avoid reproducing the
 outcome via another tool or workaround. It can continue authorized independent
