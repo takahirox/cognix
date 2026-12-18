@@ -338,7 +338,14 @@ detach. Cleanup provides no resource quotas.
 
 ### Destination-scoped network requests
 
-Sandboxed project processes block direct network access by default, including loopback. A literal
+Sandboxed project processes have no general direct network access.
+Ordinary commands and children use a [host proxy and optional fixed TCP relay](implementation.md#outbound-command-connections).
+The runtime separately approves public TCP destinations as they appear.
+A host and port grant covers multiple requests and uploads for one command
+tree or, when explicitly approved, for the session. No GET approval grants
+this wider scope.
+
+A literal
 `curl` or `/usr/bin/curl` plus one HTTP(S) URL asks the host for a fixed GET
 transport. The hosted action uses the exact validated URL, the system HTTP
 client and private scratch. The scope shows the protocol, host, port, URL and
@@ -347,12 +354,12 @@ private per-command Unix socket. Cognix includes the parent command and the
 fresh network scope in review evidence, then uses the same system transport
 for the approved request. The transport receives no project headers, bodies,
 flags, proxy settings or redirect permissions. A new destination or a
-subsequent request gets its own policy and approval check. Other transports
-remain unavailable to sandboxed commands.
+subsequent request gets its own policy and approval check. Commands using
+the private GET socket receive no proxy or TCP relay.
 
 Manual mode asks the user to approve the exact request. Auto mode can approve
 an unlisted destination when justified by user intent. `deny_network` entries
-apply before review. No prior request approval grants rights to a later one.
+apply before review. Each fixed GET requires its own approval.
 There is no escalation based solely on the failure of a sandboxed subprocess.
 Cognix's existing loopback inference transport is separate from command network
 permissions.

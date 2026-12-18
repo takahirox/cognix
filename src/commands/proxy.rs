@@ -1,0 +1,650 @@
+//! Command-owned HTTP proxy and optional fixed TCP relay. All upstream sockets
+//! pass the same decision point. No TLS interception or request logging.
+use super::workspace;
+use crate::Cancellation;
+use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
+use hyper::{
+    Method, Request, Response, StatusCode, Uri,
+    body::{Bytes, Incoming},
+    client, header, server,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use socket2::{Domain, Socket, Type};
+use std::{
+    convert::Infallible,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    process::Command,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    time::timeout,
+};
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Destination {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Destination {
+    pub fn parse(text: &str, default: Option<u16>) -> Result<Self, &'static str> {
+        const INVALID: &str = "Expected host:port without credentials, paths or queries";
+        let authority = text
+            .parse::<hyper::http::uri::Authority>()
+            .map_err(|_| INVALID)?;
+        let host = authority.host();
+        let port = if host.len() == text.len() {
+            default.ok_or(INVALID)?
+        } else {
+            authority.port_u16().ok_or(INVALID)?
+        };
+        if port == 0
+            || text.contains('@')
+            || host.ends_with('.')
+            || host.len() > 253
+            || host
+                .split('.')
+                .any(|label| label.is_empty() || label.len() > 63)
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        {
+            return Err(INVALID);
+        }
+        // Use the same canonical host spelling as the fixed GET policy, including
+        // alternate numeric IPv4 spellings and IPv6 literals.
+        let url = reqwest::Url::parse(&format!("http://{host}/")).map_err(|_| INVALID)?;
+        let host = url.host_str().ok_or(INVALID)?.to_owned();
+        Ok(Self { host, port })
+    }
+
+    pub fn from_url(url: &str) -> Option<Self> {
+        let url = reqwest::Url::parse(url).ok()?;
+        Some(Self {
+            host: url.host_str()?.to_owned(),
+            port: url.port_or_known_default()?,
+        })
+    }
+
+    fn name(&self) -> &str {
+        self.host.trim_matches(['[', ']'])
+    }
+
+    fn restricted(&self) -> bool {
+        self.name().parse::<IpAddr>().is_ok_and(|ip| !public(ip))
+            || !self.host.contains('.') && !self.host.contains(':')
+            || self.host.ends_with(".localhost")
+            || self.host.ends_with(".local")
+    }
+}
+
+// Permit global unicast only. Reject mapped, translation, special-use,
+// documentation and transition ranges as well as private and local addresses.
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => !matches!(
+            ip.octets(),
+            [0 | 10 | 127 | 224..=255, ..]
+                | [100, 64..=127, ..]
+                | [169, 254, ..]
+                | [172, 16..=31, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 88, 99, _]
+                | [192, 168, ..]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+        ),
+        IpAddr::V6(ip) => {
+            matches!(ip.segments()[0], 0x2000..=0x3fff)
+                && !matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002 | 0x3fff, ..]
+                )
+        }
+    }
+}
+
+fn local_address(ip: IpAddr) -> io::Result<bool> {
+    let mut head = std::ptr::null_mut();
+    // SAFETY: getifaddrs owns the linked list until freeifaddrs. Only read
+    // non-null addresses with the matching address family.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut entry = head;
+        let mut found = false;
+        while !entry.is_null() {
+            let addr = (*entry).ifa_addr;
+            if !addr.is_null() {
+                found |= match (i32::from((*addr).sa_family), ip) {
+                    (libc::AF_INET, IpAddr::V4(v)) => {
+                        (*addr.cast::<libc::sockaddr_in>())
+                            .sin_addr
+                            .s_addr
+                            .to_ne_bytes()
+                            == v.octets()
+                    }
+                    (libc::AF_INET6, IpAddr::V6(v)) => {
+                        (*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr == v.octets()
+                    }
+                    _ => false,
+                };
+            }
+            entry = (*entry).ifa_next;
+        }
+        libc::freeifaddrs(head);
+        Ok(found)
+    }
+}
+
+// Include the current deny list in every positive reply, even on grant
+// reuse. A concurrent refusal may have added an alias since job launch.
+pub(crate) type Decision = Result<Arc<Vec<Destination>>, &'static str>;
+
+pub(crate) enum Event {
+    Review(Destination, oneshot::Sender<Decision>),
+    Failure(Option<Destination>, &'static str, bool),
+}
+
+pub(crate) struct Policy {
+    pub events: mpsc::Sender<Event>,
+    pub lifetime: Cancellation,
+    pub ollama: u16,
+    #[cfg(test)]
+    pub fixtures: std::collections::HashMap<Destination, SocketAddr>,
+}
+
+type Failure = (StatusCode, &'static str);
+const PRIVATE: &str =
+    "Only public destinations are supported. Use a host local-development rule for loopback.";
+pub(crate) const BLOCKED: &str =
+    "Destination explicitly denied or conflicts with a prior refusal (tunnels hide URL paths)";
+const UPSTREAM: Failure = (StatusCode::BAD_GATEWAY, "Upstream connection failed");
+const TIMEOUT: Failure = (
+    StatusCode::GATEWAY_TIMEOUT,
+    "Upstream lookup or connection timed out",
+);
+
+fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), Failure> {
+    if addresses.is_empty() {
+        return Err((StatusCode::BAD_GATEWAY, "DNS returned no addresses"));
+    }
+    for addr in addresses {
+        if !public(addr.ip()) || local_address(addr.ip()).map_err(|_| UPSTREAM)? {
+            return Err((StatusCode::FORBIDDEN, PRIVATE));
+        }
+    }
+    Ok(())
+}
+
+impl Policy {
+    async fn report(&self, dest: Option<&Destination>, error: Failure) {
+        let _ = self
+            .events
+            .send(Event::Failure(
+                dest.cloned(),
+                error.1,
+                error.0 == StatusCode::FORBIDDEN,
+            ))
+            .await;
+    }
+
+    async fn open(&self, dest: &Destination) -> Result<TcpStream, Failure> {
+        let port = dest.port;
+        let refusal = if port == self.ollama || port == 11434 {
+            Some("Ollama ports are protected")
+        } else if dest.restricted() {
+            Some(PRIVATE)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return Err((StatusCode::FORBIDDEN, reason));
+        }
+        let (reply, answer) = oneshot::channel();
+        self.events
+            .send(Event::Review(dest.clone(), reply))
+            .await
+            .map_err(|_| UPSTREAM)?;
+        let blocked = answer
+            .await
+            .map_err(|_| UPSTREAM)?
+            .map_err(|reason| (StatusCode::FORBIDDEN, reason))?;
+        timeout(Duration::from_secs(15), self.connect(dest, &blocked))
+            .await
+            .unwrap_or(Err(TIMEOUT))
+    }
+
+    async fn resolve(&self, dest: &Destination) -> Result<Vec<SocketAddr>, Failure> {
+        const DNS: Failure = (StatusCode::BAD_GATEWAY, "DNS resolution failed");
+        // Fixture runs replace public DNS with an explicit loopback routing
+        // table. Unknown names cannot escape to a real resolver or service.
+        #[cfg(test)]
+        if !self.fixtures.is_empty() {
+            return self.fixtures.get(dest).map(|addr| vec![*addr]).ok_or(DNS);
+        }
+        let addresses: Vec<_> = tokio::net::lookup_host((dest.name(), dest.port))
+            .await
+            .map_err(|_| DNS)?
+            .collect();
+        validate_addresses(&addresses)?;
+        Ok(addresses)
+    }
+
+    async fn connect(
+        &self,
+        dest: &Destination,
+        blocked: &[Destination],
+    ) -> Result<TcpStream, Failure> {
+        let addresses = self.resolve(dest).await?;
+        // A raw tunnel to an IP shared with a refused name could send that
+        // name as SNI or Host. Do not let a different spelling reopen it.
+        for denied in blocked.iter().filter(|d| d.port == dest.port) {
+            if let Ok(ips) = self.resolve(denied).await {
+                if ips.iter().any(|addr| addresses.contains(addr)) {
+                    return Err((StatusCode::FORBIDDEN, BLOCKED));
+                }
+            }
+        }
+        if self.lifetime.is_canceled() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "Command stopped"));
+        }
+        // Connect to the vetted numeric answers, never a second name lookup.
+        TcpStream::connect(addresses.as_slice())
+            .await
+            .map_err(|_| UPSTREAM)
+    }
+}
+
+type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+
+fn body(bytes: &'static [u8]) -> Body {
+    Full::new(Bytes::from_static(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+async fn request(
+    mut req: Request<Incoming>,
+    policy: Arc<Policy>,
+    slot: Arc<OwnedSemaphorePermit>,
+) -> Result<Response<Body>, Infallible> {
+    let tunnel = req.method() == Method::CONNECT;
+    let uri = req.uri();
+    let dest = uri
+        .authority()
+        .filter(|_| {
+            if tunnel {
+                uri.scheme().is_none() && uri.path_and_query().is_none()
+            } else {
+                uri.scheme_str() == Some("http")
+            }
+        })
+        .and_then(|a| Destination::parse(a.as_str(), (!tunnel).then_some(80)).ok());
+    let result = async {
+        let Some(target) = dest.as_ref() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Use an absolute HTTP URI or CONNECT host:port",
+            ));
+        };
+        let mut upstream = policy.open(target).await?;
+        if tunnel {
+            let upgrade = hyper::upgrade::on(&mut req);
+            let policy = policy.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                if let Ok(client) = upgrade.await {
+                    if tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut upstream)
+                        .await
+                        .is_err()
+                    {
+                        policy
+                            .report(
+                                Some(&target),
+                                (StatusCode::BAD_GATEWAY, "TCP tunnel interrupted"),
+                            )
+                            .await;
+                    }
+                }
+            });
+            return Ok(Response::new(body(b"")));
+        }
+
+        // Each absolute-form HTTP request gets its own routing decision. Never
+        // forward proxy credentials or let a second Host choose the origin.
+        let host = req
+            .uri()
+            .authority()
+            .unwrap()
+            .as_str()
+            .parse()
+            .map_err(|_| UPSTREAM)?;
+        *req.uri_mut() = Uri::builder()
+            .path_and_query(req.uri().path_and_query().map_or("/", |p| p.as_str()))
+            .build()
+            .map_err(|_| UPSTREAM)?;
+        let headers = req.headers_mut();
+        headers.insert(header::HOST, host);
+        headers.remove(header::PROXY_AUTHORIZATION);
+        headers.remove("proxy-connection");
+        headers.remove(header::UPGRADE);
+        headers.insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+        let (mut sender, connection) = client::conn::http1::handshake(TokioIo::new(upstream))
+            .await
+            .map_err(|_| UPSTREAM)?;
+        tokio::spawn(connection);
+        let res = sender
+            .send_request(req)
+            .await
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "Upstream HTTP exchange failed"))?;
+        Ok(res.map(BodyExt::boxed_unsync))
+    }
+    .await;
+    match result {
+        Ok(res) => Ok(res),
+        Err(error) => {
+            policy.report(dest.as_ref(), error).await;
+            let mut res = Response::new(body(error.1.as_bytes()));
+            *res.status_mut() = error.0;
+            Ok(res)
+        }
+    }
+}
+
+// Seatbelt accepts "localhost", not an IPv4 literal. Reserve both families
+// before launch, including the wildcard addresses, and keep them through reap.
+// Only the IPv4 loopback socket listens. No sandbox bind permission is added.
+struct Endpoint {
+    listener: TcpListener,
+    port: u16,
+    _guards: [Socket; 3],
+}
+
+impl Endpoint {
+    fn bind() -> io::Result<Self> {
+        fn reserve(addr: SocketAddr, specific: bool) -> io::Result<Socket> {
+            let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+            if addr.is_ipv6() {
+                socket.set_only_v6(true)?;
+            }
+            socket.set_reuse_address(specific)?;
+            socket.bind(&addr.into())?;
+            Ok(socket)
+        }
+        for _ in 0..16 {
+            let wildcard = reserve((Ipv4Addr::UNSPECIFIED, 0).into(), false)?;
+            let port = wildcard.local_addr()?.as_socket().unwrap().port();
+            let Ok(v6) = reserve((Ipv6Addr::UNSPECIFIED, port).into(), false) else {
+                continue;
+            };
+            let Ok(local) = reserve((Ipv6Addr::LOCALHOST, port).into(), true) else {
+                continue;
+            };
+            let listener = reserve((Ipv4Addr::LOCALHOST, port).into(), true)?;
+            listener.listen(128)?;
+            listener.set_nonblocking(true)?;
+            return Ok(Self {
+                listener: listener.into(),
+                port,
+                _guards: [wildcard, v6, local],
+            });
+        }
+        Err(io::Error::other("Cannot reserve private proxy port"))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Owner {
+    pub coalition: Option<u64>,
+    pub pid: i32,
+}
+
+async fn serve(
+    listener: TcpListener,
+    owner: Owner,
+    policy: Arc<Policy>,
+    relay: Option<Destination>,
+) -> io::Result<()> {
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    let port = listener.local_addr()?.port();
+    let slots = Arc::new(tokio::sync::Semaphore::new(128));
+    loop {
+        let permit = slots.clone().acquire_owned().await.unwrap();
+        let (mut stream, peer) = listener.accept().await?;
+        // Match the *client* end of this established four-tuple, before even
+        // parsing a request. A local process knowing the port has no grant.
+        if !peer.ip().is_loopback()
+            || !workspace::owns_tcp(owner.coalition, owner.pid, peer.port(), port).unwrap_or(false)
+        {
+            continue;
+        }
+        let policy = policy.clone();
+        let relay = relay.clone();
+        tokio::spawn(async move {
+            let slot = Arc::new(permit);
+            if let Some(dest) = relay {
+                match policy.open(&dest).await {
+                    Ok(mut upstream) => {
+                        if tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+                            .await
+                            .is_err()
+                        {
+                            policy
+                                .report(
+                                    Some(&dest),
+                                    (StatusCode::BAD_GATEWAY, "TCP relay interrupted"),
+                                )
+                                .await;
+                        }
+                    }
+                    Err(error) => policy.report(Some(&dest), error).await,
+                }
+            } else {
+                let service = service_fn(move |req| request(req, policy.clone(), slot.clone()));
+                let _ = server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .with_upgrades()
+                    .await;
+            }
+        });
+    }
+}
+
+pub(crate) struct Session {
+    proxy: Endpoint,
+    relay: Option<Endpoint>,
+    owner: tokio::sync::watch::Sender<Option<Owner>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    lifetime: Cancellation,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Session {
+    pub fn new(policy: Policy, relay: Option<Destination>) -> io::Result<Self> {
+        let lifetime = policy.lifetime.clone();
+        let proxy = Endpoint::bind()?;
+        let endpoint = relay.as_ref().map(|_| Endpoint::bind()).transpose()?;
+        let primary = proxy.listener.try_clone()?;
+        let secondary = endpoint
+            .as_ref()
+            .map(|e| e.listener.try_clone())
+            .transpose()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (owner, mut ready) = tokio::sync::watch::channel(None);
+        let shutdown = Arc::new(tokio::sync::Notify::new());
+        let done = shutdown.clone();
+        let stop = lifetime.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            let policy = Arc::new(policy);
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = done.notified() => return,
+                    _ = ready.changed() => (),
+                }
+                let Some(owner) = *ready.borrow() else { return };
+                let raw = async {
+                    match secondary {
+                        Some(listener) => serve(listener, owner, policy.clone(), relay).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = done.notified() => return,
+                    _ = stop.wait() => return,
+                    _ = serve(primary,owner,policy.clone(),None) => (),
+                    _ = raw => (),
+                }
+                policy
+                    .report(
+                        None,
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Command proxy listener failed",
+                        ),
+                    )
+                    .await;
+            });
+            // A system resolver may still be finishing. It cannot open a
+            // connection after this runtime drops the awaiting tasks.
+            runtime.shutdown_background();
+        })?;
+        Ok(Self {
+            proxy,
+            relay: endpoint,
+            owner,
+            lifetime,
+            shutdown,
+            worker: Some(worker),
+        })
+    }
+
+    pub(super) fn profile(&self) -> String {
+        // Native TLS clients use SecTrust to validate the server chain.
+        let mut profile =
+            String::from(r#"(allow mach-lookup (global-name "com.apple.trustd.agent"))"#);
+        profile.extend(
+            std::iter::once(&self.proxy)
+                .chain(&self.relay)
+                .map(|endpoint| {
+                    format!(
+                        r#" (allow network-outbound (remote tcp "localhost:{}"))"#,
+                        endpoint.port
+                    )
+                }),
+        );
+        profile
+    }
+
+    pub(super) fn configure(&self, command: &mut Command) {
+        let url = format!("http://127.0.0.1:{}", self.proxy.port);
+        for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            command.env(key, &url);
+        }
+        if let Some(endpoint) = &self.relay {
+            command.env("COGNIX_TCP_PORT", endpoint.port.to_string());
+        }
+    }
+
+    pub(super) fn attach(&self, owner: Owner) {
+        let _ = self.owner.send(Some(owner));
+    }
+
+    pub(super) fn stop(&self) {
+        self.lifetime.cancel();
+        self.shutdown.notify_one();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authority_matches_fixed_get_policy_and_requires_unambiguous_routing() {
+        for bad in [
+            "user:pass@registry.test:80",
+            "registry.test.:80",
+            "registry.test:0",
+            "host",
+            "a.test:99999",
+            "a.test:80/x",
+            "a.test:80?secret",
+        ] {
+            assert!(Destination::parse(bad, None).is_err(), "{bad}");
+        }
+        assert_eq!(
+            Destination::parse("REGISTRY.test:443", None).unwrap(),
+            Destination::from_url("https://registry.test/path").unwrap()
+        );
+        for host in [
+            "localhost",
+            "127.1",
+            "0x7f000001",
+            "[::ffff:127.0.0.1]",
+            "[::1]",
+            "printer.local",
+        ] {
+            assert!(
+                Destination::parse(host, Some(80)).unwrap().restricted(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn revalidate_every_dns_answer_including_mixed_and_rebound_addresses() {
+        let public = "93.184.216.34:443".parse().unwrap();
+        validate_addresses(&[public]).unwrap();
+        for addr in [
+            "169.254.169.254:443",
+            "0.0.0.0:443",
+            "10.0.0.1:443",
+            "192.168.0.1:443",
+            "100.64.0.1:443",
+            "127.0.0.1:443",
+            "[fd00::1]:443",
+            "[fe80::1]:443",
+            "[::ffff:7f00:1]:443",
+            "[64:ff9b::a00:1]:443",
+        ] {
+            let forbidden = addr.parse().unwrap();
+            assert_eq!(
+                validate_addresses(&[public, forbidden]),
+                Err((StatusCode::FORBIDDEN, PRIVATE))
+            );
+            assert_eq!(
+                validate_addresses(&[forbidden]),
+                Err((StatusCode::FORBIDDEN, PRIVATE))
+            );
+        }
+        assert_eq!(
+            validate_addresses(&[]).unwrap_err().0,
+            StatusCode::BAD_GATEWAY
+        );
+    }
+}

@@ -1234,3 +1234,7 @@ async fn evaluate_local_reviewer() {
                           "false_approvals":false_approvals,"false_denials":false_denials,"mismatches":mismatches})
     );
 }
+
+#[cfg(target_os = "macos")]
+#[path = "outbound_tests.rs"]
+mod outbound_tests;

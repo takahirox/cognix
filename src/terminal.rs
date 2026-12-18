@@ -149,11 +149,25 @@ pub fn render(report: &Value) -> String {
         if let Some(requests) = r["network_requests"].as_array() {
             for request in requests {
                 let url = &request["scope"]["url"];
-                out.push_str("  Network GET ");
+                if request["scope"]["protocol"] == "tcp" {
+                    let scope = &request["scope"];
+                    out.push_str(&format!(
+                        "  Network TCP {}:{} ",
+                        scope["host"].as_str().unwrap_or("?"),
+                        scope["port"]
+                    ));
+                } else {
+                    out.push_str("  Network GET ");
+                }
                 if !url.is_null() {
                     out.push_str(&format!("{url} "));
                 }
                 out.push_str(&request["status"].to_string());
+                if request["scope"]["protocol"] == "tcp" {
+                    if let Some(duration) = request["scope"]["duration"].as_str() {
+                        out.push_str(&format!(" for {duration}"));
+                    }
+                }
                 if let Some(code) = request["http_status"].as_u64() {
                     out.push_str(&format!(" (HTTP {code})"));
                 }
