@@ -84,15 +84,22 @@ struct Job {
     session: bool,
 }
 
+enum Grant {
+    Command,
+    SessionApproved,
+    SessionReused,
+}
+
 // Only new destinations go through the runtime's review queue. Never hold
 // this lock during a prompt, DNS lookup or upstream connection.
 #[derive(Default)]
 pub(crate) struct Connections {
-    grants: HashSet<Destination>,
+    grants: HashMap<Destination, Grant>,
     session: HashSet<Destination>,
     pub(crate) blocked: HashSet<Destination>,
     stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
+    report_truncated: bool,
 }
 
 impl Drop for Job {
@@ -112,11 +119,12 @@ struct Review {
 }
 
 const SESSION: &str = "all ordinary sandboxed commands and children for this session";
-const MAX_REPORT: usize = 32;
+const ACCESS: &str = "Public TCP including HTTP and CONNECT, multiple requests and uploads, no path or TLS inspection";
+pub(super) const MAX_REPORT: usize = 32;
 
 fn scope(dest: &Destination, transport: Transport, duration: &str) -> Value {
     json!({"protocol":"tcp","transport":transport,"host":dest.host,"port":dest.port,
-        "duration":duration,"access":"Public TCP including HTTP and CONNECT, multiple requests and uploads, no path or TLS inspection"})
+        "duration":duration,"access":ACCESS})
 }
 
 impl Connections {
@@ -130,9 +138,9 @@ impl Connections {
         }
         if self.session.remove(dest) {
             self.record(json!({"scope":scope(dest, transport, SESSION),"status":"reused"}));
-            self.grants.insert(dest.clone());
+            self.grants.insert(dest.clone(), Grant::SessionReused);
         }
-        self.grants.contains(dest).then_some(Ok(()))
+        self.grants.contains_key(dest).then_some(Ok(()))
     }
 
     pub(crate) fn failure(
@@ -186,8 +194,38 @@ impl Connections {
         }
         if self.report.len() < MAX_REPORT {
             self.report.push(event);
-        } else if self.report.iter().all(|e| priority(e) < priority(&event)) {
-            self.report[MAX_REPORT - 1] = event;
+        } else {
+            self.report_truncated = true;
+            if self.report.iter().all(|e| priority(e) < priority(&event)) {
+                self.report[MAX_REPORT - 1] = event;
+            }
+        }
+    }
+
+    fn attach_report(&mut self, result: &mut Value) {
+        if !self.report.is_empty() {
+            result["network_requests"] = Value::Array(std::mem::take(&mut self.report));
+        }
+        if !self.report_truncated {
+            return;
+        }
+        result["network_requests_truncated"] = json!(true);
+        // A dropped or displaced event must not hide lasting permissions.
+        // Summarize only grants issued or reused by this command.
+        let mut approved = BTreeSet::new();
+        let mut reused = BTreeSet::new();
+        for (dest, grant) in &self.grants {
+            let group = match grant {
+                Grant::SessionApproved => &mut approved,
+                Grant::SessionReused => &mut reused,
+                Grant::Command => continue,
+            };
+            group.insert(format!("{}:{}", dest.host, dest.port));
+        }
+        if !approved.is_empty() || !reused.is_empty() {
+            result["session_tcp_grants"] = json!({
+                "approved":approved, "reused":reused, "duration":SESSION, "access":ACCESS
+            });
         }
     }
 }
@@ -219,10 +257,7 @@ impl Job {
             .unwrap()
             .join()
             .map_err(|_| "Command worker failed")??;
-        let mut connections = self.connections.lock().unwrap();
-        if !connections.report.is_empty() {
-            result["network_requests"] = Value::Array(std::mem::take(&mut connections.report));
-        }
+        self.connections.lock().unwrap().attach_report(&mut result);
         Ok(result)
     }
 }
@@ -347,10 +382,13 @@ impl Runtime {
             event["automatic_review"] = audit;
         }
         if allowed {
-            if job.session {
+            let grant = if job.session {
                 self.outbound.session.insert(dest.clone());
-            }
-            connections.grants.insert(dest);
+                Grant::SessionApproved
+            } else {
+                Grant::Command
+            };
+            connections.grants.insert(dest, grant);
         } else {
             connections.blocked.insert(dest.clone());
             self.outbound.denied.insert(dest);

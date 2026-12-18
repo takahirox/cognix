@@ -5,6 +5,7 @@ use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    net::{Ipv4Addr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::Path,
@@ -448,10 +449,15 @@ pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::R
 pub(super) fn owns_tcp_client(
     coalition: Option<u64>,
     leader: i32,
-    local: u16,
+    peer: SocketAddr,
     remote: u16,
 ) -> io::Result<bool> {
-    owns_tcp(coalition, leader, local, remote, true)
+    // cognix_connected_tcp checks both addresses against INADDR_LOOPBACK.
+    // Another loopback address can share the same pair of ports.
+    if peer.ip() != Ipv4Addr::LOCALHOST {
+        return Ok(false);
+    }
+    owns_tcp(coalition, leader, peer.port(), remote, true)
 }
 
 fn owns_tcp(
@@ -505,6 +511,20 @@ fn only_client_checks_accept_a_write_shutdown_socket() {
     client.shutdown(Shutdown::Write).unwrap();
     let (_stream, peer) = listener.accept().unwrap();
     let pid = std::process::id() as i32;
-    assert!(owns_tcp_client(None, pid, peer.port(), addr.port()).unwrap());
+    assert!(owns_tcp_client(None, pid, peer, addr.port()).unwrap());
     assert!(!owns_tcp(None, pid, peer.port(), addr.port(), false).unwrap());
+}
+
+#[test]
+fn matching_ports_do_not_authorize_a_different_loopback_peer() {
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).unwrap();
+    let (_stream, peer) = listener.accept().unwrap();
+    let pid = std::process::id() as i32;
+    assert!(owns_tcp_client(None, pid, peer, addr.port()).unwrap());
+    let other = SocketAddr::from(([127, 0, 0, 2], peer.port()));
+    assert!(!owns_tcp_client(None, pid, other, addr.port()).unwrap());
 }
