@@ -17,6 +17,13 @@ fn route(rt: &mut Runtime, target: &str, addr: &str) {
         .insert(Destination::parse(target, None).unwrap(), addr);
 }
 
+fn assert_proxy_closed(rt: &Runtime) {
+    // Another parallel command can already be listening on the released port.
+    // Check the socket shared by this session and its worker instead.
+    let listener = rt.outbound.listener.as_ref().expect("proxy started");
+    assert!(listener.upgrade().is_none(), "proxy listener still alive");
+}
+
 #[test]
 fn proxy_forwards_concurrent_http_bodies_and_isolates_the_job() {
     let fixture = Server::new(|_, body| Reply::json(body.clone()));
@@ -42,7 +49,6 @@ fn proxy_forwards_concurrent_http_bodies_and_isolates_the_job() {
     let script = r#"
 import os, concurrent.futures, http.client, urllib.parse
 proxy = urllib.parse.urlsplit(os.environ['http_proxy'])
-print(proxy.port)
 def post(i):
     c = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=5)
     c.request('POST', 'http://packages.test/submit?private=abc', str(i), {'Authorization':'Bearer do-not-log'})
@@ -58,8 +64,7 @@ with concurrent.futures.ThreadPoolExecutor(4) as pool:
     );
     assert_eq!(result["status"], "passed", "{result}");
     assert!(dir.path().join("child").exists());
-    let port: u16 = result["output"].as_str().unwrap().trim().parse().unwrap();
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_proxy_closed(&rt);
     assert_eq!(fixture.requests.lock().unwrap().len(), 18);
     let prompts = approvals.lock().unwrap();
     assert_eq!(prompts.len(), 1);
@@ -191,6 +196,10 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
         .execute_with_history("run_command", relay("refused.test:80"), &[])
         .await;
     assert_eq!(first["network_requests"][0]["status"], "denied", "{first}");
+    assert_eq!(
+        first["network_requests"][0]["scope"]["transport"],
+        "tcp_relay"
+    );
     let retry = rt
         .execute_with_history("run_command", relay("REFUSED.test:80"), &[])
         .await;
@@ -203,6 +212,30 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
     assert_eq!(other["network_requests"][0]["status"], "approved");
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 
+    let proxy = |target| {
+        json!({
+            "argv":["sh","-c","echo ran >> runs; curl -fsS http://proxy.test/"],
+            "tcp_relay":target
+        })
+    };
+    let denied = rt
+        .execute_with_history("run_command", proxy("proxy.test:80"), &[])
+        .await;
+    assert_eq!(
+        denied["network_requests"][0]["status"], "denied",
+        "{denied}"
+    );
+    assert_eq!(denied["network_requests"][0]["scope"]["transport"], "proxy");
+    let changed = rt
+        .execute_with_history("run_command", proxy("other.test:80"), &[])
+        .await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+        "ran\n"
+    );
+    assert_eq!(changed["policy_refusal"], true, "{changed}");
+    assert_eq!(changed["executed"], false);
+
     let command = |target| json!({"argv":["rm","-f","unused"],"tcp_relay":target});
     let denied = rt
         .execute_with_history("run_command", command("refused.test:80"), &[])
@@ -213,7 +246,7 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
         .await;
     assert_eq!(changed["policy_refusal"], true, "{changed}");
     assert_eq!(changed["executed"], false);
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
 }
 
 #[test]
@@ -593,9 +626,9 @@ fn proxy_cancellation_closes_active_tunnels() {
             .unwrap();
         let mut buf = [0; 2];
         stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ok");
         cancel.cancel();
         assert_eq!(stream.read(&mut buf).unwrap(), 0);
-        u16::from_be_bytes(buf)
     });
     let script = r#"
 import os,socket,urllib.parse
@@ -603,7 +636,7 @@ url=urllib.parse.urlsplit(os.environ['https_proxy'])
 s=socket.create_connection((url.hostname,url.port),timeout=4)
 s.sendall(b'CONNECT cancel.test:443 HTTP/1.1\r\nHost: cancel.test:443\r\n\r\n')
 assert b'200' in s.recv(1024)
-s.sendall(url.port.to_bytes(2,'big'))
+s.sendall(b'ok')
 s.recv(1)
 "#;
     let result = rt.execute(
@@ -611,8 +644,8 @@ s.recv(1)
         json!({"argv":["/opt/homebrew/bin/python3","-c",script]}),
     );
     assert_eq!(result["status"], "canceled", "{result}");
-    let port = peer.join().unwrap();
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    peer.join().unwrap();
+    assert_proxy_closed(&rt);
 }
 
 #[test]
@@ -702,15 +735,24 @@ fn proxy_rejects_incompatible_and_protected_targets() {
         );
     }
     for args in [
-        json!({"argv":["touch","side-effect"],"tcp_relay":"user:pass@service.test:80"}),
+        json!({"argv":["touch","side-effect"],"tcp_relay":"user:relay-secret@service.test:80"}),
         json!({"argv":["touch","side-effect"],"http_get":true,"network_scope":"session"}),
         json!({"argv":["touch","side-effect"],"network_scope":"always"}),
         json!({"argv":["curl","https://service.test/"],"tcp_relay":"service.test:80"}),
     ] {
         let result = rt.execute("run_command", args);
         assert_eq!(result["executed"], false, "{result}");
-        assert!(!result.to_string().contains("pass@"));
+        assert!(!result.to_string().contains("relay-secret"));
     }
+    let provider = crate::provider::Ollama::new(
+        "fixture:local",
+        crate::provider::DEFAULT_OLLAMA_URL,
+        Duration::from_secs(1),
+        16384,
+    )
+    .unwrap();
+    let report = crate::agent::Agent::new(provider, rt).report("final_answer", None, "");
+    assert!(!report.to_string().contains("relay-secret"));
     assert!(!dir.path().join("side-effect").exists());
 }
 

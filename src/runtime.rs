@@ -1768,8 +1768,20 @@ impl Runtime {
                 "{name} denied before execution. {reason}. Do not reproduce this outcome through another tool or workaround. Continue independent work unless told to stop. If unsure, stop this operation and ask the user."
             ));
         }
-        // Filter combined stdout/stderr before the ledger or the model receives a copy.
+        // Preparation can reject a credential-bearing relay before parsing it.
+        // Only retain validated destinations in the ledger and agent report.
         if name == "run_command" {
+            if let Some(relay) = args.get_mut("tcp_relay") {
+                #[cfg(target_os = "macos")]
+                let valid = relay
+                    .as_str()
+                    .is_some_and(|s| commands::proxy::Destination::parse(s, None).is_ok());
+                #[cfg(not(target_os = "macos"))]
+                let valid = false;
+                if !valid {
+                    *relay = json!("[REDACTED]");
+                }
+            }
             self.redact_command_output(&mut result);
         } else if name == "web_search" && result["provider"].is_null() {
             result["provider"] = json!(self.search_engine(&args).name());

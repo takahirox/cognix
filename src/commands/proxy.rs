@@ -15,14 +15,14 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     process::Command,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, mpsc, oneshot},
     time::timeout,
 };
@@ -185,7 +185,17 @@ impl KnownAddresses {
 }
 
 pub(crate) type Decision = Result<(), &'static str>;
-pub(crate) struct Event(pub Destination, pub oneshot::Sender<Decision>);
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Transport {
+    Proxy,
+    TcpRelay,
+}
+pub(crate) struct Event(
+    pub Destination,
+    pub Transport,
+    pub oneshot::Sender<Decision>,
+);
 
 pub(crate) struct Policy {
     pub connections: Arc<Mutex<crate::runtime::Connections>>,
@@ -223,14 +233,16 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), Failure> {
 }
 
 impl Policy {
-    fn report(&self, dest: Option<&Destination>, error: Failure) {
-        self.connections
-            .lock()
-            .unwrap()
-            .failure(dest, error.1, error.0 == StatusCode::FORBIDDEN);
+    fn report(&self, dest: Option<&Destination>, transport: Transport, error: Failure) {
+        self.connections.lock().unwrap().failure(
+            dest,
+            transport,
+            error.1,
+            error.0 == StatusCode::FORBIDDEN,
+        );
     }
 
-    async fn open(&self, dest: &Destination) -> Result<TcpStream, Failure> {
+    async fn open(&self, dest: &Destination, transport: Transport) -> Result<TcpStream, Failure> {
         let port = dest.port;
         let refusal = if port == self.ollama || port == 11434 {
             Some("Ollama ports are protected")
@@ -242,13 +254,13 @@ impl Policy {
         if let Some(reason) = refusal {
             return Err((StatusCode::FORBIDDEN, reason));
         }
-        let known = self.connections.lock().unwrap().known(dest);
+        let known = self.connections.lock().unwrap().known(dest, transport);
         let decision = match known {
             Some(decision) => decision,
             None => {
                 let (reply, answer) = oneshot::channel();
                 self.events
-                    .send(Event(dest.clone(), reply))
+                    .send(Event(dest.clone(), transport, reply))
                     .await
                     .map_err(|_| UPSTREAM)?;
                 answer.await.map_err(|_| UPSTREAM)?
@@ -332,7 +344,7 @@ async fn request(
                 "Use an absolute HTTP URI or CONNECT host:port",
             ));
         };
-        let mut upstream = policy.open(target).await?;
+        let mut upstream = policy.open(target, Transport::Proxy).await?;
         if tunnel {
             let upgrade = hyper::upgrade::on(&mut req);
             let policy = policy.clone();
@@ -346,6 +358,7 @@ async fn request(
                     {
                         policy.report(
                             Some(&target),
+                            Transport::Proxy,
                             (StatusCode::BAD_GATEWAY, "TCP tunnel interrupted"),
                         );
                     }
@@ -390,7 +403,7 @@ async fn request(
     match result {
         Ok(res) => Ok(res),
         Err(error) => {
-            policy.report(dest.as_ref(), error);
+            policy.report(dest.as_ref(), Transport::Proxy, error);
             let mut res = Response::new(body(error.1.as_bytes()));
             *res.status_mut() = error.0;
             Ok(res)
@@ -402,7 +415,7 @@ async fn request(
 // before launch, including the wildcard addresses, and keep them through reap.
 // Only the IPv4 loopback socket listens. No sandbox bind permission is added.
 struct Endpoint {
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     port: u16,
     _guards: [Socket; 3],
 }
@@ -431,7 +444,7 @@ impl Endpoint {
             listener.listen(128)?;
             listener.set_nonblocking(true)?;
             return Ok(Self {
-                listener: listener.into(),
+                listener: Arc::new(TcpListener::from_std(listener.into())?),
                 port,
                 _guards: [wildcard, v6, local],
             });
@@ -447,12 +460,11 @@ pub(super) struct Owner {
 }
 
 async fn serve(
-    listener: TcpListener,
+    listener: Arc<TcpListener>,
     owner: Owner,
     policy: Arc<Policy>,
     relay: Option<Destination>,
 ) -> io::Result<()> {
-    let listener = tokio::net::TcpListener::from_std(listener)?;
     let port = listener.local_addr()?.port();
     let slots = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
@@ -470,7 +482,7 @@ async fn serve(
         tokio::spawn(async move {
             let slot = Arc::new(permit);
             if let Some(dest) = relay {
-                match policy.open(&dest).await {
+                match policy.open(&dest, Transport::TcpRelay).await {
                     Ok(mut upstream) => {
                         if tokio::io::copy_bidirectional(&mut stream, &mut upstream)
                             .await
@@ -478,11 +490,12 @@ async fn serve(
                         {
                             policy.report(
                                 Some(&dest),
+                                Transport::TcpRelay,
                                 (StatusCode::BAD_GATEWAY, "TCP relay interrupted"),
                             );
                         }
                     }
-                    Err(error) => policy.report(Some(&dest), error),
+                    Err(error) => policy.report(Some(&dest), Transport::TcpRelay, error),
                 }
             } else {
                 let service = service_fn(move |req| request(req, policy.clone(), slot.clone()));
@@ -507,16 +520,20 @@ pub(crate) struct Session {
 impl Session {
     pub fn new(policy: Policy, relay: Option<Destination>) -> io::Result<Self> {
         let lifetime = policy.lifetime.clone();
-        let proxy = Endpoint::bind()?;
-        let endpoint = relay.as_ref().map(|_| Endpoint::bind()).transpose()?;
-        let primary = proxy.listener.try_clone()?;
-        let secondary = endpoint
-            .as_ref()
-            .map(|e| e.listener.try_clone())
-            .transpose()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        // Share one listener per endpoint with the worker. The session keeps
+        // the same socket reserved through reap even if serving stops earlier.
+        let (proxy, endpoint) = {
+            let _entered = runtime.enter();
+            (
+                Endpoint::bind()?,
+                relay.as_ref().map(|_| Endpoint::bind()).transpose()?,
+            )
+        };
+        let primary = proxy.listener.clone();
+        let secondary = endpoint.as_ref().map(|e| e.listener.clone());
         let (owner, mut ready) = tokio::sync::watch::channel(None);
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let done = shutdown.clone();
@@ -544,6 +561,7 @@ impl Session {
                 }
                 policy.report(
                     None,
+                    Transport::Proxy,
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
                         "Command proxy listener failed",
@@ -562,6 +580,11 @@ impl Session {
             shutdown,
             worker: Some(worker),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener(&self) -> std::sync::Weak<TcpListener> {
+        Arc::downgrade(&self.proxy.listener)
     }
 
     pub(super) fn profile(&self) -> String {
