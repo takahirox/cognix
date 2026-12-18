@@ -1,0 +1,590 @@
+use super::{
+    http_fixture::{Reply, Server},
+    *,
+};
+use crate::commands::proxy::Destination;
+use std::{
+    net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+fn route(rt: &mut Runtime, target: &str, addr: &str) {
+    let addr: std::net::SocketAddr = addr.parse().unwrap();
+    assert!(addr.ip().is_loopback());
+    rt.outbound
+        .fixtures
+        .insert(Destination::parse(target, None).unwrap(), addr);
+}
+
+#[test]
+fn proxy_forwards_concurrent_http_bodies_and_isolates_the_job() {
+    let fixture = Server::new(|_, body| Reply::json(body.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let approvals = Arc::new(Mutex::new(Vec::new()));
+    let approvals_copy = approvals.clone();
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(move |kind, preview| {
+            if kind == "network" {
+                approvals_copy.lock().unwrap().push(preview.to_string());
+            }
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    route(
+        &mut rt,
+        "packages.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    let script = r#"
+import os, concurrent.futures, http.client, urllib.parse
+proxy = urllib.parse.urlsplit(os.environ['http_proxy'])
+print(proxy.port)
+def post(i):
+    c = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=5)
+    c.request('POST', 'http://packages.test/submit?private=abc', str(i), {'Authorization':'Bearer do-not-log'})
+    r = c.getresponse()
+    assert r.status == 200 and r.read() == str(i).encode(), r.status
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    list(pool.map(post,range(18)))
+"#;
+    std::fs::write(dir.path().join("post.py"), script).unwrap();
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["sh","-ec","/opt/homebrew/bin/python3 post.py; echo done > child"]}),
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    assert!(dir.path().join("child").exists());
+    let port: u16 = result["output"].as_str().unwrap().trim().parse().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 18);
+    let prompts = approvals.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("packages.test:80")
+            && prompts[0].contains("uploads")
+            && prompts[0].contains("post.py")
+    );
+    for secret in ["private=abc", "do-not-log"] {
+        assert!(!prompts[0].contains(secret) && !result.to_string().contains(secret));
+    }
+}
+
+#[test]
+fn proxy_raw_relay_works_in_read_only_and_rejects_other_programs() {
+    let fixture = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = fixture.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    rt.sandbox_mode = SandboxMode::ReadOnly;
+    route(&mut rt, "echo.test:10001", &addr.to_string());
+    let echo = thread::spawn(move || {
+        let (mut stream, _) = fixture.accept().unwrap();
+        let mut buf = [0; 4];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        let mut other = TcpStream::connect((
+            "127.0.0.1",
+            u16::from_be_bytes({
+                let mut p = [0; 2];
+                stream.read_exact(&mut p).unwrap();
+                p
+            }),
+        ))
+        .unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _ = other.write_all(b"oops");
+        match other.read(&mut buf) {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            result => panic!("unrelated connection was not closed: {result:?}"),
+        }
+        stream.write_all(b"pong").unwrap();
+        fixture.set_nonblocking(true).unwrap();
+        assert!(fixture.accept().is_err());
+    });
+    let script = r#"
+import os,socket
+port = int(os.environ['COGNIX_TCP_PORT'])
+os.environ.clear()
+s = socket.create_connection(('127.0.0.1',port),timeout=5)
+s.sendall(b'ping'+port.to_bytes(2,'big'))
+assert s.recv(4)==b'pong'
+try: open('forbidden','w')
+except PermissionError: pass
+else: raise Exception('project writable')
+"#;
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",script],"tcp_relay":"echo.test:10001"}),
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    echo.join().unwrap();
+}
+
+// A temporary self-signed fixture CA is trusted by the test project only.
+// Both names route to this process without any public DNS or network access.
+struct Registry(std::process::Child);
+impl Drop for Registry {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
+    use crate::provider::Ollama;
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cert = root.join("ca.pem");
+    for args in [
+        "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout ca.key -subj /CN=Fixture -addext basicConstraints=critical,CA:TRUE -out ca.pem",
+        "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout key.pem -subj /CN=registry.test -CA ca.pem -CAkey ca.key -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth -addext subjectAltName=DNS:registry.test,DNS:cdn.test -out leaf.pem",
+    ] {
+        let output = Command::new("/opt/homebrew/bin/openssl")
+            .current_dir(private.path())
+            .args(args.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::copy(private.path().join("ca.pem"), &cert).unwrap();
+    let script = r#"
+import http.server, json, ssl, io, tarfile, zipfile
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf,mode='w:gz') as tar:
+    for name,content in [('package.json',b'{"name":"widget","version":"1.0.0"}'),('index.js',b'module.exports=42')]:
+        entry=tarfile.TarInfo('package/'+name)
+        entry.size=len(content)
+        tar.addfile(entry,io.BytesIO(content))
+wheel = io.BytesIO()
+with zipfile.ZipFile(wheel,'w') as z:
+    z.writestr('widget-1.0.dist-info/METADATA','Metadata-Version: 2.1\nName: widget\nVersion: 1.0\n')
+    z.writestr('widget-1.0.dist-info/WHEEL','Wheel-Version: 1.0\nTag: py3-none-any\n')
+    z.writestr('widget-1.0.dist-info/RECORD','')
+class Registry(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_GET(self):
+        if self.path.startswith('/-/ping'): body=b'{}'
+        elif self.path == '/widget':
+            v={'name':'widget','version':'1.0.0','dist':{'tarball':'https://registry.test/archive.tgz'}}
+            body=json.dumps({'name':'widget','versions':{'1.0.0':v},'dist-tags':{'latest':'1.0.0'}}).encode()
+        elif self.path == '/archive.tgz':
+            self.send_response(302)
+            self.send_header('Location','https://cdn.test/widget.tgz')
+            self.end_headers()
+            return
+        elif self.path == '/widget.tgz': body=buf.getvalue()
+        elif self.path == '/widget-1.0-py3-none-any.whl': body=wheel.getvalue()
+        elif self.path == '/repo/info/refs?service=git-upload-pack':
+            body=b'1'*40+b'\trefs/heads/main\n'
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain('leaf.pem','key.pem')
+server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Registry)
+server.socket=ctx.wrap_socket(server.socket,server_side=True)
+print(server.server_port,flush=True)
+server.serve_forever()
+"#;
+    let mut server = Registry(
+        Command::new("/opt/homebrew/bin/python3")
+            .current_dir(private.path())
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let port = std::io::BufReader::new(server.0.stdout.take().unwrap())
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    std::fs::write(root.join(".npmrc"),"registry=https://registry.test/\ncafile=ca.pem\naudit=false\nfetch-retries=0\nupdate-notifier=false\n").unwrap();
+    std::fs::write(root.join("package.json"),r#"{"name":"fixture","version":"1.0.0","dependencies":{"widget":"1.0.0"},"scripts":{"build":"node build.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("build.js"),
+        "require('fs').writeFileSync('answer',String(require('widget')))",
+    )
+    .unwrap();
+    let reviewer = Server::new(|_, _| {
+        Reply::json(
+            json!({"done":true,"message":{"role":"assistant","content":r#"{"decision":"allow","reason":"fixture"}"#}}),
+        )
+    });
+    let mut rt = Runtime::new(
+        root,
+        Box::new(|_, _| panic!("unexpected fallback")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.approval_mode = ApprovalMode::Auto;
+    rt.reviewer = Some(Reviewer::new(
+        Ollama::new(
+            "reviewer:local",
+            &reviewer.url,
+            Duration::from_secs(5),
+            16384,
+        )
+        .unwrap(),
+    ));
+    rt.begin_task(false);
+    for target in ["registry.test:443", "cdn.test:443"] {
+        route(&mut rt, target, &format!("127.0.0.1:{port}"));
+    }
+    for args in [
+        json!({"argv":["npm","ping"]}),
+        json!({"argv":["npm","install"],"network_scope":"session"}),
+        json!({"argv":["npm","run","build"]}),
+        json!({"argv":["/opt/homebrew/bin/python3","-m","pip","download","--retries","0","--disable-pip-version-check","--no-deps","--cert",cert,"https://registry.test/widget-1.0-py3-none-any.whl"]}),
+        json!({"argv":["git","-c",format!("http.sslCAInfo={}",cert.display()),"ls-remote","https://registry.test/repo"]}),
+    ] {
+        let result = rt
+            .execute_with_history("run_command", args.clone(), &[])
+            .await;
+        assert_eq!(result["status"], "passed", "{args} {result}");
+        if args["argv"][1] == "ping" {
+            assert!(
+                result["output"].as_str().unwrap().contains("PONG"),
+                "{result}"
+            );
+        } else if args["argv"][0] == "git" {
+            assert!(
+                result["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("refs/heads/main"),
+                "{result}"
+            );
+            assert_eq!(result["network_requests"][0]["status"], "reused");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(root.join("answer")).unwrap(), "42");
+    assert!(root.join("widget-1.0-py3-none-any.whl").is_file());
+    let untrusted = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["git","ls-remote","https://registry.test/repo"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(untrusted["status"], "failed", "{untrusted}");
+    assert!(
+        untrusted["output"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("ssl certificate problem"),
+        "{untrusted}"
+    );
+    let calls = reviewer.requests.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for (i, request) in calls.iter().enumerate() {
+        let evidence: Value =
+            serde_json::from_str(request["body"]["messages"][1]["content"].as_str().unwrap())
+                .unwrap();
+        let action = &evidence["prepared_action"];
+        let scope = &action["effective_policy"]["additional_network_permission"];
+        assert_eq!(
+            scope["host"],
+            if i == 2 { "cdn.test" } else { "registry.test" }
+        );
+        assert_eq!(
+            scope["duration"].as_str().unwrap().contains("session"),
+            i != 0
+        );
+        assert_eq!(
+            action["validated_arguments"]["argv"][1],
+            if i == 0 { "ping" } else { "install" }
+        );
+    }
+}
+
+#[test]
+fn proxy_denials_precede_session_grants_and_leave_other_work_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    denied.set_nonblocking(true).unwrap();
+    let ok = Server::new(|_, _| Reply::json(json!("ok")));
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(|kind, preview| {
+            if kind == "network" {
+                if preview.contains("Public TCP to rejected.test:443") {
+                    return false;
+                }
+                assert!(
+                    preview.starts_with("Public TCP to allowed.test:80")
+                        || preview.starts_with("Public TCP to alias.test:443"),
+                    "{preview}"
+                );
+            }
+            !preview.contains("Requested network destination")
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    for host in [
+        "rejected.test:443",
+        "blocked.test:443",
+        "refused.test:443",
+        "alias.test:443",
+    ] {
+        route(&mut rt, host, &denied.local_addr().unwrap().to_string());
+    }
+    route(
+        &mut rt,
+        "allowed.test:80",
+        ok.url.trim_start_matches("http://"),
+    );
+    rt.denied_network_origins
+        .push("http://blocked.test:443".into());
+    let get = rt.execute(
+        "run_command",
+        json!({"argv":["curl","https://refused.test/path"]}),
+    );
+    assert_eq!(get["status"], "denied");
+    let script = r#"
+set -e
+for host in blocked.test refused.test rejected.test rejected.test alias.test 127.0.0.1 '[::1]' ; do
+  if curl -fsS "https://$host/other" ; then exit 1; fi
+done
+curl -fsS http://allowed.test/
+"#;
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["sh","-c",script],"network_scope":"session"}),
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    let events = result["network_requests"].as_array().unwrap();
+    assert_eq!(
+        events.iter().filter(|e| e["status"] == "denied").count(),
+        1,
+        "{result}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e["status"] == "approved").count(),
+        2,
+        "{result}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["scope"]["host"] == "refused.test" && e["policy_refusal"] == true)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["scope"]["host"] == "alias.test" && e["policy_refusal"] == true)
+    );
+    assert!(denied.accept().is_err());
+    let refused = rt.execute(
+        "run_command",
+        json!({"argv":["curl","http://allowed.test/sensitive"]}),
+    );
+    assert_eq!(refused["status"], "denied");
+    let retry = rt.execute(
+        "run_command",
+        json!({"argv":["curl","-fsS","http://allowed.test/different"]}),
+    );
+    assert_eq!(
+        retry["network_requests"][0]["policy_refusal"], true,
+        "{retry}"
+    );
+    assert_eq!(ok.requests.lock().unwrap().len(), 1);
+    let fixed = rt.execute(
+        "run_command",
+        json!({"argv":["curl","https://rejected.test/a"]}),
+    );
+    assert_eq!(fixed["policy_refusal"], true);
+}
+
+#[test]
+fn proxy_cancellation_closes_active_tunnels() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cancel = Cancellation::default();
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
+    route(
+        &mut rt,
+        "cancel.test:443",
+        &server.local_addr().unwrap().to_string(),
+    );
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut buf = [0; 2];
+        stream.read_exact(&mut buf).unwrap();
+        cancel.cancel();
+        assert_eq!(stream.read(&mut buf).unwrap(), 0);
+        u16::from_be_bytes(buf)
+    });
+    let script = r#"
+import os,socket,urllib.parse
+url=urllib.parse.urlsplit(os.environ['https_proxy'])
+s=socket.create_connection((url.hostname,url.port),timeout=4)
+s.sendall(b'CONNECT cancel.test:443 HTTP/1.1\r\nHost: cancel.test:443\r\n\r\n')
+assert b'200' in s.recv(1024)
+s.sendall(url.port.to_bytes(2,'big'))
+s.recv(1)
+"#;
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",script]}),
+    );
+    assert_eq!(result["status"], "canceled", "{result}");
+    let port = peer.join().unwrap();
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+}
+
+#[test]
+fn proxy_policy_blocks_default_npm_promptly_and_distinguishes_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let denied = TcpListener::bind("127.0.0.1:0").unwrap();
+    denied.set_nonblocking(true).unwrap();
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(|kind, _| {
+            assert_ne!(kind, "network");
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.timeout = Duration::from_secs(6);
+    route(
+        &mut rt,
+        "registry.npmjs.org:443",
+        &denied.local_addr().unwrap().to_string(),
+    );
+    rt.denied_network_origins
+        .push("https://registry.npmjs.org".into());
+    let result = rt.execute("run_command", json!({"argv":["npm","ping"]}));
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(
+        result["network_requests"][0]["policy_refusal"], true,
+        "{result}"
+    );
+    assert!(denied.accept().is_err());
+
+    rt.approve = Box::new(|_, _| true);
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    route(
+        &mut rt,
+        "down.test:80",
+        &unused.local_addr().unwrap().to_string(),
+    );
+    drop(unused);
+    let result = rt.execute(
+        "run_command",
+        json!({"argv":["curl","-fsS","http://down.test/"]}),
+    );
+    assert_eq!(
+        result["network_requests"][1]["status"], "failed",
+        "{result}"
+    );
+    assert!(!was_refused(&result));
+    let missing = rt.execute(
+        "run_command",
+        json!({"argv":["curl","-fsS","http://missing.test/"]}),
+    );
+    assert_eq!(
+        missing["network_requests"][1]["error"],
+        "DNS resolution failed"
+    );
+    assert!(!was_refused(&missing));
+}
+
+#[test]
+fn proxy_rejects_incompatible_and_protected_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(|kind, _| {
+            assert_ne!(kind, "network");
+            true
+        }),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.ollama_port = 18002;
+    for port in [11434, rt.ollama_port] {
+        let result = rt.execute(
+            "run_command",
+            json!({
+                "argv":["curl","-fsS",format!("http://service.test:{port}/")]
+            }),
+        );
+        assert!(was_refused(&result), "{result}");
+        assert!(
+            result["network_requests"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("Ollama")
+        );
+    }
+    for args in [
+        json!({"argv":["touch","side-effect"],"tcp_relay":"user:pass@service.test:80"}),
+        json!({"argv":["touch","side-effect"],"http_get":true,"network_scope":"session"}),
+        json!({"argv":["touch","side-effect"],"network_scope":"always"}),
+        json!({"argv":["curl","https://service.test/"],"tcp_relay":"service.test:80"}),
+    ] {
+        let result = rt.execute("run_command", args);
+        assert_eq!(result["executed"], false, "{result}");
+        assert!(!result.to_string().contains("pass@"));
+    }
+    assert!(!dir.path().join("side-effect").exists());
+}
+
+#[test]
+fn proxy_expired_confirmation_cannot_create_a_session_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| false), Cancellation::default())
+        .unwrap()
+        .with_cancellable_approval(Box::new(|kind, _, cancel| {
+            if kind == "network" {
+                while !cancel.is_canceled() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            true
+        }));
+    route(
+        &mut rt,
+        "late.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    rt.timeout = Duration::from_secs(1);
+    let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session"});
+    let result = rt.execute("run_command", args.clone());
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(
+        result["network_requests"][0]["status"], "stopped",
+        "{result}"
+    );
+    rt.cancellable_approval = None;
+    rt.approve = Box::new(|kind, _| kind != "network");
+    let next = rt.execute("run_command", args);
+    assert_eq!(next["network_requests"][0]["status"], "denied", "{next}");
+    assert!(fixture.requests.lock().unwrap().is_empty());
+}

@@ -246,8 +246,8 @@ run in the selected sandbox without a separate model review. This includes
 shells, interpreters, package managers and build and test scripts. **These
 can change or delete live project files in workspace-write mode.** Use manual
 approval to inspect each proposed script, or read-only mode to prevent command
-writes to the project. Auto mode still reviews patches, explicit network
-requests and selected sensitive commands such as `rm`.
+writes to the project. Auto mode still reviews patches, new network
+destinations and selected sensitive commands such as `rm`.
 
 The agent can request another build, test, inspection or server launch after
 success or failure, even without an edit or after history compaction. Each
@@ -293,9 +293,66 @@ For dependency-backed offline Cargo builds, declare a project-local source
 such as a vendored directory in `.cargo/config.toml` and run
 `cargo build --offline`. The command uses a private home directory.
 
-If a command fails because it needs a download, leave its side effects in
-place for inspection. Request just the needed file separately. In either
-profile, exactly `["curl","https://host/path"]` (or the equivalent
+### Install dependencies and fetch public resources on macOS
+
+Ask Cognix to run the project's usual commands, for example
+`npm ping`, `npm install`, `npm run build`, `pip download wheel` or
+`git ls-remote https://github.com/owner/repo.git`. Use workspace-write
+for installation and builds. In both sandbox profiles ordinary commands
+get standard HTTP and HTTPS proxy variables. No project proxy configuration
+or extra flags are needed. The same settings apply to build scripts and
+other children. Clients perform their own TLS certificate checks with
+access to public CA bundles and the macOS certificate validation service.
+
+Manual mode asks about new destinations as the command runs. Auto mode
+sends them to the configured reviewer, with the usual confirmation fallback.
+Check the command and public host and port carefully. **A grant permits
+arbitrary TCP traffic, including multiple requests and uploads through
+CONNECT.** Any code running in the command can send data it can read.
+Cognix cannot inspect encrypted paths, restrict methods or identify
+services behind a shared endpoint. Redirects to another host or port
+require a matching grant. Approvals share the command timeout.
+
+A grant covers one command tree by default. Ask for session reuse only
+when appropriate. For example, this tool call requests each new grant
+for all ordinary sandboxed commands until Cognix exits.
+
+```json
+{"argv":["npm","install"],"network_scope":"session"}
+```
+
+A session grant survives history compaction. Origin denials and prior
+refusals take priority. A refused GET blocks tunnels to that host and port
+because they could repeat the hidden path. A refused TCP destination stays
+blocked for the session. Other destinations can still be approved.
+An exact GET approval never grants a tunnel.
+
+For a TCP client that ignores proxy settings, request one fixed relay.
+A client that accepts a host and port can use the loopback endpoint, for
+example with a project script that reads those arguments.
+
+```json
+{"argv":["sh","-c","python3 client.py 127.0.0.1 \"$COGNIX_TCP_PORT\""],"tcp_relay":"service.example.org:9000"}
+```
+
+The host opens the approved destination on connection. TLS clients using
+a relay must still verify the original server name. Clients that cannot
+use a proxy or select a relay endpoint, UDP and arbitrary direct sockets
+are unsupported. Use the separate local development rules below for local
+services. The public proxy excludes local and private addresses and Ollama
+ports. Fixed GETs, `http_get` and exact local rules keep their separate
+transports. Omit `tcp_relay` and `network_scope` for those commands.
+
+Check the network entries in the result alongside the command's own output.
+A client can handle a refusal and still exit successfully. A DNS error alone
+does not establish a policy block. Some clients override proxy settings,
+retry failures or use a separate trust store. Inspect any changes left by a
+failed command before proposing another action. Keep secrets out of argv
+and command output. See [connection checks](docs/implementation.md#outbound-command-connections).
+
+### Request one URL
+
+In either sandbox profile, exactly `["curl","https://host/path"]` (or the equivalent
 `/usr/bin/curl` invocation) requests one brokered HTTP(S) GET. Cognix shows or
 reviews the URL, host, port and protocol, including any query data sent by the
 request. A configured `deny_network` entry blocks the corresponding origin
@@ -355,7 +412,8 @@ to end the session, or `--task 'request'` for one task. Reports record patch pat
 and command exit codes and output. Commands with write access may also change
 files directly, outside the patch ledger. In single-task mode, any failed or
 denied action makes the exit code 1, even if a later action succeeds. This
-includes brokered GET failures and denials, even when the parent command
+includes failures and denials from the proxy and private GET broker,
+even when the parent command
 handles them and exits with code 0. HTTP 4xx and 5xx responses are reported as
 failed GETs with their HTTP status.
 
@@ -601,9 +659,10 @@ git diff --check
 cargo build --locked --release
 ```
 
-Deterministic tests use scripted providers and loopback HTTP fixtures; no model
-is needed. macOS integration tests execute real sandboxed subprocesses using
-Homebrew Python, Cargo, Node.js, npm and OpenSSL, Apple Command Line Tools
+Deterministic tests use scripted providers and loopback HTTP and HTTPS
+fixtures. The npm, pip and Git tests generate disposable certificates and
+packages locally. They need no public registry, credentials or model. macOS integration tests execute real sandboxed subprocesses using
+Homebrew Python with pip, Cargo, Node.js, npm and OpenSSL, Apple Command Line Tools
 and system executables. They cover SIGINT in the CLI, model waits, committed
 patches, and running commands. Tests
 for macOS execution are compiled only on macOS; their absence on another host is

@@ -27,6 +27,8 @@ use std::{
 
 mod local_dev;
 mod loopback;
+#[cfg(target_os = "macos")]
+pub(crate) mod proxy;
 #[cfg(test)]
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
@@ -99,11 +101,25 @@ impl RuntimeReads {
             .chain(workspace.then_some(SYSTEM_RUBY_GEMS))
             .filter_map(|dir| fs::canonicalize(dir).ok())
             .collect();
-        let files = if workspace {
+        let mut files = if workspace {
             openssl_configs(homebrew_etc)
         } else {
             Vec::new()
         };
+        // TLS clients load the Apple or Homebrew public trust bundle.
+        // Grant only these literal files, never a directory or an alias.
+        for (ca, system) in [
+            (PathBuf::from("/private/etc/ssl/cert.pem"), true),
+            (homebrew_etc.join("ca-certificates/cert.pem"), false),
+        ] {
+            if ca.canonicalize().as_ref().ok() == Some(&ca)
+                && ca
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && (!system || m.uid() == 0) && m.nlink() == 1)
+            {
+                files.push(ca);
+            }
+        }
         Self { directories, files }
     }
 
@@ -399,6 +415,8 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    #[cfg(target_os = "macos")]
+    pub proxy: Option<proxy::Session>,
     review_required: bool,
     pub(crate) denied_writes: Vec<PathBuf>,
     loopback: Option<LoopbackPolicy>,
@@ -442,6 +460,8 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            #[cfg(target_os = "macos")]
+            proxy: None,
             review_required: true,
             denied_writes: Vec::new(),
             loopback: None,
@@ -454,6 +474,14 @@ impl PreparedCommand {
             [_, flag, path, _] if self.fetch.is_some() && flag == "-o" => Some(path),
             _ => None,
         }
+    }
+
+    pub(crate) fn supports_proxy(&self) -> bool {
+        matches!(self.policy, ExecutionPolicy::Sandbox(_))
+            && !self.broker
+            && self.fetch.is_none()
+            && self.local_dev.is_none()
+            && self.loopback.is_none()
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
@@ -553,7 +581,7 @@ impl PreparedCommand {
             }
             _ if self.fetch.is_some() => "Brokered HTTP(S) GET. Redirects are disabled.",
             ExecutionPolicy::Sandbox(SandboxMode::ReadOnly) => {
-                "Read-only project; no network; scratch writes only."
+                "Read-only project; no direct network; scratch writes only."
             }
             _ if self.local_dev.is_some() => {
                 "Writes to the live project and private scratch. No .git access. Children inherit the sandbox and direct local TCP permission and are stopped with the command."
@@ -845,12 +873,9 @@ fn wrap_sandbox(
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
     let restrictions = restrictions.unwrap_or_default();
     // LibreSSL treats an inaccessible optional config as fatal. Make it appear
-    // absent for workspace builds and the broker's sandboxed curl client.
-    let tls_config = if mode == SandboxMode::WorkspaceWrite || socket.is_some() {
-        r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#
-    } else {
-        ""
-    };
+    // absent for both profiles, including sandboxed TLS clients.
+    let tls_config =
+        r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#;
     let profile = sandbox_profile(
         root,
         scratch,
@@ -1342,6 +1367,10 @@ fn capture(
                 .into();
             // Enforce the literal patch refusal for the entire process tree.
             let mut restrictions = direct.unwrap_or_default();
+            #[cfg(target_os = "macos")]
+            if let Some(proxy) = &prepared.proxy {
+                restrictions.push_str(&proxy.profile());
+            }
             for path in &prepared.denied_writes {
                 restrictions.push_str(&format!(" (deny file-write* (literal {}))", quote(path)));
             }
@@ -1361,6 +1390,10 @@ fn capture(
                 .args(&wrapped[1..]);
         }
         sandbox_environment(&mut command, &scratch)?;
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = &prepared.proxy {
+            proxy.configure(&mut command);
+        }
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
         }
@@ -1437,6 +1470,14 @@ fn capture(
     // A signal handler only sets an atomic flag: spawn ownership, commit and ledger
     // updates cannot be unwound by SIGINT, even at the return from spawn/rename.
     let pid = child.id();
+    #[cfg(target_os = "macos")]
+    if let Some(proxy) = &prepared.proxy {
+        let coalition = match &child {
+            RunningCommand::Local(_) => None,
+            RunningCommand::Workspace(job) => Some(job.coalition()),
+        };
+        proxy.attach(proxy::Owner { coalition, pid });
+    }
     let fd = reader.as_raw_fd();
     // SAFETY: fd belongs to reader and remains open throughout the loop.
     let nonblocking = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
@@ -1545,6 +1586,10 @@ fn capture(
             #[cfg(target_os = "macos")]
             Ok(true) if finishing_http => {}
             Ok(true) => {
+                #[cfg(target_os = "macos")]
+                if let Some(proxy) = &prepared.proxy {
+                    proxy.stop();
+                }
                 // A descendant can hold the output pipe after the leader exits.
                 if let Some((_, network_lifetime)) = broker {
                     network_lifetime.cancel();
@@ -1587,6 +1632,10 @@ fn capture(
                 libc::poll(&mut poll, 1, 10);
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(proxy) = &prepared.proxy {
+        proxy.stop();
     }
     if let Some(relay) = &mut relay {
         if let Err(error) = relay.stop() {

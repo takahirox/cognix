@@ -19,13 +19,13 @@ pub fn tools() -> Value {
         ),
         (
             "run_command",
-            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. In workspace-write, use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. The broker blocks direct sockets, tunnels, and automatic redirects. A separate host rule may permit direct local TCP for one exact argv without http_get.",
-            json!({"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"}}),
+            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. Ordinary sandboxed commands and children use HTTP(S) proxy settings automatically, including npm, pip and Git. Public TCP host:port approval covers multiple requests and uploads for this command. Only request network_scope=session for authorized reuse by other commands. For non-proxy TCP clients set tcp_relay to host:port and connect to 127.0.0.1 at COGNIX_TCP_PORT. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. In workspace-write, use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. The broker blocks direct sockets, tunnels, and automatic redirects. A separate host rule may permit direct local TCP for one exact argv without http_get.",
+            json!({"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"},"network_scope":{"type":"string","enum":["command","session"]},"tcp_relay":{"type":"string"}}),
         ),
     ];
     Value::Array(defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = properties.as_object().unwrap().keys()
-            .filter(|key| !matches!(key.as_str(), "http_get" | "provider")).cloned().collect();
+            .filter(|key| !matches!(key.as_str(), "http_get" | "provider" | "network_scope" | "tcp_relay")).cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
 }
@@ -97,6 +97,11 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
                 return Err("old_text must be a string or null".into());
             }
             return Err(format!("{key} must be a string"));
+        }
+    }
+    if let Some(scope) = args.get("network_scope") {
+        if !matches!(scope.as_str(), Some("command" | "session")) {
+            return Err("network_scope must be command or session".into());
         }
     }
     if name == "apply_patch" {

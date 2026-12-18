@@ -37,7 +37,7 @@ impl<P: Provider> Agent<P> {
         };
         system.push_str(&format!("\n{permissions}"));
         if runtime.approval_mode != ApprovalMode::FullAccess {
-            system.push_str(" Direct network is blocked by default. For a readable page propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Failure grants no permissions. Request additional access explicitly.");
+            system.push_str(" Direct network is blocked by default. Run normal npm, pip and Git HTTPS commands unchanged. The proxy requests destination access on demand. For raw TCP use tcp_relay and COGNIX_TCP_PORT. Never replay side effects automatically. For a readable page propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Failure grants no permissions. Request additional access explicitly.");
         }
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));

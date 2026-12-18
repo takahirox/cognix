@@ -31,8 +31,26 @@ fn only_workspace_reads_exact_installed_openssl_files() {
         assert!(!read_only.contains(&file));
         assert!(!workspace.contains(&etc.join(dir).join("private.key")));
     }
-    assert_eq!(workspace.files.len(), 3);
+    assert_eq!(
+        workspace
+            .files
+            .iter()
+            .filter(|p| p.starts_with(&etc))
+            .count(),
+        3
+    );
     assert!(!workspace.contains(&secret));
+
+    let ca = etc.join("ca-certificates/cert.pem");
+    fs::create_dir(ca.parent().unwrap()).unwrap();
+    fs::write(&ca, "public").unwrap();
+    let permits = || RuntimeReads::new(SandboxMode::ReadOnly, &etc).contains(&ca);
+    assert!(permits());
+    fs::hard_link(&ca, etc.join("alias")).unwrap();
+    assert!(!permits());
+    fs::rename(&ca, etc.join("saved")).unwrap();
+    symlink(&secret, &ca).unwrap();
+    assert!(!permits());
 }
 
 #[cfg(target_os = "macos")]
