@@ -434,11 +434,13 @@ impl Endpoint {
         for _ in 0..16 {
             let wildcard = reserve((Ipv4Addr::UNSPECIFIED, 0).into(), false)?;
             let port = wildcard.local_addr()?.as_socket().unwrap().port();
-            let Ok(v6) = reserve((Ipv6Addr::UNSPECIFIED, port).into(), false) else {
-                continue;
+            let v6 = match reserve((Ipv6Addr::UNSPECIFIED, port).into(), false) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                result => result?,
             };
-            let Ok(local) = reserve((Ipv6Addr::LOCALHOST, port).into(), true) else {
-                continue;
+            let local = match reserve((Ipv6Addr::LOCALHOST, port).into(), true) {
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => continue,
+                result => result?,
             };
             let listener = reserve((Ipv4Addr::LOCALHOST, port).into(), true)?;
             listener.listen(128)?;
@@ -470,10 +472,11 @@ async fn serve(
     loop {
         let permit = slots.clone().acquire_owned().await.unwrap();
         let (mut stream, peer) = listener.accept().await?;
-        // Match the *client* end of this established four-tuple, before even
+        // Match the *client* end of this connected four-tuple, before even
         // parsing a request. A local process knowing the port has no grant.
         if !peer.ip().is_loopback()
-            || !workspace::owns_tcp(owner.coalition, owner.pid, peer.port(), port).unwrap_or(false)
+            || !workspace::owns_tcp_client(owner.coalition, owner.pid, peer.port(), port)
+                .unwrap_or(false)
         {
             continue;
         }
@@ -518,27 +521,41 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(policy: Policy, relay: Option<Destination>) -> io::Result<Self> {
-        let lifetime = policy.lifetime.clone();
+    fn bind(with_relay: bool) -> io::Result<(tokio::runtime::Runtime, Endpoint, Option<Endpoint>)> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        // Share one listener per endpoint with the worker. The session keeps
-        // the same socket reserved through reap even if serving stops earlier.
-        let (proxy, endpoint) = {
-            let _entered = runtime.enter();
-            (
-                Endpoint::bind()?,
-                relay.as_ref().map(|_| Endpoint::bind()).transpose()?,
-            )
-        };
-        let primary = proxy.listener.clone();
-        let secondary = endpoint.as_ref().map(|e| e.listener.clone());
+        let entered = runtime.enter();
+        let proxy = Endpoint::bind()?;
+        let relay = with_relay.then(Endpoint::bind).transpose()?;
+        drop(entered);
+        Ok((runtime, proxy, relay))
+    }
+
+    pub fn new(policy: Policy, relay: Option<Destination>) -> io::Result<Self> {
+        let lifetime = policy.lifetime.clone();
         let (owner, mut ready) = tokio::sync::watch::channel(None);
         let shutdown = Arc::new(tokio::sync::Notify::new());
         let done = shutdown.clone();
         let stop = lifetime.clone();
+        // Build and drop the runtime only on the worker. The caller may be in
+        // an async context, including when thread creation or binding fails.
+        let (bound, endpoints) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new().spawn(move || {
+            let (runtime, proxy, endpoint) = match Self::bind(relay.is_some()) {
+                Ok(setup) => setup,
+                Err(error) => {
+                    let _ = bound.send(Err(error));
+                    return;
+                }
+            };
+            // The session keeps the same sockets reserved through reap even
+            // if serving stops earlier.
+            let primary = proxy.listener.clone();
+            let secondary = endpoint.as_ref().map(|e| e.listener.clone());
+            if bound.send(Ok((proxy, endpoint))).is_err() {
+                return;
+            }
             let policy = Arc::new(policy);
             runtime.block_on(async {
                 tokio::select! {
@@ -572,6 +589,9 @@ impl Session {
             // connection after this runtime drops the awaiting tasks.
             runtime.shutdown_background();
         })?;
+        let (proxy, endpoint) = endpoints
+            .recv()
+            .map_err(|_| io::Error::other("Proxy worker stopped during setup"))??;
         Ok(Self {
             proxy,
             relay: endpoint,
