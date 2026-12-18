@@ -12,11 +12,12 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Socket, Type};
 use std::{
+    collections::{HashMap, HashSet},
     convert::Infallible,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -145,21 +146,57 @@ fn local_address(ip: IpAddr) -> io::Result<bool> {
     }
 }
 
-// Include the current deny list in every positive reply, even on grant
-// reuse. A concurrent refusal may have added an alias since job launch.
-pub(crate) type Decision = Result<Arc<Vec<Destination>>, &'static str>;
+// Retain raw answers from authorized lookups for refusal comparisons only.
+// They never supply a connection target or bypass a fresh DNS check.
+#[derive(Clone, Default)]
+pub(crate) struct KnownAddresses(Arc<Mutex<HashMap<String, HashSet<IpAddr>>>>);
 
-pub(crate) enum Event {
-    Review(Destination, oneshot::Sender<Decision>),
-    Failure(Option<Destination>, &'static str, bool),
+impl KnownAddresses {
+    fn remember(&self, dest: &Destination, addresses: &[SocketAddr]) {
+        // Even an ineligible mixed answer identifies potential aliases.
+        self.0
+            .lock()
+            .unwrap()
+            .entry(dest.host.clone())
+            .or_default()
+            .extend(addresses.iter().map(SocketAddr::ip));
+    }
+
+    fn vet(&self, dest: &Destination, addresses: &[SocketAddr]) -> Result<(), Failure> {
+        self.remember(dest, addresses);
+        validate_addresses(addresses)
+    }
+
+    fn overlaps(
+        &self,
+        blocked: &HashSet<Destination>,
+        port: u16,
+        addresses: &[SocketAddr],
+    ) -> bool {
+        let known = self.0.lock().unwrap();
+        blocked.iter().filter(|d| d.port == port).any(|d| {
+            let literal = d.name().parse::<IpAddr>().ok();
+            let observed = known.get(&d.host);
+            addresses.iter().any(|addr| {
+                literal == Some(addr.ip()) || observed.is_some_and(|ips| ips.contains(&addr.ip()))
+            })
+        })
+    }
 }
 
+pub(crate) type Decision = Result<(), &'static str>;
+pub(crate) struct Event(pub Destination, pub oneshot::Sender<Decision>);
+
 pub(crate) struct Policy {
+    pub connections: Arc<Mutex<crate::runtime::Connections>>,
+    pub addresses: KnownAddresses,
+    #[cfg(test)]
+    pub lookups: Arc<Mutex<Vec<Destination>>>,
     pub events: mpsc::Sender<Event>,
     pub lifetime: Cancellation,
     pub ollama: u16,
     #[cfg(test)]
-    pub fixtures: std::collections::HashMap<Destination, SocketAddr>,
+    pub fixtures: HashMap<Destination, SocketAddr>,
 }
 
 type Failure = (StatusCode, &'static str);
@@ -186,15 +223,11 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), Failure> {
 }
 
 impl Policy {
-    async fn report(&self, dest: Option<&Destination>, error: Failure) {
-        let _ = self
-            .events
-            .send(Event::Failure(
-                dest.cloned(),
-                error.1,
-                error.0 == StatusCode::FORBIDDEN,
-            ))
-            .await;
+    fn report(&self, dest: Option<&Destination>, error: Failure) {
+        self.connections
+            .lock()
+            .unwrap()
+            .failure(dest, error.1, error.0 == StatusCode::FORBIDDEN);
     }
 
     async fn open(&self, dest: &Destination) -> Result<TcpStream, Failure> {
@@ -209,16 +242,20 @@ impl Policy {
         if let Some(reason) = refusal {
             return Err((StatusCode::FORBIDDEN, reason));
         }
-        let (reply, answer) = oneshot::channel();
-        self.events
-            .send(Event::Review(dest.clone(), reply))
-            .await
-            .map_err(|_| UPSTREAM)?;
-        let blocked = answer
-            .await
-            .map_err(|_| UPSTREAM)?
-            .map_err(|reason| (StatusCode::FORBIDDEN, reason))?;
-        timeout(Duration::from_secs(15), self.connect(dest, &blocked))
+        let known = self.connections.lock().unwrap().known(dest);
+        let decision = match known {
+            Some(decision) => decision,
+            None => {
+                let (reply, answer) = oneshot::channel();
+                self.events
+                    .send(Event(dest.clone(), reply))
+                    .await
+                    .map_err(|_| UPSTREAM)?;
+                answer.await.map_err(|_| UPSTREAM)?
+            }
+        };
+        decision.map_err(|reason| (StatusCode::FORBIDDEN, reason))?;
+        timeout(Duration::from_secs(15), self.connect(dest))
             .await
             .unwrap_or(Err(TIMEOUT))
     }
@@ -229,30 +266,29 @@ impl Policy {
         // table. Unknown names cannot escape to a real resolver or service.
         #[cfg(test)]
         if !self.fixtures.is_empty() {
-            return self.fixtures.get(dest).map(|addr| vec![*addr]).ok_or(DNS);
+            self.lookups.lock().unwrap().push(dest.clone());
+            let addr = *self.fixtures.get(dest).ok_or(DNS)?;
+            self.addresses.remember(dest, &[addr]);
+            return Ok(vec![addr]);
         }
         let addresses: Vec<_> = tokio::net::lookup_host((dest.name(), dest.port))
             .await
             .map_err(|_| DNS)?
             .collect();
-        validate_addresses(&addresses)?;
+        self.addresses.vet(dest, &addresses)?;
         Ok(addresses)
     }
 
-    async fn connect(
-        &self,
-        dest: &Destination,
-        blocked: &[Destination],
-    ) -> Result<TcpStream, Failure> {
+    async fn connect(&self, dest: &Destination) -> Result<TcpStream, Failure> {
         let addresses = self.resolve(dest).await?;
-        // A raw tunnel to an IP shared with a refused name could send that
-        // name as SNI or Host. Do not let a different spelling reopen it.
-        for denied in blocked.iter().filter(|d| d.port == dest.port) {
-            if let Ok(ips) = self.resolve(denied).await {
-                if ips.iter().any(|addr| addresses.contains(addr)) {
-                    return Err((StatusCode::FORBIDDEN, BLOCKED));
-                }
-            }
+        // Check the live deny list after DNS, including refusals made while
+        // the lookup ran. Never issue a query for a refused name.
+        if self.addresses.overlaps(
+            &self.connections.lock().unwrap().blocked,
+            dest.port,
+            &addresses,
+        ) {
+            return Err((StatusCode::FORBIDDEN, BLOCKED));
         }
         if self.lifetime.is_canceled() {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "Command stopped"));
@@ -308,12 +344,10 @@ async fn request(
                         .await
                         .is_err()
                     {
-                        policy
-                            .report(
-                                Some(&target),
-                                (StatusCode::BAD_GATEWAY, "TCP tunnel interrupted"),
-                            )
-                            .await;
+                        policy.report(
+                            Some(&target),
+                            (StatusCode::BAD_GATEWAY, "TCP tunnel interrupted"),
+                        );
                     }
                 }
             });
@@ -356,7 +390,7 @@ async fn request(
     match result {
         Ok(res) => Ok(res),
         Err(error) => {
-            policy.report(dest.as_ref(), error).await;
+            policy.report(dest.as_ref(), error);
             let mut res = Response::new(body(error.1.as_bytes()));
             *res.status_mut() = error.0;
             Ok(res)
@@ -442,15 +476,13 @@ async fn serve(
                             .await
                             .is_err()
                         {
-                            policy
-                                .report(
-                                    Some(&dest),
-                                    (StatusCode::BAD_GATEWAY, "TCP relay interrupted"),
-                                )
-                                .await;
+                            policy.report(
+                                Some(&dest),
+                                (StatusCode::BAD_GATEWAY, "TCP relay interrupted"),
+                            );
                         }
                     }
-                    Err(error) => policy.report(Some(&dest), error).await,
+                    Err(error) => policy.report(Some(&dest), error),
                 }
             } else {
                 let service = service_fn(move |req| request(req, policy.clone(), slot.clone()));
@@ -510,15 +542,13 @@ impl Session {
                     _ = serve(primary,owner,policy.clone(),None) => (),
                     _ = raw => (),
                 }
-                policy
-                    .report(
-                        None,
-                        (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Command proxy listener failed",
-                        ),
-                    )
-                    .await;
+                policy.report(
+                    None,
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Command proxy listener failed",
+                    ),
+                );
             });
             // A system resolver may still be finishing. It cannot open a
             // connection after this runtime drops the awaiting tasks.
@@ -614,6 +644,24 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    #[test]
+    fn mixed_dns_answer_still_blocks_public_aliases_after_refusal() {
+        let known = KnownAddresses::default();
+        let denied = Destination::parse("refused.test:443", None).unwrap();
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let private = "10.0.0.1:443".parse().unwrap();
+        assert_eq!(
+            known.vet(&denied, &[public, private]),
+            Err((StatusCode::FORBIDDEN, PRIVATE))
+        );
+        let blocked = HashSet::from([denied]);
+        assert!(known.overlaps(&blocked, 443, &[public]));
+        assert!(!known.overlaps(&blocked, 80, &[public]));
+        assert!(!known.overlaps(&blocked, 443, &["93.184.216.35:443".parse().unwrap()]));
+        let literal = Destination::parse("93.184.216.34:443", None).unwrap();
+        assert!(known.overlaps(&HashSet::from([literal]), 443, &[public]));
     }
 
     #[test]
