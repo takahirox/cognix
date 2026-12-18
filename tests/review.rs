@@ -1296,6 +1296,65 @@ async fn loopback_review_binds_the_command_and_endpoint_after_host_denials() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn local_dev_reviews_each_npm_start_after_same_task_repair() {
+    let root = tempfile::tempdir().unwrap();
+    let port = common::local_dev_port();
+    let argv = json!(["npm", "start"]);
+    let rule = json!({"argv":argv,"port":port,"mode":"serve","path":"/","expect":"Orbit"});
+    let package = r#"{"scripts":{"start":"node server.mjs"}}"#;
+    let server = format!(
+        "import http from 'node:http';\nhttp.createServer((req, res) => res.end('<h1>Orbit</h1>')).listen({port}, '127.0.0.1');"
+    );
+    let create = |path: &str, text: &str| {
+        call(
+            "apply_patch",
+            json!({"path":path,"old_text":null,"new_text":text}),
+        )
+    };
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![create("package.json", package), command(argv.clone())]),
+            propose(vec![create("server.mjs", &server)]),
+            propose(vec![command(argv)]),
+        ],
+    );
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    agent.runtime.local_dev = Some(rule.to_string().parse().unwrap());
+    agent.runtime.timeout = Duration::from_secs(8);
+    let report = agent
+        .run("Start the app, repair the server and verify Orbit")
+        .await;
+    assert_eq!(report["status"], "final_answer", "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    let first = &checks[0]["result"];
+    assert_eq!(first["status"], "failed", "{first}");
+    assert_eq!(first["exit_code"], 1);
+    assert!(
+        first["output"]
+            .as_str()
+            .unwrap()
+            .contains("MODULE_NOT_FOUND")
+    );
+    let second = &checks[1]["result"];
+    assert_eq!(second["status"], "passed", "{second}");
+    assert_eq!(second["http_status"], 200);
+    assert_eq!(second["body_matched"], true);
+    for check in checks {
+        let result = &check["result"];
+        assert_eq!(result["executed"], true);
+        assert_eq!(result["automatic_review"]["decision"], "allow");
+        assert_eq!(result["local_dev"]["rule"], rule);
+        assert_eq!(result["server_stopped"], true);
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    common::assert_port_reusable(port);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn direct_tcp_auto_review_sees_same_scope_as_execution() {
     let root = tempfile::tempdir().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1519,23 +1578,34 @@ async fn failed_shell_curl_leaves_a_separately_reviewed_get_available() {
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Fetch the file using an approved GET").await;
     let checks = &report["checks"];
-    assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
-    assert_eq!(checks[0]["result"]["executed"], true);
+    for index in [0, 2] {
+        let result = &checks[index]["result"];
+        assert_eq!(result["status"], "failed", "{result}");
+        assert_eq!(result["executed"], true);
+        assert_ne!(result["exit_code"].as_i64().unwrap(), 0);
+        assert!(result.get("automatic_review").is_none());
+    }
     assert_eq!(checks[1]["result"]["status"], "passed", "{report}");
     assert_eq!(checks[1]["result"]["automatic_review"]["decision"], "allow");
     assert_eq!(checks[1]["result"]["http_status"], 200);
-    assert_eq!(checks[2]["result"]["status"], "not_run");
-    assert_eq!(checks[2]["result"]["executed"], false);
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert_eq!(destination.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
+async fn failed_sandbox_probe_does_not_bypass_review_for_extra_permissions() {
     let destination = Server::new(|_, _| panic!("direct network escaped the sandbox"));
     let root = tempfile::tempdir().unwrap();
-    let reviewer = Server::new(|_, _| response(ALLOW));
+    let reviewer = Server::new(|_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            evidence["prepared_action"]["prepared"]["http_get_broker"],
+            true
+        );
+        response(r#"{"decision":"deny","reason":"No broker access"}"#)
+    });
     let argv = json!([
         "sh",
         "-ec",
@@ -1570,14 +1640,18 @@ async fn failed_sandbox_probe_is_not_relaunched_for_permission() {
     assert_eq!(probe["executed"], true);
     assert_ne!(probe["exit_code"].as_i64().unwrap(), 0);
     assert_eq!(fs::read_to_string(root.path().join("runs")).unwrap(), "x");
+    assert_eq!(checks[1]["result"]["status"], "denied");
+    assert_eq!(checks[1]["result"]["automatic_review"]["decision"], "deny");
+    assert_eq!(checks[2]["result"]["status"], "not_run");
+    assert_eq!(checks[2]["result"]["policy_refusal"], true);
     for index in 1..=2 {
-        assert_eq!(checks[index]["result"]["status"], "not_run");
         assert_eq!(checks[index]["result"]["executed"], false);
+        assert!(checks[index]["result"].get("exit_code").is_none());
     }
     assert_eq!(checks[3]["result"]["status"], "passed");
     assert_eq!(checks[4]["result"]["output"], "x");
     assert!(root.path().join("src").is_dir());
-    assert!(reviewer.requests.lock().unwrap().is_empty());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(destination.requests.lock().unwrap().is_empty());
 }
 
@@ -1920,7 +1994,7 @@ async fn hard_patch_denial_stops_pending_actions_but_missing_files_do_not() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn failed_build_can_be_rechecked_after_repair_without_adding_permissions() {
+async fn fresh_build_after_repair_reviews_only_requested_broker_access() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("sample.c"), "int value = ;\n").unwrap();
     let reviewer = Server::new(|_, _| response(ALLOW));
@@ -1945,16 +2019,17 @@ async fn failed_build_can_be_rechecked_after_repair_without_adding_permissions()
     assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
     assert!(checks[0]["result"]["exit_code"].as_i64().unwrap() > 0);
     assert_eq!(report["events"][1]["result"]["status"], "ok");
-    assert_eq!(checks[1]["result"]["policy_refusal"], true);
-    assert_eq!(checks[1]["result"]["executed"], false);
+    assert_eq!(checks[1]["result"]["status"], "passed", "{report}");
+    assert_eq!(checks[1]["result"]["automatic_review"]["decision"], "allow");
+    assert!(checks[2]["result"].get("automatic_review").is_none());
     assert_eq!(checks[2]["result"]["status"], "passed", "{report}");
     assert_eq!(checks[2]["result"]["exit_code"], 0);
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn failed_routine_checks_can_verify_a_patched_input() {
+async fn routine_checks_can_repeat_before_and_after_an_edit() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("sample"), "").unwrap();
     fs::write(root.path().join("expected"), "fixed").unwrap();
@@ -1977,7 +2052,7 @@ async fn failed_routine_checks_can_verify_a_patched_input() {
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Check and fix the sample").await;
-    for (index, status) in ["failed", "failed", "not_run", "ok", "passed", "passed"]
+    for (index, status) in ["failed", "failed", "failed", "ok", "passed", "passed"]
         .iter()
         .enumerate()
     {

@@ -660,8 +660,7 @@ impl PreparedCommand {
         let Some(argv) = previous["argv"].as_array() else {
             return false;
         };
-        // Broker access changes the approval scope, but the same command
-        // can repeat its workspace effects with or without that access.
+        // Changing broker access does not undo a command refusal.
         if argv == &self.argv {
             return true;
         }
@@ -711,37 +710,6 @@ impl PreparedCommand {
             || old[a.index]
                 .as_str()
                 .is_some_and(|path| same_file(path, &new[b.index]))
-    }
-
-    // Only for replay checks. These reads still follow the selected approval mode.
-    pub(crate) fn inspection_targets<'a>(&'a self, identity: &'a ReplayIdentity) -> &'a [String] {
-        if identity.program != 0
-            || self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
-            || self.broker
-            || self.loopback.is_some()
-            || self.local_dev.is_some()
-        {
-            return &[];
-        }
-        match (self.executable.to_str(), &self.argv[1..]) {
-            (Some("/bin/test"), [flag, _]) if matches!(flag.as_str(), "-s" | "-f") => {
-                return &self.argv[2..];
-            }
-            (Some("/usr/bin/cmp"), [a, b]) if !a.starts_with('-') && !b.starts_with('-') => {
-                return &self.argv[1..];
-            }
-            _ => {}
-        }
-        if let Some(operand) = &identity.operand {
-            if matches!(operand.command, FileCommand::Cat | FileCommand::Grep) {
-                let target = operand
-                    .resolved
-                    .as_ref()
-                    .map_or(&self.argv[1 + operand.index], |file| &file.path);
-                return std::slice::from_ref(target);
-            }
-        }
-        &[]
     }
 
     pub(crate) fn needs_approval(&self, auto: bool) -> bool {

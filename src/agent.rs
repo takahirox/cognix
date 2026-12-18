@@ -37,7 +37,7 @@ impl<P: Provider> Agent<P> {
         };
         system.push_str(&format!("\n{permissions}"));
         if runtime.approval_mode != ApprovalMode::FullAccess {
-            system.push_str(" Direct network is blocked by default. For a readable page propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Never rerun a failed command to add permissions.");
+            system.push_str(" Direct network is blocked by default. For a readable page propose [\"curl\",\"https://host/path\"]. Each URL needs separate approval. Failure grants no permissions. Request additional access explicitly.");
         }
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
@@ -132,7 +132,7 @@ impl<P: Provider> Agent<P> {
             }
             let compacted = self.context.prepare(&self.messages, retries)?;
             if compacted || retries > 0 {
-                self.runtime.mark_recovery();
+                self.runtime.protect_completed_patches();
             }
             let label = if compacted {
                 "History compacted"
@@ -167,7 +167,7 @@ impl<P: Provider> Agent<P> {
                             "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
                         )));
                     }
-                    self.runtime.mark_recovery();
+                    self.runtime.protect_completed_patches();
                     self.diagnostic(format!("{detail}. History compacted for retry"));
                     continue;
                 }

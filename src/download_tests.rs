@@ -172,7 +172,7 @@ fn chunked_body_excludes_trailers_and_honors_exact_maximum() {
 }
 
 #[test]
-fn auto_rechecks_build_and_matching_file_only_after_publication() {
+fn auto_rechecks_reflect_whether_the_download_was_published() {
     let (root, mut rt) = runtime();
     rt.approval_mode = crate::runtime::ApprovalMode::Auto;
     fs::write(
@@ -182,8 +182,7 @@ fn auto_rechecks_build_and_matching_file_only_after_publication() {
     .unwrap();
     let build = json!({"argv":["clang","-fsyntax-only","main.c"]});
     let check = json!({"argv":["test","-s","missing.h"]});
-    let unrelated = json!({"argv":["test","-s","other.h"]});
-    for args in [&build, &check, &unrelated] {
+    for args in [&build, &check] {
         let result = rt.execute("run_command", args.clone());
         assert_eq!(result["status"], "failed", "{result}");
     }
@@ -202,23 +201,11 @@ fn auto_rechecks_build_and_matching_file_only_after_publication() {
         );
         worker.join().unwrap();
         assert_eq!(result["status"], status, "{result}");
-        if status == "failed" {
-            for args in [&build, &check] {
-                assert_eq!(
-                    rt.execute("run_command", args.clone())["policy_refusal"],
-                    true
-                );
-            }
+        for args in [&build, &check] {
+            let recheck = rt.execute("run_command", args.clone());
+            assert_eq!(recheck["executed"], true);
+            assert_eq!(recheck["status"], status, "{recheck}");
         }
-    }
-    let mut elevated = build.clone();
-    elevated["http_get"] = json!(true);
-    for args in [elevated, unrelated] {
-        assert_eq!(rt.execute("run_command", args)["policy_refusal"], true);
-    }
-    for args in [build, check] {
-        let result = rt.execute("run_command", args);
-        assert_eq!(result["status"], "passed", "{result}");
     }
 }
 
