@@ -136,6 +136,11 @@ private scratch for HOME and temporary files. Commands receive a rebuilt
 environment and inherit no Cognix application descriptors. Both profiles
 protect Git metadata and outside files. `workspace-write` additionally permits
 live workspace writes and subprocesses under the same Seatbelt policy.
+Both profiles permit literal reads of the public CA bundles at
+`/private/etc/ssl/cert.pem` (root-owned) and
+`/opt/homebrew/etc/ca-certificates/cert.pem`. Cognix skips aliases, special
+files and files with multiple links. LibreSSL sees its optional
+`/private/etc/ssl/openssl.cnf` as absent.
 Two additional runtime reads apply only to `workspace-write` commands and
 their children. Neither expands writable paths or trusted executable roots.
 
@@ -149,9 +154,7 @@ their children. Neither expands writable paths or trusted executable roots.
   leaves neighboring keys, credentials and other configuration files outside
   the read scope. Ordinary commands need no OpenSSL override or network grant.
 
-The saved search key check covers all these readable runtime paths. LibreSSL
-still sees its optional `/private/etc/ssl/openssl.cnf` as absent in
-`workspace-write` and in sandboxed broker clients.
+The saved search key check covers all these readable runtime paths.
 
 Processes in one `workspace-write` command can signal each other without a
 network grant. Seatbelt blocks signals to host processes and other command
@@ -160,7 +163,7 @@ sandboxes.
 Approved patch publication uses its own descriptor-relative boundary in both
 profiles.
 
-The scoped command transport accepts a single HTTP(S) GET from private scratch,
+The separate fixed GET transport accepts a single HTTP(S) GET from private scratch,
 using a fixed system client and Cognix-owned options. The client ignores user
 configuration, proxies and URL globbing. It never follows redirects. Built-in
 search uses the same client and response limits. Exa alone uses a fixed Lite
@@ -242,6 +245,56 @@ before execution. Full-access commands use process-group cleanup and can detach.
 Seatbelt provides no total CPU, memory, disk or process quota.
 [Apple XNU resource coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
 
+### Outbound command connections
+
+The [command proxy](../src/commands/proxy.rs) supplies upper- and lowercase
+`HTTP_PROXY` and `HTTPS_PROXY` in the rebuilt environment. A `tcp_relay`
+authority adds a second listener with a fixed upstream and exposes its
+port as `COGNIX_TCP_PORT`. The host reserves IPv4 and IPv6 wildcard and
+loopback addresses on ephemeral ports and listens only on IPv4 loopback.
+Seatbelt permits outbound TCP to those localhost ports. No bind or general
+DNS permission is added. Ordinary proxy commands can look up the single
+Mach service `com.apple.trustd.agent` for native certificate evaluation,
+including pip's use of SecTrust. Before reading a request or forwarding bytes,
+Cognix matches the established client socket's loopback address pair and
+ports against the workspace job's resource coalition or the single
+unreaped read-only process. Merely knowing a proxy port grants no access.
+
+[Runtime decisions](../src/outbound.rs) serialize prompts and bind the
+approval to a canonical host, effective TCP port and lifetime. Approval
+precedes DNS. Known denials and existing grants take effect even while an
+unrelated approval is pending. Each connection checks configured denials,
+session refusals, the default and configured Ollama ports, and fresh
+resolver answers.
+Cognix rejects mixed public and nonpublic answers and addresses assigned
+to this Mac. It compares fresh answers with denied IP literals and addresses
+observed during earlier approved proxy lookups of denied hosts, including
+mixed answers. Overlap on the same port can block shared hosting. Cognix
+never queries a refused name to discover aliases, so addresses it has never
+observed can escape this comparison. It connects only to the freshly
+checked numeric addresses. These are connection controls. A public service
+can relay traffic elsewhere, and an encrypted tunnel can reach other virtual
+hosts on the same endpoint. DNS and routing changes can affect later
+connections.
+
+The proxy forwards absolute-form HTTP requests, rebuilding the Host header
+and removing proxy authorization. CONNECT and the fixed relay carry arbitrary
+bidirectional streams. Clients own TLS, redirects and application errors.
+Cognix neither decrypts traffic nor records paths, headers or bodies in
+proxy diagnostics. Command previews, submitted arguments and captured
+output remain visible. Each listener allows 128 concurrent connections.
+The proxy bounds connection setup to 15 seconds after approval and reports
+up to 32 distinct network events per command, retaining refusal evidence.
+When the report omits events, the command result and terminal flag the
+truncation and list all session TCP grants approved or reused by that command.
+The ordinary command deadline, output ceiling and cancellation apply.
+Command exit or interruption stops pending approvals, open streams and
+listeners. Session reuse carries only the destination decision forward.
+
+Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
+The fixed GET client, private GET socket, local TCP rules and full-access
+mode run separately. Proxy setup errors stop launch without a retry.
+
 ### Routine commands in auto mode
 
 In manual mode only no-argument system `pwd` and `ls` without additional
@@ -253,8 +306,9 @@ and their children can change or delete project files. The exact argv
 restriction applies to the submitted command. Seatbelt enforces the same
 filesystem, process and network restrictions on its descendants.
 
-Patches, search, single GETs, access to the private broker and local TCP
-grants still require approval. Each broker GET has its own decision.
+Patches, search, single GETs, access to the private broker, new proxy
+destinations and local TCP grants still require approval. Each broker GET
+has its own decision.
 Auto mode also reviews a narrow set of sensitive commands such as `rm`,
 `chmod` and `git reset`. These checks can recognize simple invocations.
 They cannot predict what scripts or build systems will do. Hard restrictions,
@@ -465,10 +519,15 @@ includes refused local proposals in later review evidence. A refused patch
 also adds a Seatbelt write denial for its literal project path to subsequent
 workspace commands and their children for this task. A different proposed
 patch still needs its own approval. A refused HTTP request remains blocked
-for the session across direct and brokered requests. Raw TCP client grants
-cannot reopen a refused port. In auto mode, a refused broker GET also
+for the session across direct and brokered requests. Local TCP client grants
+cannot reopen a refused port. A refused GET blocks public tunnels to its
+host and port, even after a session grant. A refused public TCP destination
+also blocks fixed and brokered GETs to that endpoint. In auto mode, a
+refused proxy destination or broker GET also
 blocks repeating that parent command during the task, even if it exited
-successfully.
+successfully. When only the fixed relay was refused, a new proposal with
+the same arguments and a different relay destination can receive its own
+review. Changing the relay cannot override a command denial.
 
 The model receives the reason and instructions to avoid reproducing the
 outcome via another tool or workaround. It can continue authorized independent

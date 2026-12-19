@@ -5,6 +5,7 @@ use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    net::{Ipv4Addr, SocketAddr},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::Path,
@@ -434,13 +435,43 @@ fn members(coalition: u64) -> io::Result<impl Iterator<Item = i32>> {
 }
 
 unsafe extern "C" {
-    fn cognix_accepted_tcp(pid: i32, fd: i32, server: u16, client: u16) -> bool;
+    fn cognix_connected_tcp(pid: i32, fd: i32, local: u16, remote: u16, client: bool) -> bool;
 }
 
 // Check the server end of this particular connection before writing any HTTP
 // bytes. Checking a listening PID alone would race port reuse or SO_REUSEPORT.
 pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::Result<bool> {
-    for pid in members(coalition)? {
+    owns_tcp(Some(coalition), 0, server, client, false)
+}
+
+// A read-only child cannot fork and remains unreaped throughout the check.
+// Workspace commands may open a connection from any member of their job.
+pub(super) fn owns_tcp_client(
+    coalition: Option<u64>,
+    leader: i32,
+    peer: SocketAddr,
+    remote: u16,
+) -> io::Result<bool> {
+    // cognix_connected_tcp checks both addresses against INADDR_LOOPBACK.
+    // Another loopback address can share the same pair of ports.
+    if peer.ip() != Ipv4Addr::LOCALHOST {
+        return Ok(false);
+    }
+    owns_tcp(coalition, leader, peer.port(), remote, true)
+}
+
+fn owns_tcp(
+    coalition: Option<u64>,
+    leader: i32,
+    local: u16,
+    remote: u16,
+    client: bool,
+) -> io::Result<bool> {
+    let processes = match coalition {
+        Some(id) => members(id)?.collect(),
+        None => vec![leader],
+    };
+    for pid in processes {
         let Ok(mut fds) = super::descriptor_buffer(pid) else {
             continue;
         };
@@ -459,12 +490,41 @@ pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::R
             // SAFETY: the SDK helper accepts only integer identifiers, and
             // returns false for closed descriptors and incomplete results.
             if fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
-                && unsafe { cognix_accepted_tcp(pid, fd.proc_fd, server, client) }
-                && process_coalition(pid).ok() == Some(coalition)
+                && unsafe { cognix_connected_tcp(pid, fd.proc_fd, local, remote, client) }
+                && coalition.is_none_or(|id| process_coalition(pid).ok() == Some(id))
             {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+#[test]
+fn only_client_checks_accept_a_write_shutdown_socket() {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    // Order the FIN before inspection regardless of proxy scheduling.
+    client.shutdown(Shutdown::Write).unwrap();
+    let (_stream, peer) = listener.accept().unwrap();
+    let pid = std::process::id() as i32;
+    assert!(owns_tcp_client(None, pid, peer, addr.port()).unwrap());
+    assert!(!owns_tcp(None, pid, peer.port(), addr.port(), false).unwrap());
+}
+
+#[test]
+fn matching_ports_do_not_authorize_a_different_loopback_peer() {
+    use std::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).unwrap();
+    let (_stream, peer) = listener.accept().unwrap();
+    let pid = std::process::id() as i32;
+    assert!(owns_tcp_client(None, pid, peer, addr.port()).unwrap());
+    let other = SocketAddr::from(([127, 0, 0, 2], peer.port()));
+    assert!(!owns_tcp_client(None, pid, other, addr.port()).unwrap());
 }

@@ -79,7 +79,11 @@ fn startup_timeout(dev: bool) -> Result<Duration, String> {
     Ok(Duration::from_secs(30))
 }
 
-async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
+fn configure_session(
+    args: &mut Args,
+    cancel: &Cancellation,
+    model_timeout: Duration,
+) -> Result<(Runtime, Ollama), String> {
     if args.task.as_ref().is_some_and(|s| s.trim().is_empty()) {
         return Err("--task must contain a request".into());
     }
@@ -126,21 +130,24 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     }
     runtime.timeout = Duration::from_secs(args.command_timeout as u64);
     runtime.output_limit = args.output_limit;
+    let mut provider = Ollama::new(&args.model, &args.ollama_url, model_timeout, args.num_ctx)
+        .map_err(|e| e.to_string())?;
+    provider.num_predict = args.num_predict;
+    runtime.ollama_port = reqwest::Url::parse(provider.endpoint())
+        .ok()
+        .and_then(|url| url.port_or_known_default())
+        .ok_or("Invalid Ollama URL")?;
+    Ok((runtime, provider))
+}
+
+async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     let model_timeout = Duration::from_secs(args.model_timeout as u64);
+    let (mut runtime, mut provider) = configure_session(&mut args, cancel, model_timeout)?;
     let initial_version_timeout = if args.dev_launcher {
         Duration::from_secs(1)
     } else {
         model_timeout
     };
-    let mut provider = Ollama::new(&args.model, &args.ollama_url, model_timeout, args.num_ctx)
-        .map_err(|e| e.to_string())?;
-    provider.num_predict = args.num_predict;
-    if runtime.loopback.is_some() || runtime.local_dev.is_some() {
-        runtime.ollama_port = reqwest::Url::parse(provider.endpoint())
-            .ok()
-            .and_then(|url| url.port_or_known_default())
-            .ok_or("Invalid Ollama URL")?;
-    }
     let (version, owned_server) = ollama_server::ensure_ready(
         provider.endpoint(),
         initial_version_timeout,
@@ -263,6 +270,26 @@ fn single_task_exit_code(events: &[Value]) -> i32 {
                 })
     });
     i32::from(failed)
+}
+
+#[test]
+fn ordinary_sandbox_protects_the_configured_ollama_port() {
+    use clap::Parser;
+    let root = tempfile::tempdir().unwrap();
+    let mut args = Args::try_parse_from([
+        "cognix",
+        "--root",
+        root.path().to_str().unwrap(),
+        "--model",
+        "fixture:local",
+        "--ollama-url",
+        "http://localhost:18002",
+    ])
+    .unwrap();
+    let (runtime, _) =
+        configure_session(&mut args, &Cancellation::default(), Duration::from_secs(1)).unwrap();
+    assert!(runtime.loopback.is_none() && runtime.local_dev.is_none());
+    assert_eq!(runtime.ollama_port, 18002);
 }
 
 #[test]

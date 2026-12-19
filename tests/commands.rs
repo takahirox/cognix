@@ -265,6 +265,7 @@ fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
 fn workspace_runs_homebrew_node_and_offline_npm_scripts() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
+    fs::write(root.join(".npmrc"), "update-notifier=false\n").unwrap();
     fs::write(
         root.join("hello.js"),
         "if (process.env.OPENSSL_CONF !== undefined) process.exit(1); console.log('hello from Node');",

@@ -28,7 +28,12 @@ mod tests;
 
 #[path = "download.rs"]
 mod download;
+#[cfg(target_os = "macos")]
+#[path = "outbound.rs"]
+mod outbound;
 pub use download::DownloadLimits;
+#[cfg(target_os = "macos")]
+pub(crate) use outbound::Connections;
 
 // Internal milestone-2 preparation only; deliberately absent from tool dispatch.
 #[allow(dead_code)]
@@ -64,6 +69,8 @@ pub struct Runtime {
     human_decisions: Vec<Value>,
     task_history: Option<TaskHistory>,
     denied_requests: HashMap<String, u16>,
+    #[cfg(target_os = "macos")]
+    outbound: outbound::Permissions,
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
     pub allowed_commands: Vec<Vec<String>>,
@@ -419,6 +426,8 @@ impl Runtime {
             human_decisions: vec![],
             task_history: None,
             denied_requests: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            outbound: outbound::Permissions::default(),
             cancel,
             allowed_commands: vec![],
             timeout: Duration::from_secs(30),
@@ -929,6 +938,15 @@ impl Runtime {
                 .map_err(PrepareError::Refused)?;
             prepared.enable_loopback(grant)?;
         }
+        if args.get("tcp_relay").is_some() || args.get("network_scope").is_some() {
+            if !prepared.supports_proxy() {
+                return Err(PrepareError::Refused("tcp_relay and network_scope require an ordinary sandboxed command. Use fixed GET, http_get, local TCP or full-access commands separately without those options.".into()));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(target) = args["tcp_relay"].as_str() {
+                commands::proxy::Destination::parse(target, None)?;
+            }
+        }
         if let Some(fetch) = &prepared.fetch {
             // All fixed GETs share the same URL refusal boundary.
             self.check_network_request(fetch)
@@ -956,7 +974,19 @@ impl Runtime {
                 task.commands.insert(self.events.len(), identity);
             }
         }
-        let plan = prepared.plan();
+        let mut plan = prepared.plan();
+        if prepared.supports_proxy() {
+            #[cfg(target_os = "macos")]
+            self.outbound.describe_session(&mut plan);
+            if let Some(target) = args["tcp_relay"].as_str() {
+                plan.preview.push_str(&format!(
+                    "\nTCP relay to {target} requires destination approval on connection."
+                ));
+            }
+            if args["network_scope"] == "session" {
+                plan.preview.push_str("\nDestination decisions will request access for all sandboxed proxy commands in this session.");
+            }
+        }
         Ok((PreparedAction::Command(prepared), plan))
     }
 
@@ -968,6 +998,10 @@ impl Runtime {
             .any(|denied| denied == &origin)
         {
             return Err(format!("Network destination {origin} is explicitly denied"));
+        }
+        #[cfg(target_os = "macos")]
+        if self.outbound.denied(fetch) {
+            return Err("TCP access to this destination was refused in this session".into());
         }
         if self.denied_requests.contains_key(&fetch.request_id()) {
             return Err("This HTTP(S) request was previously refused in this session".into());
@@ -1214,6 +1248,7 @@ impl Runtime {
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
                 else if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
@@ -1302,7 +1337,7 @@ impl Runtime {
         self.human_decisions.push(json!({"decision":if allowed { "allow" } else { "not_approved" },
             "action_sha256":digest,"scope_excerpt":plan.preview.chars().take(512).collect::<String>(),
             "network_origin":fetch.map(Fetch::origin)}));
-        if !allowed {
+        if !allowed && plan.kind != "network" {
             self.record_refusal(fetch);
         }
         allowed
@@ -1311,6 +1346,8 @@ impl Runtime {
     fn record_refusal(&mut self, fetch: Option<&Fetch>) {
         // Both GET paths share the canonical URL. Exa requests also bind the query body.
         if let Some(fetch) = fetch {
+            #[cfg(target_os = "macos")]
+            self.outbound.block_tunnels(fetch);
             self.denied_requests
                 .insert(fetch.request_id(), fetch.port());
         } else if self.approval_mode == ApprovalMode::Auto {
@@ -1351,7 +1388,9 @@ impl Runtime {
                     let allowed = match verdict.decision {
                         Decision::Allow => true,
                         Decision::Deny => {
-                            self.record_refusal(fetch);
+                            if plan.kind != "network" {
+                                self.record_refusal(fetch);
+                            }
                             false
                         }
                         Decision::AskUser => {
@@ -1481,7 +1520,11 @@ impl Runtime {
                 && result["executed"] == true
                 && was_refused(result)
             {
-                // The parent can ignore a refused broker request and exit successfully.
+                #[cfg(target_os = "macos")]
+                if outbound::changed_refused_relay(&event["arguments"], args, result) {
+                    continue;
+                }
+                // The parent can ignore a refused network request and exit successfully.
                 "This command had a refused network request. Continue independent work"
             } else {
                 continue;
@@ -1623,13 +1666,32 @@ impl Runtime {
         self.record_result(name, args, result)
     }
 
+    async fn commit_reviewed(
+        &mut self,
+        action: PreparedAction,
+        plan: &ActionPlan,
+        args: &Value,
+        history: &[Value],
+    ) -> Result<Value, String> {
+        match action {
+            PreparedAction::Command(command) if command.broker => {
+                self.serve_broker(command, plan, args, history).await
+            }
+            #[cfg(target_os = "macos")]
+            PreparedAction::Command(command) if command.supports_proxy() => {
+                self.serve_proxy(command, plan, args, history).await
+            }
+            _ => self.commit(action),
+        }
+    }
+
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
         let (action, plan) = match self.prepare(name, args) {
             Ok(prepared) => prepared,
             Err(error) => return error.result(name, &self.cancel),
         };
         if !self.needs_approval(&action) {
-            let result = self.commit(action);
+            let result = self.commit_reviewed(action, &plan, args, history).await;
             return finish_result(name, result, &self.cancel);
         }
         let cancel = self.cancel.clone();
@@ -1642,12 +1704,7 @@ impl Runtime {
         } else if !allowed {
             Ok(plan.stopped("denied"))
         } else {
-            match action {
-                PreparedAction::Command(command) if command.broker => {
-                    self.serve_broker(command, &plan, args, history).await
-                }
-                _ => self.commit(action),
-            }
+            self.commit_reviewed(action, &plan, args, history).await
         };
         let mut result = finish_result(name, result, &self.cancel);
         result["automatic_review"] = audit;
@@ -1711,8 +1768,20 @@ impl Runtime {
                 "{name} denied before execution. {reason}. Do not reproduce this outcome through another tool or workaround. Continue independent work unless told to stop. If unsure, stop this operation and ask the user."
             ));
         }
-        // Filter combined stdout/stderr before the ledger or the model receives a copy.
+        // Preparation can reject a credential-bearing relay before parsing it.
+        // Only retain validated destinations in the ledger and agent report.
         if name == "run_command" {
+            if let Some(relay) = args.get_mut("tcp_relay") {
+                #[cfg(target_os = "macos")]
+                let valid = relay
+                    .as_str()
+                    .is_some_and(|s| commands::proxy::Destination::parse(s, None).is_ok());
+                #[cfg(not(target_os = "macos"))]
+                let valid = false;
+                if !valid {
+                    *relay = json!("[REDACTED]");
+                }
+            }
             self.redact_command_output(&mut result);
         } else if name == "web_search" && result["provider"].is_null() {
             result["provider"] = json!(self.search_engine(&args).name());
@@ -1766,24 +1835,28 @@ impl Runtime {
         action: PreparedAction,
         plan: ActionPlan,
     ) -> Result<Value, String> {
-        if !self.needs_approval(&action) {
-            return self.commit(action);
-        }
-        let digest = hash(
-            self.action_evidence(name, args, &plan)
-                .to_string()
-                .as_bytes(),
-        );
-        let fallback = (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-        let cancel = self.cancel.clone();
-        let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
-        if cancel.is_canceled() {
-            return Ok(plan.stopped("canceled"));
-        }
-        if !allowed {
-            return Ok(plan.stopped("denied"));
+        if self.needs_approval(&action) {
+            let digest = hash(
+                self.action_evidence(name, args, &plan)
+                    .to_string()
+                    .as_bytes(),
+            );
+            let fallback =
+                (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
+            let cancel = self.cancel.clone();
+            let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
+            if cancel.is_canceled() {
+                return Ok(plan.stopped("canceled"));
+            }
+            if !allowed {
+                return Ok(plan.stopped("denied"));
+            }
         }
         match action {
+            #[cfg(target_os = "macos")]
+            PreparedAction::Command(command) if command.supports_proxy() => {
+                self.serve_proxy_sync(command, &plan, args)
+            }
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker_sync(command, &plan, args)
             }

@@ -596,7 +596,7 @@ async fn destination_approvals_are_scoped_in_manual_and_auto_modes() {
         let denied_url = format!("{}/denied", blocked.url);
         let sandboxed = call(
             "run_command",
-            json!({"argv":["/usr/bin/curl","--location",&blocked.url]}),
+            json!({"argv":["/usr/bin/curl","--fail","--location",&blocked.url]}),
         );
         let mut agent = task(
             root.path(),
@@ -658,6 +658,10 @@ async fn destination_approvals_are_scoped_in_manual_and_auto_modes() {
         );
         let rendered = cognix::terminal::render(&report);
         assert!(rendered.contains(&format!("HTTP 302 redirect to {redirect_target:?}")));
+        assert_eq!(
+            report["checks"][2]["result"]["network_requests"][0]["policy_refusal"],
+            true
+        );
         assert_eq!(
             report["checks"][2]["result"]["status"], "failed",
             "{report}"
@@ -1421,6 +1425,8 @@ fn command(argv: Value) -> Value {
 #[tokio::test]
 async fn routine_inspection_build_and_checks_run_without_auto_review() {
     let root = tempfile::tempdir().unwrap();
+    // Keep this offline fixture free of npm's background registry check.
+    fs::write(root.path().join(".npmrc"), "update-notifier=false\n").unwrap();
     fs::write(
         root.path().join("answer.c"),
         "int answer(void) { return 42; }\n",
@@ -1513,11 +1519,11 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
             ]),
             propose(vec![
                 command(json!(["/usr/bin/curl", url.replace("/-/", "/other/../-/")])),
-                // The shell and its curl child have no network authority.
+                // An opaque tunnel could replay the previously refused GET.
                 command(json!([
                     "sh",
                     "-c",
-                    r#"/usr/bin/curl -q -sS --max-time 1 "$1"; exit $?"#,
+                    r#"/usr/bin/curl -q -fsS --max-time 1 "$1"; exit $?"#,
                     "probe",
                     &url
                 ])),
@@ -1551,6 +1557,10 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
     assert_eq!(events[2]["result"]["automatic_review"]["decision"], "allow");
     assert_eq!(events[4]["result"]["policy_refusal"], true);
     assert_eq!(events[5]["result"]["executed"], true);
+    assert_eq!(
+        events[5]["result"]["network_requests"][0]["policy_refusal"],
+        true
+    );
     assert_ne!(events[5]["result"]["exit_code"].as_i64().unwrap(), 0);
     assert_eq!(events[7]["result"]["output"], "42\n");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
@@ -1567,7 +1577,7 @@ async fn failed_shell_curl_leaves_a_separately_reviewed_get_available() {
     let url = format!("{}/file", destination.url);
     let root = tempfile::tempdir().unwrap();
     let reviewer = Server::new(|_, _| response(ALLOW));
-    let shell = command(json!(["sh", "-c", format!("curl {url}")]));
+    let shell = command(json!(["sh", "-c", format!("curl --noproxy '*' {url}")]));
     let mut agent = task(
         root.path(),
         vec![
@@ -1609,7 +1619,7 @@ async fn failed_sandbox_probe_does_not_bypass_review_for_extra_permissions() {
     let argv = json!([
         "sh",
         "-ec",
-        "printf x >> runs; exec /usr/bin/curl --disable --silent --show-error \"$1\"",
+        "printf x >> runs; exec /usr/bin/curl --disable --noproxy '*' --silent --show-error \"$1\"",
         "probe",
         &destination.url
     ]);
