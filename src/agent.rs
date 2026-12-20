@@ -43,7 +43,7 @@ impl<P: Provider> Agent<P> {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
         }
         if let Some(policy) = &runtime.local_dev {
-            system.push_str(&format!(" The host offers direct local TCP for this exact command after review: {}. Use run_command with unchanged argv and no http_get. Serve mode checks the page and stops the server automatically. Test mode lets the command run its own TCP test.", json!(policy)));
+            system.push_str(&format!(" The host offers direct local TCP for this exact command after review: {}. Use run_command with unchanged argv alone. The proxy still requests public destinations on demand. Omit http_get. Serve mode checks the page and stops the server automatically. Test mode lets the command run its own TCP test.", json!(policy)));
         }
         if runtime.search_unavailability().is_none() {
             system.push_str(" Use web_search to find public documentation when needed.");

@@ -315,7 +315,8 @@ require a matching grant. Approvals share the command timeout.
 
 A grant covers one command tree by default. Ask for session reuse only
 when appropriate. For example, this tool call requests each new grant
-for all ordinary sandboxed commands until Cognix exits.
+for all sandboxed proxy commands, including local servers and tests,
+until Cognix exits.
 
 ```json
 {"argv":["npm","install"],"network_scope":"session"}
@@ -338,10 +339,10 @@ example with a project script that reads those arguments.
 The host opens the approved destination on connection. TLS clients using
 a relay must still verify the original server name. Clients that cannot
 use a proxy or select a relay endpoint, UDP and arbitrary direct sockets
-are unsupported. Use the separate local development rules below for local
-services. The public proxy excludes local and private addresses and Ollama
-ports. Fixed GETs, `http_get` and exact local rules keep their separate
-transports. Omit `tcp_relay` and `network_scope` for those commands.
+are unsupported. The public proxy excludes local and private addresses and
+Ollama ports. Use `--allow-local-dev` for a command that also needs a local
+listener. Omit `tcp_relay` and `network_scope` for fixed GETs, `http_get`,
+the `--allow-loopback` Unix socket relay and full access.
 
 Check the network entries in the result alongside the command's own output.
 A client can handle a refusal and still exit successfully. A DNS error alone
@@ -426,15 +427,15 @@ is off by default. Choose one exact argv and one available TCP port
 Each invocation needs manual or automatic approval. The model cannot change
 the rule, and failed commands receive no additional access.
 
-For an app that already starts on `127.0.0.1:3000` and returns “Welcome”
-at `/`, run this from the project directory.
+For an app that starts on `127.0.0.1:43131` and returns “Orbit” at `/`
+after calling an HTTPS API, run this from the project directory.
 
 ```sh
-cognix --allow-local-dev '{"argv":["npm","run","dev"],"port":3000,"mode":"serve","path":"/","expect":"Welcome"}' \
-  --task 'Run npm run dev once and report the HTTP check and shutdown.'
+cognix --allow-local-dev '{"argv":["npm","start"],"port":43131,"mode":"serve","path":"/","expect":"Orbit"}' \
+  --task 'Run npm start once and report the HTTP check, API access and shutdown.'
 ```
 
-In **serve** mode the command can listen. It cannot initiate TCP connections.
+In **serve** mode the command can listen but cannot connect to local services.
 Cognix waits for the app, verifies the connection belongs to the launched
 job, sends one HTTP GET to `127.0.0.1`, and stops the job. Success requires
 HTTP 200, the expected text in the body, a clean exit or a shutdown signal
@@ -450,6 +451,22 @@ For an existing test that starts its own server and connects to it on port
 cognix --allow-local-dev '{"argv":["npm","test"],"port":3000,"mode":"test"}' \
   --task 'Run npm test and report the result.'
 ```
+
+In either mode, the agent can submit just `{"argv":["npm","start"]}` or
+`{"argv":["npm","test"]}` to match the host rule. A local-only app needs
+only command approval. The command and its children use the
+[outbound proxy](#install-dependencies-and-fetch-public-resources-on-macos)
+for public destinations. New destinations need separate review, even during
+startup or the HTTP check. Loopback traffic stays local. For Node.js, use a
+version with environment proxy support for the default HTTP and HTTPS agents
+and `fetch` (tested with Node 26). Custom clients may ignore these settings.
+
+The default `network_scope` is `command`. Authorized `session` grants and
+an optional fixed `tcp_relay` work in both modes. Neither expands local
+permissions. Check `network_requests` alongside the process and HTTP results.
+A server can handle a denial and still return the expected page. Include
+`Stop on denial.` in the task to stop the job on refusal. Cognix does not
+replay the command or probe after a denial.
 
 Both modes let other programs on this Mac reach the listener. Test mode also
 allows the command and children to exchange arbitrary TCP data with local
@@ -469,8 +486,9 @@ Use an explicit `127.0.0.1` or `::1` address and a fixed port. Each command
 can bind once per address family. The serve probe requires IPv4. Wildcard
 listeners, port zero, port fallback, UDP and persistent servers are
 unsupported. An occupied port stops launch. The ordinary command deadline
-applies (30 seconds by default). The rule cannot
-be combined with the relay or a GET broker on the command. Ollama ports
+applies to startup, approvals and verification (30 seconds by default).
+Choose either `--allow-local-dev` or `--allow-loopback`. Omit `http_get`
+on the matching command. Ollama ports
 and ports in `deny_network` are excluded. See the
 [implementation limits](docs/implementation.md#direct-local-tcp).
 
