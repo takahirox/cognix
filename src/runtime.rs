@@ -295,6 +295,7 @@ impl Drop for BrokerJob {
 
 enum PatchPublication {
     Applied,
+    Canceled,
     RecoveryRequired,
 }
 
@@ -770,10 +771,10 @@ impl Runtime {
         path: &str,
         target: &CString,
         before: &PatchSource,
+        staging_matches: impl FnOnce(&PatchSource) -> bool,
         metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staging = temporary.name.to_str().map_err(err)?;
-        let staged_info = temporary.file.metadata().map_err(err)?;
         // Refuse an observed save before exchanging names. Keep checking the
         // displaced entry below for races after this final read.
         let target_name = target.to_str().map_err(err)?;
@@ -782,15 +783,28 @@ impl Runtime {
             h("before_exchange");
         }
         let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
-        if !at_exchange.matches(before)
-            || !metadata_matches(&at_exchange)
-            || !self.patch_parent_unchanged(path, temporary.parent)
-        {
+        if !at_exchange.matches(before) || !metadata_matches(&at_exchange) {
             return Err(STALE_PATCH.into());
         }
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange_check");
+        }
+        // The staging name or its contents can change during source inspection.
+        // Reopen it and check both the approved replacement and our pinned inode.
+        let staged = Self::read(temporary.parent, staging).map_err(|_| STALE_PATCH)?;
+        let staged_fingerprint = patch::Fingerprint::new(&staged.info);
+        if !staging_matches(&staged)
+            || !metadata_matches(&staged)
+            || !self.patch_parent_unchanged(path, temporary.parent)
+            || patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?)
+                != staged_fingerprint
+            || !temporary.owns_name()
+        {
+            return Err(STALE_PATCH.into());
+        }
+        if self.cancel.is_canceled() {
+            return Ok(PatchPublication::Canceled);
         }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
@@ -804,7 +818,6 @@ impl Runtime {
         if let Some(h) = &mut self.hook {
             h("after_exchange");
         }
-        let staged_fingerprint = patch::Fingerprint::new(&staged_info);
         let staged_unchanged = |temporary: &StagedFile<'_>| {
             temporary.file.metadata().is_ok_and(|info| {
                 patch::Fingerprint::new(&info).matches_after_rename(&staged_fingerprint)
@@ -932,7 +945,8 @@ impl Runtime {
             return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
         }
         self.parent_unchanged(parent_parts, &parent)?;
-        if !temporary.owns_name() || temporary.file.metadata().map_err(err)?.nlink() != 1 {
+        let staged_info = temporary.file.metadata().map_err(err)?;
+        if !temporary.owns_name() || staged_info.nlink() != 1 {
             return Err("Patch staging file changed before commit".into());
         }
         Self::check_patch_target(&parent, name, &target, before.as_ref())?;
@@ -945,11 +959,25 @@ impl Runtime {
         }
 
         let publication = if let Some(before) = &before {
-            self.publish_update(&mut temporary, &normalized, &target, before, |_| true)?
+            self.publish_update(
+                &mut temporary,
+                &normalized,
+                &target,
+                before,
+                |staged| {
+                    staged.bytes == after.as_bytes()
+                        && patch::Fingerprint::new(&staged.info)
+                            == patch::Fingerprint::new(&staged_info)
+                },
+                |_| true,
+            )?
         } else {
             temporary.publish_new(&target)?;
             PatchPublication::Applied
         };
+        if let PatchPublication::Canceled = publication {
+            return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
+        }
         // Own the evidence before cleanup or reporting cancellation.
         self.record_file_change(&normalized);
         if let PatchPublication::RecoveryRequired = publication {
