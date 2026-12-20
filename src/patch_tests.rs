@@ -1605,6 +1605,99 @@ mod execution {
     }
 
     #[test]
+    fn removal_verifies_the_displaced_entry_and_never_clobbers_a_second_save() {
+        for (moving, second_save) in [(false, false), (true, true)] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            let mut r = session(root);
+            write(root, "source", "original");
+            let digest = observe(&mut r, "source");
+            let op = if moving {
+                json!({"op":"move","path":"source","to":"dest","sha256":digest})
+            } else {
+                json!({"op":"delete","path":"source","sha256":digest})
+            };
+            let dir = root.to_owned();
+            r.hook = Some(Box::new(move |step| match step {
+                "before_displace" => {
+                    write(&dir, "save", "user");
+                    fs::rename(dir.join("save"), dir.join("source")).unwrap();
+                }
+                "after_displace" if second_save => write(&dir, "source", "newer"),
+                _ => {}
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[op, add("later","no")]}),
+            );
+            assert_eq!(result["reason"], "stale_state", "{result}");
+            assert!(!root.join("later").exists());
+            let change = &result["changes"][0];
+            if second_save {
+                assert_eq!(result["status"], "partial");
+                assert_eq!(change["move_incomplete"], true);
+                assert_eq!(
+                    change["committed_substeps"],
+                    json!(["destination_published", "source_displaced"])
+                );
+                let recovery = change["recovery_path"].as_str().unwrap();
+                assert!(r.modified.contains(recovery));
+                assert_eq!(fs::read(root.join(recovery)).unwrap(), b"user");
+                assert_eq!(fs::read(root.join("source")).unwrap(), b"newer");
+                assert_eq!(fs::read(root.join("dest")).unwrap(), b"original");
+            } else {
+                assert_eq!(result["executed"], false);
+                assert_eq!(fs::read(root.join("source")).unwrap(), b"user");
+                assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_and_canceled_publication_report_retained_staging_files() {
+        for canceled in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            let mut r = session(root);
+            let dir = root.join("pkg");
+            fs::create_dir(&dir).unwrap();
+            let original = dir.metadata().unwrap().permissions();
+            let parent = dir.clone();
+            let cancel = r.cancel.clone();
+            r.hook = Some(Box::new(move |step| {
+                if step == "before_publish" {
+                    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+                    if canceled {
+                        cancel.cancel();
+                    }
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    add("pkg/file","bytes"), add("later","no")
+                ]}),
+            );
+            fs::set_permissions(&dir, original).unwrap();
+            assert_eq!(
+                result["reason"],
+                if canceled { "canceled" } else { "stale_state" },
+                "{result}"
+            );
+            assert_eq!(result["status"], "partial");
+            assert!(result["error"].as_str().unwrap().contains("cleanup failed"));
+            let change = &result["changes"][0];
+            assert_eq!(change["committed_substeps"], json!(["staging_retained"]));
+            assert!(change["after_sha256"].is_null());
+            let recovery = change["recovery_path"].as_str().unwrap();
+            assert!(recovery.starts_with("pkg/.cognix-patch-"));
+            assert_eq!(fs::read(root.join(recovery)).unwrap(), b"bytes");
+            assert!(r.modified.contains(recovery));
+            assert!(!dir.join("file").exists() && !root.join("later").exists());
+        }
+    }
+
+    #[test]
     fn changed_staging_and_concurrent_update_are_never_published_or_cleaned_as_ours() {
         for race in ["staging", "update", "after_exchange"] {
             let t = tempfile::tempdir().unwrap();
@@ -1639,12 +1732,9 @@ mod execution {
             assert_eq!(result["reason"], "stale_state", "{result}");
             if race == "staging" {
                 assert_eq!(fs::read(root.join("file")).unwrap(), b"old");
-                assert!(
-                    fs::read_dir(&root)
-                        .unwrap()
-                        .flatten()
-                        .any(|f| fs::read(f.path()).unwrap() == b"other")
-                );
+                let path = result["changes"][0]["recovery_path"].as_str().unwrap();
+                assert_eq!(fs::read(root.join(path)).unwrap(), b"other");
+                assert!(!r.modified.contains(path));
             } else {
                 assert_eq!(fs::read(root.join("file")).unwrap(), b"user");
             }

@@ -1,7 +1,7 @@
 //! Sequential execution of one immutable, approved plan.
 use super::*;
 use crate::action::ActionPlan;
-use crate::runtime::{PatchPublication, PatchSource, StagedFile};
+use crate::runtime::{PatchPublication, PatchSource, RenameMode, StagedFile, rename_entry};
 use std::{io::Write, os::unix::fs::PermissionsExt, path::Path};
 
 impl PatchError {
@@ -322,8 +322,8 @@ impl Batch<'_> {
             self.created += 1;
             self.changed_parent(path, &parent)?;
         }
-        let published = if let Some(content) = &op.after {
-            Some(self.publish(i, op, content, change)?)
+        let published = if op.after.is_some() {
+            Some(self.publish(i, change)?)
         } else {
             None
         };
@@ -341,19 +341,68 @@ impl Batch<'_> {
                     return Err(stale(target));
                 }
             }
-            let parent = self.parent(&op.path)?;
-            let name = CString::new(split(&op.path).1).unwrap();
-            self.source(&parent, op)?;
-            self.check_cancel()?;
-            // SAFETY: no-follow source checks above, one component relative to a live fd.
-            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-                return Err(io(&op.path, std::io::Error::last_os_error()));
-            }
-            self.runtime.record_file_change(&op.path);
-            committed(change, "source_unlinked");
-            self.changed_parent(&op.path, &parent)?;
+            self.remove_source(op, change)?;
         }
         Ok(())
+    }
+
+    fn remove_source(&mut self, op: &Operation, change: &mut Value) -> Result<()> {
+        let path = &op.path;
+        let parent = self.parent(path)?;
+        let name = CString::new(split(path).1).unwrap();
+        let staging = StagedFile::staging_name("remove");
+        let before = self.source(&parent, op)?;
+        // Pin the approved inode. Never give cleanup ownership of the entry
+        // moved by the syscall until its identity, bytes and metadata match.
+        let mut displaced = StagedFile {
+            parent: &parent,
+            name: CString::new(staging.as_str()).unwrap(),
+            file: before.file,
+            preserve: true,
+        };
+        self.before("before_displace")?;
+        rename_entry(&parent, &name, &displaced.name, RenameMode::Exclusive).map_err(
+            |e| match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists => stale(path),
+                _ => io(path, e),
+            },
+        )?;
+        let verified = self.before("after_displace").and_then(|_| {
+            let source = op.before.as_ref().unwrap();
+            let current = Runtime::read(&parent, &staging).map_err(|_| stale(path))?;
+            if !Fingerprint::new(&current.info).matches_after_rename(&source.state)
+                || current.bytes != before.bytes
+                || inspect_metadata(&current.file, &current.info) != source.metadata
+            {
+                return Err(stale(path));
+            }
+            self.check_cancel()
+        });
+        if let Err(error) = verified {
+            // A second editor may already have saved a new version. Never
+            // overwrite it when putting an unexpected entry back.
+            if rename_entry(&parent, &displaced.name, &name, RenameMode::Exclusive).is_err() {
+                self.runtime.record_file_change(path);
+                committed(change, "source_displaced");
+                self.recovery(change, path, &staging);
+            }
+            return Err(error);
+        }
+        self.runtime.record_file_change(path);
+        displaced.preserve = false;
+        if let Err(e) = displaced.cleanup() {
+            committed(change, "source_displaced");
+            self.recovery(change, path, &staging);
+            return Err(io(path, e));
+        }
+        committed(change, "source_unlinked");
+        self.changed_parent(path, &parent)
+    }
+
+    fn recovery(&mut self, change: &mut Value, path: &str, staging: &str) {
+        let recovery = Path::new(path).with_file_name(staging);
+        change["recovery_path"] = json!(recovery);
+        self.runtime.record_file_change(recovery.to_str().unwrap());
     }
 
     fn source(&self, parent: &File, op: &Operation) -> Result<PatchSource> {
@@ -369,21 +418,53 @@ impl Batch<'_> {
         Ok(file)
     }
 
-    fn publish(
-        &mut self,
-        i: usize,
-        op: &Operation,
-        content: &str,
-        change: &mut Value,
-    ) -> Result<Fingerprint> {
+    fn publish(&mut self, i: usize, change: &mut Value) -> Result<Fingerprint> {
+        let op = &self.plan.operations[i];
         let path = op.to.as_ref().unwrap_or(&op.path);
-        let target = CString::new(split(path).1).unwrap();
         self.before("before_stage")?;
         self.revalidate(i, false)?;
         let parent = self.parent(path)?;
         self.check_cancel()?;
         let (name, mut temp) = StagedFile::create(&parent, "patch").map_err(|e| io(path, e))?;
+        // Keep the guard outside the fallible publication steps so every
+        // exit, including cancellation, can report a second cleanup failure.
+        let outcome = self.publish_staged(i, &mut temp, &name, change);
+        if let Err(e) = temp.cleanup() {
+            if temp.owns_name() {
+                committed(change, "staging_retained");
+                self.recovery(change, path, &name);
+            } else {
+                // Do not claim another writer's replacement as our effect.
+                change["recovery_path"] = json!(Path::new(path).with_file_name(&name));
+            }
+            let mut error = outcome.err().unwrap_or_else(|| io(path, "Patch published"));
+            error.detail.push_str(&format!(
+                ". Staging cleanup failed ({e}). Inspect the recovery path"
+            ));
+            return Err(error);
+        }
+        let (file, staged) = outcome?;
         self.changed_parent(path, &parent)?;
+        let published = Fingerprint::new(&file.metadata().map_err(|e| io(path, e))?);
+        if !published.clone().matches_after_rename(&staged) {
+            return Err(stale(path));
+        }
+        Ok(published)
+    }
+
+    fn publish_staged(
+        &mut self,
+        i: usize,
+        temp: &mut StagedFile<'_>,
+        name: &str,
+        change: &mut Value,
+    ) -> Result<(File, Fingerprint)> {
+        let op = &self.plan.operations[i];
+        let content = op.after.as_ref().unwrap();
+        let path = op.to.as_ref().unwrap_or(&op.path);
+        let target = CString::new(split(path).1).unwrap();
+        let parent = temp.parent;
+        self.changed_parent(path, parent)?;
         temp.file
             .write_all(content.as_bytes())
             .map_err(|e| io(path, e))?;
@@ -408,7 +489,7 @@ impl Batch<'_> {
         }
         self.before("before_publish")?;
         self.revalidate(i, false)?;
-        let checked = Runtime::read(&parent, &name).map_err(|_| stale(path))?;
+        let checked = Runtime::read(parent, name).map_err(|_| stale(path))?;
         if Fingerprint::new(&checked.info) != staged
             || checked.bytes != content.as_bytes()
             || inspect_metadata(&checked.file, &checked.info) != metadata
@@ -421,10 +502,10 @@ impl Batch<'_> {
             temp.publish_new(&target).map_err(|e| io(path, e))?;
             PatchPublication::Applied
         } else {
-            let before = self.source(&parent, op)?;
+            let before = self.source(parent, op)?;
             self.check_cancel()?;
             self.runtime
-                .publish_update(&mut temp, &name, &target, &before, |displaced| {
+                .publish_update(temp, name, &target, &before, |displaced| {
                     inspect_metadata(&displaced.file, &displaced.info)
                         == op.before.as_ref().unwrap().metadata
                 })
@@ -437,11 +518,9 @@ impl Batch<'_> {
                 })?
         };
         self.runtime.record_file_change(path);
-        let recovery = Path::new(path).with_file_name(&name);
         if matches!(publication, PatchPublication::RecoveryRequired) {
             committed(change, "exchange_requires_recovery");
-            change["recovery_path"] = json!(recovery);
-            self.runtime.record_file_change(recovery.to_str().unwrap());
+            self.recovery(change, path, name);
             return Err(stale(path));
         }
         committed(
@@ -454,16 +533,7 @@ impl Batch<'_> {
         );
         change["after_sha256"] = json!(op.after_sha256);
         change["after_bytes"] = json!(op.after_bytes);
-        if let Err(e) = temp.cleanup() {
-            change["recovery_path"] = json!(recovery);
-            return Err(io(path, e));
-        }
-        self.changed_parent(path, &parent)?;
-        let published = Fingerprint::new(&checked.file.metadata().map_err(|e| io(path, e))?);
-        if !published.clone().matches_after_rename(&staged) {
-            return Err(stale(path));
-        }
-        Ok(published)
+        Ok((checked.file, staged))
     }
 
     fn before(&mut self, _step: &str) -> Result<()> {
