@@ -599,13 +599,17 @@ impl Runtime {
         }
     }
 
+    fn contains_search_key(&self, text: &str) -> bool {
+        self.search_keys()
+            .into_iter()
+            .flatten()
+            .any(|key| text.contains(key))
+    }
+
     pub(crate) fn sensitive_query(&self, args: &Value) -> bool {
-        args["query"].as_str().is_some_and(|query| {
-            self.search_keys()
-                .into_iter()
-                .flatten()
-                .any(|key| query.contains(key))
-        })
+        args["query"]
+            .as_str()
+            .is_some_and(|query| self.contains_search_key(query))
     }
 
     fn search_engine(&self, args: &Value) -> Engine {
@@ -710,6 +714,13 @@ impl Runtime {
         let text = std::str::from_utf8(&source.bytes).map_err(err)?;
         if text.contains('\0') {
             return Err("Binary files are unsupported".into());
+        }
+        // Redacting bytes would give the model a different source from the
+        // one bound to the hash and to the subsequent approval preview.
+        if self.contains_search_key(text) {
+            return Err(PrepareError::Refused(
+                "Patch source contains a configured search credential".into(),
+            ));
         }
         let digest = hash(&source.bytes);
         let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest);
