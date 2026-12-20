@@ -1,5 +1,8 @@
-//! Internal v2 preparation. No approval, staging, or mutation capability lives here.
+//! Read-only v2 preparation. Execution lives in a separate child module.
+#[path = "patch_executor.rs"]
+mod executor;
 use super::{Runtime, hash, openat};
+pub(super) use executor::complete_report;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -31,10 +34,12 @@ pub(crate) enum Reason {
     Text,
     Edit,
     Conflict,
+    Replay,
     ReadRequired,
     StaleState,
     UnsupportedMetadata,
     Filesystem,
+    Canceled,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PatchError {
@@ -50,14 +55,55 @@ fn error(reason: Reason, location: &str, detail: impl std::fmt::Display) -> Patc
         detail: crate::terminal::text(&detail.to_string()),
     }
 }
+fn traversal_error(path: &str, e: crate::action::PrepareError) -> PatchError {
+    match e {
+        crate::action::PrepareError::Refused(reason) => error(Reason::Path, path, reason),
+        other => io(path, other),
+    }
+}
 fn io(location: &str, e: impl std::fmt::Display) -> PatchError {
     error(Reason::Filesystem, location, e)
+}
+
+// Serde also accepts positional arrays for derived structs. Require a map
+// without collecting it into a Value, which would hide duplicate fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Visitor(std::marker::PhantomData))
+    }
+}
+
+fn object_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let objects = Vec::<Object<T>>::deserialize(d)?;
+    Ok(objects.into_iter().map(|Object(item)| item).collect())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     version: u64,
+    #[serde(deserialize_with = "object_list")]
     changes: Vec<Change>,
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,6 +116,7 @@ enum Change {
     Update {
         path: String,
         sha256: String,
+        #[serde(deserialize_with = "object_list")]
         edits: Vec<Edit>,
     },
     Delete {
@@ -88,6 +135,13 @@ struct Edit {
     old_text: String,
     new_text: String,
 }
+
+// Rejected calls have no parsed Change. Only expose known operation labels.
+pub(crate) fn operation_name(op: &Value) -> Option<&str> {
+    op.as_str()
+        .filter(|name| matches!(*name, "add" | "update" | "delete" | "move"))
+}
+
 impl Change {
     fn path(&self) -> &str {
         match self {
@@ -139,7 +193,7 @@ fn folded(path: &str) -> String {
         .nfd()
         .collect()
 }
-fn validate_path(path: &str) -> Result<()> {
+pub(super) fn validate_path(path: &str) -> Result<()> {
     if path.len() > 4096 || path.split('/').count() > 32 {
         return Err(error(
             Reason::Limit,
@@ -175,7 +229,7 @@ impl PatchIntent {
             return Err(error(Reason::Limit, "$", "Arguments exceed 1 MiB"));
         }
         std::str::from_utf8(arguments).map_err(|e| error(Reason::Text, "$", e))?;
-        let raw: Envelope = serde_json::from_slice(arguments).map_err(|e| {
+        let Object(raw): Object<Envelope> = serde_json::from_slice(arguments).map_err(|e| {
             error(
                 if e.is_data() {
                     Reason::Shape
@@ -372,6 +426,9 @@ pub(super) struct ReadEvidence {
     metadata: Option<MetadataObservation>,
 }
 impl ReadEvidence {
+    pub(super) fn captured(&self) -> bool {
+        self.metadata.is_some()
+    }
     pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
         // An internal observation needs both file identity and metadata.
         // A raced or failed descriptor capture leaves v2 evidence unavailable.
@@ -429,7 +486,106 @@ pub(crate) struct PatchPlan {
     total_result_bytes: usize,
     constraints: Vec<&'static str>,
 }
+
+// Task-private replay evidence. Only updates need the original text to
+// recognize different edit spans that produce the same approved bytes.
+pub(super) struct Effect {
+    path: String,
+    to: Option<String>,
+    before_sha256: Option<String>,
+    after_sha256: Option<String>,
+    original: Option<String>,
+}
+
+impl Effect {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.path.as_str()).chain(self.to.as_deref())
+    }
+
+    pub(super) fn replayed(
+        &self,
+        runtime: &Runtime,
+        intent: &PatchIntent,
+        denied: bool,
+        result: &Value,
+    ) -> bool {
+        if !denied && result["executed"] != true {
+            return false;
+        }
+        let same = |a: &str, b: &str| runtime.same_project_file(a, b) == Some(true);
+        let protected = |step: &str| {
+            denied
+                || result["committed_substeps"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|s| s == step))
+        };
+        let protects_delete = self.after_sha256.is_none()
+            || (self.to.is_some()
+                && (protected("source_unlinked") || protected("source_displaced")));
+        let addition = |path: &str, digest: &str| {
+            (self.before_sha256.is_none() || self.to.is_some())
+                && self.after_sha256.as_deref() == Some(digest)
+                && same(self.to.as_deref().unwrap_or(&self.path), path)
+                && protected("destination_published")
+        };
+        let deletion = |path: &str, digest: &str| {
+            protects_delete
+                && self.before_sha256.as_deref() == Some(digest)
+                && same(&self.path, path)
+        };
+        intent.changes.iter().any(|change| match change {
+            Change::Add { path, content } => addition(path, &hash(content.as_bytes())),
+            Change::Delete { path, sha256 } => deletion(path, sha256),
+            Change::Move { path, to, sha256 } => {
+                addition(to, sha256) || deletion(path, sha256)
+                    // Preserve the exact retry guard even after only mkdir.
+                    || (self.before_sha256.as_ref() == Some(sha256)
+                        && self.to.as_ref().is_some_and(|prior| same(prior, to))
+                        && same(&self.path, path))
+            }
+            Change::Update {
+                path,
+                sha256,
+                edits,
+            } => {
+                // A committed update changes the hash even without compaction.
+                // Always compare its proposed spans against the approved source.
+                (protected("replaced") || protected("exchange_requires_recovery"))
+                    && (!denied
+                        || self.before_sha256.as_ref() == Some(sha256)
+                        || runtime
+                            .task_history
+                            .as_ref()
+                            .is_some_and(|task| task.protect_completed_patches))
+                    && same(&self.path, path)
+                    && self.original.as_ref().is_some_and(|before| {
+                        edited(before, edits, &self.path).is_ok_and(|after| {
+                            self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
+                        })
+                    })
+            }
+        })
+    }
+}
+
 impl PatchPlan {
+    pub(super) fn effects(&self) -> Vec<Effect> {
+        self.operations
+            .iter()
+            .map(|op| Effect {
+                path: op.path.clone(),
+                to: op.to.clone(),
+                before_sha256: op.before.as_ref().map(|s| s.sha256.clone()),
+                after_sha256: op.after_sha256.clone(),
+                original: op
+                    .before
+                    .as_ref()
+                    .filter(|_| op.op == "update")
+                    .map(|s| s.content.clone()),
+            })
+            .collect()
+    }
+
     /// Complete owned inspection value; changing it cannot change this plan.
     pub(crate) fn inspect(&self) -> Value {
         serde_json::to_value(self).expect("serializable plan")
@@ -590,10 +746,9 @@ impl<'a> Inspection<'a> {
             }
             prefix.push_str(component);
             if !missing {
-                let entry = lookup(&fd, component, path)?;
-                if entry.is_some() {
+                if entry_exists(&fd, component, path)? {
                     fd = openat(&fd, component, libc::O_RDONLY | libc::O_DIRECTORY, 0)
-                        .map_err(|e| io(path, e))?;
+                        .map_err(|e| traversal_error(path, e))?;
                     let state = Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?);
                     if self
                         .parents
@@ -668,10 +823,11 @@ impl<'a> Inspection<'a> {
         let (parent, _) = self.parent(path, false, change)?;
         creation_feasible(&parent, path)?; // replacement/unlink needs writable searchable parent
         let name = path.rsplit('/').next().unwrap();
-        lookup(&parent, name, path)?
-            .ok_or_else(|| error(Reason::StaleState, path, "Source disappeared"))?;
-        let file =
-            openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0).map_err(|e| io(path, e))?;
+        if !entry_exists(&parent, name, path)? {
+            return Err(error(Reason::StaleState, path, "Source disappeared"));
+        }
+        let file = openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|e| traversal_error(path, e))?;
         let m = file.metadata().map_err(|e| io(path, e))?;
         let state = Fingerprint::new(&m);
         if state != prior.state {
@@ -733,12 +889,8 @@ impl<'a> Inspection<'a> {
     fn destination(&mut self, path: &str, change: usize) -> Result<()> {
         let (fd, missing) = self.parent(path, true, change)?;
         if !missing {
-            if lookup(&fd, path.rsplit('/').next().unwrap(), path)?.is_some() {
-                return Err(error(
-                    Reason::Conflict,
-                    path,
-                    "Destination must be absent (including dangling symlinks)",
-                ));
+            if entry_exists(&fd, path.rsplit('/').next().unwrap(), path)? {
+                return Err(error(Reason::Conflict, path, "Destination must be absent"));
             }
             creation_feasible(&fd, path)?;
         }
@@ -810,7 +962,7 @@ const PLAN_CONSTRAINTS: &[&str] = &[
 ];
 
 impl Runtime {
-    /// Read-only preparation, intentionally not dispatched or advertised to models.
+    /// Read-only preparation. A returned plan grants no authority.
     pub(crate) fn prepare_v2(&self, intent: &PatchIntent) -> Result<PatchPlan> {
         self.prepare_v2_checked(intent, || {})
     }
@@ -925,10 +1077,23 @@ impl Runtime {
     }
 }
 
-// Inspect actual names as well as fstatat identity. This catches canonical/case
+// Inspect actual names as well as the no-follow type. This catches canonical/case
 // aliases on the host volume, and conservatively refuses them on sensitive ones.
-fn lookup(parent: &File, name: &str, location: &str) -> Result<Option<Identity>> {
+fn entry_exists(parent: &File, name: &str, location: &str) -> Result<bool> {
     let names = directory_names(parent, location)?;
+    let component = CString::new(name).map_err(|e| io(location, e))?;
+    let exists = match super::entry_mode(parent, &component) {
+        Ok(libc::S_IFLNK) => {
+            return Err(error(
+                Reason::Path,
+                location,
+                "Project paths cannot follow symlinks",
+            ));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io(location, e)),
+    };
     let wanted = folded(name);
     for actual in names {
         if folded(&actual) == wanted && actual != name {
@@ -941,7 +1106,7 @@ fn lookup(parent: &File, name: &str, location: &str) -> Result<Option<Identity>>
             ));
         }
     }
-    component_identity(parent, name, location)
+    Ok(exists)
 }
 
 // Compare names for replay prevention only. Look up both names after any
@@ -957,15 +1122,48 @@ pub(super) fn same_entry(parent: &File, a: &str, b: &str) -> bool {
         (Ok(Some(left)), Ok(Some(right))) => left == right,
         // A denied creation has no inode. Ask the destination volume before
         // folding absent names so case-sensitive projects keep distinct paths.
-        #[cfg(target_os = "macos")]
-        (Ok(None), Ok(None)) => {
-            // SAFETY: parent owns a live directory descriptor.
-            let sensitive =
-                unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
-            sensitive == 0 && folded(a) == folded(b)
-        }
+        (Ok(None), Ok(None)) => same_absent_name(parent, a, b),
         _ => false,
     }
+}
+
+fn same_absent_name(_parent: &File, a: &str, b: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: parent owns a live directory descriptor.
+        let sensitive = unsafe { libc::fpathconf(_parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        if sensitive == 0 {
+            return folded(a) == folded(b);
+        }
+    }
+    a == b
+}
+
+// A denied v2 creation can have missing parents. All absent components
+// inherit the name comparison rules of the nearest existing directory.
+pub(super) fn same_planned_path(root: &File, left: &[&str], right: &[&str]) -> Option<bool> {
+    if left.len() != right.len() {
+        return Some(false);
+    }
+    let mut parent = root.try_clone().ok()?;
+    for (i, (&a, &b)) in left.iter().zip(right).enumerate() {
+        if i + 1 == left.len() {
+            return Some(same_entry(&parent, a, b));
+        }
+        if component_identity(&parent, a, a).ok()?.is_none() {
+            return Some(
+                left[i..]
+                    .iter()
+                    .zip(&right[i..])
+                    .all(|(a, b)| same_absent_name(&parent, a, b)),
+            );
+        }
+        if !same_entry(&parent, a, b) {
+            return Some(false);
+        }
+        parent = openat(&parent, a, libc::O_RDONLY | libc::O_DIRECTORY, 0).ok()?;
+    }
+    None
 }
 
 fn component_identity(parent: &File, name: &str, location: &str) -> Result<Option<Identity>> {

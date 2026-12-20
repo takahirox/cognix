@@ -2,8 +2,8 @@
 
 This guide describes the Cognix runtime tools. The
 [tool architecture decision](tool-architecture.md) records the earlier design
-and future work. Its [internal v2 parser and read-only planner](patch-planning.md)
-is separate from the runtime tool interface.
+and future work. The [v2 planner and executor](patch-planning.md) share the runtime approval
+and reporting path with the default single-file tool.
 
 The supported implementation is the Rust `cognix` Cargo package. `src/agent.rs`
 owns the reusable in-memory conversation and bounded loop; `provider.rs` defines
@@ -56,6 +56,8 @@ Model failures are actionable errors, with no automatic fallback to another tag.
 The adapter rejects known cloud-backed tags/metadata. Use a trusted local server;
 a server lying about its configuration is outside the client trust boundary.
 
+The default session advertises the following tools, subject to search availability.
+
 | Tool | Required arguments | Behavior |
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
@@ -95,6 +97,32 @@ and `bytes`. The hash is result evidence. Denial, failure, or cancellation befor
 commit returns `executed: false`. If interrupted after commit, the
 modified path and hash remain recorded with `executed: true` and
 `status: "canceled"`.
+
+### Experimental v2 sessions
+
+On macOS, `--patch-mode v2` adds a non-executing compatibility probe after
+the ordinary tool check. It sends the actual closed schema under a probe name
+and expects one specific nested add. A mismatched answer or HTTP 400/422
+schema rejection selects v1 before constructing the agent. Cancellation,
+usage limits and transport failures remain errors. A successful probe tests
+one response and cannot establish general model reliability.
+
+V2 replaces the v1 signature with
+[`apply_patch(version, changes)`](tool-architecture.md#format-choice) and adds
+`read_patch_source(path)`. The latter is a bounded no-follow project read
+exempt from approval, returning UTF-8 content and SHA-256 while retaining
+identity and metadata evidence in memory. Command output cannot establish
+this evidence. The planner validates every change before the runtime offers
+one immutable plan for review. `--full-patch-plan` includes its full escaped
+serialization in manual previews. Auto reviews receive the exact plan.
+Full-access sessions still require confirmation for v2 batches.
+
+The [executor](patch-planning.md#executor-handoff) commits sequentially.
+Each result carries an ordered `changes` list with `committed_substeps`,
+`created_directories`, hashes and per-change status. A `partial` result
+preserves the stop reason and completed effects. The agent retains original
+arguments and results when working history is compacted. A new model call
+cannot repeat the same committed or denied operation in that task.
 
 ## File boundary
 

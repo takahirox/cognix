@@ -1492,3 +1492,227 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+mod patch_v2 {
+    use super::*;
+
+    fn probe() -> Reply {
+        tool(
+            "cognix_patch_probe",
+            json!({"version":2,"changes":[{"op":"add","path":"src/probe.txt","content":"ok"}]}),
+        )
+    }
+
+    fn serve(handler: impl Fn(&[Value]) -> Reply + Send + 'static) -> Server {
+        Server::new(move |path, request| {
+            if path != "/api/chat" {
+                return ready(path, request);
+            }
+            match request["tools"][0]["function"]["name"].as_str() {
+                Some("cognix_probe") => ready(path, request),
+                Some("cognix_patch_probe") => probe(),
+                _ => handler(request["messages"].as_array().unwrap()),
+            }
+        })
+    }
+
+    #[test]
+    fn one_closed_schema_supplies_reads_for_three_existing_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let names = ["one", "two", "three"];
+        for name in names {
+            fs::write(root.path().join(name), format!("old {name}\n")).unwrap();
+        }
+        let server = serve(move |messages| match messages.len() {
+            2 => Reply::json(
+                json!({"done":true,"message":{"role":"assistant","tool_calls":
+                names.map(|name|json!({"id":name,"function":{"name":"read_patch_source","arguments":{"path":name}}}))}}),
+            ),
+            6 => {
+                let changes:Vec<_>=messages[3..].iter().zip(names).map(|(message,name)|{
+                    assert_eq!(message["tool_call_id"],name);
+                    let read:Value=serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(read["content"],format!("old {name}\n"));
+                    json!({"op":"update","path":name,"sha256":read["sha256"],"edits":[{"old_text":"old","new_text":"new"}]})
+                }).collect();
+                tool("apply_patch", json!({"version":2,"changes":changes}))
+            }
+            _ => final_answer(),
+        });
+        let out = run(
+            command(root.path(), &server.url).args([
+                "--task",
+                "Edit three files",
+                "--patch-mode",
+                "v2",
+                "--full-patch-plan",
+                "--sandbox-mode",
+                "read-only",
+            ]),
+            "y\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("Complete escaped plan") && stdout.contains("replaced"),
+            "{stdout}"
+        );
+        assert_eq!(stdout.matches("Approve this action?").count(), 1);
+        for name in names {
+            assert_eq!(
+                fs::read_to_string(root.path().join(name)).unwrap(),
+                format!("new {name}\n")
+            );
+        }
+        assert!(!root.path().join("src").exists());
+        let requests = server.requests.lock().unwrap();
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r["path"] == "/api/chat")
+            .collect();
+        assert_eq!(chats.len(), 5);
+        let schema = &chats[1]["body"]["tools"][0]["function"]["parameters"];
+        let shapes = schema["properties"]["changes"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(shapes.len(), 4);
+        assert_eq!(schema["additionalProperties"], false);
+        for shape in shapes {
+            assert_eq!(shape["additionalProperties"], false);
+            assert_eq!(
+                shape["required"].as_array().unwrap().len(),
+                shape["properties"].as_object().unwrap().len()
+            );
+        }
+        assert_eq!(
+            shapes[1]["properties"]["edits"]["items"]["additionalProperties"],
+            false
+        );
+        assert!(shapes[3]["properties"].get("edits").is_none());
+        for request in &chats[2..] {
+            let tools = request["body"]["tools"].as_array().unwrap();
+            let patches: Vec<_> = tools
+                .iter()
+                .filter(|t| t["function"]["name"] == "apply_patch")
+                .collect();
+            assert_eq!(patches.len(), 1);
+            assert_eq!(patches[0]["function"]["parameters"], *schema);
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "read_patch_source")
+            );
+        }
+    }
+
+    #[test]
+    fn nested_pair_needs_one_submitted_approval_and_no_command() {
+        let server = serve(|messages| {
+            if messages.len() == 2 {
+                tool(
+                    "apply_patch",
+                    json!({"version":2,"changes":[
+                        {"op":"add","path":"src/app/main.ts","content":"import './util';\n"},
+                        {"op":"add","path":"src/app/util.ts","content":"export {};\n"}
+                    ]}),
+                )
+            } else {
+                final_answer()
+            }
+        });
+        for input in ["y\n", "n\n", "\n", "y", ""] {
+            let root = tempfile::tempdir().unwrap();
+            let out = run(
+                command(root.path(), &server.url).args([
+                    "--patch-mode",
+                    "v2",
+                    "--task",
+                    "Create a module",
+                ]),
+                input,
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let approved = input == "y\n";
+            assert_eq!(out.status.success(), approved, "{stdout}");
+            assert_eq!(stdout.matches("mkdir ").count(), 2, "{stdout}");
+            assert!(!stdout.contains("Tool: run_command"));
+            assert!(
+                stdout.find("src/app/util.ts").unwrap()
+                    < stdout.find("Approve this action?").unwrap()
+            );
+            if approved {
+                assert_eq!(
+                    fs::read(root.path().join("src/app/main.ts")).unwrap(),
+                    b"import './util';\n"
+                );
+                assert_eq!(
+                    fs::read(root.path().join("src/app/util.ts")).unwrap(),
+                    b"export {};\n"
+                );
+            } else {
+                assert!(
+                    stdout.contains("denied") && stdout.contains("All tests passed!"),
+                    "{stdout}"
+                );
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_nested_probe_preserves_v1_before_session_begins() {
+        for response in ["prose", "missing_name", "unsupported"] {
+            let root = tempfile::tempdir().unwrap();
+            let server = Server::new(move |path, request| {
+                if path != "/api/chat" || request["tools"][0]["function"]["name"] == "cognix_probe"
+                {
+                    return ready(path, request);
+                }
+                if request["tools"][0]["function"]["name"] == "cognix_patch_probe" {
+                    match response {
+                        "prose" => return final_answer(),
+                        "missing_name" => {
+                            return Reply::json(json!({
+                                "done":true, "message":{"role":"assistant",
+                                    "tool_calls":[{"function":{"arguments":{}}}]}
+                            }));
+                        }
+                        _ => {}
+                    }
+                    let mut reply = Reply::json(json!({"error":"unsupported nested schema"}));
+                    reply.status = 400;
+                    return reply;
+                }
+                if request["messages"].as_array().unwrap().len() == 2 {
+                    let tools = request["tools"].as_array().unwrap();
+                    assert_eq!(tools.len(), 2);
+                    assert!(
+                        tools[0]["function"]["parameters"]["properties"]["old_text"].is_object()
+                    );
+                    tool(
+                        "apply_patch",
+                        json!({"path":"old","old_text":null,"new_text":"v1"}),
+                    )
+                } else {
+                    final_answer()
+                }
+            });
+            let out = run(
+                command(root.path(), &server.url).args([
+                    "--patch-mode",
+                    "v2",
+                    "--task",
+                    "Create old",
+                ]),
+                "y\n",
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("Using apply_patch v1"),
+                "{stdout}"
+            );
+            assert_eq!(fs::read(root.path().join("old")).unwrap(), b"v1");
+        }
+    }
+}

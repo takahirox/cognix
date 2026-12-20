@@ -35,8 +35,6 @@ pub use download::DownloadLimits;
 #[cfg(target_os = "macos")]
 pub(crate) use outbound::Connections;
 
-// Internal milestone-2 preparation only; deliberately absent from tool dispatch.
-#[allow(dead_code)]
 #[path = "patch.rs"]
 pub(crate) mod patch;
 
@@ -44,7 +42,16 @@ pub use crate::action::{Approval, ApprovalMode, SandboxMode};
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum PatchMode {
+    #[default]
+    V1,
+    V2,
+}
+
 pub struct Runtime {
+    patch_mode: PatchMode,
+    pub full_patch_plan: bool,
     pub root: PathBuf,
     root_fd: File,
     pub approve: Approval,
@@ -82,6 +89,8 @@ pub struct Runtime {
     pub events: Vec<Value>,
     #[cfg(test)]
     pub hook: Option<CommitHook>,
+    #[cfg(test)]
+    fail_patch_step: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -92,6 +101,8 @@ struct TaskHistory {
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
+    batches: HashMap<usize, Vec<patch::Effect>>,
+    committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
 }
@@ -198,6 +209,22 @@ struct PatchSource {
     info: Metadata,
 }
 
+impl PatchSource {
+    fn matches(&self, before: &Self) -> bool {
+        self.bytes == before.bytes
+            && patch::Fingerprint::new(&self.info) == patch::Fingerprint::new(&before.info)
+    }
+
+    // Keep the pre-rename descriptor open so a replacement cannot reuse its inode.
+    fn matches_renamed_entry(&self, parent: &File, name: &str) -> bool {
+        Runtime::read(parent, name).is_ok_and(|current| {
+            current.bytes == self.bytes
+                && patch::Fingerprint::new(&current.info)
+                    .matches_after_rename(&patch::Fingerprint::new(&self.info))
+        })
+    }
+}
+
 struct PreparedPatch {
     path: String,
     parent: File,
@@ -208,6 +235,8 @@ struct PreparedPatch {
 
 enum PreparedAction {
     Patch(PreparedPatch),
+    Batch(Box<patch::PatchPlan>),
+    ReadSource(String),
     Command(PreparedCommand),
     Search(Engine, PreparedCommand),
     Download(PreparedCommand, download::Destination),
@@ -219,7 +248,7 @@ impl PreparedAction {
             Self::Command(command) | Self::Search(_, command) | Self::Download(command, _) => {
                 command.fetch.as_ref()
             }
-            Self::Patch(_) => None,
+            Self::Patch(_) | Self::Batch(_) | Self::ReadSource(_) => None,
         }
     }
 }
@@ -267,7 +296,52 @@ impl Drop for BrokerJob {
 
 enum PatchPublication {
     Applied,
+    Canceled,
     RecoveryRequired,
+}
+
+enum RenameMode {
+    Exchange,
+    Exclusive,
+}
+
+fn rename_entry(
+    parent: &File,
+    from: &CString,
+    to: &CString,
+    mode: RenameMode,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let (rename, flag) = (
+        libc::renameatx_np,
+        match mode {
+            RenameMode::Exchange => libc::RENAME_SWAP,
+            RenameMode::Exclusive => libc::RENAME_EXCL,
+        },
+    );
+    #[cfg(target_os = "linux")]
+    let (rename, flag) = (
+        libc::renameat2,
+        match mode {
+            RenameMode::Exchange => libc::RENAME_EXCHANGE,
+            RenameMode::Exclusive => libc::RENAME_NOREPLACE,
+        },
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let fd = parent.as_raw_fd();
+        // SAFETY: both names are NUL-terminated and relative to a live directory fd.
+        if unsafe { rename(fd, from.as_ptr(), fd, to.as_ptr(), flag) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("Atomic patch rename is unavailable for {to:?}"),
+    ))
 }
 
 // Own both the inode and its staging name so cleanup can check identity.
@@ -278,17 +352,21 @@ struct StagedFile<'a> {
     preserve: bool,
 }
 impl<'a> StagedFile<'a> {
-    fn create(parent: &'a File, kind: &str) -> Result<(String, Self), String> {
+    fn staging_name(kind: &str) -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let staging = format!(
+        format!(
             ".cognix-{kind}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        )
+    }
+
+    fn create(parent: &'a File, kind: &str) -> Result<(String, Self), String> {
+        let staging = Self::staging_name(kind);
         let file = openat(
             parent,
             &staging,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )
         .map_err(err)?;
@@ -341,6 +419,14 @@ impl<'a> StagedFile<'a> {
     }
 
     fn cleanup(&mut self) -> std::io::Result<()> {
+        self.cleanup_checked(None, || true)
+    }
+
+    fn cleanup_checked(
+        &mut self,
+        patch_bytes: Option<&[u8]>,
+        parent_unchanged: impl FnOnce() -> bool,
+    ) -> std::io::Result<()> {
         if self.preserve {
             return Ok(());
         }
@@ -351,6 +437,24 @@ impl<'a> StagedFile<'a> {
             Ok(false) => return Err(std::io::Error::other("Staging name was replaced")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
+        }
+        if let Some(expected) = patch_bytes {
+            // An editor can rewrite the same inode. Read the pinned descriptor
+            // even when publication has linked it under a second name.
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0; expected.len()];
+            self.file.read_exact_at(&mut bytes, 0)?;
+            if bytes != expected || self.file.metadata()?.len() != expected.len() as u64 {
+                return Err(std::io::Error::other("Staging contents changed"));
+            }
+            // The pinned directory may have moved during the content checks.
+            // Check the entry itself last, after reopening the parent path.
+            if !parent_unchanged() {
+                return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+            }
+            if !self.checked_file_at(&self.name)? {
+                return Err(std::io::Error::other("Staging name was replaced"));
+            }
         }
         // SAFETY: the checked name is relative to the live parent descriptor.
         if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) } < 0 {
@@ -363,26 +467,7 @@ impl<'a> StagedFile<'a> {
     }
 
     fn exchange(&self, target: &CString) -> std::io::Result<()> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let fd = self.parent.as_raw_fd();
-            #[cfg(target_os = "macos")]
-            let (rename, flag) = (libc::renameatx_np, libc::RENAME_SWAP);
-            #[cfg(target_os = "linux")]
-            let (rename, flag) = (libc::renameat2, libc::RENAME_EXCHANGE);
-            // SAFETY: both names are NUL-terminated and relative to a live directory fd.
-            let result = unsafe { rename(fd, self.name.as_ptr(), fd, target.as_ptr(), flag) };
-            if result == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("Atomic patch update is unavailable for {target:?}"),
-        ))
+        rename_entry(self.parent, &self.name, target, RenameMode::Exchange)
     }
 }
 impl Drop for StagedFile<'_> {
@@ -402,6 +487,8 @@ impl Runtime {
             .open(&root)
             .map_err(err)?;
         Ok(Self {
+            patch_mode: PatchMode::V1,
+            full_patch_plan: false,
             root,
             root_fd,
             approve,
@@ -438,7 +525,20 @@ impl Runtime {
             events: vec![],
             #[cfg(test)]
             hook: None,
+            #[cfg(test)]
+            fail_patch_step: None,
         })
+    }
+
+    /// Select the contract once, before any task or tool calls.
+    pub fn with_patch_mode(mut self, mode: PatchMode) -> Self {
+        assert!(self.events.is_empty() && self.task_history.is_none());
+        self.patch_mode = mode;
+        self
+    }
+
+    pub fn patch_mode(&self) -> PatchMode {
+        self.patch_mode
     }
 
     /// Use a confirmation callback that can stop waiting when its action ends.
@@ -500,13 +600,17 @@ impl Runtime {
         }
     }
 
+    fn contains_search_key(&self, text: &str) -> bool {
+        self.search_keys()
+            .into_iter()
+            .flatten()
+            .any(|key| text.contains(key))
+    }
+
     pub(crate) fn sensitive_query(&self, args: &Value) -> bool {
-        args["query"].as_str().is_some_and(|query| {
-            self.search_keys()
-                .into_iter()
-                .flatten()
-                .any(|key| query.contains(key))
-        })
+        args["query"]
+            .as_str()
+            .is_some_and(|query| self.contains_search_key(query))
     }
 
     fn search_engine(&self, args: &Value) -> Engine {
@@ -600,8 +704,10 @@ impl Runtime {
             info,
         })
     }
-    #[cfg(test)]
-    fn observe_patch_source(&mut self, path: &str) -> Result<String, PrepareError> {
+    fn observe_patch_source(&mut self, path: &str) -> Result<Value, PrepareError> {
+        self.seen.remove(path);
+        self.patch_reads.remove(path);
+        patch::validate_path(path).map_err(PrepareError::Patch)?;
         let parts = Self::parts(path)?;
         let (name, parent_parts) = parts.split_last().unwrap();
         let parent = self.directory(parent_parts)?;
@@ -610,13 +716,22 @@ impl Runtime {
         if text.contains('\0') {
             return Err("Binary files are unsupported".into());
         }
+        // Redacting bytes would give the model a different source from the
+        // one bound to the hash and to the subsequent approval preview.
+        if self.contains_search_key(text) {
+            return Err(PrepareError::Refused(
+                "Patch source contains a configured search credential".into(),
+            ));
+        }
         let digest = hash(&source.bytes);
-        self.patch_reads.insert(
-            parts.join("/"),
-            patch::ReadEvidence::new(&parent, name, &source.info, &digest),
-        );
-        self.seen.insert(parts.join("/"), digest.clone());
-        Ok(digest)
+        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest);
+        self.parent_unchanged(parent_parts, &parent)?;
+        if !evidence.captured() {
+            return Err("Source changed during observation".into());
+        }
+        self.patch_reads.insert(path.into(), evidence);
+        self.seen.insert(path.into(), digest.clone());
+        Ok(json!({"path":path,"sha256":digest,"content":text,"executed":true}))
     }
     fn parent_unchanged(&self, parts: &[&str], parent: &File) -> Result<(), String> {
         let root = self.root.symlink_metadata().map_err(err)?;
@@ -631,6 +746,11 @@ impl Runtime {
             return Err("Parent directory changed during action".into());
         }
         Ok(())
+    }
+    fn patch_parent_unchanged(&self, path: &str, parent: &File) -> bool {
+        let parts: Vec<_> = path.split('/').collect();
+        self.parent_unchanged(&parts[..parts.len() - 1], parent)
+            .is_ok()
     }
     fn destination_absent(parent: &File, name: &CString) -> Result<(), PrepareError> {
         match entry_mode(parent, name) {
@@ -652,9 +772,7 @@ impl Runtime {
             return Self::destination_absent(parent, target).map_err(err);
         };
         let current = Self::read(parent, name).map_err(|_| STALE_PATCH)?;
-        if current.bytes != before.bytes
-            || patch::Fingerprint::new(&current.info) != patch::Fingerprint::new(&before.info)
-        {
+        if !current.matches(before) {
             return Err(STALE_PATCH.into());
         }
         Ok(())
@@ -662,11 +780,44 @@ impl Runtime {
     fn publish_update(
         &mut self,
         temporary: &mut StagedFile<'_>,
-        staging: &str,
+        path: &str,
         target: &CString,
         before: &PatchSource,
+        staging_matches: impl FnOnce(&PatchSource) -> bool,
+        metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
-        let staged_info = temporary.file.metadata().map_err(err)?;
+        let staging = temporary.name.to_str().map_err(err)?;
+        // Refuse an observed save before exchanging names. Keep checking the
+        // displaced entry below for races after this final read.
+        let target_name = target.to_str().map_err(err)?;
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("before_exchange");
+        }
+        let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
+        if !at_exchange.matches(before) || !metadata_matches(&at_exchange) {
+            return Err(STALE_PATCH.into());
+        }
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("after_exchange_check");
+        }
+        // The staging name or its contents can change during source inspection.
+        // Reopen it and check both the approved replacement and our pinned inode.
+        let staged = Self::read(temporary.parent, staging).map_err(|_| STALE_PATCH)?;
+        let staged_fingerprint = patch::Fingerprint::new(&staged.info);
+        if !staging_matches(&staged)
+            || !metadata_matches(&staged)
+            || !self.patch_parent_unchanged(path, temporary.parent)
+            || patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?)
+                != staged_fingerprint
+            || !temporary.owns_name()
+        {
+            return Err(STALE_PATCH.into());
+        }
+        if self.cancel.is_canceled() {
+            return Ok(PatchPublication::Canceled);
+        }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -679,7 +830,6 @@ impl Runtime {
         if let Some(h) = &mut self.hook {
             h("after_exchange");
         }
-        let staged_fingerprint = patch::Fingerprint::new(&staged_info);
         let staged_unchanged = |temporary: &StagedFile<'_>| {
             temporary.file.metadata().is_ok_and(|info| {
                 patch::Fingerprint::new(&info).matches_after_rename(&staged_fingerprint)
@@ -689,9 +839,15 @@ impl Runtime {
             source.bytes == before.bytes
                 && patch::Fingerprint::new(&source.info)
                     .matches_after_rename(&patch::Fingerprint::new(&before.info))
+                && metadata_matches(source)
                 && temporary.file_at(target)
                 && staged_unchanged(temporary)
         });
+        if !self.patch_parent_unchanged(path, temporary.parent) {
+            // Neither cleanup nor a reverse exchange is safe in a detached directory.
+            temporary.preserve = true;
+            return Ok(PatchPublication::RecoveryRequired);
+        }
         if let Some(displaced) = displaced {
             // The preview keeps the original inode open, so it cannot be recycled.
             // Cleanup now owns the verified original instead of the published file.
@@ -699,13 +855,15 @@ impl Runtime {
             return Ok(PatchPublication::Applied);
         }
 
-        // Restore only while the target still looks like our output. Even if a
-        // second save races the swap back, exchange retains it at the staging name.
-        if temporary.file_at(target)
+        // Verify both sides before and after attempting the reverse exchange.
+        if at_exchange.matches_renamed_entry(temporary.parent, staging)
+            && temporary.file_at(target)
             && staged_unchanged(temporary)
+            && self.patch_parent_unchanged(path, temporary.parent)
             && temporary.exchange(target).is_ok()
             && temporary.owns_name()
             && staged_unchanged(temporary)
+            && at_exchange.matches_renamed_entry(temporary.parent, target_name)
         {
             return Err(STALE_PATCH.into());
         }
@@ -799,7 +957,8 @@ impl Runtime {
             return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
         }
         self.parent_unchanged(parent_parts, &parent)?;
-        if !temporary.owns_name() || temporary.file.metadata().map_err(err)?.nlink() != 1 {
+        let staged_info = temporary.file.metadata().map_err(err)?;
+        if !temporary.owns_name() || staged_info.nlink() != 1 {
             return Err("Patch staging file changed before commit".into());
         }
         Self::check_patch_target(&parent, name, &target, before.as_ref())?;
@@ -812,11 +971,25 @@ impl Runtime {
         }
 
         let publication = if let Some(before) = &before {
-            self.publish_update(&mut temporary, &staging, &target, before)?
+            self.publish_update(
+                &mut temporary,
+                &normalized,
+                &target,
+                before,
+                |staged| {
+                    staged.bytes == after.as_bytes()
+                        && patch::Fingerprint::new(&staged.info)
+                            == patch::Fingerprint::new(&staged_info)
+                },
+                |_| true,
+            )?
         } else {
             temporary.publish_new(&target)?;
             PatchPublication::Applied
         };
+        if let PatchPublication::Canceled = publication {
+            return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
+        }
         // Own the evidence before cleanup or reporting cancellation.
         self.record_file_change(&normalized);
         if let PatchPublication::RecoveryRequired = publication {
@@ -845,6 +1018,34 @@ impl Runtime {
         name: &str,
         args: &Value,
     ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
+        if self.patch_mode == PatchMode::V2 {
+            match name {
+                "apply_patch" => {
+                    let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
+                    if let Some(task) = &mut self.task_history {
+                        task.batches.insert(self.events.len(), batch.effects());
+                    }
+                    return Ok((PreparedAction::Batch(Box::new(batch)), plan));
+                }
+                "read_patch_source" => {
+                    let path = args["path"]
+                        .as_str()
+                        .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
+                        .ok_or("Expected only a string path")?;
+                    patch::validate_path(path).map_err(PrepareError::Patch)?;
+                    return Ok((
+                        PreparedAction::ReadSource(path.into()),
+                        ActionPlan {
+                            kind: "read",
+                            path: Some(path.into()),
+                            evidence: json!({"path":path}),
+                            preview: format!("Read patch source {path:?}"),
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
         schema::validate(name, args)?;
         if name == "apply_patch" {
             return self.prepare_patch(args);
@@ -966,12 +1167,8 @@ impl Runtime {
             let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
             prepared.check_sensitive_command(&identity);
             if policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) {
-                // A refused patch has an exact, validated project path. Protect
-                // it from command writes without interpreting command text.
                 prepared.denied_writes = self
-                    .local_refusals()
-                    .filter(|event| event["tool"] == "apply_patch")
-                    .filter_map(|event| event["result"]["path"].as_str())
+                    .denied_patch_paths()
                     .map(|path| self.root.join(path))
                     .collect();
             }
@@ -1185,6 +1382,10 @@ impl Runtime {
         }
         match action {
             PreparedAction::Patch(patch) => self.commit_patch(patch),
+            PreparedAction::Batch(batch) => Ok(self.commit_batch(&batch)),
+            PreparedAction::ReadSource(path) => Ok(self
+                .observe_patch_source(&path)
+                .unwrap_or_else(|e| e.result("read_patch_source", &self.cancel))),
             PreparedAction::Download(command, destination) => {
                 Ok(self.commit_download(command, destination, download::available_bytes))
             }
@@ -1232,6 +1433,8 @@ impl Runtime {
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
         match (self.approval_mode, action) {
+            (_, PreparedAction::Batch(_)) => true,
+            (_, PreparedAction::ReadSource(_)) => false,
             (ApprovalMode::FullAccess, _) => false,
             (mode, PreparedAction::Command(command)) => {
                 command.needs_approval(mode == ApprovalMode::Auto)
@@ -1241,7 +1444,7 @@ impl Runtime {
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
-        let definition = schema::tools()
+        let definition = schema::tools_for(self.patch_mode)
             .as_array()
             .unwrap()
             .iter()
@@ -1255,7 +1458,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
-                else if plan.path.is_some() { "This action changes a project file through the bounded patch executor" }
+                else if plan.kind == "patch" { "This action changes a project file through the bounded patch executor" }
                 else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only. Public TCP requires separate destination approval" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
@@ -1370,6 +1573,27 @@ impl Runtime {
             .iter()
             .flat_map(|task| &task.local_refusals)
             .filter_map(|&i| self.events.get(i))
+    }
+
+    // Only approval refusals have validated plans. Never interpret paths from
+    // malformed or unstarted tool calls as sandbox rules.
+    fn denied_patch_paths(&self) -> impl Iterator<Item = &str> {
+        self.task_history.iter().flat_map(|task| {
+            task.local_refusals.iter().flat_map(|i| {
+                let single = self
+                    .events
+                    .get(*i)
+                    .filter(|event| event["tool"] == "apply_patch")
+                    .and_then(|event| event["result"]["path"].as_str());
+                single.into_iter().chain(
+                    task.batches
+                        .get(i)
+                        .into_iter()
+                        .flatten()
+                        .flat_map(patch::Effect::paths),
+                )
+            })
+        })
     }
 
     async fn authorize(
@@ -1511,6 +1735,7 @@ impl Runtime {
         if name == "run_command" && command.is_none() {
             return None;
         }
+        let mut intent = None;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             if event["tool"] != name {
                 continue;
@@ -1519,7 +1744,7 @@ impl Runtime {
             let reason = if result["status"] == "denied" {
                 "This action was already denied in this task"
             } else if name == "apply_patch"
-                && task.protect_completed_patches
+                && (task.protect_completed_patches || self.patch_mode == PatchMode::V2)
                 && result["executed"] == true
             {
                 "This patch already ran. Check the recorded result before continuing"
@@ -1538,6 +1763,23 @@ impl Runtime {
                 continue;
             };
             let previous = &event["arguments"];
+            if let Some(effects) = task.batches.get(&index) {
+                let next = intent
+                    .get_or_insert_with(|| patch::PatchIntent::parse(args.to_string().as_bytes()));
+                if next.as_ref().is_ok_and(|intent| {
+                    effects.iter().enumerate().any(|(i, effect)| {
+                        effect.replayed(
+                            self,
+                            intent,
+                            result["status"] == "denied",
+                            &result["changes"][i],
+                        )
+                    })
+                }) {
+                    return Some(reason);
+                }
+                continue;
+            }
             let same = match command {
                 Some((command, identity)) => command.matches_replay(
                     identity,
@@ -1604,6 +1846,9 @@ impl Runtime {
         let right = self.replay_parts(right)?;
         if left == right {
             return Some(true);
+        }
+        if self.patch_mode == PatchMode::V2 {
+            return patch::same_planned_path(&self.root_fd, &left, &right);
         }
         let (a, a_dirs) = left.split_last()?;
         let (b, b_dirs) = right.split_last()?;
@@ -1796,6 +2041,9 @@ impl Runtime {
             if self.sensitive_query(&args) {
                 args["query"] = json!("[REDACTED]");
             }
+        }
+        if name == "apply_patch" && self.patch_mode == PatchMode::V2 {
+            patch::complete_report(&args, &mut result);
         }
         self.events
             .push(json!({"tool":name,"arguments":args,"result":result}));

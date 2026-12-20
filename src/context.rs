@@ -258,6 +258,17 @@ fn excerpt(text: &str) -> String {
     )
 }
 
+fn compact_patch_text(args: &mut Value) {
+    for key in ["old_text", "new_text", "content"] {
+        if let Some(text) = args
+            .get_mut(key)
+            .filter(|v| v.as_str().is_some_and(|s| s.len() > 256))
+        {
+            *text = json!("[patch text omitted from history]");
+        }
+    }
+}
+
 // Keep every role, call ID and result in order. Never turn tool data into instructions.
 // Keep user corrections and assistant plans verbatim, eliding bulky implementation data.
 fn compact(message: &Value) -> Option<Value> {
@@ -270,12 +281,17 @@ fn compact(message: &Value) -> Option<Value> {
                     let Some(args) = call.pointer_mut("/function/arguments") else {
                         continue;
                     };
-                    for key in ["old_text", "new_text"] {
-                        if let Some(text) = args
-                            .get_mut(key)
-                            .filter(|v| v.as_str().is_some_and(|s| s.len() > 256))
-                        {
-                            *text = json!("[patch text omitted from history]");
+                    compact_patch_text(args);
+                    if let Some(changes) = args.get_mut("changes").and_then(Value::as_array_mut) {
+                        for change in changes {
+                            compact_patch_text(change);
+                            if let Some(edits) =
+                                change.get_mut("edits").and_then(Value::as_array_mut)
+                            {
+                                for edit in edits {
+                                    compact_patch_text(edit);
+                                }
+                            }
                         }
                     }
                     if let Some(argv) = args.get_mut("argv").and_then(Value::as_array_mut) {
@@ -292,11 +308,13 @@ fn compact(message: &Value) -> Option<Value> {
         "tool" => {
             let mut result: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
             let fields = result.as_object_mut()?;
-            if let Some(output) = fields
-                .get_mut("output")
-                .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
-            {
-                *output = json!(excerpt(output.as_str()?));
+            for key in ["output", "content"] {
+                if let Some(output) = fields
+                    .get_mut(key)
+                    .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
+                {
+                    *output = json!(excerpt(output.as_str()?));
+                }
             }
             // Do not truncate URLs into a different destination.
             fields.remove("source_url");

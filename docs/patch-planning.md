@@ -1,13 +1,11 @@
-# Internal v2 patch preparation (Issue #20)
+# V2 patch preparation and execution
 
-Milestone 2 of the [tool decision](tool-architecture.md#ordered-implementation-roadmap)
-is implemented in [patch.rs](../src/patch.rs), an internal child of the existing
-runtime. V2 is **not available to models**, has no executor, and changes no tool
-schema, dispatch, CLI option, approval default or sandbox permission. Preparation
-cannot approve, stage, publish, unlink, rename or create anything. The future
-executor must use the [shared action lifecycle](implementation.md#shared-action-lifecycle),
-not a second approval or evidence runtime. Both preparations use the shared pure
-diff builder in `action.rs`; v2 does not invoke `ActionPlan::approve`.
+[Issue #20](https://github.com/takahirox/cognix/issues/20) introduced the
+[read-only planner](../src/patch.rs). [Issue #76](https://github.com/takahirox/cognix/issues/76)
+connects its immutable output to a [separate executor](../src/patch_executor.rs)
+using the [shared action lifecycle](implementation.md#shared-action-lifecycle).
+Planning cannot approve, stage, publish, unlink, rename or create anything.
+See the [CLI example](../README.md#try-multi-file-patches) for session selection.
 
 ## Interfaces and errors
 
@@ -27,18 +25,16 @@ case/canonical-equivalent targets and file/directory prefix dependencies.
 `Runtime::prepare_v2(&PatchIntent) -> Result<PatchPlan, PatchError>` performs
 read-only filesystem inspection and exact original-byte edit matching. It takes
 `&self` and records no events or changes to source observations or modified files.
-Planner tests capture source bytes, hash, identity, and metadata through an
-internal observation helper. Failed or raced observations cannot authorize a
-plan. Issue #28 retired the model-facing `read_file` tool. The model-facing
-`apply_patch` uses its own snapshots and approval flow.
+V2 sessions use `read_patch_source` to capture source bytes, hash, identity and
+metadata. Failed or raced observations cannot authorize a plan. V1 retains
+its own single-file snapshot behavior.
 
 Errors expose a `reason`, `location` (field/index or affected path) and sanitized
 `detail`. Reasons distinguish JSON syntax, closed shape/type, version, limit,
 path, hash, text, edit, conflict, read-required, stale-state, unsupported-metadata
 and filesystem failures. Deserializer errors include line/column and expected
 fields/types. Locations are structured untrusted data and must be escaped if
-displayed. The module remains crate-internal and deliberately allows unused
-preparation interfaces until the executor milestone connects them.
+displayed. The runtime returns bounded details and a machine-readable reason.
 
 ## Limits and matching
 
@@ -110,8 +106,8 @@ bits, ACLs, flags or unavailable metadata inspection are refused. Parent xattrs
 are inspected for availability and retained; they need not be absent. Effective
 write/search access and read-only mount flags are checked on existing publication
 parents or the nearest existing parent of planned directories. These establish
-feasibility, not available disk space or a guarantee of later success. Milestone 3
-must independently inspect parent metadata/inheritance before writing as well.
+feasibility, not available disk space or a guarantee of later success. The executor
+independently checks publication parent metadata before writing.
 
 MacOS is the evaluated platform. Other platforms record unavailable source
 metadata support and cannot establish the required parent metadata feasibility;
@@ -158,14 +154,22 @@ only as diff line separators. Summary size is bounded by the path/change/directo
 ceilings separately from the content budget. `complete_escaped()` provides the
 complete deterministic escaped plan, without truncation or raw terminal controls;
 `inspect()` retains exact unescaped bytes as structured data. No file is written
-for inspection. The future CLI must offer full-plan inspection before accepting
-consent, using these accessors; this milestone deliberately adds no CLI option.
+for inspection. Pass `--full-patch-plan` to include the complete plan before
+submitting manual approval.
 
 ## Executor handoff
 
-A returned plan is **not authorization** and has no execution method. Milestone 3
-must, after explicit consent to the exact preview/digest, independently revalidate
-the whole plan and, immediately before each mutation, all of the following:
+The runtime checks execution eligibility before requesting approval. Special
+mode bits, nonzero flags, ACLs, unavailable observations and source xattrs
+other than macOS provenance cause `unsupported_metadata`. For replacements
+it checks ownership and the destination parent's group. A staged replacement
+must match the source mode, owner, group and metadata, including exact
+provenance value hashes. A mismatch stops publication. No attribute is
+stripped or synthesized.
+
+Approval binds the complete plan and digest. Before each mutation the
+executor reopens the anchored paths, checks the uncommitted operations
+and compares remaining absences against the approved plan. Its checks cover
 
 - The anchored root and every existing parent's identity and expected state.
 - Each source's fresh in-session evidence, inode/device, regular/single-link
@@ -194,6 +198,10 @@ After its own commits the executor must track proven owned effects rather than
 blindly comparing initial directory timestamps with timestamps changed by its
 own publications. Directory identities remain mandatory; external state must
 never be adopted as an owned effect.
+
+The [Issue #76 validation record](validation.md#experimental-multi-file-patches-issue-76)
+covers execution, CLI and provider regressions. The following record documents
+the earlier read-only milestone.
 
 ## Validation record
 

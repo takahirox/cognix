@@ -5,10 +5,13 @@ Status: architecture decision from
 [Issue #22](https://github.com/takahirox/cognix/issues/22) to simplify initial v2
 delivery. Runtime work remains in the milestones below.
 
-Milestone 2's [internal parser and read-only planner](patch-planning.md) is now
-implemented. V2 remains unavailable to models and has no executor or CLI mode;
-the validation record in that guide includes native planning with source metadata
-observations and execution constraints. Later milestones remain future work.
+[Issue #76](https://github.com/takahirox/cognix/issues/76) connects milestone
+2's [planner](patch-planning.md) to sequential execution and the
+[opt-in v2 session](../README.md#try-multi-file-patches) in milestones 3 and 4.
+A nested compatibility probe selects the schema before the session begins.
+V1 remains the default. See the [validation record](validation.md#experimental-multi-file-patches-issue-76)
+for native checks and missing target models. The full comparison and default
+decision remain in milestone 10.
 
 [Issue #28](https://github.com/takahirox/cognix/issues/28) introduced the current
 `run_command` and `apply_patch` contracts, retiring the standalone listing,
@@ -115,20 +118,19 @@ combined output bytes; both are configurable within existing bounds.
 | Unified diff string | Familiar, compact for many line edits; useful human preview. | Hunk counts, headers, newline conventions and rename extensions add parser ambiguity; fuzzy application risks unintended edits. Would still need trusted hash/path/approval metadata. Do not accept it as the model mutation API. |
 | Structured operation list with exact-span edits | Explicit add/update/delete/move, hashes and closed fields; reuse current matching and evidence behavior. | More JSON/escaping and nested records; repeated old text costs context. Select this bounded contract, subject to model trials before default exposure. |
 
-Use JSON arguments to `apply_patch`, contract version 2. This is a proposed API,
-not valid input to today's tool. The envelope has exactly `version` (integer 2)
+In a v2 session, use JSON arguments to `apply_patch`. The envelope has exactly `version` (integer 2)
 and `changes` (a nonempty ordered array). Each record has exactly the fields of
 one of these four shapes; `sha256` below denotes the 64 lowercase hex characters
-returned by `read_file`, not a hash the model must compute:
+returned by `read_patch_source`. Copy this value from the observed file.
 
 ```json
 {
   "version": 2,
   "changes": [
     {"op":"add","path":"src/widget/mod.rs","content":"pub fn value() -> u32 { 1 }\n"},
-    {"op":"update","path":"src/lib.rs","sha256":"<read_file sha256>","edits":[{"old_text":"mod old;","new_text":"mod widget;"}]},
-    {"op":"delete","path":"tests/obsolete.rs","sha256":"<read_file sha256>"},
-    {"op":"move","path":"src/old.rs","to":"src/widget/value.rs","sha256":"<read_file sha256>"}
+    {"op":"update","path":"src/lib.rs","sha256":"<read_patch_source sha256>","edits":[{"old_text":"mod old;","new_text":"mod widget;"}]},
+    {"op":"delete","path":"tests/obsolete.rs","sha256":"<read_patch_source sha256>"},
+    {"op":"move","path":"src/old.rs","to":"src/widget/value.rs","sha256":"<read_patch_source sha256>"}
   ]
 }
 ```
@@ -214,7 +216,7 @@ unestablished rather than treating missing evidence as permission. Failure to es
 file identity still fails planning.
 
 A plan is neither consent nor proof that the executor can publish safely. Before
-any target write, the future executor must check the whole plan against its
+any target write, the executor must check the whole plan against its
 operation-specific metadata support, then revalidate relevant metadata with
 identity/hash checks after approval and immediately before each mutation. Changed
 metadata invalidates the plan. Updates/moves must preserve source attributes

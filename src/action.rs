@@ -88,6 +88,9 @@ impl ActionPlan {
         if let Some(path) = &self.path {
             result["path"] = json!(path);
         }
+        if let Some(digest) = self.evidence.get("plan_sha256") {
+            result["plan_sha256"] = digest.clone();
+        }
         if let Some(download) = self.evidence.get("download") {
             result["download_limits"] = download["limits"].clone();
         }
@@ -97,6 +100,7 @@ impl ActionPlan {
 
 #[derive(Debug)]
 pub(crate) enum PrepareError {
+    Patch(crate::runtime::patch::PatchError),
     Failed(String),
     Refused(String),
 }
@@ -115,20 +119,24 @@ impl From<&str> for PrepareError {
 
 impl std::fmt::Display for PrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Failed(error) | Self::Refused(error)) = self;
-        f.write_str(error)
+        match self {
+            Self::Patch(e) => write!(f, "{}: {}", e.location, e.detail),
+            Self::Failed(error) | Self::Refused(error) => f.write_str(error),
+        }
     }
 }
 
 impl From<PrepareError> for String {
     fn from(error: PrepareError) -> Self {
-        let (PrepareError::Failed(message) | PrepareError::Refused(message)) = error;
-        message
+        error.to_string()
     }
 }
 
 impl PrepareError {
     pub(crate) fn result(self, name: &str, cancel: &Cancellation) -> Value {
+        if let Self::Patch(e) = self {
+            return e.report();
+        }
         let refused = matches!(self, Self::Refused(_));
         let mut result = finish_result(name, Err(self.into()), cancel);
         if refused {

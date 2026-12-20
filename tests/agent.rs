@@ -806,6 +806,43 @@ async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
     assert_eq!(events[2]["result"]["status"], "not_run");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v2_recovery_blocks_equivalent_edits_after_a_fresh_read() {
+    use cognix::runtime::{PatchMode, hash};
+    let (root, mut agent) = setup(vec![]);
+    fs::write(root.path().join("file"), "x a c").unwrap();
+    agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
+    let read = call("read_patch_source", json!({"path":"file"}));
+    let edit = |before: &str, old: &str, new: &str| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{
+                "op":"update","path":"file","sha256":hash(before.as_bytes()),
+                "edits":[{"old_text":old,"new_text":new}]
+            }]}),
+        )
+    };
+    agent.provider.0.extend([
+        Ok(calls(vec![read.clone(), edit("x a c", "a", "ab")])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![read])),
+        Ok(calls(vec![
+            edit("x ab c", "a", "ab"),
+            edit("x ab c", "x a", "x ab"),
+            edit("x ab c", "c", "d"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit file").await;
+    let events = &report["events"];
+    assert_eq!(events[2]["result"]["sha256"], hash(b"x ab c"));
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert_eq!(events[4]["result"]["status"], "not_run");
+    assert_eq!(events[5]["result"]["status"], "ok");
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"x ab d");
+}
+
 #[tokio::test]
 async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     let (t, mut agent) = setup(vec![]);
@@ -1860,4 +1897,137 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
         assert!(!root.path().join("blocked").exists());
         assert!(!root.path().join("also").exists());
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_calls() {
+    let read = |path| call("read_patch_source", json!({"path":path}));
+    let add = |path| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                {"op":"add","path":path,"content":"new"}
+            ]}),
+        )
+    };
+    let (root, mut agent) = setup(vec![calls(vec![
+        read("missing"),
+        add("recovered"),
+        read("link"),
+        add("blocked"),
+    ])]);
+    std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+    agent.runtime = agent
+        .runtime
+        .with_patch_mode(cognix::runtime::PatchMode::V2);
+    let report = agent.run("Edit files. Stop on denial.").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "failed");
+    assert_ne!(events[0]["result"]["policy_refusal"], true);
+    assert_eq!(fs::read(root.path().join("recovered")).unwrap(), b"new");
+    assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert!(!root.path().join("blocked").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v2_destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
+    use cognix::runtime::{PatchMode, hash};
+    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
+    let add = |path| patch(json!({"op":"add","path":path,"content":"new"}));
+    for (destination, target) in [
+        (add("link"), "missing"),
+        (
+            patch(json!({"op":"move","path":"file","to":"link","sha256":hash(b"content")})),
+            "file",
+        ),
+    ] {
+        let (root, mut agent) = setup(vec![
+            calls(vec![
+                add("file"),
+                call("read_patch_source", json!({"path":"file"})),
+                destination,
+                add("blocked"),
+            ]),
+            answer("Unexpected continuation"),
+        ]);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
+        let report = agent.run("Edit files. Stop on denial.").await;
+        let events = &report["events"];
+        assert_eq!(events[0]["result"]["status"], "failed", "{report}");
+        assert_ne!(events[0]["result"]["policy_refusal"], true);
+        assert_eq!(events[1]["result"]["status"], "ok");
+        assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
+        assert_eq!(events[2]["result"]["executed"], false);
+        assert_eq!(events[3]["result"]["status"], "not_run");
+        assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+        assert_eq!(fs::read_link(link).unwrap(), std::path::Path::new(target));
+        assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content");
+        assert!(!root.path().join("blocked").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn patch_sessions_reject_other_contract_and_recover_from_stale_observations() {
+    use cognix::runtime::{PatchMode, hash};
+    let (root, mut v1) = setup(vec![
+        calls(vec![
+            call("read_patch_source", json!({"path":"file"})),
+            call(
+                "apply_patch",
+                json!({"version":2,"changes":[{"op":"add","path":"a","content":"bad"}]}),
+            ),
+        ]),
+        answer("done"),
+    ]);
+    let result = v1.run("legacy session").await;
+    assert!(
+        result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["result"]["executed"] == false)
+    );
+    assert!(!root.path().join("a").exists());
+
+    let mut r = Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default())
+        .unwrap()
+        .with_patch_mode(PatchMode::V2);
+    let read = call("read_patch_source", json!({"path":"file"}));
+    let edit = |bytes: &[u8]| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{
+                "op":"update","path":"file","sha256":hash(bytes),"edits":[{"old_text":"content","new_text":"edited"}]
+            }]}),
+        )
+    };
+    r.execute("read_patch_source", json!({"path":"file"}));
+    fs::write(root.path().join("file"), "user content").unwrap();
+    let script = Script(VecDeque::from([
+        Ok(calls(vec![
+            call(
+                "apply_patch",
+                json!({"path":"file","old_text":"content","new_text":"wrong"}),
+            ),
+            edit(b"content"),
+            read,
+        ])),
+        Ok(calls(vec![edit(b"user content")])),
+        Ok(answer("No edits made")),
+    ]));
+    let mut a = Agent::new(script, r);
+    let result = a.run("Edit file").await;
+    let events = &result["events"];
+    assert_eq!(events[1]["result"]["reason"], "invalid_arguments");
+    assert_eq!(events[2]["result"]["reason"], "stale_state");
+    assert_eq!(events[3]["result"]["content"], "user content");
+    assert_eq!(events[4]["result"]["changes"][0]["status"], "ok");
+    assert_eq!(result["modified_files"], json!(["file"]));
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"user edited");
 }
