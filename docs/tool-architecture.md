@@ -397,7 +397,8 @@ uses the same `run_command` contract. The CLI owns the exact argv, fixed port,
 mode and any HTTP expectation. No model argument, allowlist entry, failure or
 retry adds this permission. A different argv retains its normal sandbox.
 Only reviewed `workspace-write` commands qualify, including otherwise exempt
-inspections. The host rejects conflicts with the relay, broker, configured
+inspections. The host rejects conflicts with the `--allow-loopback` relay,
+private GET broker, configured
 origin denials and inference ports before approval. Session refusals block
 the same GET in serve mode and raw test clients on the refused port.
 
@@ -407,6 +408,12 @@ raw local client access in test mode. The same restrictions and deadline
 cover descendants. In serve mode the host owns the GET, response checks and
 shutdown. In test mode the project owns its client and runs to normal exit.
 Neither mode creates a persistent service or extends the model tool surface.
+
+Both modes keep the public destination proxy, `network_scope` and optional
+fixed `tcp_relay`. The local rule grants no public destinations. Public
+grants never change the local rule. A destination review includes the
+parent command and local scope. Its decision appears in `network_requests`
+even when the application handles a refusal and the probe succeeds.
 
 [Direct local TCP](implementation.md#direct-local-tcp) keeps the bind
 operation in the host. Seatbelt denies project binds throughout the job.

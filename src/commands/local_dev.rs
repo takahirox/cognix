@@ -7,7 +7,7 @@ use std::{num::NonZeroU16, time::Duration};
 #[derive(Clone, Serialize)]
 pub struct LocalDevPolicy {
     argv: Vec<String>,
-    port: NonZeroU16,
+    pub(super) port: NonZeroU16,
     #[serde(flatten)]
     mode: Mode,
 }
@@ -109,7 +109,7 @@ impl LocalDevPolicy {
             "duration":"this command and descendants only", "timeout_ms":timeout.as_millis(),
             "listener":"One listener each on 127.0.0.1 and ::1 on the selected port. All other local programs can connect. Cognix supplies loopback-bound TCP sockets through Python and Node startup hooks. The sandbox denies direct binds.",
             "client": match self.mode {
-                Mode::Serve { .. } => "No outbound command connections over TCP. Cognix checks HTTP 200 and body text on 127.0.0.1, then stops the server.",
+                Mode::Serve { .. } => "No direct local client access. Cognix checks HTTP 200 and body text on 127.0.0.1, then stops the server.",
                 Mode::Test {} => "Raw TCP to this Mac on the selected port, including other local services that acquire that port. No HTTP filtering."
             }
         })

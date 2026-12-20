@@ -963,7 +963,7 @@ impl Runtime {
         };
         if self.loopback.is_some() && self.local_dev.is_some() {
             return Err(PrepareError::Refused(
-                "Direct TCP and the loopback relay cannot be combined".into(),
+                "Choose either --allow-local-dev for direct local TCP or --allow-loopback for the Unix socket relay".into(),
             ));
         }
         let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
@@ -996,12 +996,20 @@ impl Runtime {
             prepared.enable_loopback(grant)?;
         }
         if args.get("tcp_relay").is_some() || args.get("network_scope").is_some() {
-            if !prepared.supports_proxy() {
-                return Err(PrepareError::Refused("tcp_relay and network_scope require an ordinary sandboxed command. Use fixed GET, http_get, local TCP or full-access commands separately without those options.".into()));
+            if let Some(conflict) = prepared.proxy_conflict() {
+                let options = ["tcp_relay", "network_scope"]
+                    .into_iter()
+                    .filter(|key| args.get(key).is_some())
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                return Err(PrepareError::Refused(format!(
+                    "Cannot enforce {options} with {conflict}. Omit {options} or use a sandboxed proxy command, including --allow-local-dev."
+                )));
             }
             #[cfg(target_os = "macos")]
             if let Some(target) = args["tcp_relay"].as_str() {
-                commands::proxy::Destination::parse(target, None)?;
+                commands::proxy::Destination::parse(target, None)
+                    .map_err(|reason| format!("Invalid tcp_relay. {reason}"))?;
             }
         }
         if let Some(fetch) = &prepared.fetch {
@@ -1032,7 +1040,7 @@ impl Runtime {
             }
         }
         let mut plan = prepared.plan();
-        if prepared.supports_proxy() {
+        if prepared.proxy_conflict().is_none() {
             #[cfg(target_os = "macos")]
             self.outbound.describe_session(&mut plan);
             if let Some(target) = args["tcp_relay"].as_str() {
@@ -1310,7 +1318,7 @@ impl Runtime {
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
                 else if plan.kind == "patch" { "This action changes a project file through the bounded patch executor" }
                 else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
-                else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only" }
+                else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only. Public TCP requires separate destination approval" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else if plan.evidence["http_get_broker"] == true { "This command requests the private GET broker. Each destination requires separate approval" }
@@ -1753,7 +1761,7 @@ impl Runtime {
                 self.serve_broker(command, plan, args, history).await
             }
             #[cfg(target_os = "macos")]
-            PreparedAction::Command(command) if command.supports_proxy() => {
+            PreparedAction::Command(command) if command.proxy_conflict().is_none() => {
                 self.serve_proxy(command, plan, args, history).await
             }
             _ => self.commit(action),
@@ -1932,7 +1940,7 @@ impl Runtime {
         }
         match action {
             #[cfg(target_os = "macos")]
-            PreparedAction::Command(command) if command.supports_proxy() => {
+            PreparedAction::Command(command) if command.proxy_conflict().is_none() => {
                 self.serve_proxy_sync(command, &plan, args)
             }
             PreparedAction::Command(command) if command.broker => {

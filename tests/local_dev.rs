@@ -205,7 +205,13 @@ require('node:http').createServer((req, res) => {{
         fs::write(root.join("package.json"), package).unwrap();
         fs::write(root.join("server.cjs"), &server).unwrap();
         let argv = json!(["npm", "run", "dev"]);
-        let result = run(&mut runtime(root, &serve(&argv, port)), &argv);
+        let mut rt = runtime(root, &serve(&argv, port));
+        rt.approve = Box::new(|kind, preview| {
+            assert_eq!(kind, "command", "unexpected review {preview}");
+            true
+        });
+        let result = run(&mut rt, &argv);
+        assert!(result.get("network_requests").is_none(), "{result}");
         assert_eq!(result["status"], "passed", "{result}");
         assert_eq!(result["http_status"], 200);
         assert_eq!(result["body_matched"], true);
@@ -247,17 +253,21 @@ require('node:http').createServer((req, res) => {{
             assert_eq!(run(&mut rt, &argv)["status"], "not_run");
         }
         rt.denied_network_origins.clear();
-        for args in [
-            json!({"argv":argv,"http_get":true}),
-            json!({"argv":argv,"local_dev":true}),
-        ] {
-            assert_eq!(rt.execute("run_command", args)["executed"], false);
-        }
+        let conflict = rt.execute("run_command", json!({"argv":argv,"http_get":true}));
+        assert_eq!(conflict["executed"], false);
+        let error = conflict["error"].as_str().unwrap();
+        assert!(error.contains("--allow-local-dev") && error.contains("Omit http_get"));
+        let invalid = rt.execute("run_command", json!({"argv":argv,"local_dev":true}));
+        assert_eq!(invalid["executed"], false);
         rt.allowed_commands = vec![vec!["ls".into()]];
         assert_eq!(run(&mut rt, &argv)["status"], "not_run");
         rt.allowed_commands.clear();
         rt.approve = Box::new(|_, preview| {
-            assert!(preview.contains("No outbound command connections") && preview.contains("pwd"));
+            assert!(
+                preview.contains("No direct local client access")
+                    && preview.contains("Public TCP requires destination approval")
+                    && preview.contains("pwd")
+            );
             false
         });
         assert_eq!(run(&mut rt, &argv)["status"], "denied");
