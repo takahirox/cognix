@@ -34,6 +34,7 @@ pub(crate) enum Reason {
     Text,
     Edit,
     Conflict,
+    Replay,
     ReadRequired,
     StaleState,
     UnsupportedMetadata,
@@ -518,19 +519,6 @@ impl Effect {
                     .as_array()
                     .is_some_and(|steps| steps.iter().any(|s| s == step))
         };
-        // Creating a parent or retaining a staging file does not publish the
-        // destination. A fresh plan can still finish the missing file.
-        let would_repeat_mkdir = || {
-            result["created_directories"]
-                .as_array()
-                .and_then(|dirs| dirs.last())
-                .and_then(Value::as_str)
-                .is_some_and(|dir| {
-                    runtime
-                        .directory(&dir.split('/').collect::<Vec<_>>())
-                        .is_err()
-                })
-        };
         let protects_delete = self.after_sha256.is_none()
             || (self.to.is_some()
                 && (protected("source_unlinked") || protected("source_displaced")));
@@ -538,7 +526,7 @@ impl Effect {
             (self.before_sha256.is_none() || self.to.is_some())
                 && self.after_sha256.as_deref() == Some(digest)
                 && same(self.to.as_deref().unwrap_or(&self.path), path)
-                && (protected("destination_published") || would_repeat_mkdir())
+                && protected("destination_published")
         };
         let deletion = |path: &str, digest: &str| {
             protects_delete
