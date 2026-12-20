@@ -442,7 +442,63 @@ pub(crate) struct PatchPlan {
     total_result_bytes: usize,
     constraints: Vec<&'static str>,
 }
+
+// Task-private replay evidence. Only updates need the original text to
+// recognize different edit spans that produce the same approved bytes.
+pub(super) struct Effect {
+    path: String,
+    to: Option<String>,
+    before_sha256: Option<String>,
+    after_sha256: Option<String>,
+    original: Option<String>,
+}
+
+impl Effect {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.path.as_str()).chain(self.to.as_deref())
+    }
+
+    pub(super) fn replayed(&self, runtime: &Runtime, intent: &PatchIntent) -> bool {
+        let same = |a: &str, b: &str| runtime.same_project_file(a, b) == Some(true);
+        intent.changes.iter().any(|change| {
+            if self.before_sha256.as_deref() != change.digest() || !same(&self.path, change.path())
+            {
+                return false;
+            }
+            match change {
+                Change::Add { content, .. } => {
+                    self.after_sha256.as_ref() == Some(&hash(content.as_bytes()))
+                }
+                Change::Move { to, .. } => self.to.as_ref().is_some_and(|prior| same(prior, to)),
+                Change::Delete { .. } => self.after_sha256.is_none(),
+                Change::Update { edits, .. } => self.original.as_ref().is_some_and(|before| {
+                    edited(before, edits, &self.path).is_ok_and(|after| {
+                        self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
+                    })
+                }),
+            }
+        })
+    }
+}
+
 impl PatchPlan {
+    pub(super) fn effects(&self) -> Vec<Effect> {
+        self.operations
+            .iter()
+            .map(|op| Effect {
+                path: op.path.clone(),
+                to: op.to.clone(),
+                before_sha256: op.before.as_ref().map(|s| s.sha256.clone()),
+                after_sha256: op.after_sha256.clone(),
+                original: op
+                    .before
+                    .as_ref()
+                    .filter(|_| op.op == "update")
+                    .map(|s| s.content.clone()),
+            })
+            .collect()
+    }
+
     /// Complete owned inspection value; changing it cannot change this plan.
     pub(crate) fn inspect(&self) -> Value {
         serde_json::to_value(self).expect("serializable plan")
@@ -970,15 +1026,48 @@ pub(super) fn same_entry(parent: &File, a: &str, b: &str) -> bool {
         (Ok(Some(left)), Ok(Some(right))) => left == right,
         // A denied creation has no inode. Ask the destination volume before
         // folding absent names so case-sensitive projects keep distinct paths.
-        #[cfg(target_os = "macos")]
-        (Ok(None), Ok(None)) => {
-            // SAFETY: parent owns a live directory descriptor.
-            let sensitive =
-                unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
-            sensitive == 0 && folded(a) == folded(b)
-        }
+        (Ok(None), Ok(None)) => same_absent_name(parent, a, b),
         _ => false,
     }
+}
+
+fn same_absent_name(_parent: &File, a: &str, b: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: parent owns a live directory descriptor.
+        let sensitive = unsafe { libc::fpathconf(_parent.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+        if sensitive == 0 {
+            return folded(a) == folded(b);
+        }
+    }
+    a == b
+}
+
+// A denied v2 creation can have missing parents. All absent components
+// inherit the name comparison rules of the nearest existing directory.
+pub(super) fn same_planned_path(root: &File, left: &[&str], right: &[&str]) -> Option<bool> {
+    if left.len() != right.len() {
+        return Some(false);
+    }
+    let mut parent = root.try_clone().ok()?;
+    for (i, (&a, &b)) in left.iter().zip(right).enumerate() {
+        if i + 1 == left.len() {
+            return Some(same_entry(&parent, a, b));
+        }
+        if component_identity(&parent, a, a).ok()?.is_none() {
+            return Some(
+                left[i..]
+                    .iter()
+                    .zip(&right[i..])
+                    .all(|(a, b)| same_absent_name(&parent, a, b)),
+            );
+        }
+        if !same_entry(&parent, a, b) {
+            return Some(false);
+        }
+        parent = openat(&parent, a, libc::O_RDONLY | libc::O_DIRECTORY, 0).ok()?;
+    }
+    None
 }
 
 fn component_identity(parent: &File, name: &str, location: &str) -> Result<Option<Identity>> {

@@ -135,12 +135,10 @@ impl Runtime {
         self.parent_unchanged(dirs, &parent)?;
         let name = cstring(name)?;
         Self::destination_absent(&parent, &name)?;
-        if self.local_refusals().any(|event| {
-            event["tool"] == "apply_patch"
-                && event["result"]["path"]
-                    .as_str()
-                    .is_some_and(|denied| self.same_project_file(path, denied) != Some(false))
-        }) {
+        if self
+            .denied_patch_paths()
+            .any(|denied| self.same_project_file(path, denied) != Some(false))
+        {
             return Err(PrepareError::Refused(
                 "Download destination was denied for writes".into(),
             ));

@@ -1864,6 +1864,38 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_calls() {
+    let read = |path| call("read_patch_source", json!({"path":path}));
+    let add = |path| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                {"op":"add","path":path,"content":"new"}
+            ]}),
+        )
+    };
+    let (root, mut agent) = setup(vec![calls(vec![
+        read("missing"),
+        add("recovered"),
+        read("link"),
+        add("blocked"),
+    ])]);
+    std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+    agent.runtime = agent
+        .runtime
+        .with_patch_mode(cognix::runtime::PatchMode::V2);
+    let report = agent.run("Edit files. Stop on denial.").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "failed");
+    assert_ne!(events[0]["result"]["policy_refusal"], true);
+    assert_eq!(fs::read(root.path().join("recovered")).unwrap(), b"new");
+    assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert!(!root.path().join("blocked").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn patch_sessions_reject_other_contract_and_recover_from_stale_observations() {
     use cognix::runtime::{PatchMode, hash};
     let (root, mut v1) = setup(vec![

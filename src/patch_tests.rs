@@ -1268,6 +1268,86 @@ mod execution {
     }
 
     #[test]
+    fn denied_batch_protects_all_paths_from_commands_and_downloads() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        r.approval_mode = crate::runtime::ApprovalMode::Auto;
+        r.approve = Box::new(|kind, _| {
+            assert_eq!(kind, "patch");
+            false
+        });
+        write(root, "source", "original");
+        let digest = observe(&mut r, "source");
+        let result = r.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                add("asset","new"), {"op":"move","path":"source","to":"target","sha256":digest}
+            ]}),
+        );
+        assert_eq!(result["status"], "denied", "{result}");
+        let result = r.execute(
+            "run_command",
+            json!({"argv":["/bin/sh","-c",
+            "echo test > independent; echo test > asset; echo test > source; echo test > target"]}),
+        );
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(root.join("independent").exists());
+        assert_eq!(fs::read(root.join("source")).unwrap(), b"original");
+        fs::remove_file(root.join("source")).unwrap();
+        for path in ["source", "target", "asset"] {
+            assert!(!root.join(path).exists());
+            let result = r.execute(
+                "run_command",
+                json!({"argv":["curl","-o",path,"http://127.0.0.1:1/"]}),
+            );
+            assert_eq!(result["policy_refusal"], true, "{result}");
+            assert_eq!(
+                result["error"],
+                "Download destination was denied for writes"
+            );
+        }
+    }
+
+    #[test]
+    fn denied_batch_blocks_equivalent_edits_and_filesystem_aliases() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        r.begin_task(false);
+        write(root, "file", "one two");
+        let digest = observe(&mut r, "file");
+        let change = |edits| update("file", digest.as_str().unwrap(), edits);
+        let a = edit("one", "1");
+        let b = edit("two", "2");
+        r.approve = Box::new(|_, _| false);
+        let result = r.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                change(json!([a,b])), add("Example","text"), add("New/Dir/item","text")
+            ]}),
+        );
+        assert_eq!(result["status"], "denied", "{result}");
+        r.approve = Box::new(|_, _| true);
+        let attempt = |r: &mut Runtime, op: Value| {
+            r.execute("apply_patch", json!({"version":2,"changes":[op]}))
+        };
+        for edits in [json!([b, a]), json!([edit("one two", "1 2")])] {
+            assert_eq!(attempt(&mut r, change(edits))["status"], "not_run");
+        }
+        let alias = root.join("FILE").exists();
+        for path in ["example", "new/dir/Item"] {
+            assert_eq!(
+                attempt(&mut r, add(path, "text"))["status"],
+                if alias { "not_run" } else { "ok" }
+            );
+            assert_eq!(root.join(path).exists(), !alias);
+        }
+        assert_eq!(attempt(&mut r, change(json!([a])))["status"], "ok");
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"1 two");
+    }
+
+    #[test]
     fn mixed_batch_preserves_move_and_update_metadata_and_owns_every_effect() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
