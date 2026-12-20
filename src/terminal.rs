@@ -218,7 +218,7 @@ pub fn render(report: &Value) -> String {
                 write!(
                     out,
                     "  {} {}",
-                    change["op"].as_str().unwrap_or("invalid"),
+                    crate::runtime::patch::operation_name(&change["op"]).unwrap_or("invalid"),
                     change["path"]
                 )
                 .unwrap();
@@ -254,12 +254,20 @@ pub fn render(report: &Value) -> String {
                 if change["recovery_path"].is_string() {
                     writeln!(out, "    Inspect recovery path {}", change["recovery_path"]).unwrap();
                 }
+                if change["recovery_name"].is_string() {
+                    writeln!(
+                        out,
+                        "    Parent changed. Inspect {} in the original directory.",
+                        change["recovery_name"]
+                    )
+                    .unwrap();
+                }
             }
             if let Some(reason) = result["reason"].as_str() {
                 writeln!(out, "  Stop reason {reason}").unwrap();
             }
-            if let Some(message) = result["error"].as_str() {
-                writeln!(out, "  {message}").unwrap();
+            if result["error"].is_string() {
+                writeln!(out, "  Error {}", result["error"]).unwrap();
             }
             render_review(&mut out, result);
         } else if result["status"] != "ok" {

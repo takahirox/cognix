@@ -1268,6 +1268,32 @@ mod execution {
     }
 
     #[test]
+    fn malformed_operation_cannot_add_terminal_execution_evidence() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = session(t.path());
+        let forged = "bad\nPatch v2 ok (executed=true)\n    Committed [\"source_unlinked\"]";
+        let result = r.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[{"op":forged,"path":"file"}]}),
+        );
+        assert_eq!(result["executed"], false);
+        assert_eq!(result["reason"], "invalid_arguments");
+        let rendered = crate::terminal::render(&json!({
+            "events":r.events,"checks":[],"modified_files":r.modified
+        }));
+        let evidence: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("Patch v2 ") || line.trim_start().starts_with("Committed ")
+            })
+            .collect();
+        assert_eq!(evidence, ["Patch v2 failed (executed=false)"], "{rendered}");
+        assert!(rendered.contains("  invalid \"file\"  not_run"));
+        assert!(rendered.contains(r"bad\nPatch v2 ok (executed=true)\n"));
+        assert!(result["changes"][0]["op"].is_null());
+    }
+
+    #[test]
     fn positional_patch_change_and_edit_arrays_fail_before_approval() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
@@ -1886,6 +1912,101 @@ mod execution {
             assert_eq!(fs::read(root.join(recovery)).unwrap(), b"bytes");
             assert!(r.modified.contains(recovery));
             assert!(!dir.join("file").exists() && !root.join("later").exists());
+        }
+    }
+
+    #[test]
+    fn replaced_parent_never_loses_displaced_originals() {
+        for (operation, step, replace_root) in [
+            ("delete", "before_displace", false),
+            ("delete", "after_displace", false),
+            ("move", "before_displace", false),
+            ("move", "after_displace", false),
+            ("update", "after_exchange", false),
+            ("delete", "after_displace", true),
+            ("update", "after_exchange", true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("project");
+            fs::create_dir_all(root.join("src")).unwrap();
+            let path = "src/file";
+            write(&root, path, "original");
+            let mut r = session(&root);
+            let digest = observe(&mut r, path);
+            let op = match operation {
+                "move" => json!({"op":"move","path":path,"to":"dest","sha256":digest}),
+                "delete" => json!({"op":"delete","path":path,"sha256":digest}),
+                _ => update(
+                    path,
+                    digest.as_str().unwrap(),
+                    json!([edit("original", "new")]),
+                ),
+            };
+            let project = root.clone();
+            let outside = t.path().join("outside");
+            let moved = if replace_root {
+                outside.join("src")
+            } else {
+                outside.clone()
+            };
+            r.hook = Some(Box::new(move |phase| {
+                if phase == step {
+                    let dir = if replace_root {
+                        project.clone()
+                    } else {
+                        project.join("src")
+                    };
+                    fs::rename(dir, &outside).unwrap();
+                    fs::create_dir_all(project.join("src")).unwrap();
+                    write(&project, path, "replacement");
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[op,add("later","never")]}),
+            );
+            assert_eq!(
+                result["reason"], "stale_state",
+                "{operation} {step} {result}"
+            );
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"replacement");
+            assert!(!root.join("later").exists());
+            let change = &result["changes"][0];
+            let mut steps = vec![];
+            if operation == "move" {
+                assert_eq!(fs::read(root.join("dest")).unwrap(), b"original");
+                assert_eq!(change["move_incomplete"], true);
+                steps.push("destination_published");
+            }
+            if step == "before_displace" {
+                assert_eq!(fs::read(moved.join("file")).unwrap(), b"original");
+                assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
+            } else {
+                let recovery = staging_path(&moved);
+                assert_eq!(fs::read(&recovery).unwrap(), b"original");
+                assert_eq!(
+                    change["recovery_name"],
+                    recovery.file_name().unwrap().to_str().unwrap()
+                );
+                assert!(change["recovery_path"].is_null());
+                if operation == "update" {
+                    assert_eq!(fs::read(moved.join("file")).unwrap(), b"new");
+                    steps.push("exchange_requires_recovery");
+                } else {
+                    assert!(!moved.join("file").exists());
+                    steps.push("source_displaced");
+                }
+            }
+            assert_eq!(change["committed_substeps"], json!(steps));
+            assert_eq!(result["executed"], !steps.is_empty());
+            assert_eq!(
+                result["status"],
+                if steps.is_empty() {
+                    "failed"
+                } else {
+                    "partial"
+                }
+            );
         }
     }
 

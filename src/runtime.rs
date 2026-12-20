@@ -412,10 +412,14 @@ impl<'a> StagedFile<'a> {
     }
 
     fn cleanup(&mut self) -> std::io::Result<()> {
-        self.cleanup_checked(None)
+        self.cleanup_checked(None, || true)
     }
 
-    fn cleanup_checked(&mut self, patch_bytes: Option<&[u8]>) -> std::io::Result<()> {
+    fn cleanup_checked(
+        &mut self,
+        patch_bytes: Option<&[u8]>,
+        parent_unchanged: impl FnOnce() -> bool,
+    ) -> std::io::Result<()> {
         if self.preserve {
             return Ok(());
         }
@@ -435,6 +439,11 @@ impl<'a> StagedFile<'a> {
             self.file.read_exact_at(&mut bytes, 0)?;
             if bytes != expected || self.file.metadata()?.len() != expected.len() as u64 {
                 return Err(std::io::Error::other("Staging contents changed"));
+            }
+            // The pinned directory may have moved during the content checks.
+            // Check the entry itself last, after reopening the parent path.
+            if !parent_unchanged() {
+                return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
             }
             if !self.checked_file_at(&self.name)? {
                 return Err(std::io::Error::other("Staging name was replaced"));
@@ -720,6 +729,11 @@ impl Runtime {
         }
         Ok(())
     }
+    fn patch_parent_unchanged(&self, path: &str, parent: &File) -> bool {
+        let parts: Vec<_> = path.split('/').collect();
+        self.parent_unchanged(&parts[..parts.len() - 1], parent)
+            .is_ok()
+    }
     fn destination_absent(parent: &File, name: &CString) -> Result<(), PrepareError> {
         match entry_mode(parent, name) {
             Ok(libc::S_IFLNK) => Err(PrepareError::Refused(
@@ -750,16 +764,20 @@ impl Runtime {
     fn publish_update(
         &mut self,
         temporary: &mut StagedFile<'_>,
-        staging: &str,
+        path: &str,
         target: &CString,
         before: &PatchSource,
         metadata_matches: impl FnOnce(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
+        let staging = temporary.name.to_str().map_err(err)?;
         let staged_info = temporary.file.metadata().map_err(err)?;
         // A save since the final plan check can be restored only if it is
         // still the entry we actually exchanged, never a later staging save.
         let target_name = target.to_str().map_err(err)?;
         let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
+        if !self.patch_parent_unchanged(path, temporary.parent) {
+            return Err(STALE_PATCH.into());
+        }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -786,6 +804,11 @@ impl Runtime {
                 && temporary.file_at(target)
                 && staged_unchanged(temporary)
         });
+        if !self.patch_parent_unchanged(path, temporary.parent) {
+            // Neither cleanup nor a reverse exchange is safe in a detached directory.
+            temporary.preserve = true;
+            return Ok(PatchPublication::RecoveryRequired);
+        }
         if let Some(displaced) = displaced {
             // The preview keeps the original inode open, so it cannot be recycled.
             // Cleanup now owns the verified original instead of the published file.
@@ -797,6 +820,7 @@ impl Runtime {
         if at_exchange.matches_renamed_entry(temporary.parent, staging)
             && temporary.file_at(target)
             && staged_unchanged(temporary)
+            && self.patch_parent_unchanged(path, temporary.parent)
             && temporary.exchange(target).is_ok()
             && temporary.owns_name()
             && staged_unchanged(temporary)
@@ -907,7 +931,7 @@ impl Runtime {
         }
 
         let publication = if let Some(before) = &before {
-            self.publish_update(&mut temporary, &staging, &target, before, |_| true)?
+            self.publish_update(&mut temporary, &normalized, &target, before, |_| true)?
         } else {
             temporary.publish_new(&target)?;
             PatchPublication::Applied
