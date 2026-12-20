@@ -8,7 +8,7 @@ use cognix::{
     commands,
     provider::Ollama,
     review::Reviewer,
-    runtime::{ApprovalMode, Runtime},
+    runtime::{ApprovalMode, PatchMode, Runtime},
     terminal::{input, render, show, submitted_input},
 };
 use serde_json::Value;
@@ -101,6 +101,7 @@ fn configure_session(
                 .flatten()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("y"))
         }));
+    runtime.full_patch_plan = args.full_patch_plan;
     runtime.allowed_commands = allowed;
     runtime.approval_mode = args.approval_mode;
     let key_configured = args.brave_api_key.is_some() || args.exa_api_key.is_some();
@@ -170,6 +171,21 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
         .probe_tool_calls(cancel)
         .await
         .map_err(|e| e.to_string())?;
+    if args.patch_mode == PatchMode::V2 {
+        if cfg!(target_os = "macos")
+            && provider
+                .probe_patch_v2(cancel)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            runtime = runtime.with_patch_mode(PatchMode::V2);
+            show("Experimental apply_patch v2 enabled for this session.");
+        } else {
+            show(
+                "Patch v2 unavailable on this platform or model. Using apply_patch v1 for this session.",
+            );
+        }
+    }
     if args.approval_mode == ApprovalMode::Auto {
         let model = args.reviewer_model();
         let review_provider = async {

@@ -2117,3 +2117,52 @@ async fn preparation_errors_do_not_trigger_denial_stops_or_limits() {
     assert_eq!(report["model_reply"], "Stopped on denial as requested.");
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v2_reviewer_sees_exact_plan_and_hard_denial_stops_later_batches() {
+    use cognix::runtime::{PatchMode, hash};
+    let root = tempfile::tempdir().unwrap();
+    let add = |path: &str| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{"op":"add","path":path,"content":"bytes"}]}),
+        )
+    };
+    let script = task(
+        root.path(),
+        vec![propose(vec![
+            add("new/file"),
+            add(".git/config"),
+            add("later"),
+        ])],
+    );
+    let mut agent = Agent::new(
+        script.provider,
+        script.runtime.with_patch_mode(PatchMode::V2),
+    );
+    let server = Server::new(|_, _| response(ALLOW));
+    setup_review(&mut agent, &server, Duration::from_secs(3));
+    let report = agent.run("Add files. Stop on denial.").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "ok", "{report}");
+    assert_eq!(events[1]["result"]["policy_refusal"], true);
+    assert_eq!(events[2]["result"]["status"], "not_run");
+    assert!(!root.path().join("later").exists());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let evidence: Value = serde_json::from_str(
+        requests[0]["body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let prepared = &evidence["prepared_action"]["prepared"];
+    assert_eq!(prepared["plan"]["new_directories"][0]["path"], "new");
+    assert_eq!(prepared["plan"]["operations"][0]["after"], "bytes");
+    assert_eq!(
+        prepared["plan_sha256"],
+        hash(prepared["plan"].to_string().as_bytes())
+    );
+    assert_eq!(prepared["plan_sha256"], events[0]["result"]["plan_sha256"]);
+}

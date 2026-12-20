@@ -3,6 +3,54 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 
+// Value silently keeps the last occurrence of a JSON field. Check the wire
+// representation before a duplicate can turn a malformed v2 call into a valid
+// patch, including duplicates in envelopes and nested edits.
+struct UniqueFields;
+impl<'de> serde::Deserialize<'de> for UniqueFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(Self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for UniqueFields {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JSON with unique object fields")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(serde::de::Error::custom("duplicate JSON key"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
 pub const DEFAULT_NUM_PREDICT: usize = 2048;
 
 #[derive(Clone, Copy, Default)]
@@ -295,6 +343,14 @@ impl Ollama {
         }
         let future = async {
             let url = format!("{}{path}", self.url);
+            let nested_patch = data
+                .as_ref()
+                .and_then(|d| d["tools"].as_array())
+                .is_some_and(|tools| {
+                    tools.iter().any(|tool| {
+                        tool["function"]["parameters"]["properties"]["changes"].is_object()
+                    })
+                });
             let request = match data {
                 Some(v) => self.client.post(url).json(&v),
                 None => self.client.get(url),
@@ -318,6 +374,13 @@ impl Ollama {
             }
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
+            if nested_patch && value["message"]["tool_calls"].is_array() {
+                serde_json::from_slice::<UniqueFields>(&raw).map_err(|_| {
+                    Error::Provider(
+                        "Ambiguous JSON fields in tool response. No calls executed".into(),
+                    )
+                })?;
+            }
             if !value.is_object() {
                 return Err(Error::Provider(
                     "Ollama returned a non-object response".into(),
@@ -364,6 +427,34 @@ impl Ollama {
         }
         Ok(())
     }
+    /// Exercise the actual nested schema without ever dispatching the answer.
+    pub async fn probe_patch_v2(&mut self, cancel: &Cancellation) -> Result<bool, Error> {
+        let tools = json!([crate::schema::patch_v2("cognix_patch_probe")]);
+        let messages = [
+            json!({"role":"user","content":"Call cognix_patch_probe once with version 2 and one add change for path src/probe.txt with content ok (no newline). No prose."}),
+        ];
+        let mut context = crate::context::Context::new(&tools, self.num_ctx, self.num_predict);
+        context.prepare(&messages, 0)?;
+        let (status, response) = self.chat_request(&messages, &tools, cancel).await?;
+        let msg = match self.chat_result(status, response) {
+            Ok(message) => message,
+            Err(Error::Provider(_))
+                if matches!(
+                    status,
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let calls = &msg["tool_calls"];
+        Ok(calls.as_array().is_some_and(|calls| calls.len() == 1)
+            && calls[0]["function"]["name"] == "cognix_patch_probe"
+            && calls[0]["function"]["arguments"]
+                == json!({"version":2,"changes":[{"op":"add","path":"src/probe.txt","content":"ok"}]}))
+    }
+
     pub async fn validate_local_model(
         &mut self,
         tools: bool,
@@ -525,17 +616,37 @@ impl Provider for Ollama {
         tools: &Value,
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
+        let (status, response) = self.chat_request(messages, tools, cancel).await?;
+        self.chat_result(status, response)
+    }
+}
+
+impl Ollama {
+    async fn chat_request(
+        &mut self,
+        messages: &[Value],
+        tools: &Value,
+        cancel: &Cancellation,
+    ) -> Result<(StatusCode, Value), Error> {
         self.usage = Usage::default();
         if self.num_predict == 0 || self.num_predict >= self.num_ctx {
             return Err(Error::Provider(
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));
         }
-        let (status, response) = self.request_json("/api/chat", Some(json!({
-            "model":self.model, "messages":messages, "tools":tools, "stream":false,
-            "truncate":false, "shift":false,
-            "options":{"num_ctx":self.num_ctx,"num_predict":self.num_predict,"temperature":0}
-        })), cancel).await?;
+        self.request_json(
+            "/api/chat",
+            Some(json!({
+                "model":self.model, "messages":messages, "tools":tools, "stream":false,
+                "truncate":false, "shift":false,
+                "options":{"num_ctx":self.num_ctx,"num_predict":self.num_predict,"temperature":0}
+            })),
+            cancel,
+        )
+        .await
+    }
+
+    fn chat_result(&mut self, status: StatusCode, response: Value) -> Result<Value, Error> {
         // Chat errors can echo private prompt text. Never infer truncation from free text.
         if !status.is_success() || response.get("error").is_some() {
             let detail = response["error"]

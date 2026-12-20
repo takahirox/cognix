@@ -12,6 +12,64 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Experimental multi-file patches (Issue #76)
+
+Tested in the assigned worktree on Apple Silicon macOS 27.2.1 with Homebrew
+Rust 1.94.0. V1 remains the default. See the [runnable CLI example](../README.md#try-multi-file-patches)
+and [executor contract](patch-planning.md#executor-handoff).
+
+- **AC1 and AC2 passed.** The [native batch tests](../src/patch_tests.rs)
+  combined an unchanged executable move, a reference update, deletion and two
+  additions. They compared bytes, metadata, directory ownership, hashes and
+  modified paths. The [CLI fixture](../tests/cli.rs) created
+  `src/app/main.ts` and `src/app/util.ts` in an empty project with two directory
+  creations, one approval and zero command calls.
+- **AC3 passed.** Checks covered whole-plan unsupported xattr refusal, metadata,
+  parent, source and destination races, exchanged and replaced staging files,
+  cancellation and injected I/O failure. Interrupted moves retained published
+  destination evidence and stopped before unlink. Blank input, No, EOF and an
+  unterminated `y` left the project empty. The [automatic reviewer test](../tests/review.rs)
+  verified the exact plan digest and stop-on-denial handling.
+- **AC4 passed.** The real binary and Ollama HTTP adapter sent a single closed
+  patch schema with four alternatives and closed nested edits to a loopback
+  fixture. Three `read_patch_source` results supplied the hashes for one
+  three-file update. Tests checked call IDs, the complete preview, malformed
+  probe and HTTP 400 fallback to v1, and rejection of duplicate JSON fields.
+  A [scripted agent](../tests/agent.rs) rejected calls from the other contract,
+  obtained a new observation after a stale edit and preserved the user's text.
+- **AC5 deterministic checks passed.** `cargo test --locked --all-targets`
+  passed 316 tests, including native filesystem and sandbox tests. The
+  separate local reviewer evaluation remained ignored. Rustfmt, Clippy
+  with warnings denied and `cargo build --locked --release` passed. See the model availability record below.
+- **AC6 passed.** The README covers selection and return to v1. Architecture
+  and implementation guides describe the rollout. `cargo run --locked
+  --example check_docs` checked 15 Markdown documents with zero errors.
+  Whitespace checks passed.
+
+### Small format trial
+
+Ollama 0.40.22 reported neither target in `ollama list`. For both
+`qwen3.8:27b` and `qwen3-coder:30b`, **Not run** for the missing-module add
+and the three-file edit. There were zero live trial requests or retries and no
+token, escaping or recovery measurements. No downloads or substitute tags
+were used. Scripted transport checks do not establish model reliability or
+whether a particular template preserves nested `oneOf` alternatives.
+
+For a repeat with an installed target, use the [small trial protocol](tool-architecture.md#local-model-reliability-and-evaluation).
+This revision uses Git blobs `ca56f5f1efc9` for the schema, `fc7c8c2bd82a`
+for agent guidance and `df0deae0a27b` for the provider. Use temperature 0,
+16,384 context tokens and 2,048 generation tokens. The two fixed prompts are
+
+1. “In one v2 patch add src/app/main.ts containing exactly export {} followed
+   by a newline.” Start with an empty disposable project.
+2. “In one v2 patch replace old with new in one, two and three. Preserve the
+   rest of each file.” Seed each file with `old NAME` and a newline, substituting
+   its filename, and supply the three source observations.
+
+Inspect calls through the parser and read-only planner only. Allow at most
+one feedback retry per malformed intent. The optional Orbit build and serve
+task was not run. No post-merge verification is required.
+
 ## Homebrew runtime reads (Issue #66)
 
 Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, source tree

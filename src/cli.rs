@@ -180,6 +180,12 @@ pub struct Args {
     /// Local reviewer model in auto mode. Defaults to the effective working model.
     #[arg(long, value_parser = |s: &str| validate_model(s).map(|()| s.to_owned()))]
     pub review_model: Option<String>,
+    /// Patch interface for this session. V2 is experimental and requires a nested tool probe.
+    #[arg(long, value_enum, default_value = "v1")]
+    pub patch_mode: crate::runtime::PatchMode,
+    /// Include the complete escaped v2 plan after the bounded approval preview.
+    #[arg(long)]
+    pub full_patch_plan: bool,
     /// Approval mechanism selected for this session.
     #[arg(long, value_enum, default_value = "manual")]
     pub approval_mode: ApprovalMode,
