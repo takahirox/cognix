@@ -288,39 +288,7 @@ impl Batch<'_> {
             .get(self.created)
             .filter(|d| d.first_change == i)
         {
-            let path = &dir.path;
-            self.before("before_mkdir")?;
-            self.revalidate(i, false)?;
-            let parent = self.parent(path)?;
-            let name = CString::new(split(path).1).unwrap();
-            self.check_cancel()?;
-            // SAFETY: validated single component under the approved parent.
-            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), dir.mode as libc::mode_t) }
-                != 0
-            {
-                return Err(publication_error(path));
-            }
-            committed(change, "mkdir");
-            change["created_directories"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(path));
-            let fd = openat(
-                &parent,
-                split(path).1,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            )
-            .map_err(|e| io(path, e))?;
-            let info = fd.metadata().map_err(|e| io(path, e))?;
-            if info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
-                return Err(unsupported(path));
-            }
-            creation_feasible(&fd, path)?;
-            self.directories
-                .insert(path.clone(), Fingerprint::new(&info));
-            self.created += 1;
-            self.changed_parent(path, &parent)?;
+            self.create_directory(i, dir, change)?;
         }
         let published = if op.after.is_some() {
             Some(self.publish(i, change)?)
@@ -333,6 +301,94 @@ impl Batch<'_> {
             self.remove_source(op, published.as_ref(), change)?;
         }
         Ok(())
+    }
+
+    fn create_directory(&mut self, i: usize, dir: &NewDirectory, change: &mut Value) -> Result<()> {
+        let path = &dir.path;
+        self.before("before_mkdir")?;
+        self.revalidate(i, false)?;
+        let parent = self.parent(path)?;
+        let target = CString::new(split(path).1).unwrap();
+        // mkdirat returns no descriptor. Use an unpredictable sibling so the
+        // approved name is never used to establish ownership.
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut nonce))
+            .map_err(|e| io(path, e))?;
+        let staging = format!(".cognix-dir-{:032x}", u128::from_ne_bytes(nonce));
+        let name = CString::new(staging.as_str()).unwrap();
+        self.check_cancel()?;
+        // SAFETY: a single generated component under the pinned parent.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), dir.mode as libc::mode_t) }
+            != 0
+        {
+            return Err(io(path, std::io::Error::last_os_error()));
+        }
+        let (fd, staged) = openat(&parent, &staging, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .map_err(|e| io(path, e))
+            .and_then(|fd| {
+                let info = fd.metadata().map_err(|e| io(path, e))?;
+                Ok((fd, Fingerprint::new(&info)))
+            })
+            .inspect_err(|_| {
+                // Without a pin we cannot safely remove the staging entry.
+                committed(change, "staging_retained");
+                self.recovery(change, path, &parent, &staging, false);
+            })?;
+        let owns = |name| {
+            component_identity(&parent, name, path)
+                .is_ok_and(|id| id.as_ref() == Some(&staged.identity))
+        };
+        let publication = (|| {
+            if staged.mode & 0o077 != 0 || staged.uid != unsafe { libc::geteuid() } {
+                return Err(unsupported(path));
+            }
+            creation_feasible(&fd, path)?;
+            self.changed_parent(path, &parent)?;
+            self.before("before_mkdir_publish")?;
+            self.revalidate(i, false)?;
+            if !directory_names(&fd, path)?.is_empty()
+                || Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?) != staged
+                || !owns(&staging)
+            {
+                return Err(stale(path));
+            }
+            self.check_cancel()?;
+            rename_entry(&parent, &name, &target, RenameMode::Exclusive).map_err(|e| {
+                match e.kind() {
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => stale(path),
+                    _ => io(path, e),
+                }
+            })
+        })();
+        if let Err(e) = publication {
+            // Only remove an empty, still-owned staging directory.
+            let anchored = self.runtime.patch_parent_unchanged(path, &parent);
+            let owned = owns(&staging);
+            if !anchored || !owned
+                // SAFETY: the name is relative to the pinned parent descriptor.
+                || unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0
+            {
+                if owned {
+                    committed(change, "staging_retained");
+                }
+                self.recovery(change, path, &parent, &staging, false);
+            }
+            return Err(e);
+        }
+        committed(change, "mkdir");
+        change["created_directories"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(path));
+        self.before("after_mkdir")?;
+        let state = Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?);
+        if !state.clone().matches_after_rename(&staged) || !owns(split(path).1) {
+            return Err(stale(path));
+        }
+        self.directories.insert(path.clone(), state);
+        self.created += 1;
+        self.changed_parent(path, &parent)
     }
 
     fn verify_destination(&self, op: &Operation, state: &Fingerprint) -> Result<()> {
@@ -615,14 +671,5 @@ impl Batch<'_> {
             return Err(io(_step, "Injected I/O failure"));
         }
         self.check_cancel()
-    }
-}
-
-fn publication_error(path: &str) -> PatchError {
-    let err = std::io::Error::last_os_error();
-    if err.kind() == std::io::ErrorKind::AlreadyExists {
-        stale(path)
-    } else {
-        io(path, err)
     }
 }

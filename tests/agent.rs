@@ -806,6 +806,43 @@ async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
     assert_eq!(events[2]["result"]["status"], "not_run");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn v2_recovery_blocks_equivalent_edits_after_a_fresh_read() {
+    use cognix::runtime::{PatchMode, hash};
+    let (root, mut agent) = setup(vec![]);
+    fs::write(root.path().join("file"), "x a c").unwrap();
+    agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
+    let read = call("read_patch_source", json!({"path":"file"}));
+    let edit = |before: &str, old: &str, new: &str| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{
+                "op":"update","path":"file","sha256":hash(before.as_bytes()),
+                "edits":[{"old_text":old,"new_text":new}]
+            }]}),
+        )
+    };
+    agent.provider.0.extend([
+        Ok(calls(vec![read.clone(), edit("x a c", "a", "ab")])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![read])),
+        Ok(calls(vec![
+            edit("x ab c", "a", "ab"),
+            edit("x ab c", "x a", "x ab"),
+            edit("x ab c", "c", "d"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Edit file").await;
+    let events = &report["events"];
+    assert_eq!(events[2]["result"]["sha256"], hash(b"x ab c"));
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert_eq!(events[4]["result"]["status"], "not_run");
+    assert_eq!(events[5]["result"]["status"], "ok");
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"x ab d");
+}
+
 #[tokio::test]
 async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     let (t, mut agent) = setup(vec![]);

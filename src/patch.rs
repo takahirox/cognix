@@ -518,17 +518,27 @@ impl Effect {
                     .as_array()
                     .is_some_and(|steps| steps.iter().any(|s| s == step))
         };
-        // A move publishes the destination and then removes the source. Match
-        // each effect independently, even across calls or different batches.
-        let protects_add = self.before_sha256.is_none()
-            || (self.to.is_some() && protected("destination_published"));
+        // Creating a parent or retaining a staging file does not publish the
+        // destination. A fresh plan can still finish the missing file.
+        let would_repeat_mkdir = || {
+            result["created_directories"]
+                .as_array()
+                .and_then(|dirs| dirs.last())
+                .and_then(Value::as_str)
+                .is_some_and(|dir| {
+                    runtime
+                        .directory(&dir.split('/').collect::<Vec<_>>())
+                        .is_err()
+                })
+        };
         let protects_delete = self.after_sha256.is_none()
             || (self.to.is_some()
                 && (protected("source_unlinked") || protected("source_displaced")));
         let addition = |path: &str, digest: &str| {
-            protects_add
+            (self.before_sha256.is_none() || self.to.is_some())
                 && self.after_sha256.as_deref() == Some(digest)
                 && same(self.to.as_deref().unwrap_or(&self.path), path)
+                && (protected("destination_published") || would_repeat_mkdir())
         };
         let deletion = |path: &str, digest: &str| {
             protects_delete
@@ -550,7 +560,14 @@ impl Effect {
                 sha256,
                 edits,
             } => {
-                self.before_sha256.as_ref() == Some(sha256)
+                // Recovery can include a fresh read of the edited file. Test
+                // the proposed spans against the original approved bytes.
+                (protected("replaced") || protected("exchange_requires_recovery"))
+                    && (self.before_sha256.as_ref() == Some(sha256)
+                        || runtime
+                            .task_history
+                            .as_ref()
+                            .is_some_and(|task| task.protect_completed_patches))
                     && same(&self.path, path)
                     && self.original.as_ref().is_some_and(|before| {
                         edited(before, edits, &self.path).is_ok_and(|after| {

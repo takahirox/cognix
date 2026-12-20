@@ -1383,6 +1383,127 @@ mod execution {
     }
 
     #[test]
+    fn patch_reads_refuse_active_and_overridden_search_keys_without_evidence() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = session(t.path());
+        let keys = ["active-brave", "saved-brave", "active-exa", "saved-exa"];
+        r.set_brave_api_keys(Some(keys[0].into()), Some(keys[1].into()));
+        r.set_exa_api_keys(Some(keys[2].into()), Some(keys[3].into()));
+        for key in keys {
+            write(t.path(), "file", "clean\r\n");
+            assert_eq!(observe(&mut r, "file"), hash(b"clean\r\n"));
+            write(t.path(), "file", &format!("prefix {key} suffix"));
+            let result = r.execute("read_patch_source", json!({"path":"file"}));
+            assert_eq!(result["policy_refusal"], true);
+            assert_eq!(result["executed"], false);
+            assert!(result.get("content").is_none() && result.get("sha256").is_none());
+            assert!(!result.to_string().contains(key));
+            assert!(!json!(r.events).to_string().contains(key));
+            assert!(!r.seen.contains_key("file") && !r.patch_reads.contains_key("file"));
+        }
+    }
+
+    #[test]
+    fn add_can_finish_after_only_mkdir_with_fresh_approval() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        r.begin_task(false);
+        let mut previews = [true, false].into_iter();
+        r.approve = Box::new(move |_, preview| {
+            assert_eq!(preview.contains("mkdir "), previews.next().unwrap());
+            true
+        });
+        let args = json!({"version":2,"changes":[add("dir/file","text")]});
+        r.fail_patch_step = Some("before_stage");
+        let partial = r.execute("apply_patch", args.clone());
+        assert_eq!(partial["status"], "partial");
+        assert_eq!(
+            partial["changes"][0]["committed_substeps"],
+            json!(["mkdir"])
+        );
+        let parent = root.join("dir").metadata().unwrap().ino();
+        r.fail_patch_step = None;
+        // A retry cannot recreate a committed parent that someone moved.
+        fs::rename(root.join("dir"), root.join("saved")).unwrap();
+        assert_eq!(r.execute("apply_patch", args.clone())["status"], "not_run");
+        fs::rename(root.join("saved"), root.join("dir")).unwrap();
+        let retry = r.execute("apply_patch", args.clone());
+        assert_eq!(retry["status"], "ok", "{retry}");
+        assert_ne!(retry["plan_sha256"], partial["plan_sha256"]);
+        assert_eq!(
+            retry["changes"][0]["committed_substeps"],
+            json!(["destination_published"])
+        );
+        assert_eq!(root.join("dir").metadata().unwrap().ino(), parent);
+        assert_eq!(fs::read(root.join("dir/file")).unwrap(), b"text");
+        fs::remove_file(root.join("dir/file")).unwrap();
+        assert_eq!(r.execute("apply_patch", args)["status"], "not_run");
+    }
+
+    #[test]
+    fn mkdir_publication_preserves_racing_entries_and_reports_retained_staging() {
+        for populated in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            let mut r = session(root);
+            let dir = root.to_owned();
+            r.hook = Some(Box::new(move |step| {
+                if step == "before_mkdir_publish" {
+                    let staging = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+                    if populated {
+                        write(&staging, "note", "user");
+                    }
+                    fs::create_dir(dir.join("new")).unwrap();
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[add("new/file","text")]}),
+            );
+            assert_eq!(result["reason"], "stale_state", "{result}");
+            assert_eq!(result["executed"], populated);
+            assert_eq!(fs::read_dir(root.join("new")).unwrap().count(), 0);
+            assert_eq!(
+                fs::read_dir(root).unwrap().count(),
+                1 + usize::from(populated)
+            );
+            if populated {
+                let change = &result["changes"][0];
+                assert_eq!(change["committed_substeps"], json!(["staging_retained"]));
+                let retained = root.join(change["recovery_path"].as_str().unwrap());
+                assert_eq!(fs::read(retained.join("note")).unwrap(), b"user");
+            }
+        }
+    }
+
+    #[test]
+    fn published_parent_substitution_stops_before_writing_children() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        let dir = root.to_owned();
+        r.hook = Some(Box::new(move |step| {
+            if step == "after_mkdir" {
+                fs::rename(dir.join("new"), dir.join("original")).unwrap();
+                fs::create_dir(dir.join("new")).unwrap();
+                fs::set_permissions(dir.join("new"), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }));
+        let result = r.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[add("new/file","text")]}),
+        );
+        assert_eq!(result["reason"], "stale_state", "{result}");
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["changes"][0]["committed_substeps"], json!(["mkdir"]));
+        assert_eq!(result["changes"][0]["created_directories"], json!(["new"]));
+        for path in ["original", "new"] {
+            assert_eq!(fs::read_dir(root.join(path)).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn move_protects_only_committed_file_effects_across_calls() {
         for step in [Some("before_publish"), Some("before_unlink"), None] {
             let t = tempfile::tempdir().unwrap();
@@ -1654,6 +1775,7 @@ mod execution {
     fn cancellation_and_races_report_exact_prefix_and_never_replay() {
         for (step, count, race, expected) in [
             ("before_mkdir", 1, "cancel", 0),
+            ("before_mkdir_publish", 1, "cancel", 0),
             ("before_mkdir", 2, "cancel", 1),
             ("before_stage", 1, "parent", 2),
             ("before_publish", 1, "cancel", 2),
@@ -1738,6 +1860,7 @@ mod execution {
                 assert!(result["changes"][0]["recovery_path"].is_null());
             }
             assert!(!snapshot(&root).to_string().contains(".cognix-patch-"));
+            assert!(!snapshot(&root).to_string().contains(".cognix-dir-"));
             if race != "cancel" {
                 assert_eq!(r.execute("apply_patch", args)["status"], "not_run");
             }
