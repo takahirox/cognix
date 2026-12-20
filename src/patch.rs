@@ -560,10 +560,11 @@ impl Effect {
                 sha256,
                 edits,
             } => {
-                // Recovery can include a fresh read of the edited file. Test
-                // the proposed spans against the original approved bytes.
+                // A committed update changes the hash even without compaction.
+                // Always compare its proposed spans against the approved source.
                 (protected("replaced") || protected("exchange_requires_recovery"))
-                    && (self.before_sha256.as_ref() == Some(sha256)
+                    && (!denied
+                        || self.before_sha256.as_ref() == Some(sha256)
                         || runtime
                             .task_history
                             .as_ref()
