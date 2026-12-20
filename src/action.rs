@@ -23,7 +23,7 @@ pub enum SandboxMode {
 
 pub type Approval = Box<dyn FnMut(&str, &str) -> bool>;
 
-/// Pure diff construction shared by patch approval and internal v2 preparation.
+/// Build the unified diff for a patch preview.
 pub(crate) fn patch_diff(from: &str, to: &str, before: &str, after: &str) -> String {
     similar::TextDiff::from_lines(before, after)
         .unified_diff()
@@ -42,47 +42,6 @@ pub(crate) struct ActionPlan {
 }
 
 impl ActionPlan {
-    pub fn patch(path: &str, before: &str, after: &str, old: &str, new: &str) -> Self {
-        let header = path.escape_debug().to_string();
-        let diff = patch_diff(&header, &header, before, after);
-        Self {
-            kind: "patch",
-            preview: format!("{diff}\nExact replacement: {old:?} -> {new:?}"),
-            evidence: json!({"path":path,"diff":diff,"before_sha256":crate::runtime::hash(before.as_bytes())}),
-            path: Some(path.into()),
-        }
-    }
-
-    pub fn creation(path: &str, content: &str) -> Self {
-        // Bound escaped characters, since terminal controls expand on display.
-        // The full content remains in the runtime's event ledger.
-        const PREVIEW_CHARS: usize = 8192;
-        let display = crate::terminal::text(content);
-        let excerpt: String = display.chars().take(PREVIEW_CHARS).collect();
-        let mut preview = format!(
-            "Create {path:?} ({} UTF-8 bytes)\n--- /dev/null\n+++ {path:?}\n",
-            content.len()
-        );
-        for line in excerpt.split_inclusive('\n') {
-            preview.push('+');
-            preview.push_str(line);
-        }
-        if !excerpt.ends_with('\n') && !excerpt.is_empty() {
-            preview.push_str("\n\\ No newline at end of displayed content\n");
-        }
-        if display.chars().count() > PREVIEW_CHARS {
-            preview.push_str("[Creation preview truncated; full content is larger]\n");
-        } else if content.is_empty() {
-            preview.push_str("[Empty file: 0 additions]\n");
-        }
-        Self {
-            kind: "patch",
-            preview,
-            evidence: json!({"path":path,"pre_edit_state":"absent","addition":content}),
-            path: Some(path.into()),
-        }
-    }
-
     pub fn stopped(&self, status: &str) -> Value {
         let mut result = unexecuted(status);
         if let Some(path) = &self.path {
@@ -120,7 +79,7 @@ impl From<&str> for PrepareError {
 impl std::fmt::Display for PrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Patch(e) => write!(f, "{}: {}", e.location, e.detail),
+            Self::Patch(e) => e.fmt(f),
             Self::Failed(error) | Self::Refused(error) => f.write_str(error),
         }
     }

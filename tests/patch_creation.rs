@@ -17,7 +17,7 @@ fn setup() -> (tempfile::TempDir, Runtime) {
 fn create(r: &mut Runtime, path: &str, content: &str) -> Value {
     r.execute(
         "apply_patch",
-        json!({"path":path,"old_text":null,"new_text":content}),
+        json!({"version":2,"changes":[{"op":"add","path":path,"content":content}]}),
     )
 }
 fn no_staging_files(path: &std::path::Path) {
@@ -41,16 +41,19 @@ fn creation_preview_content_and_evidence() {
         assert!(preview.contains("src/module.rs"));
         assert!(preview.contains("--- /dev/null"));
         assert!(preview.contains("+// 日本語 🦀\n"));
-        assert!(preview.contains("18 UTF-8 bytes"));
+        assert!(preview.contains("0 -> 18 bytes"));
         true
     });
     let content = "// 日本語 🦀\n";
-    let result = create(&mut r, "./src/module.rs", content);
+    let result = create(&mut r, "src/module.rs", content);
     assert_eq!(result["status"], "ok", "{result}");
     assert_eq!(result["executed"], true);
-    assert_eq!(result["path"], "src/module.rs");
-    assert_eq!(result["bytes"], content.len());
-    assert_eq!(result["sha256"], hash(content.as_bytes()));
+    assert_eq!(result["changes"][0]["path"], "src/module.rs");
+    assert_eq!(result["changes"][0]["after_bytes"], content.len());
+    assert_eq!(
+        result["changes"][0]["after_sha256"],
+        hash(content.as_bytes())
+    );
     assert_eq!(
         fs::read(t.path().join("src/module.rs")).unwrap(),
         content.as_bytes()
@@ -61,7 +64,10 @@ fn creation_preview_content_and_evidence() {
     assert_eq!(info.mode() & 0o777, 0o600);
     assert!(r.modified.contains("src/module.rs"));
     assert_eq!(r.events.last().unwrap()["tool"], "apply_patch");
-    assert_eq!(r.events.last().unwrap()["arguments"]["new_text"], content);
+    assert_eq!(
+        r.events.last().unwrap()["arguments"]["changes"][0]["content"],
+        content
+    );
     assert_eq!(r.events.last().unwrap()["result"], result);
     assert_eq!(
         fs::read_to_string(t.path().join("user-edit")).unwrap(),
@@ -74,8 +80,7 @@ fn creation_preview_content_and_evidence() {
 fn empty_and_maximum_content_and_bounded_escaped_preview() {
     let (t, mut r) = setup();
     r.approve = Box::new(|_, preview| {
-        assert!(preview.contains("0 UTF-8 bytes"));
-        assert!(preview.contains("Empty file"));
+        assert!(preview.contains("add \"empty\" (0 -> 0 bytes)"));
         true
     });
     assert_eq!(create(&mut r, "empty", "")["status"], "ok");
@@ -84,7 +89,7 @@ fn empty_and_maximum_content_and_bounded_escaped_preview() {
         assert!(preview.len() < 10000, "{}", preview.len());
         assert!(preview.contains("preview truncated"));
         assert!(!preview.contains('\u{1b}'));
-        assert!(preview.contains("+\\x1b"));
+        assert!(preview.contains("+\\u{1b}"));
         true
     });
     // The byte limit is inclusive and measured before terminal escaping.
@@ -110,23 +115,26 @@ fn schema_and_content_reject_before_approval() {
     assert_eq!(def["function"]["parameters"]["additionalProperties"], false);
     assert_eq!(
         def["function"]["parameters"]["required"],
-        json!(["new_text", "old_text", "path"])
+        json!(["changes", "version"])
     );
     r.approve = Box::new(|_, _| panic!("Invalid call must not ask for approval"));
+    let valid = json!({"version":2,"changes":[{"op":"add","path":"new","content":"hello"}]});
+    assert!(schema::validate("apply_patch", &valid).is_ok());
+    assert!(schema::validate("read_patch_source", &json!({"path":"new"})).is_ok());
+    assert!(schema::validate("read_patch_source", &json!({"path":"../new"})).is_err());
     for args in [
-        json!({"path":"new","new_text":""}),
-        json!({"path":"new","old_text":true,"new_text":""}),
-        json!({"old_text":null,"new_text":""}),
-        json!({"path":"new","old_text":null,"new_text":"", "extra":true}),
-        json!({"path":1,"old_text":null,"new_text":""}),
-        json!({"path":"new","old_text":null,"new_text":null}),
-        json!({"path":"new","old_text":null,"new_text":"é".repeat(32769)}),
-        json!({"path":"new","old_text":null,"new_text":"x\0y"}),
-        json!({"path":"x".repeat(4097),"old_text":null,"new_text":""}),
-        json!({"path":"new","old_text":null,"new_text":"x".repeat(1024 * 1024)}),
+        json!({"path":"new","content":"hello"}),
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":null}]}),
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":"x","extra":true}]}),
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":"é".repeat(32769)}]}),
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":"x\0y"}]}),
     ] {
+        assert!(schema::validate("apply_patch", &args).is_err());
         let result = r.execute("apply_patch", args);
-        assert_eq!(result["status"], "failed");
+        assert!(matches!(
+            result["status"].as_str(),
+            Some("failed" | "limit_reached")
+        ));
         assert_eq!(result["executed"], false);
         assert!(result["error"].is_string());
         assert_eq!(r.events.last().unwrap()["result"], result);
@@ -167,7 +175,7 @@ fn denial_and_cancellation_leave_no_file() {
 }
 
 #[test]
-fn unsafe_paths_and_missing_or_invalid_parents() {
+fn unsafe_paths_and_invalid_parents() {
     let (t, mut r) = setup();
     let outside = tempfile::tempdir().unwrap();
     fs::create_dir(t.path().join("nested")).unwrap();
@@ -187,7 +195,6 @@ fn unsafe_paths_and_missing_or_invalid_parents() {
         "nested/.GiT/config",
         "bad\0name",
         "symlink/new",
-        "absent/new",
         "plain/new",
     ] {
         let result = create(&mut r, path, "new");
@@ -200,7 +207,6 @@ fn unsafe_paths_and_missing_or_invalid_parents() {
     );
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     assert_eq!(fs::read_dir(t.path().join("nested")).unwrap().count(), 0);
-    assert!(!t.path().join("absent").exists());
     assert!(r.modified.is_empty());
 }
 

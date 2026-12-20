@@ -206,7 +206,7 @@ pub fn render(report: &Value) -> String {
         if let Some(changes) = result["changes"].as_array() {
             writeln!(
                 out,
-                "Patch v2 {} (executed={})",
+                "Patch {} (executed={})",
                 result["status"].as_str().unwrap_or("unknown"),
                 result["executed"]
             )
@@ -286,9 +286,6 @@ pub fn render(report: &Value) -> String {
                 }
             }
             out.push_str(&format!("{provider} search returned {count} results\n"));
-            render_review(&mut out, result);
-        } else if result["automatic_review"].is_object() {
-            out.push_str(&format!("Patch {}\n", result["path"]));
             render_review(&mut out, result);
         }
     }

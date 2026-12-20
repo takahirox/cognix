@@ -56,63 +56,43 @@ configuration read.
   separately printed `HTTP OK` and exited 0 with its exact loopback grant.
   Formatting, Clippy with warnings denied and the locked release build passed.
 
-## Experimental multi-file patches (Issue #76)
+## Multi-file patches (Issue #80)
 
-Tested in the assigned worktree on Apple Silicon macOS 27.2.1 with Homebrew
-Rust 1.94.0. V1 remains the default. See the [runnable CLI example](../README.md#try-multi-file-patches)
-and [executor contract](patch-planning.md#executor-handoff).
+Use the [empty project example](../README.md#try-multi-file-patches) and
+the [locked checks](../README.md#check-and-build). For a deterministic
+reproduction, run `cargo test --locked --test cli patch::`. These tests
+start the Cognix binary with a loopback Ollama fixture on macOS.
 
-- **AC1 and AC2 passed.** The [native batch tests](../src/patch_tests.rs)
-  combined an unchanged executable move, a reference update, deletion and two
-  additions. They compared bytes, metadata, directory ownership, hashes and
-  modified paths. The [CLI fixture](../tests/cli.rs) created
-  `src/app/main.ts` and `src/app/util.ts` in an empty project with two directory
-  creations, one approval and zero command calls.
-- **AC3 passed.** Checks covered whole-plan unsupported xattr refusal, metadata,
-  parent, source and destination races, exchanged and replaced staging files,
-  cancellation and injected I/O failure. Interrupted moves retained published
-  destination evidence and stopped before unlink. Blank input, No, EOF and an
-  unterminated `y` left the project empty. The [automatic reviewer test](../tests/review.rs)
-  verified the exact plan digest and stop-on-denial handling.
-- **AC4 passed.** The real binary and Ollama HTTP adapter sent a single closed
-  patch schema with four alternatives and closed nested edits to a loopback
-  fixture. Three `read_patch_source` results supplied the hashes for one
-  three-file update. Tests checked call IDs, the complete preview, malformed
-  probe and HTTP 400 fallback to v1, and rejection of duplicate JSON fields.
-  A [scripted agent](../tests/agent.rs) rejected calls from the other contract,
-  obtained a new observation after a stale edit and preserved the user's text.
-- **AC5 deterministic checks passed.** `cargo test --locked --all-targets`
-  passed 316 tests, including native filesystem and sandbox tests. The
-  separate local reviewer evaluation remained ignored. Rustfmt, Clippy
-  with warnings denied and `cargo build --locked --release` passed. See the model availability record below.
-- **AC6 passed.** The README covers selection and return to v1. Architecture
-  and implementation guides describe the rollout. `cargo run --locked
-  --example check_docs` checked 15 Markdown documents with zero errors.
-  Whitespace checks passed.
+| Criterion | Evidence |
+| --- | --- |
+| AC1 | [CLI tests](../tests/cli.rs) inspect the closed schema on each task request and use three source reads for one approved update. [Library tests](../tests/patch_creation.rs) exercise public validation and execution. |
+| AC2 | [Agent tests](../tests/agent.rs) reject malformed arguments, recover from stale observations and preserve committed effects across retries. [Provider tests](../tests/provider.rs) reject duplicate JSON fields. |
+| AC3 | The [division evaluator](../examples/evaluate_ollama.rs) checks every proposed file before granting fixture approval. The scripted task combines the fix and additional test in one patch. Archived trial transcripts below retain their original measurements. |
+| AC4 | [Native filesystem tests](../src/patch_tests.rs) combine adds, an update, a deletion and a byte-preserving executable move. They check stale state, metadata, cancellation, failure at visible substeps and incomplete moves. [Reviewer tests](../tests/review.rs) bind approval to the full plan digest. |
+| AC5 | With an empty project, interactive and single-task runs created `src/main.ts` and `src/util.ts` with one shared directory, one approval and no commands. No, blank input, EOF and an unterminated `y` left the project empty. |
 
-### Small format trial
+On macOS the locked all-target suite passed 338 tests with zero failures.
+The separate local reviewer trial remained ignored. Rustfmt, Clippy with
+warnings denied and the locked release build passed. The tracked tree and
+release help contained no editing selectors. `--full-patch-plan` controls
+preview detail only.
 
-Ollama 0.40.22 reported neither target in `ollama list`. For both
-`qwen3.8:27b` and `qwen3-coder:30b`, **Not run** for the missing-module add
-and the three-file edit. There were zero live trial requests or retries and no
-token, escaping or recovery measurements. No downloads or substitute tags
-were used. Scripted transport checks do not establish model reliability or
-whether a particular template preserves nested `oneOf` alternatives.
+The release binary also ran the empty-project example against a loopback
+fixture and exited 0. In a second run an unsupported argument shape returned
+`invalid_arguments` before approval. The schema stayed unchanged and the
+next valid patch succeeded with one approval. The task exited 1 because the
+ledger retained the failed call. The optional live Orbit trial was not run.
+No post-merge checks are required.
 
-For a repeat with an installed target, use the [small trial protocol](tool-architecture.md#local-model-reliability-and-evaluation).
-This revision uses Git blobs `ca56f5f1efc9` for the schema, `fc7c8c2bd82a`
-for agent guidance and `df0deae0a27b` for the provider. Use temperature 0,
-16,384 context tokens and 2,048 generation tokens. The two fixed prompts are
+### Earlier execution checks (Issue #76)
 
-1. “In one v2 patch add src/app/main.ts containing exactly export {} followed
-   by a newline.” Start with an empty disposable project.
-2. “In one v2 patch replace old with new in one, two and three. Preserve the
-   rest of each file.” Seed each file with `old NAME` and a newline, substituting
-   its filename, and supply the three source observations.
-
-Inspect calls through the parser and read-only planner only. Allow at most
-one feedback retry per malformed intent. The optional Orbit build and serve
-task was not run. No post-merge verification is required.
+On Apple Silicon macOS 27.2.1 with Rust 1.94.0, 316 tests passed, including
+native filesystem, sandbox, preview and provider checks. The separate local
+reviewer evaluation remained ignored. Rustfmt, Clippy, the release build,
+documentation and whitespace checks passed. Ollama 0.40.22 had neither
+`qwen3.8:27b` nor `qwen3-coder:30b` installed, so the optional
+[model tasks](tool-architecture.md#local-model-reliability-and-evaluation)
+and Orbit trial were not run.
 
 ## Direct local TCP (Issue #60)
 
@@ -264,16 +244,15 @@ model downloads, private services or credentials.
 The separate original TypeScript project workflow was optional and was
 not run. No post-merge verification is required.
 
-## Two core tools (Issue #28)
+## Division fixture and command checks (Issue #28)
 
 Validated on Apple Silicon macOS with Rust 1.94.0 and Ollama 0.34.4.
 
 | Criterion | Evidence |
 | --- | --- |
-| Two advertised tools | The HTTP provider test checks the exact names `apply_patch` and `run_command`. The runtime rejects the three retired tool names. |
 | Project inspection | The scripted division task uses real sandboxed `ls`, `cat`, and `grep` with bare names. Runtime tests cover command denial, exact argv policy, executable lookup, and sandbox boundaries. |
 | Approved creation and updates | CLI tests exercise separate preview and approval. Filesystem tests cover refusal to overwrite, stale bytes and inode replacement at publication, cleanup, path boundaries, and cancellation. |
-| Real division trial | The installed `qwen3-coder:30b` used only the two core tools. Unittest initially ran two tests, reported `ZeroDivisionError`, and exited 1. The model updated `main.py` and created `test_division_edges.py`. The same sandboxed command then ran three tests, printed `OK`, and exited 0. The original tests were byte-for-byte unchanged. |
+| Real division trial | The installed `qwen3-coder:30b` completed the division fixture. Unittest initially ran two tests, reported `ZeroDivisionError`, and exited 1. The model updated `main.py` and created `test_division_edges.py`. The same sandboxed command then ran three tests, printed `OK`, and exited 0. The original tests were byte-for-byte unchanged. |
 | Repository checks | All 98 tests passed under `cargo test --locked --all-targets`. rustfmt, Clippy with warnings denied, the documentation checker (15 documents), and the release build passed. |
 
 Run the fixture evaluator with
@@ -281,43 +260,21 @@ Run the fixture evaluator with
 Its event log contains the exact approved argv, captured test output, and exit
 codes. The final trial's recorded source hashes matched the implementation.
 
-## Internal v2 patch preparation (Issue #20)
+## Patch preparation (Issue #20)
 
 The [milestone 2 implementation and validation record](patch-planning.md#validation-record)
 documents the internal parser/read-only planner and the 2026-11-11 revised
 unchanged-move/metadata-observation contract. All 88 Rust tests passed, including
 the five formerly skipped native source cases and ACL/xattr change detection.
-The record distinguishes native evidence from checks not run. V2 is not exposed
-to models or executable; metadata preservation/refusal belongs to the future
-executor.
+The record distinguishes native evidence from checks not run.
 
-## Safe file creation extension (Issue #14)
+## File creation checks (Issue #14)
 
-Validated on 2026-11-09 in this Apple Silicon macOS worktree with Homebrew
-rustc 1.94.0. This section covers the new `create_file` tool; the original
-migration and real-model trials below remain evidence for their recorded revisions.
-
-| Criterion | Evidence | Result |
-| --- | --- | --- |
-| AC1 — Contract and integration | `src/schema.rs` advertises closed `path`/`content` arguments with runtime byte limits. `tests/create_file.rs` rejects missing/extra fields, wrong types and oversized payloads. `tests/provider.rs` checks HTTP advertisement. `tests/agent.rs::model_requested_creation_in_multistep_task_is_reported` exercises model-requested listing, creation, reading and patching, including structured results and the final report. | Pass. |
-| AC2 — Approval and preview | Runtime tests check path, addition preview, UTF-8 byte count, bounded escaped output, empty content, denial and cancellation. `tests/cli.rs::create_file_preview_approval_defaults_and_eof` checks preview-before-prompt order and real stdin approval, No, blank and EOF. | Pass. |
-| AC3 — Root/path boundary | `tests/create_file.rs` rejects absolute/traversal/Git/NUL paths, symlinked parents, absent parents and non-directory parents. Root/parent identity changes during approval are refused without writes. Traversal uses anchored descriptors and `O_NOFOLLOW`. | Pass. |
-| AC4 — Exclusive publication and cleanup | Existing regular files, directories, hard links, symlinks, dangling symlinks and FIFOs remain unchanged. `src/runtime_tests.rs::creation_interruptions_and_publish_races_clean_up_owned_staging` injects destination creation, parent/root replacement, staging substitution and cancellation immediately before/after publish. Owned staging is cleaned on failed/canceled calls; substituted names are preserved. Atomic `linkat` refuses a destination that appears after preflight. | Pass. |
-| AC5 — Limits/evidence/compatibility | Empty, Unicode and exactly 64 KiB content succeed; oversized UTF-8 and NUL content fail. Results record normalized path/hash/bytes, execution flags and status; the event ledger retains full content. Created paths enter modified files. Post-publication cancellation preserves evidence. Reading before patching remains required; existing runtime, command, agent and CLI regressions pass. | Pass. |
-| AC6 — Regression checks | `cargo test --locked --all-targets`: 68 passed, zero failures/ignored tests, including real macOS sandbox checks. `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, the documentation checker and whitespace checks pass. | Pass. |
-| AC7 — Documentation | README, implementation tool/approval/path/content/cleanup constraints and the historical MVP scope note are updated. `cargo run --locked --example check_docs` checks 13 Markdown documents with zero errors; full diff reviewed for consistency. | Pass. |
-
-The first full test run exposed the provider fixture's old four-tool count; it
-was updated to expect five and assert creation is advertised. The first Clippy
-run found an unnecessary inode cast; it was removed, retaining only the
-platform-dependent device conversion. The final test and lint runs above passed.
-`cargo build --locked --release` also passed.
-
-Optional real-model creation trial: **Not run**; deterministic providers and the
-actual CLI establish dispatch/approval behavior without model downloads or
-inference. The existing exclusion of hostile same-user concurrent filesystem
-changes still applies; this work does not add OS-level project isolation.
-Required post-merge verification: none required.
+On 2026-11-09 the macOS suite passed 68 tests, including preview and approval,
+Unicode and byte limits, exclusive publication, race handling and cleanup.
+Rustfmt, Clippy, the release build, documentation and whitespace checks
+passed. The optional real-model trial was not run. Current coverage lives in
+[creation tests](../tests/patch_creation.rs) and the [batch tests](../src/patch_tests.rs).
 
 ## Review revision: hard-link command boundary (AC6, AC8)
 
@@ -429,10 +386,11 @@ cargo run --locked --example evaluate_ollama -- --model qwen3.8:27b \
   --python /opt/homebrew/bin/python3 --runs 3 --output /tmp/cognix-target.json
 ```
 
-The evaluator approves only `main.py` diffs and the exact sandboxed unittest
-argv in these disposable projects. It records each preview/decision, the full
-conversation, tool calls/results, exit codes, elapsed time, model metadata and
-source hashes. Product CLI sessions always ask for each write/command approval.
+The current evaluator restricts approvals to fixture commands, updates to
+`main.py` and additions of `test_division_edges.py`. It records each decision,
+conversation, tool results, exit codes, elapsed time, model metadata and
+source hashes in its output. The following measurements describe the
+original migration revision.
 
 ## Mandatory acceptance mapping
 
@@ -442,7 +400,7 @@ source hashes. Product CLI sessions always ask for each write/command approval.
 | AC2 — CLI | `tests/cli.rs`: project/model options, environment defaults, interactive/single task, activity, real approvals and EOF denial, invalid input, visible final prose, sanitized terminal output, SIGINT at input/model wait and during approved command execution, committed patch preservation. | Pass. |
 | AC3 — Provider | `src/provider.rs`; `tests/provider.rs` exercises native Ollama payloads/probe, alternate model selection, missing server/model, cloud/unsupported tags, failed capability/probe, malformed/oversized/incomplete responses, timeout/cancellation and context errors. Both actual local models passed readiness/probe and fixture trials below. | Pass on recorded local tags. No hosted inference or automatic download. |
 | AC4 — Agent/context | `tests/agent.rs`: ordered results and native/generated IDs, retained thinking/history across turns, duplicate/malformed batch rejection before effects, closed schemas and recoverable errors, final answers, step/context/provider stops, cancellation and queued unrun calls. | Pass. |
-| AC5 — Tools/edits | `tests/runtime.rs`: all four tools, schema/type/path failures, missing/large/binary/nonregular files, bounded listings, unique-span/stale-hash checks, previews, approval/denial, atomic writes, concurrent edits/parent swaps and preservation of unrelated changes. | Pass. Existing-file targeted patches retain the baseline scope. |
+| AC5 — Tools/edits | `tests/runtime.rs`: all four tools, schema/type/path failures, missing/large/binary/nonregular files, bounded listings, unique-span/stale-hash checks, previews, approval/denial, atomic writes, concurrent edits/parent swaps and preservation of unrelated changes. | Pass. |
 | AC6 — Safety | Real macOS subprocesses in `tests/commands.rs` deny outside/symlink reads, root/outside writes, network, Git metadata/case aliases, forks and child spawning. Scratch writes work; environment is restricted to the documented set. Limits/cancel kill and reap the process. Directory-FD tools deny symlinks/hardlinks/traversal/Git aliases; `tests/root_changes.rs` rejects a replaced root and hard links introduced during approval. CLI subprocesses refuse approved commands with outside/Git hard-link aliases and send real SIGINT. | Pass on macOS Seatbelt plus the prelaunch hard-link check described above. Linux is unsupported and fails closed before command approval/launch; real Linux validation is Not run and no Linux isolation is claimed. |
 | AC7 — S1–S6 | Deterministic fixture test actually inspects, runs failing tests, approves/applies a correction and reruns to pass, asserting failure feedback and unchanged tests/user files. Actual local-model trials exercise the same flow with recorded approvals; alternate selection and unsupported models have deterministic tests. Setup, hardware, versions, exact tags/digests and outcomes are recorded here and in JSON. | Pass on both recorded models; observations are not a general success-rate guarantee. |
 | AC8 — Truthful evidence | Runtime-owned ledger and separate model prose; `tests/agent.rs` and `tests/cli.rs` test unsupported success claims, all six outcome statuses and queued unrun work. `src/runtime_tests.rs` injects cancellation immediately before/after atomic commit, at spawn ownership, cleanup and completed-command return. Executed flags, exit codes/output, hashes, modified files and ledger survive. Real CLI SIGINT tests cover committed edits and running commands. | Pass. Completed work remains recorded; no automatic rollback or further unapproved action. |
@@ -470,20 +428,20 @@ counts. The historical Python suite's assertions are represented as follows:
 
 - **`qwen3-coder:30b`**: local Q4_K_M, 30.5B parameters, digest
   `06c1097efce0431c2045fe7b2e5108366e43bee1b4603a7aded8f21689e90bca`.
-  [Rust raw record](rust-qwen3-coder-trials.json): **3 attempts, 3 successes,
+  [Rust raw record](https://github.com/takahirox/cognix/blob/1ac1c447d1efa192fd7f2db63c9b2b7629b33bfa/docs/rust-qwen3-coder-trials.json): **3 attempts, 3 successes,
   0 failures** on the final source. Every attempt inspected the fixture, observed
   an approved failing test, committed an approved `main.py` patch, and reran the
   approved check to pass. Elapsed seconds: 11.742, 4.751, 4.746, including startup
   probe (and model loading where needed).
 - **`qwen3.8:27b`**: local Q4_K_M, 27.3B parameters, digest
   `aaee06c39dcf2437cde036998d960e1fc1494b8191be7cc9657d01e509097813`.
-  [Rust target raw record](rust-qwen3.8-trials.json): **3 attempts, 3 successes,
+  [Rust target raw record](https://github.com/takahirox/cognix/blob/1ac1c447d1efa192fd7f2db63c9b2b7629b33bfa/docs/rust-qwen3.8-trials.json): **3 attempts, 3 successes,
   0 failures** on the final source. Every attempt inspected the fixture, observed
   an approved failing test, committed an approved `main.py` patch and reran the
   approved check to pass. Elapsed seconds: 41.988, 42.193, 42.463, including the
   startup probe.
 
-Each successful trial requires final-answer termination, only `main.py` in the
+Each of those trials required final-answer termination, only `main.py` in the
 modified-file ledger, a recorded failed check followed by a final passed check,
 and byte-for-byte unchanged tests. Initial failures remain failed in the ledger;
 model text does not change them. Two earlier development batches per tag also
@@ -521,9 +479,8 @@ and handler-restoration race.
 
 Seatbelt is a deprecated macOS facility; failure to launch it never retries
 without isolation. Verification that needs child processes, dependency downloads
-or project writes remains outside the documented policy. ACLs/xattrs are not
-copied by atomic patch replacement, as in the baseline; ordinary source-file
-mode bits and unrelated contents are preserved. A concurrent hostile process
+or project writes remains outside the documented policy. For current metadata handling, see
+[executor checks](patch-planning.md#executor-handoff). A concurrent hostile process
 running as the same OS user remains outside the file-tool isolation boundary.
 
 Optional Linux sandbox validation and DeepSeek/comparative performance studies:

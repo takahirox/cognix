@@ -4,6 +4,7 @@ use super::{
 };
 use crate::commands::proxy::Destination;
 use std::{
+    io::Write,
     net::{TcpListener, TcpStream},
     process::{Command, Stdio},
     sync::{Arc, Mutex},

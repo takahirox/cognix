@@ -1,4 +1,4 @@
-//! Read-only v2 preparation. Execution lives in a separate child module.
+//! Read-only patch preparation. Execution lives in a separate child module.
 #[path = "patch_executor.rs"]
 mod executor;
 use super::{Runtime, hash, openat};
@@ -46,6 +46,11 @@ pub(crate) struct PatchError {
     pub reason: Reason,
     pub location: String,
     pub detail: String,
+}
+impl std::fmt::Display for PatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", quoted(&self.location), self.detail)
+    }
 }
 type Result<T> = std::result::Result<T, PatchError>;
 fn error(reason: Reason, location: &str, detail: impl std::fmt::Display) -> PatchError {
@@ -193,6 +198,15 @@ fn folded(path: &str) -> String {
         .nfd()
         .collect()
 }
+pub(crate) fn source_path(args: &Value) -> Result<&str> {
+    let path = args["path"]
+        .as_str()
+        .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
+        .ok_or_else(|| error(Reason::Shape, "$", "Expected only a string path"))?;
+    validate_path(path)?;
+    Ok(path)
+}
+
 pub(super) fn validate_path(path: &str) -> Result<()> {
     if path.len() > 4096 || path.split('/').count() > 32 {
         return Err(error(
@@ -419,7 +433,7 @@ impl Fingerprint {
         self == *before
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReadEvidence {
     state: Fingerprint,
     sha256: String,
@@ -431,7 +445,7 @@ impl ReadEvidence {
     }
     pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
         // An internal observation needs both file identity and metadata.
-        // A raced or failed descriptor capture leaves v2 evidence unavailable.
+        // A raced or failed descriptor capture leaves read evidence unavailable.
         let state = Fingerprint::new(m);
         let metadata = (|| {
             let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok()?;
@@ -556,7 +570,7 @@ impl Effect {
                         || runtime
                             .task_history
                             .as_ref()
-                            .is_some_and(|task| task.protect_completed_patches))
+                            .is_some_and(|task| task.protect_denied_updates))
                     && same(&self.path, path)
                     && self.original.as_ref().is_some_and(|before| {
                         edited(before, edits, &self.path).is_ok_and(|after| {
@@ -598,7 +612,7 @@ impl PatchPlan {
         escape(&self.inspect().to_string())
     }
     pub(crate) fn preview(&self) -> String {
-        let mut out = format!("v2 patch plan {} (not authorization)\n", self.digest());
+        let mut out = format!("Patch plan {} (not authorization)\n", self.digest());
         for dir in &self.new_directories {
             out.push_str(&format!(
                 "mkdir {} (0700 subject to umask; change {})\n",
@@ -813,13 +827,6 @@ impl<'a> Inspection<'a> {
                     "Read this source in-session at the supplied hash",
                 )
             })?;
-        if self.runtime.seen.get(path).map(String::as_str) != Some(digest) {
-            return Err(error(
-                Reason::ReadRequired,
-                path,
-                "Read evidence has been invalidated",
-            ));
-        }
         let (parent, _) = self.parent(path, false, change)?;
         creation_feasible(&parent, path)?; // replacement/unlink needs writable searchable parent
         let name = path.rsplit('/').next().unwrap();
@@ -963,10 +970,10 @@ const PLAN_CONSTRAINTS: &[&str] = &[
 
 impl Runtime {
     /// Read-only preparation. A returned plan grants no authority.
-    pub(crate) fn prepare_v2(&self, intent: &PatchIntent) -> Result<PatchPlan> {
-        self.prepare_v2_checked(intent, || {})
+    pub(crate) fn prepare_patch(&self, intent: &PatchIntent) -> Result<PatchPlan> {
+        self.prepare_patch_checked(intent, || {})
     }
-    fn prepare_v2_checked(
+    fn prepare_patch_checked(
         &self,
         intent: &PatchIntent,
         between_inspections: impl FnOnce(),
@@ -1111,7 +1118,7 @@ fn entry_exists(parent: &File, name: &str, location: &str) -> Result<bool> {
 
 // Compare names for replay prevention only. Look up both names after any
 // replacement, since publishing a patch changes the inode.
-pub(super) fn same_entry(parent: &File, a: &str, b: &str) -> bool {
+fn same_entry(parent: &File, a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -1139,7 +1146,7 @@ fn same_absent_name(_parent: &File, a: &str, b: &str) -> bool {
     a == b
 }
 
-// A denied v2 creation can have missing parents. All absent components
+// A denied creation can have missing parents. All absent components
 // inherit the name comparison rules of the nearest existing directory.
 pub(super) fn same_planned_path(root: &File, left: &[&str], right: &[&str]) -> Option<bool> {
     if left.len() != right.len() {

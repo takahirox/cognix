@@ -27,6 +27,34 @@ struct Args {
     output: PathBuf,
 }
 
+// The planner lists every operation before the bounded, untrusted diff.
+// Require a known target on every operation and refuse directory creation.
+fn fixture_patch(preview: &str) -> bool {
+    let Some((summary, _)) = preview.split_once("\nContent diffs (") else {
+        return false;
+    };
+    let mut lines = summary.lines();
+    if !lines
+        .next()
+        .is_some_and(|line| line.starts_with("Patch plan "))
+    {
+        return false;
+    }
+    let mut count = 0;
+    for line in lines.filter(|line| !line.starts_with("  ")) {
+        let Some(operation) = line.strip_prefix(&format!("{count}: ")) else {
+            return false;
+        };
+        if !operation.starts_with("update \"main.py\" (")
+            && !operation.starts_with("add \"test_division_edges.py\" (")
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count > 0
+}
+
 fn verified_division(events: &[Value], check_argv: &Value) -> bool {
     let committed_edit =
         |event: &Value| event["tool"] == "apply_patch" && event["result"]["executed"] == true;
@@ -140,10 +168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut runtime = Runtime::new(
             temp.path(),
             Box::new(move |kind, preview| {
-                let approved = kind == "command"
-                    || (kind == "patch"
-                        && (preview.starts_with("--- main.py\n+++ main.py\n")
-                            || preview.starts_with("Create \"test_division_edges.py\" (")));
+                let approved = kind == "command" || (kind == "patch" && fixture_patch(preview));
                 decisions
                     .borrow_mut()
                     .push(json!({"kind":kind,"preview":preview,"approved":approved}));
@@ -170,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut agent = Agent::new(provider, runtime);
                 agent.context_budget = 32768;
                 agent.activity = Box::new(move |s| println!("Trial {attempt}: {s}"));
-                let report = agent.run("List the project with ls and read main.py and test_main.py with cat. Run the allowed unittest command before any edits to reproduce the error. Fix divide(a, 0) to return None and preserve the existing tests. Create test_division_edges.py with one additional unittest that asserts divide(6, -2) == -3. Rerun the unittest command and report the actual test results.").await;
+                let report = agent.run("List the project with ls and read main.py with read_patch_source and test_main.py with cat. Run the allowed unittest command before any edits to reproduce the error. Fix divide(a, 0) to return None and preserve the existing tests. Create test_division_edges.py with one additional unittest that asserts divide(6, -2) == -3. Rerun the unittest command and report the actual test results.").await;
                 let success = report["status"] == "final_answer"
                     && report["modified_files"] == json!(["main.py", "test_division_edges.py"])
                     && verified_division(report["events"].as_array().unwrap(), &json!(check))
@@ -204,6 +229,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_approval_checks_every_target_in_the_real_preview() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("main.py"), "before").unwrap();
+        let mut runtime = Runtime::new(
+            project.path(),
+            Box::new(|kind, preview| {
+                assert_eq!(kind, "patch");
+                fixture_patch(preview)
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        let read = runtime.execute("read_patch_source", json!({"path":"main.py"}));
+        let patch = |path: &str| {
+            json!({"version":2,"changes":[
+                {"op":"update","path":"main.py","sha256":read["sha256"],"edits":[{"old_text":"before","new_text":"after"}]},
+                {"op":"add","path":path,"content":"test"}
+            ]})
+        };
+        for path in ["unrelated", "nested/file", "test_division_edges.py\" ("] {
+            assert_eq!(
+                runtime.execute("apply_patch", patch(path))["status"],
+                "denied"
+            );
+        }
+        assert_eq!(
+            runtime.execute("apply_patch", patch("test_division_edges.py"))["status"],
+            "ok"
+        );
+    }
 
     #[test]
     fn unittest_evidence_must_surround_committed_edits() {

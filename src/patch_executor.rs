@@ -17,7 +17,7 @@ impl PatchError {
             _ => ("failed", "invalid_arguments"),
         };
         let mut result = json!({"status":status,"reason":reason,"executed":false,
-            "error":format!("{}: {}",quoted(&self.location),self.detail).chars().take(1000).collect::<String>()});
+            "error":self.to_string().chars().take(1000).collect::<String>()});
         if matches!(
             self.reason,
             Reason::Path | Reason::UnsupportedMetadata | Reason::Replay
@@ -81,7 +81,7 @@ fn supported(metadata: &MetadataObservation) -> bool {
 impl Runtime {
     pub(in crate::runtime) fn plan_batch(&self, args: &Value) -> Result<(PatchPlan, ActionPlan)> {
         let intent = PatchIntent::parse(args.to_string().as_bytes())?;
-        let plan = self.prepare_v2(&intent)?;
+        let plan = self.prepare_patch(&intent)?;
         // A shared parent can be requested by any add or move. Only a plan
         // that would create it again repeats the committed mkdir.
         if let Some(task) = &self.task_history {
@@ -157,7 +157,6 @@ impl Runtime {
                             .any(|v| v == "source_unlinked")
                     {
                         let source = &plan.operations[i].path;
-                        batch.runtime.seen.remove(source);
                         batch.runtime.patch_reads.remove(source);
                         change["move_incomplete"] = json!(true);
                     }
@@ -647,14 +646,9 @@ impl Batch<'_> {
             let before = self.source(parent, op)?;
             self.check_cancel()?;
             self.runtime
-                .publish_update(
-                    temp,
-                    path,
-                    &target,
-                    &before,
-                    |staged| staged.matches(&checked),
-                    |entry| inspect_metadata(&entry.file, &entry.info) == metadata,
-                )
+                .publish_update(temp, path, &target, &before, &checked, |entry| {
+                    inspect_metadata(&entry.file, &entry.info) == metadata
+                })
                 .map_err(|e| {
                     if e == crate::runtime::STALE_PATCH {
                         stale(path)

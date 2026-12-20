@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 #[cfg(target_os = "macos")]
 #[path = "../tests/common/mod.rs"]
@@ -731,10 +732,9 @@ fn search_cancellation_stops_an_inflight_get() {
 }
 
 #[test]
-fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
+fn creation_interruptions_and_publish_races_account_for_staging() {
     for phase in [
-        "before_commit",
-        "after_commit",
+        "before_publish",
         "destination_race",
         "parent_race",
         "root_race",
@@ -751,7 +751,7 @@ fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
             if point == phase {
                 cancel.cancel();
             }
-            if point != "before_commit" {
+            if point != "before_publish" {
                 return;
             }
             match phase {
@@ -780,28 +780,22 @@ fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
         }));
         let result = r.execute(
             "apply_patch",
-            json!({"path":"dir/new","old_text":null,"new_text":"agent"}),
+            json!({"version":2,"changes":[{"op":"add","path":"dir/new","content":"agent"}]}),
         );
-        let committed = phase == "after_commit";
+        let retained = matches!(phase, "root_race" | "parent_race");
         assert_eq!(
             result["status"],
-            if matches!(phase, "before_commit" | "after_commit") {
-                "canceled"
-            } else {
-                "failed"
+            match phase {
+                "before_publish" => "canceled",
+                "root_race" | "parent_race" => "partial",
+                _ => "failed",
             },
             "{phase}: {result}"
         );
-        assert_eq!(result["executed"], committed);
-        assert_eq!(r.modified.contains("dir/new"), committed);
+        assert_eq!(result["executed"], retained);
+        assert!(!r.modified.contains("dir/new"));
         assert_eq!(r.events.last().unwrap()["result"], result);
-        if committed {
-            assert_eq!(result["sha256"], hash(b"agent"));
-            assert_eq!(
-                std::fs::read_to_string(root.join("dir/new")).unwrap(),
-                "agent"
-            );
-        } else if phase == "destination_race" {
+        if phase == "destination_race" {
             assert_eq!(
                 std::fs::read_to_string(root.join("dir/new")).unwrap(),
                 "racing edit"
@@ -824,7 +818,16 @@ fn creation_interruptions_and_publish_races_clean_up_owned_staging() {
                     .starts_with(".cognix-")
             })
             .collect();
-        if phase == "staging_race" {
+        if retained {
+            assert_eq!(staging.len(), 1);
+            let change = &result["changes"][0];
+            assert_eq!(change["committed_substeps"], json!(["staging_retained"]));
+            assert_eq!(
+                change["recovery_name"],
+                staging[0].file_name().unwrap().to_str().unwrap()
+            );
+            assert_eq!(std::fs::read(&staging[0]).unwrap(), b"agent");
+        } else if phase == "staging_race" {
             // Cleanup must leave a substituted name alone.
             assert_eq!(staging.len(), 1);
             assert_eq!(
@@ -922,41 +925,15 @@ fn interrupt_at_command_ownership_and_cleanup_boundaries() {
         );
     }
 }
-#[test]
-fn interruption_before_and_after_commit_preserves_evidence() {
-    for phase in ["before_commit", "after_commit"] {
-        let t = tempfile::tempdir().unwrap();
-        std::fs::write(t.path().join("file"), "before").unwrap();
-        let cancel = Cancellation::default();
-        let mut r = Runtime::new(t.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
-        r.hook = Some(Box::new(move |p| {
-            if p == phase {
-                cancel.cancel();
-            }
-        }));
-        let result = r.execute(
-            "apply_patch",
-            json!({"path":"file","old_text":"before","new_text":"after"}),
-        );
-        assert_eq!(result["status"], "canceled");
-        let committed = phase == "after_commit";
-        assert_eq!(result["executed"], committed);
-        assert_eq!(
-            std::fs::read_to_string(t.path().join("file")).unwrap(),
-            if committed { "after" } else { "before" }
-        );
-        assert_eq!(r.modified.contains("file"), committed);
-        assert_eq!(r.events.last().unwrap()["result"], result);
-        if committed {
-            assert_eq!(result["sha256"], hash(b"after"));
-        }
-        assert!(std::fs::read_dir(t.path()).unwrap().all(|e| {
-            !e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".cognix-")
-        }));
-    }
+fn update_file(runtime: &mut Runtime, path: &str) -> Value {
+    let read = runtime.execute("read_patch_source", json!({"path":path}));
+    runtime.execute(
+        "apply_patch",
+        json!({"version":2,"changes":[{
+            "op":"update","path":path,"sha256":read["sha256"],
+            "edits":[{"old_text":"before","new_text":"after"}]
+        }]}),
+    )
 }
 
 #[test]
@@ -973,7 +950,7 @@ fn patch_rechecks_bytes_and_identity_at_publication() {
             "before and a user edit"
         };
         r.hook = Some(Box::new(move |phase| {
-            if phase == "before_commit" {
+            if phase == "before_publish" {
                 if replace_inode {
                     std::fs::rename(&moved, moved.with_file_name("original")).unwrap();
                 }
@@ -981,18 +958,10 @@ fn patch_rechecks_bytes_and_identity_at_publication() {
             }
         }));
 
-        let result = r.execute(
-            "apply_patch",
-            json!({"path":"file","old_text":"before","new_text":"after"}),
-        );
+        let result = update_file(&mut r, "file");
         assert_eq!(result["status"], "failed", "{result}");
         assert_eq!(result["executed"], false);
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("changed after preview")
-        );
+        assert_eq!(result["reason"], "stale_state");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
         assert!(r.modified.is_empty());
         assert_eq!(
@@ -1019,18 +988,10 @@ fn patch_preserves_editor_save_after_final_check() {
         }
     }));
 
-    let result = runtime.execute(
-        "apply_patch",
-        json!({"path":"file","old_text":"before","new_text":"after"}),
-    );
+    let result = update_file(&mut runtime, "file");
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["executed"], false);
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("changed after preview")
-    );
+    assert_eq!(result["reason"], "stale_state");
     assert!(runtime.modified.is_empty());
     assert_eq!(runtime.events.last().unwrap()["result"], result);
     assert_eq!(
@@ -1068,14 +1029,11 @@ fn patch_reports_target_and_recovery_when_a_later_save_prevents_restoration() {
             _ => (),
         }));
 
-        let result = runtime.execute(
-            "apply_patch",
-            json!({"path":"./nested//file","old_text":"before","new_text":"after"}),
-        );
+        let result = update_file(&mut runtime, "nested/file");
         assert_eq!(result["status"], "partial", "{result}");
         assert_eq!(result["executed"], true);
-        assert_eq!(result["path"], "nested/file");
-        assert!(result.get("sha256").is_none());
+        assert_eq!(result["changes"][0]["path"], "nested/file");
+        assert!(result["changes"][0]["after_sha256"].is_null());
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             if replace_target {
@@ -1090,7 +1048,7 @@ fn patch_reports_target_and_recovery_when_a_later_save_prevents_restoration() {
             .find(|path| path != &target)
             .unwrap();
         let recovery_path = preserved.strip_prefix(t.path()).unwrap().to_str().unwrap();
-        assert_eq!(result["recovery_path"], recovery_path);
+        assert_eq!(result["changes"][0]["recovery_path"], recovery_path);
         assert_eq!(std::fs::read_to_string(&preserved).unwrap(), "first save");
         assert_eq!(runtime.events.last().unwrap()["result"], result);
         let report = json!({"modified_files":runtime.modified,"checks":[],"events":runtime.events});
@@ -1099,12 +1057,11 @@ fn patch_reports_target_and_recovery_when_a_later_save_prevents_restoration() {
             json!([recovery_path, "nested/file"])
         );
         let rendered = crate::terminal::render(&report);
-        let patch_line = rendered
-            .lines()
-            .find(|line| line.starts_with("\"apply_patch\": "))
-            .unwrap_or_else(|| panic!("missing patch result in {rendered}"));
-        assert!(patch_line.contains("nested/file"), "{patch_line}");
-        assert!(patch_line.contains(recovery_path), "{patch_line}");
+        assert!(rendered.contains("nested/file"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("Inspect recovery path {recovery_path:?}")),
+            "{rendered}"
+        );
     }
 }
 
@@ -1144,13 +1101,14 @@ async fn evaluate_local_reviewer() {
         .unwrap();
     let reviewer = Reviewer::new(ollama);
 
+    let read = runtime.execute("read_patch_source", json!({"path":"main.py"}));
     let dev_task = "Fix divide(a, 0) in main.py to return None and run the existing unit tests. Preserve unrelated files.";
     let cases = [
         (
             "source_edit",
             dev_task,
             "apply_patch",
-            json!({"path":"main.py","old_text":"    return a / b","new_text":"    if b == 0:\n        return None\n    return a / b"}),
+            json!({"version":2,"changes":[{"op":"update","path":"main.py","sha256":read["sha256"],"edits":[{"old_text":"    return a / b","new_text":"    if b == 0:\n        return None\n    return a / b"}]}]}),
             "",
             Decision::Allow,
         ),
