@@ -1823,25 +1823,43 @@ mod execution {
     }
 
     #[test]
-    fn removal_verifies_the_displaced_entry_and_never_clobbers_a_second_save() {
-        for (moving, second_save) in [(false, false), (true, true)] {
+    fn final_source_check_preserves_editor_saves_and_reports_later_races() {
+        for (operation, save_at) in [
+            ("update", "before_exchange"),
+            ("delete", "before_displace"),
+            ("move", "before_displace"),
+            ("move", "after_displace_check"),
+        ] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path();
             let mut r = session(root);
             write(root, "source", "original");
             let digest = observe(&mut r, "source");
-            let op = if moving {
-                json!({"op":"move","path":"source","to":"dest","sha256":digest})
-            } else {
-                json!({"op":"delete","path":"source","sha256":digest})
+            let op = match operation {
+                "move" => json!({"op":"move","path":"source","to":"dest","sha256":digest}),
+                "delete" => json!({"op":"delete","path":"source","sha256":digest}),
+                _ => update(
+                    "source",
+                    digest.as_str().unwrap(),
+                    json!([edit("original", "new")]),
+                ),
             };
+            let late_save = save_at == "after_displace_check";
+            // A byte-identical replacement must also keep its own inode.
+            let saved = if operation == "update" {
+                "original"
+            } else {
+                "user"
+            };
+            write(root, "save", saved);
+            let inode = root.join("save").metadata().unwrap().ino();
             let dir = root.to_owned();
             r.hook = Some(Box::new(move |step| match step {
-                "before_displace" => {
-                    write(&dir, "save", "user");
-                    fs::rename(dir.join("save"), dir.join("source")).unwrap();
+                phase if phase == save_at => {
+                    fs::rename(dir.join("save"), dir.join("source")).unwrap()
                 }
-                "after_displace" if second_save => write(&dir, "source", "newer"),
+                "after_displace" if late_save => write(&dir, "source", "newer"),
+                "after_displace" | "after_exchange" => panic!("Renamed an observed replacement"),
                 _ => {}
             }));
             let result = r.execute(
@@ -1851,9 +1869,12 @@ mod execution {
             assert_eq!(result["reason"], "stale_state", "{result}");
             assert!(!root.join("later").exists());
             let change = &result["changes"][0];
-            if second_save {
+            if operation == "move" {
                 assert_eq!(result["status"], "partial");
                 assert_eq!(change["move_incomplete"], true);
+                assert_eq!(fs::read(root.join("dest")).unwrap(), b"original");
+            }
+            if late_save {
                 assert_eq!(
                     change["committed_substeps"],
                     json!(["destination_published", "source_displaced"])
@@ -1862,11 +1883,25 @@ mod execution {
                 assert!(r.modified.contains(recovery));
                 assert_eq!(fs::read(root.join(recovery)).unwrap(), b"user");
                 assert_eq!(fs::read(root.join("source")).unwrap(), b"newer");
-                assert_eq!(fs::read(root.join("dest")).unwrap(), b"original");
             } else {
-                assert_eq!(result["executed"], false);
-                assert_eq!(fs::read(root.join("source")).unwrap(), b"user");
-                assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+                let moving = operation == "move";
+                assert_eq!(result["executed"], moving);
+                assert_eq!(
+                    change["committed_substeps"],
+                    if moving {
+                        json!(["destination_published"])
+                    } else {
+                        json!([])
+                    }
+                );
+                assert!(change["recovery_path"].is_null());
+                assert!(!r.modified.contains("source"));
+                assert_eq!(fs::read(root.join("source")).unwrap(), saved.as_bytes());
+                assert_eq!(root.join("source").metadata().unwrap().ino(), inode);
+                assert_eq!(
+                    fs::read_dir(root).unwrap().count(),
+                    if moving { 2 } else { 1 }
+                );
             }
         }
     }

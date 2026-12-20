@@ -374,10 +374,10 @@ impl Batch<'_> {
             preserve: true,
         };
         self.before("before_displace")?;
-        // Pin a possible last-moment editor save separately from the approved
-        // source. It can be restored, but never unlinked as approved content.
-        let at_displacement = Runtime::read(&parent, split(path).1).map_err(|_| stale(path))?;
-        self.check_cancel()?;
+        // Reject an observed save before moving anything. The entry can still
+        // change between this check and the rename, so verify it again below.
+        let at_displacement = self.source(&parent, op)?;
+        self.before("after_displace_check")?;
         if !self.runtime.patch_parent_unchanged(path, &parent) {
             return Err(stale(path));
         }

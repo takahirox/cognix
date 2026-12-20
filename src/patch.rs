@@ -740,8 +740,7 @@ impl<'a> Inspection<'a> {
             }
             prefix.push_str(component);
             if !missing {
-                let entry = lookup(&fd, component, path)?;
-                if entry.is_some() {
+                if entry_exists(&fd, component, path)? {
                     fd = openat(&fd, component, libc::O_RDONLY | libc::O_DIRECTORY, 0)
                         .map_err(|e| traversal_error(path, e))?;
                     let state = Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?);
@@ -818,8 +817,9 @@ impl<'a> Inspection<'a> {
         let (parent, _) = self.parent(path, false, change)?;
         creation_feasible(&parent, path)?; // replacement/unlink needs writable searchable parent
         let name = path.rsplit('/').next().unwrap();
-        lookup(&parent, name, path)?
-            .ok_or_else(|| error(Reason::StaleState, path, "Source disappeared"))?;
+        if !entry_exists(&parent, name, path)? {
+            return Err(error(Reason::StaleState, path, "Source disappeared"));
+        }
         let file = openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
             .map_err(|e| traversal_error(path, e))?;
         let m = file.metadata().map_err(|e| io(path, e))?;
@@ -883,12 +883,8 @@ impl<'a> Inspection<'a> {
     fn destination(&mut self, path: &str, change: usize) -> Result<()> {
         let (fd, missing) = self.parent(path, true, change)?;
         if !missing {
-            if lookup(&fd, path.rsplit('/').next().unwrap(), path)?.is_some() {
-                return Err(error(
-                    Reason::Conflict,
-                    path,
-                    "Destination must be absent (including dangling symlinks)",
-                ));
+            if entry_exists(&fd, path.rsplit('/').next().unwrap(), path)? {
+                return Err(error(Reason::Conflict, path, "Destination must be absent"));
             }
             creation_feasible(&fd, path)?;
         }
@@ -1075,10 +1071,23 @@ impl Runtime {
     }
 }
 
-// Inspect actual names as well as fstatat identity. This catches canonical/case
+// Inspect actual names as well as the no-follow type. This catches canonical/case
 // aliases on the host volume, and conservatively refuses them on sensitive ones.
-fn lookup(parent: &File, name: &str, location: &str) -> Result<Option<Identity>> {
+fn entry_exists(parent: &File, name: &str, location: &str) -> Result<bool> {
     let names = directory_names(parent, location)?;
+    let component = CString::new(name).map_err(|e| io(location, e))?;
+    let exists = match super::entry_mode(parent, &component) {
+        Ok(libc::S_IFLNK) => {
+            return Err(error(
+                Reason::Path,
+                location,
+                "Project paths cannot follow symlinks",
+            ));
+        }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io(location, e)),
+    };
     let wanted = folded(name);
     for actual in names {
         if folded(&actual) == wanted && actual != name {
@@ -1091,7 +1100,7 @@ fn lookup(parent: &File, name: &str, location: &str) -> Result<Option<Identity>>
             ));
         }
     }
-    component_identity(parent, name, location)
+    Ok(exists)
 }
 
 // Compare names for replay prevention only. Look up both names after any

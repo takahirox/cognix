@@ -1896,6 +1896,46 @@ async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_call
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn v2_destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
+    use cognix::runtime::{PatchMode, hash};
+    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
+    let add = |path| patch(json!({"op":"add","path":path,"content":"new"}));
+    for (destination, target) in [
+        (add("link"), "missing"),
+        (
+            patch(json!({"op":"move","path":"file","to":"link","sha256":hash(b"content")})),
+            "file",
+        ),
+    ] {
+        let (root, mut agent) = setup(vec![
+            calls(vec![
+                add("file"),
+                call("read_patch_source", json!({"path":"file"})),
+                destination,
+                add("blocked"),
+            ]),
+            answer("Unexpected continuation"),
+        ]);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
+        let report = agent.run("Edit files. Stop on denial.").await;
+        let events = &report["events"];
+        assert_eq!(events[0]["result"]["status"], "failed", "{report}");
+        assert_ne!(events[0]["result"]["policy_refusal"], true);
+        assert_eq!(events[1]["result"]["status"], "ok");
+        assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
+        assert_eq!(events[2]["result"]["executed"], false);
+        assert_eq!(events[3]["result"]["status"], "not_run");
+        assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+        assert_eq!(fs::read_link(link).unwrap(), std::path::Path::new(target));
+        assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content");
+        assert!(!root.path().join("blocked").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn patch_sessions_reject_other_contract_and_recover_from_stale_observations() {
     use cognix::runtime::{PatchMode, hash};
     let (root, mut v1) = setup(vec![
