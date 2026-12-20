@@ -567,10 +567,14 @@ impl Batch<'_> {
             let before = self.source(parent, op)?;
             self.check_cancel()?;
             self.runtime
-                .publish_update(temp, path, &target, &before, |displaced| {
-                    inspect_metadata(&displaced.file, &displaced.info)
-                        == op.before.as_ref().unwrap().metadata
-                })
+                .publish_update(
+                    temp,
+                    path,
+                    &target,
+                    &before,
+                    |staged| staged.matches(&checked),
+                    |entry| inspect_metadata(&entry.file, &entry.info) == metadata,
+                )
                 .map_err(|e| {
                     if e == crate::runtime::STALE_PATCH {
                         stale(path)
@@ -579,6 +583,9 @@ impl Batch<'_> {
                     }
                 })?
         };
+        if matches!(publication, PatchPublication::Canceled) {
+            return Err(error(Reason::Canceled, "patch", "Canceled"));
+        }
         self.runtime.record_file_change(path);
         if matches!(publication, PatchPublication::RecoveryRequired) {
             committed(change, "exchange_requires_recovery");

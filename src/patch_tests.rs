@@ -2106,26 +2106,72 @@ mod execution {
     }
 
     #[test]
+    fn canceling_before_exchange_leaves_the_update_uncommitted() {
+        for boundary in ["before_exchange", "after_exchange_check"] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            write(root, "file", "old");
+            let inode = root.join("file").metadata().unwrap().ino();
+            let mut r = session(root);
+            let digest = observe(&mut r, "file");
+            let cancel = r.cancel.clone();
+            r.hook = Some(Box::new(move |step| {
+                if step == boundary {
+                    cancel.cancel();
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    update("file",digest.as_str().unwrap(),json!([edit("old","new")])),
+                    add("later","never")
+                ]}),
+            );
+            assert_eq!(result["status"], "canceled", "{boundary} {result}");
+            assert_eq!(result["executed"], false, "{boundary} {result}");
+            let change = &result["changes"][0];
+            assert_eq!(change["status"], "canceled");
+            assert_eq!(change["reason"], "canceled");
+            assert_eq!(change["executed"], false);
+            assert_eq!(change["committed_substeps"], json!([]));
+            assert!(change["after_sha256"].is_null());
+            assert_eq!(result["changes"][1]["status"], "not_run");
+            assert!(r.modified.is_empty());
+            assert_eq!(fs::read(root.join("file")).unwrap(), b"old");
+            assert_eq!(root.join("file").metadata().unwrap().ino(), inode);
+            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn changed_staging_and_concurrent_update_are_never_published_or_cleaned_as_ours() {
-        for race in ["staging", "in_place", "update", "after_exchange"] {
+        for (boundary, race) in [
+            ("before_publish", "staging"),
+            ("before_publish", "in_place"),
+            ("before_exchange", "staging"),
+            ("before_exchange", "in_place"),
+            ("before_publish", "update"),
+            ("after_exchange", "update"),
+        ] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path().to_owned();
             write(&root, "file", "old");
+            let inode = root.join("file").metadata().unwrap().ino();
             let mut r = session(&root);
             let digest = observe(&mut r, "file");
             let dir = root.clone();
             r.hook = Some(Box::new(move |step| {
-                if step == "before_publish" && matches!(race, "staging" | "in_place") {
+                if step != boundary {
+                    return;
+                }
+                if race == "update" {
+                    write(&dir, "file", "user");
+                } else {
                     let tmp = staging_path(&dir);
                     if race == "staging" {
                         fs::rename(&tmp, dir.join("original")).unwrap();
                     }
                     fs::write(tmp, "alt").unwrap();
-                }
-                if (step == "before_publish" && race == "update")
-                    || (step == "after_exchange" && race == "after_exchange")
-                {
-                    write(&dir, "file", "user");
                 }
             }));
             let result = r.execute(
@@ -2136,8 +2182,15 @@ mod execution {
             );
             assert_eq!(result["reason"], "stale_state", "{result}");
             if matches!(race, "staging" | "in_place") {
-                assert_eq!(fs::read(root.join("file")).unwrap(), b"old");
+                assert_eq!(
+                    fs::read(root.join("file")).unwrap(),
+                    b"old",
+                    "{boundary} {race} {result}"
+                );
+                assert_eq!(root.join("file").metadata().unwrap().ino(), inode);
+                assert!(!r.modified.contains("file"));
                 let change = &result["changes"][0];
+                assert!(change["after_sha256"].is_null());
                 let path = change["recovery_path"]
                     .as_str()
                     .unwrap_or_else(|| panic!("{result}"));
@@ -2146,11 +2199,14 @@ mod execution {
                 if race == "in_place" {
                     assert_eq!(result["status"], "partial");
                     assert_eq!(change["committed_substeps"], json!(["staging_retained"]));
+                } else {
+                    assert_eq!(result["executed"], false);
+                    assert_eq!(change["committed_substeps"], json!([]));
                 }
             } else {
                 assert_eq!(fs::read(root.join("file")).unwrap(), b"user");
             }
-            if race == "after_exchange" {
+            if boundary == "after_exchange" {
                 assert_eq!(result["status"], "partial");
                 let path = result["changes"][0]["recovery_path"].as_str().unwrap();
                 assert_eq!(fs::read(root.join(path)).unwrap(), b"old");
