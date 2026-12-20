@@ -1404,6 +1404,48 @@ mod execution {
     }
 
     #[test]
+    fn partial_batch_blocks_reread_update_but_allows_the_remaining_add() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        write(root, "file", "x a c");
+        let mut r = session(root);
+        r.begin_task(false);
+        let addition = add("dir/item", "text");
+        let batch = |digest: &Value, change: Value| {
+            json!({"version":2,"changes":[
+                update("file", digest.as_str().unwrap(), json!([change])), addition
+            ]})
+        };
+        let original = observe(&mut r, "file");
+        r.fail_patch_step = Some("before_mkdir");
+        let partial = r.execute("apply_patch", batch(&original, edit("a", "ab")));
+        assert_eq!(partial["status"], "partial", "{partial}");
+        assert_eq!(
+            partial["changes"][0]["committed_substeps"],
+            json!(["replaced"])
+        );
+        r.fail_patch_step = None;
+
+        // Both spans still match after the replacement and would produce "x abb c".
+        let fresh = observe(&mut r, "file");
+        assert_eq!(fresh, hash(b"x ab c"));
+        let approvals = r.human_decisions.len();
+        for change in [edit("a", "ab"), edit("x a", "x ab")] {
+            let retry = r.execute("apply_patch", batch(&fresh, change));
+            assert_eq!(retry["status"], "not_run", "{retry}");
+            assert_eq!(retry["executed"], false);
+        }
+        assert_eq!(r.human_decisions.len(), approvals);
+        assert!(!root.join("dir").exists());
+
+        let remaining = r.execute("apply_patch", json!({"version":2,"changes":[addition]}));
+        assert_eq!(remaining["status"], "ok", "{remaining}");
+        assert_eq!(r.human_decisions.len(), approvals + 1);
+        assert_eq!(fs::read(root.join("dir/item")).unwrap(), b"text");
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"x ab c");
+    }
+
+    #[test]
     fn add_can_finish_after_only_mkdir_with_fresh_approval() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
