@@ -12,6 +12,27 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Local servers and tests with outbound access (Issue #77)
+
+Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, Homebrew Node.js
+26.12.1 and npm 11.20.0. The [combined tests](../src/outbound_tests.rs)
+run real workspace-write jobs under Seatbelt. Test-only destination mappings
+route approved names to loopback fixtures. A disposable CA signs the HTTPS
+fixture certificate. No public API, registry or model is needed.
+
+| Criterion | Result |
+| --- | --- |
+| AC1 | Pass. The npm child served the verified page. A separate npm test used IPv4 and IPv6 loopback clients and a public HTTP destination. The [local sandbox checks](../tests/local_dev.rs) still blocked direct external TCP, serve-mode local clients, other ports, native binds and unauthorized file access. |
+| AC2 | Pass. With argv alone, the server used Node `fetch` and `https.get` inside the probe handler. The correct certificate passed and a mismatched hostname failed. The test runner used `http.get` through the proxy. A local-only npm launch initially requested registry access. Disabling the npm update notifier removed that prompt. |
+| AC3 | Pass. A command grant required fresh review on the next invocation. Approved session grants for a proxy and fixed relay were reused without new destination prompts. Conflict checks identified the supplied options and the incompatible transport. |
+| AC4 | Pass. The automatic reviewer fixture received the parent local rule with the destination. A manual refusal, configured denial and protected Ollama port caused no upstream lookups. The server returned HTTP 200 with its fallback body and separate refusal evidence. Stop on denial canceled the job. |
+| AC5 | Pass. A pending decision waited for the server to start and record its single probe before returning. Cancellation during review stopped the server and proxy, released the port and recorded the interrupted decision. |
+
+The locked all-target suite passed 308 tests. The separate local Ollama
+reviewer evaluation remained ignored. See the
+[usage examples](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
+The optional public API trial was not run. No post-merge checks are required.
+
 ## Homebrew runtime reads (Issue #66)
 
 Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, source tree
