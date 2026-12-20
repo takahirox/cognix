@@ -2,8 +2,8 @@
 
 This guide describes the Cognix runtime tools. The
 [tool architecture decision](tool-architecture.md) records the earlier design
-and future work. The [v2 planner and executor](patch-planning.md) share the runtime approval
-and reporting path with the default single-file tool.
+and future work. Every session and library caller uses the same
+[patch planner and executor](patch-planning.md).
 
 The supported implementation is the Rust `cognix` Cargo package. `src/agent.rs`
 owns the reusable in-memory conversation and bounded loop; `provider.rs` defines
@@ -22,9 +22,9 @@ Cargo.lock pins dependency versions. See the README for build/check commands.
 
 After validating the arguments and checking operation-specific preconditions,
 `runtime.rs` constructs a private `ActionPlan` from `action.rs`. It holds an
-immutable diff, bounded creation preview, or exact command argv. Preparing a
-preview performs no writes. The terminal sanitizes the display and requires
-a submitted `y` for each action. Blank input, EOF, and other answers deny it.
+immutable patch preview or exact command argv. Preparing a
+preview performs no writes. When prompted, the user reviews a sanitized
+preview and submits `y` to approve the action. Blank input, EOF, and other answers deny it.
 Cancellation takes precedence over the response.
 
 After approval, each backend checks its boundary again before executing. File
@@ -56,66 +56,32 @@ Model failures are actionable errors, with no automatic fallback to another tag.
 The adapter rejects known cloud-backed tags/metadata. Use a trusted local server;
 a server lying about its configuration is outside the client trust boundary.
 
-The default session advertises the following tools, subject to search availability.
+Every session advertises the following tools, subject to search availability.
 
 | Tool | Required arguments | Behavior |
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
-| `apply_patch` | `path`, `old_text`, `new_text` | Preview and approve a single-file update or creation. `old_text: null` selects creation. |
+| `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
+| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, deletes or unchanged-content moves for one approval. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
-Updates require a unique exact `old_text` match, including overlapping
-occurrences when testing uniqueness. Empty `old_text` matches only an empty
-existing file. Cognix snapshots the source internally and preserves bytes
-outside the matched span. The source and result must be UTF-8 without NULs,
-each at most 65,536 bytes. No-op updates are rejected. An atomic same-directory
-replacement preserves ordinary mode bits. Extended attributes and ACLs are
-not copied. Use this patch interface on ordinary source files.
+### File edits
 
-For creation, `new_text` holds the complete file, up to the same byte limit.
-Empty content is allowed. The destination's parent must already exist.
-File deletion, moves, multi-file patches, and directory creation are unsupported.
+The [patch contract](tool-architecture.md#format-choice) uses the same array
+for a single change and a batch. Additions supply complete content, including
+empty text. Adds and moves create missing parents and refuse to overwrite
+destinations. Each update uses one to sixteen exact, unique, non-overlapping
+spans in the original file. Each source and result must be UTF-8 without NULs
+and fit in 64 KiB. The combined result limit is 256 KiB.
 
-An update preview shows a diff and exact replacement. A creation preview
-shows the destination, byte count, and additions, with up to 8,192 escaped
-characters of content. Truncation and empty content are marked explicitly.
-The event ledger records the full arguments.
-
-After approval and immediately before publication, Cognix rechecks the root
-and parent identities, the update's original bytes and file fingerprint, or
-the creation's expected absence. Staging uses descriptor-relative
-`openat(O_CREAT | O_EXCL | O_NOFOLLOW)`. Content is written and synced before
-publication. Updates atomically exchange the staged and destination files,
-then verify the displaced file before committing. A concurrent save causes a
-conflict and is restored when possible. If a further change prevents safe
-restoration, Cognix reports where to find the preserved entry. Creations use
-exclusive `linkat`, which refuses a concurrently created destination. A new
-file has mode 0600, subject to umask. Staging cleanup checks inode ownership.
-
-Success returns `status: "ok"`, `executed: true`, normalized `path`, `sha256`,
-and `bytes`. The hash is result evidence. Denial, failure, or cancellation before
-commit returns `executed: false`. If interrupted after commit, the
-modified path and hash remain recorded with `executed: true` and
-`status: "canceled"`.
-
-### Experimental v2 sessions
-
-On macOS, `--patch-mode v2` adds a non-executing compatibility probe after
-the ordinary tool check. It sends the actual closed schema under a probe name
-and expects one specific nested add. A mismatched answer or HTTP 400/422
-schema rejection selects v1 before constructing the agent. Cancellation,
-usage limits and transport failures remain errors. A successful probe tests
-one response and cannot establish general model reliability.
-
-V2 replaces the v1 signature with
-[`apply_patch(version, changes)`](tool-architecture.md#format-choice) and adds
-`read_patch_source(path)`. The latter is a bounded no-follow project read
+Before updating, moving or deleting a file, call `read_patch_source(path)`
+and copy its SHA-256 into that change. This bounded no-follow project read is
 exempt from approval, returning UTF-8 content and SHA-256 while retaining
 identity and metadata evidence in memory. Command output cannot establish
 this evidence. The planner validates every change before the runtime offers
 one immutable plan for review. `--full-patch-plan` includes its full escaped
 serialization in manual previews. Auto reviews receive the exact plan.
-Full-access sessions still require confirmation for v2 batches.
+Full-access sessions still require confirmation for patches.
 
 The [executor](patch-planning.md#executor-handoff) commits sequentially.
 Each result carries an ordered `changes` list with `committed_substeps`,
@@ -548,8 +514,8 @@ history. The agent keeps call IDs across compaction and rejects the entire
 batch before execution if an ID repeats within the batch or session. For
 calls without a provider ID, it generates one from the model step and call
 position. A new complete proposal can repeat a command under the same rules
-as before compaction. During recovery, Cognix also blocks equivalent
-completed patches for the rest of the task because the original span may
+as before compaction. Cognix blocks equivalent completed patch operations
+for the rest of the task because the original span may
 still match after an edit.
 
 ### Continuing after a refusal
@@ -622,10 +588,9 @@ control flow is never unwound by SIGINT, including command spawn/cleanup,
 patch exchange and verification, and creation's atomic publish/bookkeeping.
 Cancellation checks stop new actions
 while ownership and evidence updates complete. A launched command is killed
-and reaped and remains recorded as executed. An
-approved patch or creation already committed at interruption remains in modified
-files with
-`executed: true` and a canceled result; cancellation does not undo approved edits.
+and reaped and remains recorded as executed. A patch interrupted after a
+visible change retains `executed: true` and the committed substeps. If work
+remains, the result is `partial` with a cancellation reason.
 Approval prompts keep their normal immediate Ctrl-C behavior.
 
 The runtime's ledger determines modified files, exact checks, execution flags,

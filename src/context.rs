@@ -281,7 +281,6 @@ fn compact(message: &Value) -> Option<Value> {
                     let Some(args) = call.pointer_mut("/function/arguments") else {
                         continue;
                     };
-                    compact_patch_text(args);
                     if let Some(changes) = args.get_mut("changes").and_then(Value::as_array_mut) {
                         for change in changes {
                             compact_patch_text(change);

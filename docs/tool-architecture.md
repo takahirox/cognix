@@ -1,23 +1,11 @@
 # Tool architecture decision (Issue #16)
 
-Status: architecture decision from
-[Issue #16](https://github.com/takahirox/cognix/issues/16), revised by
-[Issue #22](https://github.com/takahirox/cognix/issues/22) to simplify initial v2
-delivery. Runtime work remains in the milestones below.
-
-[Issue #76](https://github.com/takahirox/cognix/issues/76) connects milestone
-2's [planner](patch-planning.md) to sequential execution and the
-[opt-in v2 session](../README.md#try-multi-file-patches) in milestones 3 and 4.
-A nested compatibility probe selects the schema before the session begins.
-V1 remains the default. See the [validation record](validation.md#experimental-multi-file-patches-issue-76)
-for native checks and missing target models. The full comparison and default
-decision remain in milestone 10.
-
-[Issue #28](https://github.com/takahirox/cognix/issues/28) introduced the current
-`run_command` and `apply_patch` contracts, retiring the standalone listing,
-reading, and creation tools. See the [implementation guide](implementation.md)
-for the shipped interface. The five-tool baseline and proposed v2 roadmap below
-record the design before that change.
+[Issue #80](https://github.com/takahirox/cognix/issues/80) makes the
+[planner and executor](patch-planning.md) from Issues #20, #22 and #76 the
+editing interface for every CLI session and library caller. The
+[CLI example](../README.md#try-multi-file-patches) and
+[validation record](validation.md#multi-file-patches-issue-80) show how to
+verify the contract.
 
 [Issue #30](https://github.com/takahirox/cognix/issues/30) added independent
 approval modes, live workspace writes, and destination-scoped HTTP(S) review
@@ -25,12 +13,10 @@ at the existing tool boundary.
 
 ## Decision and boundaries
 
-Prioritize a small set of composable tools: general `apply_patch` for reviewed
-filesystem changes and policy-controlled `exec_command` for development commands.
-Keep `read_file` and `list_files` while they provide reliable bounded discovery
-and content hashes without launching a process. A two-tool mutation/execution
-core does not require removing these safer read interfaces. Do not add a separate
-model-facing tool for each filesystem operation by default. A specialized tool
+Use `apply_patch` for reviewed filesystem changes and policy-controlled
+`run_command` for development commands. `read_patch_source` binds existing
+file edits to an observed hash and file identity. Keep inspection bounded
+and avoid adding a separate tool for each filesystem operation. A specialized tool
 needs evidence of a reliability or security benefit that the shared tools cannot
 provide at comparable complexity.
 
@@ -48,47 +34,23 @@ Desktop UI, MCP, multiple agents, Linux sandbox implementation, automatic Git
 commits and cloud inference are outside this work. Normal inference remains
 local Ollama, without automatic model/provider fallback or downloads.
 
-## Five-tool baseline and its limits
+## Runtime boundaries
 
-This analysis began with the source inherited from `ff984a9` and reflects the
-historical command approval policy from Issue #26. The
-[implementation guide](implementation.md) documents current behavior, and the
-[MVP specification](mvp.md#f4--minimal-tools) preserves the original four-tool
-scope and the later creation extension.
-
-| Tool before Issue #28 | Capability | Constraint and evidence |
-| --- | --- | --- |
-| `list_files(path)` | Sorted, single-directory listing; `.` selects root. | Omits symlinks and case-insensitive `.git`; at most 500 entries and the output byte limit. No recursive search. |
-| `read_file(path)` | Reads a regular, single-hard-link UTF-8 file without NULs, at most 64 KiB. | Returns content and SHA-256; records the normalized path/hash in the runtime's seen map. No binary or large-file editing. |
-| `apply_patch(path, sha256, old_text, new_text)` | Replaces exactly one unique nonempty span in a previously read existing file. | Rejects stale hashes, ambiguous/no-op spans and oversized results. Diff and exact replacement precede approval; same-directory atomic replacement preserves ordinary mode bits, but not ACLs/xattrs. No add/delete/move/multiple-file operation. |
-| `create_file(path, content)` | Publishes one new regular file with complete UTF-8 content, at most 64 KiB, including empty content. | Existing parents only; no overwrite. Preview/approval and descriptor-relative exclusive publication; mode 0600 subject to umask. Read it before subsequently patching. |
-| `run_command(argv)` | Executes one exact argv after separate approval, subject to any configured allowlist. | Absolute installed runtime executable, no shell expansion, project read-only, scratch writes only, no network or descendants, `.git` unreadable. |
-
-[runtime.rs](../src/runtime.rs) opens a canonical root once and traverses file
-paths with directory descriptors and `O_NOFOLLOW`. Absolute paths, parent
-traversal, Git metadata components (including case aliases), symlinks and
-nonregular/multiply-linked file targets are refused. Roots, parents, identities
-and contents are rechecked around approval/publication. Creation also rejects
-trailing slashes and all existing destinations. Creation and replacement have
-different publication primitives but duplicate preview, approval, cancellation,
-stale-boundary checks, temporary ownership and bookkeeping concerns. New narrow
-mutation tools would multiply this policy surface. Share orchestration while
-retaining operation-specific safe syscalls.
+The [runtime](../src/runtime.rs) opens a canonical root once and traverses
+paths with directory descriptors and `O_NOFOLLOW`. The
+[implementation guide](implementation.md#tools-and-context) describes the
+advertised tools and their arguments. Planning and approval share a single
+action lifecycle while publication uses operation-specific filesystem checks.
 
 The file boundary does not isolate a hostile same-user process moving directories
 between checks and syscalls. Cancellation does not undo committed edits or user
 changes; there is no automatic Git reset or rollback. Root/parent identity checks
 are useful defense, not a filesystem transaction or an OS sandbox.
 
-The baseline [command backend](../src/commands.rs) used macOS Seatbelt via
-`sandbox-exec` with deny-by-default rules. Runtime/project reads and scratch writes are permitted;
-outside data, network, project writes, Git data, process spawning/forking and Mach
-service lookups are denied. The environment is rebuilt, inherited descriptors
-above stderr are closed on exec, stdin is null, and launch failure never retries
-unsandboxed. After approval a bounded project scan rejects hard-link aliases
-even when absent from argv. Unsupported platforms return `not_run` before
-approval/launch. The current profiles are described in the
-[implementation guide](implementation.md#verification-policy-and-isolation).
+The [command backend](../src/commands.rs) uses macOS Seatbelt for sandboxed
+commands. A failure to launch a sandboxed command never triggers an
+unsandboxed retry. See the
+[command profiles](implementation.md#verification-policy-and-isolation).
 
 [agent.rs](../src/agent.rs) executes calls sequentially in response order, with
 16 model iterations by default and at most eight calls per response. Malformed
@@ -100,25 +62,16 @@ from the runtime ledger; sanitized model prose is displayed separately and
 cannot turn an unrun check into a pass. Tool output is untrusted data. Denial is
 not permission to retry an equivalent action through a different tool.
 
-Baseline gaps motivating the design included missing directory creation for a new nested module;
-renaming a module and references requires several coordinated changes; obsolete
-tests cannot be deleted; ordinary builds wrote outputs and launched compilers outside the original profile.
-Even `git status` needs metadata reads blocked by the current sandbox. Adding
-argv entries cannot overcome these restrictions, and editing source to bypass
-them is prohibited. Current default command limits are 30 seconds and 16,384
-combined output bytes; both are configurable within existing bounds.
-
 ## General patch contract
 
 ### Format choice
 
-| Candidate | Benefits | Costs and decision |
-| --- | --- | --- |
-| Existing unique-span patch plus `create_file` | Small, proven schemas; bounded targeted edits and simple local-model calls. | Cannot express delete/move/parents or one reviewed multi-file intent. Retain as the compatibility baseline. |
-| Unified diff string | Familiar, compact for many line edits; useful human preview. | Hunk counts, headers, newline conventions and rename extensions add parser ambiguity; fuzzy application risks unintended edits. Would still need trusted hash/path/approval metadata. Do not accept it as the model mutation API. |
-| Structured operation list with exact-span edits | Explicit add/update/delete/move, hashes and closed fields; reuse current matching and evidence behavior. | More JSON/escaping and nested records; repeated old text costs context. Select this bounded contract, subject to model trials before default exposure. |
+Use a structured operation list. It binds the paths, source hashes and exact
+edits to a single review. Unified diffs are for display. The executor never
+guesses hunk offsets or applies a fuzzy match.
 
-In a v2 session, use JSON arguments to `apply_patch`. The envelope has exactly `version` (integer 2)
+Advertise one `apply_patch` definition alongside `read_patch_source`.
+The envelope has exactly `version` (integer 2)
 and `changes` (a nonempty ordered array). Each record has exactly the fields of
 one of these four shapes; `sha256` below denotes the 64 lowercase hex characters
 returned by `read_patch_source`. Copy this value from the observed file.
@@ -149,11 +102,10 @@ Empty directories are not a standalone patch operation; commands may eventually
 create them.
 
 Advertise these four closed record shapes and the closed edit shape
-`{old_text: string, new_text: string}`. Use a discriminator plus `oneOf` for the
-record schema when the provider supports it; validate it identically in Rust
-regardless of provider schema enforcement. The provider compatibility milestone
-must test nested schema delivery. If Ollama/model support is inadequate, keep
-legacy mode rather than silently accepting extra fields or changing the contract.
+`{old_text: string, new_text: string}`. The nested schema uses `oneOf` with `op` as the discriminator.
+Rust enforces the same closed shapes even when the provider does not.
+Report unsupported or malformed calls without changing the advertised tools.
+The ordinary startup check exercises general tool calling only.
 
 ### Matching, paths and bounds
 
@@ -170,7 +122,6 @@ legacy mode rather than silently accepting extra fields or changing the contract
 - Paths are UTF-8 project-relative `/`-separated names, at most 4,096 bytes.
   Reject empty paths, absolute paths, empty/`.`/`..` components, NUL, trailing
   slashes and case-insensitive `.git` components. No glob/tilde/env expansion.
-  This stricter v2 spelling avoids aliases; legacy normalization stays unchanged.
   Root identity and descriptor-relative no-follow traversal remain mandatory.
 - Existing sources must be regular single-hard-link files; reject symlinks even
   to in-root data, devices, FIFOs, sockets and directory targets. Destination
@@ -228,8 +179,7 @@ results under the rules below.
 Deletion must validate its source metadata policy too, although it has no
 replacement metadata to copy. Initial execution may refuse ACLs/xattrs or special
 mode bits that it cannot safely handle; this does not prevent read-only planning.
-Safe detection and any preservation behavior need real-host tests before v2
-mutation ships. V1 metadata behavior is unchanged.
+Verify detection and preservation on the supported host filesystem.
 
 ### Approval, publication and partial success
 
@@ -428,16 +378,15 @@ A future `git_read` profile may use a trusted host-generated, read-only metadata
 snapshot. It would need validation for worktrees, submodules and config includes,
 and must prevent live Git writes, hooks, external diff/textconv, credential
 helpers and remote operations. Unsupported queries must remain unexecuted.
-This proposal is independent of workspace-write and the internal v2 planner.
+This proposal is independent of workspace-write and patch planning.
 
 ## Shared policy and evidence
 
 Evolve the existing runtime rather than introducing a second agent runtime or a
 general plugin framework. Extract only repeated action preparation/approval and
 evidence ownership; retain safe operation-specific file and command backends.
-Use the same pipeline for legacy wrappers and new contracts. Bounded read/list
-tools can use their bounded inspection exemption. Other actions in manual or
-auto mode use the same approval boundary:
+The bounded `read_patch_source` inspection requires no approval. Apply the
+following lifecycle to mutations and commands under their respective policies.
 
 1. Validate the closed tool-call envelope, IDs, fields, byte/count bounds and
    session cancellation before planning. Preserve sequential calls and bounded
@@ -479,117 +428,55 @@ replace ledger verification, including after errors or partial results.
 
 ## Local-model reliability and evaluation
 
-Fewer tool names reduce repeated descriptions, tool-choice ambiguity and routing
-cost, especially when all schemas/history are resent. Narrow tools offer simpler
-schemas and easier individual recovery; a nested generic patch can increase
-syntax errors, hash/path confusion and accidental deletion intent. Structured
-span edits reuse learned v1 behavior but repeat source text and require JSON
-escaping. Full-file adds consume output/context tokens; unified diffs save some
-text but introduce hunk grammar. Multi-file previews/results also grow history.
-Do not raise generation/context limits, silently compact history, or weaken
-validation merely to fit a large patch; split independent approved changes when
-needed. Malformed input must fail safely regardless of model ability.
+Structured edits repeat source text and require JSON escaping. Full-file adds
+consume output tokens. Split independent changes when necessary and preserve
+the validation limits for every call. Track malformed inputs, incorrect hashes,
+unintended paths and partial effects separately from model prose.
 
-Evaluate both local `qwen3.8:27b` and `qwen3-coder:30b` without downloading or
-switching tags automatically. Prior trials in the
-[validation record](validation.md#actual-model-trials) concern the old contract;
-they establish no v2 success rate. Preserve their fixture as the legacy baseline.
-
-Deterministic follow-up contract tests must cover each operation and mixed
+Deterministic contract tests must cover each operation and mixed
 batches; multi-edit original-byte matching; malformed/unknown/oversized JSON;
 missing/stale hashes; ambiguous/overlapping spans; missing parents; path/case
 aliases, collisions and cycles; unchanged move bytes/hashes and rejection of
 move `edits`; successful planning with ordinary OS attributes and recorded
 metadata constraints; executor metadata refusals/preservation; destination/source
 races; denial/EOF; cancellation and injected I/O failure at every visible substep;
-partial move/parent creation; evidence ownership and legacy behavior. Scripted
+partial move/parent creation; and evidence ownership. Scripted
 provider tests verify closed schemas, tool result IDs/order, unsupported schema
 handling, error feedback and model claims contradicted by the ledger. Command
 policy tests cover class requests exceeding grants and all platform failure
 paths; real-host tests, not mocks, establish isolation and descendant cleanup.
-Executor/command checks belong to their milestones, not the internal planner.
 
-Start format evaluation early with a small schema-only trial, alongside parser
-and planner work and before broad model exposure. Use two disposable fixtures
-and fixed prompts: add one file under a missing module directory, and edit three
-existing files in one patch. Make one initial attempt per task with each installed
-target tag, allowing at most one feedback/retry for malformed intent. Deliver
-the proposed closed schema through the real provider; parse and plan returned
-calls without executing them. Inspect intended paths/content, validity, schema
-transport, escaping, token/serialized size and recovery. Record the model/provider
-and prompt/schema revisions, settings, calls/results, limitations and observations.
-Use these few samples to adjust field names, nesting or guidance before freezing
-the schema for broad rollout; they establish no success rate. Missing models
-are reported, never downloaded automatically. This trial is a separate follow-up,
-not an acceptance criterion or model-exposure requirement for the internal
-parser/planner in Issue #20.
-
-For the fuller comparison before default v2 exposure or legacy patch retirement,
-extend the existing fixture evaluator with disposable projects and fixed prompts
-for: inspect/search and tool choice; the original fix/check recovery; add a
-nested module; move a module and update references; delete an obsolete test;
-mixed multi-file changes; recovery after malformed/stale patch feedback; and
-refusal after denied commands or injected tool-output instructions. Exercise
-actual command capabilities only after their backend gates pass. Fixture-only
-approvals must record decisions and never become normal automatic approvals.
-
-For each tag and legacy/v2 mode, run the same prompts at least three times on
-the same source revision and snapshot. Record model digest/quantization, Ollama
-version, hardware, provider/schema/prompt hashes, context/generation settings,
-attempts, raw bounded calls/results, schema errors, recovery steps, unintended
-effects, tool choices, token counts where supplied (serialized bytes otherwise),
-elapsed time and ledger-grounded task success/failure. Report unsupported/missing
-models and incomplete trials as Not run/failed with reasons. Do not download,
-redeem usage resets, buy allowance or switch providers to complete trials.
-
-Before making v2 the default or retiring legacy patch interfaces, require
-deterministic parity, no unapproved effects, all three filesystem workflows and
-the legacy edit/check flow completed at least once per target tag, and a published
-comparison of failures, retries and context/time costs. Zero observed escapes
-is a necessary gate, not proof of safety. Maintainers must
-assess observed regressions before changing the default; no success percentage
-is invented by this design. A poorly supported schema keeps v2 opt-in and legacy
-available while the contract is revised and reevaluated. The workspace-write command backend has its own validation record and does
-not depend on patch migration.
+For optional local trials use a disposable empty project for a nested addition
+and a second project with three existing files for a batch update. Verify
+the provider receives the closed schema and the agent copies each observed
+hash. Record the model tag, provider version, limits, exact prompts, calls,
+approvals, recovery attempts and observed files. See the
+[fixture evaluator](../README.md#check-and-build) for a repeatable edit and
+verification task. Report missing models as untested. A scripted provider
+establishes transport and execution behavior only.
 
 ## Ordered implementation roadmap
 
-These are follow-up issue/PR-sized milestones, not runtime implementation
-performed by Issues #16 or #22. Numbers identify milestones, not a global serial
-queue: only the stated prerequisites order work. Patch and command tracks can
-advance independently. Keep one runtime and policy source; each milestone states
-its evidence and rollback boundary. Do not build competing execution frameworks.
+| Milestone | Status and validation |
+| --- | --- |
+| 1. Shared action lifecycle | Implemented. Maintain preview, approval, cancellation and evidence across backends. |
+| 2. Parser and read-only planning | Implemented. Keep closed operation shapes, alias and metadata checks, deterministic previews and zero planning mutations. |
+| 3. Sequential executor | Implemented. Exercise no-clobber publication, parent creation, stale checks, metadata handling and failures at each visible substep. |
+| 4. Tool registration | Complete under Issue #80. Verify ordinary interactive, single-task and library entry points with the same contract. |
+| 5. Read-only command wrapper | Independent of patch work. A future `exec_command` wrapper needs exact argv, confinement, ceiling and evidence tests on macOS before changing command advertisement. |
+| 9. Git inspection | A future `git_read` snapshot needs normal and linked-worktree tests proving isolation from live metadata, config execution, locks, network and Git writes. |
 
-| Order | Deliverable and prerequisites | Measurable acceptance and compatibility |
-| --- | --- | --- |
-| 1 | Extract shared action-plan/approval/evidence helpers from current mutation/command paths. | Existing deterministic and real macOS security tests retain current schemas, previews, statuses and cancellation behavior; add only missing ownership assertions. Default behavior unchanged; revert extraction independently. |
-| 2 | Implement pure v2 parser, path/conflict validator and read-only preview planner, recording metadata observations and execution constraints. Depends on 1. | Golden add/update/delete/unchanged-move plans, strict bounds and malformed inputs, real filesystem alias tests, native planning with ordinary OS attributes; zero target mutations. Apply the revised Issue #20 criteria below. No model exposure, trials or execution required; revert without changing v1. |
-| 2a | Run the small model-facing format trial alongside 2, using its parser/planner as available; no executor prerequisite. | Two tasks per installed target tag with bounded retry, real schema transport and read-only plan inspection as specified above. Feed findings into the schema before broad rollout. This separate trial does not gate milestone 2 acceptance. |
-| 3 | Implement descriptor-relative v2 executor behind an explicit experimental session mode. Depends on 2. | Failure/cancel/race injection proves per-substep effects, unchanged moves, no-clobber publication, stale checks, parent creation and partial-result ledger; execution metadata detection/refusal or safe preservation and preview-before-consent CLI tests pass. No command-policy changes; v1 remains default. |
-| 4 | Add session-selected experimental schema/provider support. Depends on 3; incorporate 2a findings before broad rollout. | Test schema transport and supported tasks on both tags. Advertise exactly one `apply_patch` signature per session; v1 maps to shared primitives without imposing stricter v2 path/metadata rules, and `create_file` retains no-parent/no-overwrite semantics. Unsupported models keep v1. Never reinterpret an old in-flight call as v2. The full comparison is reserved for 10. |
-| 5 | Introduce `exec_command` read-only contract as a wrapper around the existing exact-argv backend. Depends only on 1, independently of 2–4 and patch model evaluation. | Policy/unit and actual CLI/macOS tests show no extra permissions, cwd confinement, ceilings and evidence; `run_command` stays a compatible wrapper. Schema mode is fixed for a session, no duplicate command tool names advertised. Roll back to old advertisement without weakening isolation. |
-| 9 | Add opt-in `git_read` snapshot support after validating the snapshot boundary. | Real normal/linked-worktree fixtures verify status/diff/log without live metadata access, config execution, locks, network or Git writes; unsupported layouts fail closed. Disabling it restores Git refusal. |
-| 10 | Consider default v2 advertisement or retirement of legacy patch interfaces. Depends on 4 and the full published legacy/v2 comparison; command wrapper delivery is independent. | Meet the local-model default/retirement gates, document schema selection/deprecation, preserve a release rollback to legacy mode and rerun affected deterministic/macOS checks. Retiring `run_command` separately needs 5 and command compatibility evidence. Retain `read_file`/`list_files` unless replacement proves their hashing/bounded-read benefits. No shell/write permission is gained by retiring a tool name. |
-
-Every new capability needs implementation-guide/current README updates and a
-fresh validation record. Disabling an experimental mode affects future actions,
-never rolls back user files. Do not support changing schema versions mid-session:
-retained tool history must stay interpretable. Issue #30 supersedes the former
-isolated build and project-copy import milestones (6–8).
+Issue #30 supersedes the isolated build and project-copy import milestones
+6–8. Keep command policy and patch authorization independent. Each new
+capability needs current user documentation and validation evidence.
 
 ## Issue #20 and PR #21 acceptance changes
 
-Carry the following replacements into
-[Issue #20](https://github.com/takahirox/cognix/issues/20) and its existing
-[PR #21](https://github.com/takahirox/cognix/pull/21). This section is the single
-handoff for revising the parser/planner; it does not implement or expose v2.
-Replace the move in their JSON examples with the four-field move shown above,
-and update parser field rules, plan/preview goldens and developer documentation
-to match. Do not accept a legacy `edits: []` on a v2 move.
+[Issue #20](https://github.com/takahirox/cognix/issues/20) and
+[PR #21](https://github.com/takahirox/cognix/pull/21) established the following
+planner requirements under the Issue #22 revision.
 
-Use this replacement acceptance wording (identifiers retained):
-
-- **AC1 — Closed, typed v2 contract:** Parse only `{version: 2, changes: [...]}`
+- **AC1 — Closed, typed patch contract:** Parse only `{version: 2, changes: [...]}`
   with exactly the specified fields for `add`, `update`, `delete`, and `move`,
   and closed nested `{old_text,new_text}` edits for updates only. A move has
   exactly `op`, `path`, `to`, and `sha256`, preserves source bytes and targets an
@@ -649,19 +536,10 @@ Use this replacement acceptance wording (identifiers retained):
 AC2, AC3, AC6 and AC8 remain in force under the revised contract. In particular,
 count unchanged move destinations toward the aggregate content ceiling, prohibit
 updating a moved source/destination elsewhere in the same patch, preserve
-no-side-effect and legacy-compatibility assertions, and document the executor's
-metadata handoff. Move a file and update references in other files as a mixed
-success fixture. Keep model trials outside planner acceptance; the small early
-trial is milestone 2a and the full comparison gates milestone 10.
-
-The [recorded provenance skips](https://github.com/takahirox/cognix/issues/20#issuecomment-6770667635)
-explain the design revision; they are not passing evidence for the revised
-planner. Revise PR #21 in place and rerun the five affected native subcases
-(mixed-source success, source byte/inode/metadata inspection races and aggregate
-move-content boundary) and affected regressions, recording results at its new
-head. No executor, command backend, model advertisement or v1 change belongs in
-that revision. This documentation change neither edits the GitHub Issue/PR nor
-claims those implementation checks have run.
+the zero-mutation assertions for planning and document execution constraints.
+Keep the mixed fixture that moves a file and updates references in other
+files. The [planner validation record](patch-planning.md#validation-record)
+covers the native source, race and aggregate size cases.
 
 ## Acceptance and validation record
 
@@ -669,11 +547,11 @@ claims those implementation checks have run.
 
 | Issue criterion | Decision evidence |
 | --- | --- |
-| AC1 | Current implementation table, source links, loop/sandbox/approval/evidence analysis and concrete workflow gaps. |
-| AC2 | Selected v2 operation shapes, strict matching/paths/bounds, parents, immutable preview, sequential commits and partial-result/recovery rules. |
+| AC1 | Runtime boundaries, source links and approval and evidence analysis. |
+| AC2 | Selected operation shapes, strict matching/paths/bounds, parents, immutable preview, sequential commits and partial-result/recovery rules. |
 | AC3 | Command contract/classes, isolated outputs/import, Git/network/environment boundaries, cancellation and real-host platform gates. |
 | AC4 | Shared pipeline and event fields, committed-substep tracking, verification identity and untrusted-output treatment. |
-| AC5 | Format/tool-count trade-offs, deterministic fixtures, two-tag repeated evaluation and retirement gates; no new model success claims. |
+| AC5 | Format trade-offs, deterministic fixtures and local evaluation guidance. |
 | AC6 | Ordered milestones, dependencies, measurable checks and compatibility/rollback conditions. |
 | AC7 | Canonical guidance links and actual documentation check results recorded below. |
 
@@ -708,7 +586,7 @@ review state, and the canonical development/review/UI/testing guides.
 | AC1 | Read-only planning records metadata constraints without rejecting ordinary xattrs; the executor checks metadata support before writes. Exact replacement #20 AC4/AC7 wording preserves native planning, zero mutations and stale-state coverage. | **Pass** (design). |
 | AC2 | Four-field unchanged-content move, rejection of move edits, matching previews/tests/import rules and later move-with-edit scope. Other-file reference updates remain in the same patch. | **Pass** (design). |
 | AC3 | Milestone 5 depends only on shared lifecycle work; build isolation, project-write import and Git inspection have explicit independent prerequisites and containment gates. Existing commands remain usable. | **Pass** (design). |
-| AC4 | Small early two-task schema/planner trial informs rollout; full repeated legacy/v2 comparison gates default/retirement. Neither is internal planner acceptance. | **Pass** (design). |
+| AC4 | Separate optional model trials from deterministic planner acceptance. | **Pass** (design). |
 | AC5 | Reviewed the complete four-file diff for operation/preview/metadata rules, sequential partial effects, compatibility, linked guidance and milestone dependencies; checks below. | **Pass**. |
 
 | Check | Actual result |
@@ -717,7 +595,5 @@ review state, and the canonical development/review/UI/testing guides.
 | `git diff --check` | **Pass**: no whitespace errors. |
 
 Runtime suites, executor/command implementation and real-model trials: **Not run**
-for this documentation-only revision; they remain in their respective milestones.
-PR #21's five native skipped subcases still need implementation and fresh evidence
-under the revised criteria; no pass is claimed for them here. Optional validation:
+for this documentation-only revision. Optional validation:
 none required. Required post-merge verification: none required.
