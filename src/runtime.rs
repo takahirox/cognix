@@ -282,6 +282,50 @@ enum PatchPublication {
     RecoveryRequired,
 }
 
+enum RenameMode {
+    Exchange,
+    Exclusive,
+}
+
+fn rename_entry(
+    parent: &File,
+    from: &CString,
+    to: &CString,
+    mode: RenameMode,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let (rename, flag) = (
+        libc::renameatx_np,
+        match mode {
+            RenameMode::Exchange => libc::RENAME_SWAP,
+            RenameMode::Exclusive => libc::RENAME_EXCL,
+        },
+    );
+    #[cfg(target_os = "linux")]
+    let (rename, flag) = (
+        libc::renameat2,
+        match mode {
+            RenameMode::Exchange => libc::RENAME_EXCHANGE,
+            RenameMode::Exclusive => libc::RENAME_NOREPLACE,
+        },
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let fd = parent.as_raw_fd();
+        // SAFETY: both names are NUL-terminated and relative to a live directory fd.
+        if unsafe { rename(fd, from.as_ptr(), fd, to.as_ptr(), flag) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("Atomic patch rename is unavailable for {to:?}"),
+    ))
+}
+
 // Own both the inode and its staging name so cleanup can check identity.
 struct StagedFile<'a> {
     parent: &'a File,
@@ -290,13 +334,17 @@ struct StagedFile<'a> {
     preserve: bool,
 }
 impl<'a> StagedFile<'a> {
-    fn create(parent: &'a File, kind: &str) -> Result<(String, Self), String> {
+    fn staging_name(kind: &str) -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let staging = format!(
+        format!(
             ".cognix-{kind}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        )
+    }
+
+    fn create(parent: &'a File, kind: &str) -> Result<(String, Self), String> {
+        let staging = Self::staging_name(kind);
         let file = openat(
             parent,
             &staging,
@@ -375,26 +423,7 @@ impl<'a> StagedFile<'a> {
     }
 
     fn exchange(&self, target: &CString) -> std::io::Result<()> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            let fd = self.parent.as_raw_fd();
-            #[cfg(target_os = "macos")]
-            let (rename, flag) = (libc::renameatx_np, libc::RENAME_SWAP);
-            #[cfg(target_os = "linux")]
-            let (rename, flag) = (libc::renameat2, libc::RENAME_EXCHANGE);
-            // SAFETY: both names are NUL-terminated and relative to a live directory fd.
-            let result = unsafe { rename(fd, self.name.as_ptr(), fd, target.as_ptr(), flag) };
-            if result == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            format!("Atomic patch update is unavailable for {target:?}"),
-        ))
+        rename_entry(self.parent, &self.name, target, RenameMode::Exchange)
     }
 }
 impl Drop for StagedFile<'_> {
