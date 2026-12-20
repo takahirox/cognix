@@ -422,13 +422,9 @@ impl Drop for Registry {
     }
 }
 
-#[tokio::test]
-async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
-    use crate::provider::Ollama;
+fn tls_registry(root: &std::path::Path) -> (Registry, String) {
     use std::io::BufRead;
-    let dir = tempfile::tempdir().unwrap();
     let private = tempfile::tempdir().unwrap();
-    let root = dir.path();
     let cert = root.join("ca.pem");
     for args in [
         "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -keyout ca.key -subj /CN=Fixture -addext basicConstraints=critical,CA:TRUE -out ca.pem",
@@ -502,13 +498,11 @@ server.serve_forever()
         .next()
         .unwrap()
         .unwrap();
-    std::fs::write(root.join(".npmrc"),"registry=https://registry.test/\ncafile=ca.pem\naudit=false\nfetch-retries=0\nupdate-notifier=false\n").unwrap();
-    std::fs::write(root.join("package.json"),r#"{"name":"fixture","version":"1.0.0","dependencies":{"widget":"1.0.0"},"scripts":{"build":"node build.js"}}"#).unwrap();
-    std::fs::write(
-        root.join("build.js"),
-        "require('fs').writeFileSync('answer',String(require('widget')))",
-    )
-    .unwrap();
+    (server, format!("127.0.0.1:{port}"))
+}
+
+fn auto_approving_runtime(root: &std::path::Path) -> (Runtime, Server) {
+    use crate::provider::Ollama;
     let reviewer = Server::new(|_, _| {
         Reply::json(
             json!({"done":true,"message":{"role":"assistant","content":r#"{"decision":"allow","reason":"fixture"}"#}}),
@@ -530,9 +524,26 @@ server.serve_forever()
         )
         .unwrap(),
     ));
+    (rt, reviewer)
+}
+
+#[tokio::test]
+async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cert = root.join("ca.pem");
+    let (_server, addr) = tls_registry(root);
+    std::fs::write(root.join(".npmrc"),"registry=https://registry.test/\ncafile=ca.pem\naudit=false\nfetch-retries=0\nupdate-notifier=false\n").unwrap();
+    std::fs::write(root.join("package.json"),r#"{"name":"fixture","version":"1.0.0","dependencies":{"widget":"1.0.0"},"scripts":{"build":"node build.js"}}"#).unwrap();
+    std::fs::write(
+        root.join("build.js"),
+        "require('fs').writeFileSync('answer',String(require('widget')))",
+    )
+    .unwrap();
+    let (mut rt, reviewer) = auto_approving_runtime(root);
     rt.begin_task(false);
     for target in ["registry.test:443", "cdn.test:443"] {
-        route(&mut rt, target, &format!("127.0.0.1:{port}"));
+        route(&mut rt, target, &addr);
     }
     for args in [
         json!({"argv":["npm","ping"]}),
@@ -849,9 +860,16 @@ fn proxy_rejects_incompatible_and_protected_targets() {
         json!({"argv":["touch","side-effect"],"network_scope":"always"}),
         json!({"argv":["curl","https://service.test/"],"tcp_relay":"service.test:80"}),
     ] {
-        let result = rt.execute("run_command", args);
+        let result = rt.execute("run_command", args.clone());
         assert_eq!(result["executed"], false, "{result}");
         assert!(!result.to_string().contains("relay-secret"));
+        let error = result["error"].as_str().unwrap();
+        for key in ["tcp_relay", "network_scope"] {
+            assert_eq!(error.contains(key), args.get(key).is_some(), "{result}");
+        }
+        if args["http_get"] == true {
+            assert!(error.contains("http_get") && error.contains("Omit network_scope"));
+        }
     }
     let provider = crate::provider::Ollama::new(
         "fixture:local",
@@ -897,4 +915,255 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let next = rt.execute("run_command", args);
     assert_eq!(next["network_requests"][0]["status"], "denied", "{next}");
     assert!(fixture.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn local_dev_auto_reviews_https_during_npm_start_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let port = http_fixture::local_dev_port();
+    let (_registry, addr) = tls_registry(root);
+    let argv = json!(["npm", "start"]);
+    let rule = json!({"argv":argv,"mode":"serve","port":port,"path":"/","expect":"Orbit"});
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"start":"node app.mjs"}}"#,
+    )
+    .unwrap();
+    let app = r#"
+import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+// Trust the fixture CA only in this process. Keep hostname verification enabled.
+tls.setDefaultCACertificates([fs.readFileSync('ca.pem', 'utf8')]);
+http.createServer(async (_, res) => {
+    const url = 'https://registry.test/-/ping';
+    const response = await fetch(url);
+    assert.deepEqual(await response.json(), {});
+    await assert.rejects(fetch('https://wrong.test/-/ping'),
+        error => error.cause.code === 'ERR_TLS_CERT_ALTNAME_INVALID');
+    https.get(url, reply => {
+        assert.equal(reply.socket.authorized, true);
+        assert.equal(reply.statusCode, 200);
+        reply.resume();
+        res.end('Orbit');
+    });
+}).listen(@PORT@, '127.0.0.1');
+"#
+    .replace("@PORT@", &port.to_string());
+    std::fs::write(root.join("app.mjs"), &app).unwrap();
+    let (mut rt, reviewer) = auto_approving_runtime(root);
+    rt.local_dev = Some(rule.to_string().parse().unwrap());
+    rt.timeout = Duration::from_secs(8);
+    for host in ["registry.test:443", "wrong.test:443"] {
+        route(&mut rt, host, &addr);
+    }
+    let result = rt
+        .execute_with_history("run_command", json!({"argv":argv}), &[])
+        .await;
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["http_status"], 200);
+    assert_eq!(result["body_matched"], true);
+    assert_eq!(result["server_stopped"], true);
+    assert_eq!(result["local_dev"]["rule"], rule);
+    let events = result["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{result}");
+    for (event, host) in events.iter().zip(["registry.test", "wrong.test"]) {
+        assert_eq!(event["scope"]["host"], host);
+        assert_eq!(event["status"], "approved");
+        assert_eq!(event["automatic_review"]["decision"], "allow");
+        assert_eq!(event["scope"]["duration"], "this command and children only");
+    }
+    let requests = reviewer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let review: Value = serde_json::from_str(
+        requests[1]["body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        review["prepared_action"]["prepared"]["parent"]["requested_network"]["rule"],
+        rule
+    );
+    assert_eq!(std::fs::read_to_string(root.join("app.mjs")).unwrap(), app);
+    http_fixture::assert_port_reusable(port);
+    assert_proxy_closed(&rt);
+}
+
+#[test]
+fn local_dev_npm_test_keeps_loopback_direct_and_scopes_proxy_and_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let port = http_fixture::local_dev_port();
+    let argv = json!(["npm", "test"]);
+    let rule = json!({"argv":argv,"mode":"test","port":port});
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"node test.mjs"}}"#,
+    )
+    .unwrap();
+    let test = r#"
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+async function get(url) {
+    const [reply] = await once(http.get(url), 'response');
+    assert.equal(reply.statusCode, 200);
+    let body = '';
+    for await (const part of reply) body += part;
+    return JSON.parse(body);
+}
+const server = http.createServer(async (_, res) => {
+    const data = await get('http://packages.test/widget');
+    res.end(JSON.stringify(data));
+}).listen(@PORT@, '127.0.0.1');
+await once(server, 'listening');
+const local = await fetch('http://127.0.0.1:@PORT@/');
+assert.equal(await local.json(), 'widget');
+server.close();
+const v6 = http.createServer((_, res) => res.end('true')).listen(@PORT@, '::1');
+await once(v6, 'listening');
+assert.equal(await get('http://[::1]:@PORT@/'), true);
+assert.equal(await (await fetch('http://[::1]:@PORT@/')).json(), true);
+v6.close();
+if (process.env.COGNIX_TCP_PORT) {
+    assert.equal(await get('http://127.0.0.1:' + process.env.COGNIX_TCP_PORT + '/relay'), 'relay');
+}
+"#
+    .replace("@PORT@", &port.to_string());
+    std::fs::write(root.join("test.mjs"), test).unwrap();
+    let fixture = Server::new(|path, _| Reply::json(json!(path.trim_start_matches('/'))));
+    let mut rt = Runtime::new(root, Box::new(|_, _| true), Cancellation::default()).unwrap();
+    rt.local_dev = Some(rule.to_string().parse().unwrap());
+    rt.timeout = Duration::from_secs(8);
+    for dest in ["packages.test:80", "raw.test:9000"] {
+        route(&mut rt, dest, fixture.url.trim_start_matches("http://"));
+    }
+    let first = rt.execute("run_command", json!({"argv":argv}));
+    assert_eq!(first["status"], "passed", "{first}");
+    assert_eq!(first["network_requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        first["network_requests"][0]["scope"]["host"],
+        "packages.test"
+    );
+    for (scope, status) in [("session", "approved"), ("command", "reused")] {
+        let result = rt.execute(
+            "run_command",
+            json!({"argv":argv,"tcp_relay":"raw.test:9000","network_scope":scope}),
+        );
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["local_dev"]["rule"], rule);
+        let events = result["network_requests"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{result}");
+        for (event, transport) in events.iter().zip(["proxy", "tcp_relay"]) {
+            assert_eq!(event["status"], status);
+            assert_eq!(event["scope"]["transport"], transport);
+            assert!(
+                event["scope"]["duration"]
+                    .as_str()
+                    .unwrap()
+                    .contains("session")
+            );
+        }
+        rt.approve = Box::new(|kind, _| {
+            assert_eq!(kind, "command");
+            true
+        });
+        assert_proxy_closed(&rt);
+        http_fixture::assert_port_reusable(port);
+    }
+    assert_eq!(fixture.requests.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn local_dev_pending_review_allows_startup_and_probe_then_denies_or_cancels() {
+    for (stop, interrupt) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let port = http_fixture::local_dev_port();
+        let argv = json!(["node", "app.mjs"]);
+        let rule = json!({"argv":argv,"mode":"serve","port":port,"path":"/","expect":"fallback"});
+        let app = r#"
+import http from 'node:http';
+import fs from 'node:fs';
+import {setTimeout} from 'node:timers/promises';
+async function refused(url) {
+    const status = await fetch(url).then(r => r.status, () => 0);
+    return status === 403 || status === 0;
+}
+const pending = refused('http://pending.test/');
+while (!fs.existsSync('reviewing')) await setTimeout(5);
+http.createServer(async (_, res) => {
+    fs.appendFileSync('probed', 'once');
+    const fallback = await pending && await refused('http://blocked.test/')
+        && await refused('http://protected.test:11434/');
+    res.end(fallback ? 'fallback' : 'unexpected');
+}).listen(@PORT@, '127.0.0.1');
+"#
+        .replace("@PORT@", &port.to_string());
+        std::fs::write(root.join("app.mjs"), app).unwrap();
+        let cancel = Cancellation::default();
+        let signal = cancel.clone();
+        let mut rt = Runtime::new(
+            dir.path(),
+            Box::new(move |kind, preview| {
+                if kind == "command" {
+                    return true;
+                }
+                assert!(
+                    preview.starts_with("Public TCP to pending.test:80"),
+                    "{preview}"
+                );
+                std::fs::write(root.join("reviewing"), "").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while std::fs::read_to_string(root.join("probed")).unwrap_or_default() != "once" {
+                    assert!(Instant::now() < deadline, "probe blocked by pending review");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if interrupt {
+                    signal.cancel();
+                }
+                false
+            }),
+            cancel,
+        )
+        .unwrap();
+        rt.begin_task(stop);
+        rt.timeout = Duration::from_secs(8);
+        rt.denied_network_origins.push("http://blocked.test".into());
+        rt.local_dev = Some(rule.to_string().parse().unwrap());
+        route(&mut rt, "pending.test:80", "127.0.0.1:1");
+        let result = rt.execute(
+            "run_command",
+            json!({"argv":argv,"network_scope":"command"}),
+        );
+        assert_eq!(
+            result["network_requests"][0]["status"],
+            if interrupt { "stopped" } else { "denied" },
+            "{result}"
+        );
+        assert_eq!(result["server_stopped"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("probed")).unwrap(),
+            "once"
+        );
+        assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+        if stop || interrupt {
+            assert_eq!(result["status"], "canceled", "{result}");
+        } else {
+            assert_eq!(result["status"], "passed", "{result}");
+            assert_eq!(result["http_status"], 200);
+            assert_eq!(result["body_matched"], true);
+            for (index, host) in [(1, "blocked.test"), (2, "protected.test")] {
+                let event = &result["network_requests"][index];
+                assert_eq!(event["scope"]["host"], host, "{result}");
+                assert_eq!(event["policy_refusal"], true);
+            }
+        }
+        http_fixture::assert_port_reusable(port);
+        assert_proxy_closed(&rt);
+    }
 }

@@ -320,8 +320,8 @@ Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
 Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
-The fixed GET client, private GET socket, local TCP rules and full-access
-mode run separately. Proxy setup errors stop launch without a retry.
+The fixed GET client, private GET socket, `--allow-loopback` relay and
+full-access mode run separately. Proxy setup errors stop launch without a retry.
 
 ### Routine commands in auto mode
 
@@ -413,6 +413,19 @@ The direct exception uses the ordinary
 workspace launcher, filesystem checks, descriptor isolation and resource
 coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
 can start without reading its host configuration.
+
+Both modes retain the [command proxy](#outbound-command-connections) and
+optional fixed public TCP relay. Their ephemeral listeners skip the selected
+local port. The host handles new destination reviews independently of socket
+handoff and HTTP verification. A pending review shares the command deadline.
+Command cleanup cancels pending reviews, closes the proxy and stops the job.
+The local rule and probe results remain separate from `network_requests`.
+
+For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
+the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
+`127.0.0.1` and IPv6 loopback. Seatbelt still enforces direct client access.
+Node verifies TLS with its own trust store. Cognix disables npm's update
+notifier in these jobs to avoid a registry check on local-only launches.
 
 Seatbelt's `localhost` filter also matches wildcard and assigned LAN
 addresses on the tested Mac. An address inventory can become stale while

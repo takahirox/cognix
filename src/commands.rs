@@ -476,12 +476,23 @@ impl PreparedCommand {
         }
     }
 
-    pub(crate) fn supports_proxy(&self) -> bool {
-        matches!(self.policy, ExecutionPolicy::Sandbox(_))
-            && !self.broker
-            && self.fetch.is_none()
-            && self.local_dev.is_none()
-            && self.loopback.is_none()
+    pub(crate) fn proxy_conflict(&self) -> Option<&'static str> {
+        if self.policy == ExecutionPolicy::FullAccess {
+            Some("full access")
+        } else if self.broker {
+            Some("the http_get broker")
+        } else if self.fetch.is_some() {
+            Some("a fixed GET")
+        } else if self.loopback.is_some() {
+            Some("the --allow-loopback relay")
+        } else {
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn local_dev_port(&self) -> Option<u16> {
+        self.local_dev.as_ref().map(|(rule, _)| rule.port.get())
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
@@ -503,14 +514,18 @@ impl PreparedCommand {
         rule: &LocalDevPolicy,
         timeout: Duration,
     ) -> Result<(), PrepareError> {
+        if self.broker {
+            return Err(PrepareError::Refused(
+                "http_get conflicts with --allow-local-dev. Omit http_get to use the command proxy or request a separate fixed GET.".into(),
+            ));
+        }
         if self.policy != ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
             || !rule.matches(&self.argv)
-            || self.broker
             || self.fetch.is_some()
             || self.loopback.is_some()
         {
             return Err(PrepareError::Refused(
-                "Direct TCP requires the exact workspace-write command without a GET broker or relay".into(),
+                "Use the exact --allow-local-dev workspace-write command without a fixed GET or --allow-loopback.".into(),
             ));
         }
         self.local_dev = Some((Box::new(rule.clone()), timeout));
