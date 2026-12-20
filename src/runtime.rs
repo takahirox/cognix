@@ -1655,11 +1655,18 @@ impl Runtime {
             if let Some(effects) = task.batches.get(&index) {
                 let next = intent
                     .get_or_insert_with(|| patch::PatchIntent::parse(args.to_string().as_bytes()));
-                if effects.iter().enumerate().any(|(i, effect)| {
-                    (result["status"] == "denied" || result["changes"][i]["executed"] == true)
-                        && next
-                            .as_ref()
-                            .is_ok_and(|intent| effect.replayed(self, intent))
+                let protected: Vec<_> = effects
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        result["status"] == "denied" || result["changes"][*i]["executed"] == true
+                    })
+                    .map(|(_, effect)| effect)
+                    .collect();
+                if next.as_ref().is_ok_and(|intent| {
+                    protected
+                        .iter()
+                        .any(|effect| effect.replayed(self, intent, &protected))
                 }) {
                     return Some(reason);
                 }

@@ -64,10 +64,45 @@ fn io(location: &str, e: impl std::fmt::Display) -> PatchError {
     error(Reason::Filesystem, location, e)
 }
 
+// Serde also accepts positional arrays for derived structs. Require a map
+// without collecting it into a Value, which would hide duplicate fields.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Visitor(std::marker::PhantomData))
+    }
+}
+
+fn object_list<'de, D, T>(d: D) -> std::result::Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let objects = Vec::<Object<T>>::deserialize(d)?;
+    Ok(objects.into_iter().map(|Object(item)| item).collect())
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
     version: u64,
+    #[serde(deserialize_with = "object_list")]
     changes: Vec<Change>,
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -80,6 +115,7 @@ enum Change {
     Update {
         path: String,
         sha256: String,
+        #[serde(deserialize_with = "object_list")]
         edits: Vec<Edit>,
     },
     Delete {
@@ -185,7 +221,7 @@ impl PatchIntent {
             return Err(error(Reason::Limit, "$", "Arguments exceed 1 MiB"));
         }
         std::str::from_utf8(arguments).map_err(|e| error(Reason::Text, "$", e))?;
-        let raw: Envelope = serde_json::from_slice(arguments).map_err(|e| {
+        let Object(raw): Object<Envelope> = serde_json::from_slice(arguments).map_err(|e| {
             error(
                 if e.is_data() {
                     Reason::Shape
@@ -458,7 +494,12 @@ impl Effect {
         std::iter::once(self.path.as_str()).chain(self.to.as_deref())
     }
 
-    pub(super) fn replayed(&self, runtime: &Runtime, intent: &PatchIntent) -> bool {
+    pub(super) fn replayed(
+        &self,
+        runtime: &Runtime,
+        intent: &PatchIntent,
+        batch: &[&Effect],
+    ) -> bool {
         let same = |a: &str, b: &str| runtime.same_project_file(a, b) == Some(true);
         intent.changes.iter().any(|change| {
             if self.before_sha256.as_deref() != change.digest() || !same(&self.path, change.path())
@@ -469,8 +510,23 @@ impl Effect {
                 Change::Add { content, .. } => {
                     self.after_sha256.as_ref() == Some(&hash(content.as_bytes()))
                 }
-                Change::Move { to, .. } => self.to.as_ref().is_some_and(|prior| same(prior, to)),
-                Change::Delete { .. } => self.after_sha256.is_none(),
+                // A move can also be expressed as a deletion of the same
+                // source plus a byte-identical addition anywhere in the batch.
+                Change::Move { to, sha256, .. } => {
+                    self.to.as_ref().is_some_and(|prior| same(prior, to))
+                        || (self.after_sha256.is_none() && batch.iter().any(|effect| {
+                            effect.before_sha256.is_none()
+                                && effect.after_sha256.as_ref() == Some(sha256)
+                                && same(&effect.path, to)
+                        }))
+                }
+                Change::Delete { sha256, .. } => {
+                    self.after_sha256.is_none() || self.to.as_ref().is_some_and(|to| {
+                        intent.changes.iter().any(|other| matches!(other,
+                            Change::Add { path, content } if same(path, to) && hash(content.as_bytes()) == *sha256
+                        ))
+                    })
+                }
                 Change::Update { edits, .. } => self.original.as_ref().is_some_and(|before| {
                     edited(before, edits, &self.path).is_ok_and(|after| {
                         self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
