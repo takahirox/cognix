@@ -208,6 +208,17 @@ struct PatchSource {
     info: Metadata,
 }
 
+impl PatchSource {
+    // Keep the pre-rename descriptor open so a replacement cannot reuse its inode.
+    fn matches_renamed_entry(&self, parent: &File, name: &str) -> bool {
+        Runtime::read(parent, name).is_ok_and(|current| {
+            current.bytes == self.bytes
+                && patch::Fingerprint::new(&current.info)
+                    .matches_after_rename(&patch::Fingerprint::new(&self.info))
+        })
+    }
+}
+
 struct PreparedPatch {
     path: String,
     parent: File,
@@ -348,7 +359,7 @@ impl<'a> StagedFile<'a> {
         let file = openat(
             parent,
             &staging,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )
         .map_err(err)?;
@@ -401,6 +412,10 @@ impl<'a> StagedFile<'a> {
     }
 
     fn cleanup(&mut self) -> std::io::Result<()> {
+        self.cleanup_checked(None)
+    }
+
+    fn cleanup_checked(&mut self, patch_bytes: Option<&[u8]>) -> std::io::Result<()> {
         if self.preserve {
             return Ok(());
         }
@@ -411,6 +426,19 @@ impl<'a> StagedFile<'a> {
             Ok(false) => return Err(std::io::Error::other("Staging name was replaced")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
+        }
+        if let Some(expected) = patch_bytes {
+            // An editor can rewrite the same inode. Read the pinned descriptor
+            // even when publication has linked it under a second name.
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0; expected.len()];
+            self.file.read_exact_at(&mut bytes, 0)?;
+            if bytes != expected || self.file.metadata()?.len() != expected.len() as u64 {
+                return Err(std::io::Error::other("Staging contents changed"));
+            }
+            if !self.checked_file_at(&self.name)? {
+                return Err(std::io::Error::other("Staging name was replaced"));
+            }
         }
         // SAFETY: the checked name is relative to the live parent descriptor.
         if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0) } < 0 {
@@ -728,6 +756,10 @@ impl Runtime {
         metadata_matches: impl FnOnce(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staged_info = temporary.file.metadata().map_err(err)?;
+        // A save since the final plan check can be restored only if it is
+        // still the entry we actually exchanged, never a later staging save.
+        let target_name = target.to_str().map_err(err)?;
+        let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -761,13 +793,14 @@ impl Runtime {
             return Ok(PatchPublication::Applied);
         }
 
-        // Restore only while the target still looks like our output. Even if a
-        // second save races the swap back, exchange retains it at the staging name.
-        if temporary.file_at(target)
+        // Verify both sides before and after attempting the reverse exchange.
+        if at_exchange.matches_renamed_entry(temporary.parent, staging)
+            && temporary.file_at(target)
             && staged_unchanged(temporary)
             && temporary.exchange(target).is_ok()
             && temporary.owns_name()
             && staged_unchanged(temporary)
+            && at_exchange.matches_renamed_entry(temporary.parent, target_name)
         {
             return Err(STALE_PATCH.into());
         }
@@ -1655,18 +1688,15 @@ impl Runtime {
             if let Some(effects) = task.batches.get(&index) {
                 let next = intent
                     .get_or_insert_with(|| patch::PatchIntent::parse(args.to_string().as_bytes()));
-                let protected: Vec<_> = effects
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| {
-                        result["status"] == "denied" || result["changes"][*i]["executed"] == true
-                    })
-                    .map(|(_, effect)| effect)
-                    .collect();
                 if next.as_ref().is_ok_and(|intent| {
-                    protected
-                        .iter()
-                        .any(|effect| effect.replayed(self, intent, &protected))
+                    effects.iter().enumerate().any(|(i, effect)| {
+                        effect.replayed(
+                            self,
+                            intent,
+                            result["status"] == "denied",
+                            &result["changes"][i],
+                        )
+                    })
                 }) {
                     return Some(reason);
                 }

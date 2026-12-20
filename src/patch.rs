@@ -498,40 +498,58 @@ impl Effect {
         &self,
         runtime: &Runtime,
         intent: &PatchIntent,
-        batch: &[&Effect],
+        denied: bool,
+        result: &Value,
     ) -> bool {
+        if !denied && result["executed"] != true {
+            return false;
+        }
         let same = |a: &str, b: &str| runtime.same_project_file(a, b) == Some(true);
-        intent.changes.iter().any(|change| {
-            if self.before_sha256.as_deref() != change.digest() || !same(&self.path, change.path())
-            {
-                return false;
+        let protected = |step: &str| {
+            denied
+                || result["committed_substeps"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|s| s == step))
+        };
+        // A move publishes the destination and then removes the source. Match
+        // each effect independently, even across calls or different batches.
+        let protects_add = self.before_sha256.is_none()
+            || (self.to.is_some() && protected("destination_published"));
+        let protects_delete = self.after_sha256.is_none()
+            || (self.to.is_some()
+                && (protected("source_unlinked") || protected("source_displaced")));
+        let addition = |path: &str, digest: &str| {
+            protects_add
+                && self.after_sha256.as_deref() == Some(digest)
+                && same(self.to.as_deref().unwrap_or(&self.path), path)
+        };
+        let deletion = |path: &str, digest: &str| {
+            protects_delete
+                && self.before_sha256.as_deref() == Some(digest)
+                && same(&self.path, path)
+        };
+        intent.changes.iter().any(|change| match change {
+            Change::Add { path, content } => addition(path, &hash(content.as_bytes())),
+            Change::Delete { path, sha256 } => deletion(path, sha256),
+            Change::Move { path, to, sha256 } => {
+                addition(to, sha256) || deletion(path, sha256)
+                    // Preserve the exact retry guard even after only mkdir.
+                    || (self.before_sha256.as_ref() == Some(sha256)
+                        && self.to.as_ref().is_some_and(|prior| same(prior, to))
+                        && same(&self.path, path))
             }
-            match change {
-                Change::Add { content, .. } => {
-                    self.after_sha256.as_ref() == Some(&hash(content.as_bytes()))
-                }
-                // A move can also be expressed as a deletion of the same
-                // source plus a byte-identical addition anywhere in the batch.
-                Change::Move { to, sha256, .. } => {
-                    self.to.as_ref().is_some_and(|prior| same(prior, to))
-                        || (self.after_sha256.is_none() && batch.iter().any(|effect| {
-                            effect.before_sha256.is_none()
-                                && effect.after_sha256.as_ref() == Some(sha256)
-                                && same(&effect.path, to)
-                        }))
-                }
-                Change::Delete { sha256, .. } => {
-                    self.after_sha256.is_none() || self.to.as_ref().is_some_and(|to| {
-                        intent.changes.iter().any(|other| matches!(other,
-                            Change::Add { path, content } if same(path, to) && hash(content.as_bytes()) == *sha256
-                        ))
+            Change::Update {
+                path,
+                sha256,
+                edits,
+            } => {
+                self.before_sha256.as_ref() == Some(sha256)
+                    && same(&self.path, path)
+                    && self.original.as_ref().is_some_and(|before| {
+                        edited(before, edits, &self.path).is_ok_and(|after| {
+                            self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
+                        })
                     })
-                }
-                Change::Update { edits, .. } => self.original.as_ref().is_some_and(|before| {
-                    edited(before, edits, &self.path).is_ok_and(|after| {
-                        self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
-                    })
-                }),
             }
         })
     }

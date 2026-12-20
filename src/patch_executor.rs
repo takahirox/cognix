@@ -376,6 +376,10 @@ impl Batch<'_> {
             preserve: true,
         };
         self.before("before_displace")?;
+        // Pin a possible last-moment editor save separately from the approved
+        // source. It can be restored, but never unlinked as approved content.
+        let at_displacement = Runtime::read(&parent, split(path).1).map_err(|_| stale(path))?;
+        self.check_cancel()?;
         rename_entry(&parent, &name, &displaced.name, RenameMode::Exclusive).map_err(
             |e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists => stale(path),
@@ -401,9 +405,10 @@ impl Batch<'_> {
             self.check_cancel()
         });
         if let Err(error) = verified {
-            // A second editor may already have saved a new version. Never
-            // overwrite it when putting an unexpected entry back.
-            if rename_entry(&parent, &displaced.name, &name, RenameMode::Exclusive).is_err() {
+            // Only return the entry we displaced to a still-vacant source.
+            if !at_displacement.matches_renamed_entry(&parent, &staging)
+                || rename_entry(&parent, &displaced.name, &name, RenameMode::Exclusive).is_err()
+            {
                 self.runtime.record_file_change(path);
                 committed(change, "source_displaced");
                 self.recovery(change, path, &staging);
@@ -412,7 +417,7 @@ impl Batch<'_> {
         }
         self.runtime.record_file_change(path);
         displaced.preserve = false;
-        if let Err(e) = displaced.cleanup() {
+        if let Err(e) = displaced.cleanup_checked(Some(&before.bytes)) {
             committed(change, "source_displaced");
             self.recovery(change, path, &staging);
             return Err(io(path, e));
@@ -451,7 +456,14 @@ impl Batch<'_> {
         // Keep the guard outside the fallible publication steps so every
         // exit, including cancellation, can report a second cleanup failure.
         let outcome = self.publish_staged(i, &mut temp, &name, change);
-        if let Err(e) = temp.cleanup() {
+        // A successful exchange leaves the verified original at the staging
+        // name. Otherwise the guard still owns only our proposed bytes.
+        let expected = if outcome.is_ok() && !op.destination_absent {
+            &op.before.as_ref().unwrap().content
+        } else {
+            op.after.as_ref().unwrap()
+        };
+        if let Err(e) = temp.cleanup_checked(Some(expected.as_bytes())) {
             if temp.owns_name() {
                 committed(change, "staging_retained");
                 self.recovery(change, path, &name);
