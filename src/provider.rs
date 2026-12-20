@@ -436,7 +436,7 @@ impl Ollama {
         let mut context = crate::context::Context::new(&tools, self.num_ctx, self.num_predict);
         context.prepare(&messages, 0)?;
         let (status, response) = self.chat_request(&messages, &tools, cancel).await?;
-        let msg = match self.chat_result(status, response) {
+        let message = match self.completed_message(status, response) {
             Ok(message) => message,
             Err(Error::Provider(_))
                 if matches!(
@@ -447,6 +447,11 @@ impl Ollama {
                 return Ok(false);
             }
             Err(e) => return Err(e),
+        };
+        // A completed response with malformed tool calls fails only the
+        // optional schema probe. Request and completion errors still propagate.
+        let Ok(msg) = normalize(message) else {
+            return Ok(false);
         };
         let calls = &msg["tool_calls"];
         Ok(calls.as_array().is_some_and(|calls| calls.len() == 1)
@@ -617,7 +622,7 @@ impl Provider for Ollama {
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
         let (status, response) = self.chat_request(messages, tools, cancel).await?;
-        self.chat_result(status, response)
+        normalize(self.completed_message(status, response)?)
     }
 }
 
@@ -646,7 +651,7 @@ impl Ollama {
         .await
     }
 
-    fn chat_result(&mut self, status: StatusCode, response: Value) -> Result<Value, Error> {
+    fn completed_message(&mut self, status: StatusCode, response: Value) -> Result<Value, Error> {
         // Chat errors can echo private prompt text. Never infer truncation from free text.
         if !status.is_success() || response.get("error").is_some() {
             let detail = response["error"]
@@ -698,6 +703,6 @@ impl Ollama {
                 "Unexpected Ollama termination reason".into(),
             ));
         }
-        normalize(response["message"].clone())
+        Ok(response["message"].clone())
     }
 }

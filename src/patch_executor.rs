@@ -330,23 +330,38 @@ impl Batch<'_> {
         if op.after.is_none() || op.to.is_some() {
             self.before("before_unlink")?;
             self.revalidate(i, published.is_some())?;
-            if let (Some(target), Some(state)) = (&op.to, published) {
-                let parent = self.parent(target)?;
-                let file = Runtime::read(&parent, split(target).1).map_err(|_| stale(target))?;
-                if Fingerprint::new(&file.info) != state
-                    || file.bytes != op.after.as_ref().unwrap().as_bytes()
-                    || inspect_metadata(&file.file, &file.info)
-                        != op.before.as_ref().unwrap().metadata
-                {
-                    return Err(stale(target));
-                }
-            }
-            self.remove_source(op, change)?;
+            self.remove_source(op, published.as_ref(), change)?;
         }
         Ok(())
     }
 
-    fn remove_source(&mut self, op: &Operation, change: &mut Value) -> Result<()> {
+    fn verify_destination(&self, op: &Operation, state: &Fingerprint) -> Result<()> {
+        let target = op.to.as_deref().unwrap();
+        let parent = self.parent(target)?;
+        let file = Runtime::read(&parent, split(target).1).map_err(|_| stale(target))?;
+        if Fingerprint::new(&file.info) != *state
+            || file.bytes != op.after.as_ref().unwrap().as_bytes()
+            || inspect_metadata(&file.file, &file.info) != op.before.as_ref().unwrap().metadata
+        {
+            return Err(stale(target));
+        }
+        self.runtime
+            .parent_unchanged(
+                &split(target).0.split_terminator('/').collect::<Vec<_>>(),
+                &parent,
+            )
+            .map_err(|_| stale(target))
+    }
+
+    fn remove_source(
+        &mut self,
+        op: &Operation,
+        published: Option<&Fingerprint>,
+        change: &mut Value,
+    ) -> Result<()> {
+        if let Some(state) = published {
+            self.verify_destination(op, state)?;
+        }
         let path = &op.path;
         let parent = self.parent(path)?;
         let name = CString::new(split(path).1).unwrap();
@@ -375,6 +390,13 @@ impl Batch<'_> {
                 || inspect_metadata(&current.file, &current.info) != source.metadata
             {
                 return Err(stale(path));
+            }
+            if let Some(state) = published {
+                // Displacement changes the directory fingerprint for moves
+                // within one parent. Verify the published copy again while
+                // the original can still be restored without overwriting.
+                self.changed_parent(path, &parent)?;
+                self.verify_destination(op, state)?;
             }
             self.check_cancel()
         });

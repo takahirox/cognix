@@ -217,6 +217,38 @@ fn only_local_origins_and_tags() {
 }
 
 #[tokio::test]
+async fn nested_probe_propagates_cancellation_limits_and_server_errors() {
+    let server = Server::new(|_, _| {
+        Reply::json(json!({"error":"usage limit","done":true,
+            "message":{"role":"assistant","tool_calls":[{"function":{}}]}}))
+    });
+    let mut client = provider(&server.url);
+    let canceled = Cancellation::default();
+    canceled.cancel();
+    assert!(matches!(
+        client.probe_patch_v2(&canceled).await,
+        Err(Error::Canceled)
+    ));
+    assert!(matches!(
+        client.probe_patch_v2(&Cancellation::default()).await,
+        Err(Error::Limit(_))
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    let failed = Server::new(|_, _| Reply {
+        status: 503,
+        body: json!({"error":"unavailable"}).to_string(),
+        delay: Duration::ZERO,
+    });
+    assert!(matches!(
+        provider(&failed.url)
+            .probe_patch_v2(&Cancellation::default())
+            .await,
+        Err(Error::Provider(_))
+    ));
+}
+
+#[tokio::test]
 async fn nested_probe_rejects_duplicate_wire_fields_before_value_normalization() {
     let server = Server::new(|_, _| {
         Reply {

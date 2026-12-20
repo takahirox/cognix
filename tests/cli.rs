@@ -1662,7 +1662,7 @@ mod patch_v2 {
 
     #[test]
     fn unsupported_nested_probe_preserves_v1_before_session_begins() {
-        for malformed in [true, false] {
+        for response in ["prose", "missing_name", "unsupported"] {
             let root = tempfile::tempdir().unwrap();
             let server = Server::new(move |path, request| {
                 if path != "/api/chat" || request["tools"][0]["function"]["name"] == "cognix_probe"
@@ -1670,8 +1670,15 @@ mod patch_v2 {
                     return ready(path, request);
                 }
                 if request["tools"][0]["function"]["name"] == "cognix_patch_probe" {
-                    if malformed {
-                        return final_answer();
+                    match response {
+                        "prose" => return final_answer(),
+                        "missing_name" => {
+                            return Reply::json(json!({
+                                "done":true, "message":{"role":"assistant",
+                                    "tool_calls":[{"function":{"arguments":{}}}]}
+                            }));
+                        }
+                        _ => {}
                     }
                     let mut reply = Reply::json(json!({"error":"unsupported nested schema"}));
                     reply.status = 400;
