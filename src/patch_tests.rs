@@ -1446,7 +1446,7 @@ mod execution {
     }
 
     #[test]
-    fn add_can_finish_after_only_mkdir_with_fresh_approval() {
+    fn sibling_adds_cannot_replay_mkdir_but_can_finish_with_fresh_approval() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let mut r = session(root);
@@ -1456,22 +1456,36 @@ mod execution {
             assert_eq!(preview.contains("mkdir "), previews.next().unwrap());
             true
         });
-        let args = json!({"version":2,"changes":[add("dir/file","text")]});
-        r.fail_patch_step = Some("before_stage");
+        let first = add("dir/file", "text");
+        let sibling = add("dir/other", "other");
+        let args = json!({"version":2,"changes":[first, sibling]});
+        let dir = root.to_owned();
+        r.hook = Some(Box::new(move |step| {
+            if step == "after_mkdir" {
+                fs::rename(dir.join("dir"), dir.join("saved")).unwrap();
+            }
+        }));
         let partial = r.execute("apply_patch", args.clone());
+        r.hook = None;
         assert_eq!(partial["status"], "partial");
         assert_eq!(
             partial["changes"][0]["committed_substeps"],
             json!(["mkdir"])
         );
-        let parent = root.join("dir").metadata().unwrap().ino();
-        r.fail_patch_step = None;
-        // A retry cannot recreate a committed parent that someone moved.
-        fs::rename(root.join("dir"), root.join("saved")).unwrap();
-        assert_eq!(r.execute("apply_patch", args.clone())["status"], "not_run");
+        let parent = root.join("saved").metadata().unwrap().ino();
+        assert_eq!(partial["changes"][1]["status"], "not_run");
+        // Neither file can recreate the shared parent after someone moves it.
+        for change in [&first, &sibling] {
+            let retry = r.execute("apply_patch", json!({"version":2,"changes":[change]}));
+            assert_eq!(retry["status"], "not_run", "{retry}");
+            assert_eq!(retry["executed"], false);
+            assert!(!root.join("dir").exists());
+        }
+        assert_eq!(r.human_decisions.len(), 1);
         fs::rename(root.join("saved"), root.join("dir")).unwrap();
-        let retry = r.execute("apply_patch", args.clone());
+        let retry = r.execute("apply_patch", args);
         assert_eq!(retry["status"], "ok", "{retry}");
+        assert_eq!(r.human_decisions.len(), 2);
         assert_ne!(retry["plan_sha256"], partial["plan_sha256"]);
         assert_eq!(
             retry["changes"][0]["committed_substeps"],
@@ -1479,8 +1493,12 @@ mod execution {
         );
         assert_eq!(root.join("dir").metadata().unwrap().ino(), parent);
         assert_eq!(fs::read(root.join("dir/file")).unwrap(), b"text");
+        assert_eq!(fs::read(root.join("dir/other")).unwrap(), b"other");
         fs::remove_file(root.join("dir/file")).unwrap();
-        assert_eq!(r.execute("apply_patch", args)["status"], "not_run");
+        assert_eq!(
+            r.execute("apply_patch", json!({"version":2,"changes":[first]}))["status"],
+            "not_run"
+        );
     }
 
     #[test]

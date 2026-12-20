@@ -13,11 +13,15 @@ impl PatchError {
             Reason::Filesystem => ("failed", "io_error"),
             Reason::Limit => ("limit_reached", "limit_reached"),
             Reason::Canceled => ("canceled", "canceled"),
+            Reason::Replay => ("not_run", "not_run"),
             _ => ("failed", "invalid_arguments"),
         };
         let mut result = json!({"status":status,"reason":reason,"executed":false,
             "error":format!("{}: {}",quoted(&self.location),self.detail).chars().take(1000).collect::<String>()});
-        if matches!(self.reason, Reason::Path | Reason::UnsupportedMetadata) {
+        if matches!(
+            self.reason,
+            Reason::Path | Reason::UnsupportedMetadata | Reason::Replay
+        ) {
             result["policy_refusal"] = json!(true);
         }
         result
@@ -78,6 +82,23 @@ impl Runtime {
     pub(in crate::runtime) fn plan_batch(&self, args: &Value) -> Result<(PatchPlan, ActionPlan)> {
         let intent = PatchIntent::parse(args.to_string().as_bytes())?;
         let plan = self.prepare_v2(&intent)?;
+        // A shared parent can be requested by any add or move. Only a plan
+        // that would create it again repeats the committed mkdir.
+        if let Some(task) = &self.task_history {
+            for dir in &plan.new_directories {
+                if task
+                    .committed_directories
+                    .iter()
+                    .any(|prior| self.same_project_file(prior, &dir.path) == Some(true))
+                {
+                    return Err(error(
+                        Reason::Replay,
+                        &dir.path,
+                        "This directory was already created in this task. Check the recorded result",
+                    ));
+                }
+            }
+        }
         for op in &plan.operations {
             if let Some(source) = &op.before {
                 // On macOS the new file inherits its parent directory's group.
@@ -377,6 +398,9 @@ impl Batch<'_> {
             return Err(e);
         }
         committed(change, "mkdir");
+        if let Some(task) = &mut self.runtime.task_history {
+            task.committed_directories.push(path.clone());
+        }
         change["created_directories"]
             .as_array_mut()
             .unwrap()

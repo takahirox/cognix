@@ -102,6 +102,7 @@ struct TaskHistory {
     commands: HashMap<usize, commands::ReplayIdentity>,
     edits: HashMap<usize, EditEffect>,
     batches: HashMap<usize, Vec<patch::Effect>>,
+    committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
 }
