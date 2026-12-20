@@ -13,10 +13,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     ffi::CString,
     fs::{File, Metadata},
-    io::{Read, Write},
+    io::Read,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, PermissionsExt},
+        unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
     thread::{self, JoinHandle},
@@ -42,15 +42,8 @@ pub use crate::action::{Approval, ApprovalMode, SandboxMode};
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
-pub enum PatchMode {
-    #[default]
-    V1,
-    V2,
-}
 
 pub struct Runtime {
-    patch_mode: PatchMode,
     pub full_patch_plan: bool,
     pub root: PathBuf,
     root_fd: File,
@@ -83,7 +76,6 @@ pub struct Runtime {
     pub allowed_commands: Vec<Vec<String>>,
     pub timeout: Duration,
     pub output_limit: usize,
-    seen: HashMap<String, String>,
     patch_reads: HashMap<String, patch::ReadEvidence>,
     pub modified: BTreeSet<String>,
     pub events: Vec<Value>,
@@ -97,50 +89,13 @@ pub struct Runtime {
 struct TaskHistory {
     start: usize,
     stop_on_denial: bool,
-    protect_completed_patches: bool,
+    protect_denied_updates: bool,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
-    edits: HashMap<usize, EditEffect>,
     batches: HashMap<usize, Vec<patch::Effect>>,
     committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
-}
-
-// Compare alternative spans against the file as previewed, even after a write.
-// The bounded source snapshot stays private to this task.
-struct EditEffect {
-    before: String,
-    after_sha256: String,
-}
-
-impl EditEffect {
-    fn matches(&self, args: &Value) -> bool {
-        let (Some(old), Some(new)) = (args["old_text"].as_str(), args["new_text"].as_str()) else {
-            return false;
-        };
-        replacement(&self.before, old, new)
-            .is_ok_and(|after| hash(after.as_bytes()) == self.after_sha256)
-    }
-}
-
-fn replacement(text: &str, old: &str, new: &str) -> Result<String, String> {
-    let mut after = text.to_owned();
-    if old.is_empty() && text.is_empty() {
-        after.push_str(new);
-    } else {
-        let mismatch = "old_text must match exactly once (use empty text only for an empty file)";
-        let first = old.chars().next().ok_or(mismatch)?;
-        let start = text.find(old).ok_or(mismatch)?;
-        if text[start + first.len_utf8()..].contains(old) {
-            return Err(mismatch.into());
-        }
-        after.replace_range(start..start + old.len(), new);
-    }
-    if after.len() > schema::PATCH_FILE_BYTES {
-        return Err("Patched file exceeds 64 KiB".into());
-    }
-    Ok(after)
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -225,16 +180,7 @@ impl PatchSource {
     }
 }
 
-struct PreparedPatch {
-    path: String,
-    parent: File,
-    target: CString,
-    before: Option<PatchSource>,
-    after: String,
-}
-
 enum PreparedAction {
-    Patch(PreparedPatch),
     Batch(Box<patch::PatchPlan>),
     ReadSource(String),
     Command(PreparedCommand),
@@ -248,7 +194,7 @@ impl PreparedAction {
             Self::Command(command) | Self::Search(_, command) | Self::Download(command, _) => {
                 command.fetch.as_ref()
             }
-            Self::Patch(_) | Self::Batch(_) | Self::ReadSource(_) => None,
+            Self::Batch(_) | Self::ReadSource(_) => None,
         }
     }
 }
@@ -487,7 +433,6 @@ impl Runtime {
             .open(&root)
             .map_err(err)?;
         Ok(Self {
-            patch_mode: PatchMode::V1,
             full_patch_plan: false,
             root,
             root_fd,
@@ -519,7 +464,6 @@ impl Runtime {
             allowed_commands: vec![],
             timeout: Duration::from_secs(30),
             output_limit: 16384,
-            seen: HashMap::new(),
             patch_reads: HashMap::new(),
             modified: BTreeSet::new(),
             events: vec![],
@@ -528,17 +472,6 @@ impl Runtime {
             #[cfg(test)]
             fail_patch_step: None,
         })
-    }
-
-    /// Select the contract once, before any task or tool calls.
-    pub fn with_patch_mode(mut self, mode: PatchMode) -> Self {
-        assert!(self.events.is_empty() && self.task_history.is_none());
-        self.patch_mode = mode;
-        self
-    }
-
-    pub fn patch_mode(&self) -> PatchMode {
-        self.patch_mode
     }
 
     /// Use a confirmation callback that can stop waiting when its action ends.
@@ -683,15 +616,15 @@ impl Runtime {
                 "Only regular files with one hard link are supported".into(),
             ));
         }
-        if info.len() > schema::PATCH_FILE_BYTES as u64 {
+        if info.len() > patch::FILE_BYTES as u64 {
             return Err("File exceeds 64 KiB".into());
         }
         let mut raw = Vec::new();
         (&file)
-            .take(schema::PATCH_FILE_BYTES as u64 + 1)
+            .take(patch::FILE_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(err)?;
-        if raw.len() > schema::PATCH_FILE_BYTES {
+        if raw.len() > patch::FILE_BYTES {
             return Err("File exceeds 64 KiB".into());
         }
         if patch::Fingerprint::new(&file.metadata().map_err(err)?) != patch::Fingerprint::new(&info)
@@ -705,7 +638,6 @@ impl Runtime {
         })
     }
     fn observe_patch_source(&mut self, path: &str) -> Result<Value, PrepareError> {
-        self.seen.remove(path);
         self.patch_reads.remove(path);
         patch::validate_path(path).map_err(PrepareError::Patch)?;
         let parts = Self::parts(path)?;
@@ -730,7 +662,6 @@ impl Runtime {
             return Err("Source changed during observation".into());
         }
         self.patch_reads.insert(path.into(), evidence);
-        self.seen.insert(path.into(), digest.clone());
         Ok(json!({"path":path,"sha256":digest,"content":text,"executed":true}))
     }
     fn parent_unchanged(&self, parts: &[&str], parent: &File) -> Result<(), String> {
@@ -762,28 +693,13 @@ impl Runtime {
             Err(error) => Err(error.to_string().into()),
         }
     }
-    fn check_patch_target(
-        parent: &File,
-        name: &str,
-        target: &CString,
-        before: Option<&PatchSource>,
-    ) -> Result<(), String> {
-        let Some(before) = before else {
-            return Self::destination_absent(parent, target).map_err(err);
-        };
-        let current = Self::read(parent, name).map_err(|_| STALE_PATCH)?;
-        if !current.matches(before) {
-            return Err(STALE_PATCH.into());
-        }
-        Ok(())
-    }
     fn publish_update(
         &mut self,
         temporary: &mut StagedFile<'_>,
         path: &str,
         target: &CString,
         before: &PatchSource,
-        staging_matches: impl FnOnce(&PatchSource) -> bool,
+        checked: &PatchSource,
         metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staging = temporary.name.to_str().map_err(err)?;
@@ -806,7 +722,7 @@ impl Runtime {
         // Reopen it and check both the approved replacement and our pinned inode.
         let staged = Self::read(temporary.parent, staging).map_err(|_| STALE_PATCH)?;
         let staged_fingerprint = patch::Fingerprint::new(&staged.info);
-        if !staging_matches(&staged)
+        if !staged.matches(checked)
             || !metadata_matches(&staged)
             || !self.patch_parent_unchanged(path, temporary.parent)
             || patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?)
@@ -849,7 +765,7 @@ impl Runtime {
             return Ok(PatchPublication::RecoveryRequired);
         }
         if let Some(displaced) = displaced {
-            // The preview keeps the original inode open, so it cannot be recycled.
+            // The pre-exchange read keeps the original inode open, so it cannot be recycled.
             // Cleanup now owns the verified original instead of the published file.
             temporary.file = displaced.file;
             return Ok(PatchPublication::Applied);
@@ -872,183 +788,34 @@ impl Runtime {
     }
     fn record_file_change(&mut self, path: &str) {
         self.modified.insert(path.to_owned());
-        self.seen.remove(path);
         self.patch_reads.remove(path);
-    }
-    fn prepare_patch(
-        &mut self,
-        args: &Value,
-    ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
-        let parts = Self::parts(args["path"].as_str().unwrap())?;
-        let normalized = parts.join("/");
-        let (name, parent_parts) = parts.split_last().unwrap();
-        let parent = self.directory(parent_parts)?;
-        let target = cstring(name)?;
-        let new = args["new_text"].as_str().unwrap();
-        self.parent_unchanged(parent_parts, &parent)?;
-
-        let (before, after, plan) = if let Some(old) = args["old_text"].as_str() {
-            if old == new {
-                return Err("Patch must change the file content".into());
-            }
-            let snapshot = Self::read(&parent, name)?;
-            let text = std::str::from_utf8(&snapshot.bytes).map_err(err)?;
-            if text.contains('\0') {
-                return Err("Binary files are unsupported".into());
-            }
-            let after = replacement(text, old, new)?;
-            let mut plan = ActionPlan::patch(&normalized, text, &after, old, new);
-            plan.evidence["mode"] = json!(snapshot.info.mode() & 0o777);
-            let after_sha256 = hash(after.as_bytes());
-            if let Some(task) = &mut self.task_history {
-                task.edits.insert(
-                    self.events.len(),
-                    EditEffect {
-                        before: text.to_owned(),
-                        after_sha256: after_sha256.clone(),
-                    },
-                );
-            }
-            plan.evidence["after_sha256"] = json!(after_sha256);
-            (Some(snapshot), after, plan)
-        } else {
-            Self::destination_absent(&parent, &target)?;
-            (None, new.to_owned(), ActionPlan::creation(&normalized, new))
-        };
-        Ok((
-            PreparedAction::Patch(PreparedPatch {
-                path: normalized,
-                parent,
-                target,
-                before,
-                after,
-            }),
-            plan,
-        ))
-    }
-
-    fn commit_patch(&mut self, patch: PreparedPatch) -> Result<Value, String> {
-        let PreparedPatch {
-            path: normalized,
-            parent,
-            target,
-            before,
-            after,
-        } = patch;
-        let parts = Self::parts(&normalized).map_err(err)?;
-        let (name, parent_parts) = parts.split_last().unwrap();
-        self.parent_unchanged(parent_parts, &parent)?;
-        Self::check_patch_target(&parent, name, &target, before.as_ref())?;
-
-        let (staging, mut temporary) = StagedFile::create(&parent, "patch")?;
-        temporary.file.write_all(after.as_bytes()).map_err(err)?;
-        if let Some(source) = &before {
-            temporary
-                .file
-                .set_permissions(std::fs::Permissions::from_mode(source.info.mode() & 0o777))
-                .map_err(err)?;
-        }
-        temporary.file.sync_all().map_err(err)?;
-        #[cfg(test)]
-        if let Some(h) = &mut self.hook {
-            h("before_commit");
-        }
-        if self.cancel.is_canceled() {
-            return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
-        }
-        self.parent_unchanged(parent_parts, &parent)?;
-        let staged_info = temporary.file.metadata().map_err(err)?;
-        if !temporary.owns_name() || staged_info.nlink() != 1 {
-            return Err("Patch staging file changed before commit".into());
-        }
-        Self::check_patch_target(&parent, name, &target, before.as_ref())?;
-        if self.cancel.is_canceled() {
-            return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
-        }
-        #[cfg(test)]
-        if let Some(h) = &mut self.hook {
-            h("before_publish");
-        }
-
-        let publication = if let Some(before) = &before {
-            self.publish_update(
-                &mut temporary,
-                &normalized,
-                &target,
-                before,
-                |staged| {
-                    staged.bytes == after.as_bytes()
-                        && patch::Fingerprint::new(&staged.info)
-                            == patch::Fingerprint::new(&staged_info)
-                },
-                |_| true,
-            )?
-        } else {
-            temporary.publish_new(&target)?;
-            PatchPublication::Applied
-        };
-        if let PatchPublication::Canceled = publication {
-            return Ok(json!({"status":"canceled","path":normalized,"executed":false}));
-        }
-        // Own the evidence before cleanup or reporting cancellation.
-        self.record_file_change(&normalized);
-        if let PatchPublication::RecoveryRequired = publication {
-            // Both names were affected by the exchange and require inspection.
-            let recovery_path = Path::new(&normalized).with_file_name(&staging);
-            let recovery_path = recovery_path.to_str().unwrap();
-            self.record_file_change(recovery_path);
-            return Ok(json!({
-                "status": "partial",
-                "executed": true,
-                "path": normalized,
-                "recovery_path": recovery_path,
-                "error": "File changed after preview and the patch could not be fully rolled back. Inspect the target and recovery paths before retrying."
-            }));
-        }
-        let digest = hash(after.as_bytes());
-        drop(temporary);
-        #[cfg(test)]
-        if let Some(h) = &mut self.hook {
-            h("after_commit");
-        }
-        Ok(json!({"path":normalized,"sha256":digest,"bytes":after.len(),"executed":true}))
     }
     fn prepare(
         &mut self,
         name: &str,
         args: &Value,
     ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
-        if self.patch_mode == PatchMode::V2 {
-            match name {
-                "apply_patch" => {
-                    let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
-                    if let Some(task) = &mut self.task_history {
-                        task.batches.insert(self.events.len(), batch.effects());
-                    }
-                    return Ok((PreparedAction::Batch(Box::new(batch)), plan));
+        match name {
+            "apply_patch" => {
+                let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
+                if let Some(task) = &mut self.task_history {
+                    task.batches.insert(self.events.len(), batch.effects());
                 }
-                "read_patch_source" => {
-                    let path = args["path"]
-                        .as_str()
-                        .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
-                        .ok_or("Expected only a string path")?;
-                    patch::validate_path(path).map_err(PrepareError::Patch)?;
-                    return Ok((
-                        PreparedAction::ReadSource(path.into()),
-                        ActionPlan {
-                            kind: "read",
-                            path: Some(path.into()),
-                            evidence: json!({"path":path}),
-                            preview: format!("Read patch source {path:?}"),
-                        },
-                    ));
-                }
-                _ => {}
+                return Ok((PreparedAction::Batch(Box::new(batch)), plan));
             }
-        }
-        schema::validate(name, args)?;
-        if name == "apply_patch" {
-            return self.prepare_patch(args);
+            "read_patch_source" => {
+                let path = patch::source_path(args).map_err(PrepareError::Patch)?;
+                return Ok((
+                    PreparedAction::ReadSource(path.into()),
+                    ActionPlan {
+                        kind: "read",
+                        path: Some(path.into()),
+                        evidence: json!({"path":path}),
+                        preview: format!("Read patch source {path:?}"),
+                    },
+                ));
+            }
+            _ => schema::validate(name, args)?,
         }
         if name == "web_search" {
             if let Some(reason) = self.search_unavailability() {
@@ -1381,7 +1148,6 @@ impl Runtime {
             return Ok(unexecuted("canceled"));
         }
         match action {
-            PreparedAction::Patch(patch) => self.commit_patch(patch),
             PreparedAction::Batch(batch) => Ok(self.commit_batch(&batch)),
             PreparedAction::ReadSource(path) => Ok(self
                 .observe_patch_source(&path)
@@ -1444,7 +1210,7 @@ impl Runtime {
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
-        let definition = schema::tools_for(self.patch_mode)
+        let definition = schema::tools()
             .as_array()
             .unwrap()
             .iter()
@@ -1458,7 +1224,7 @@ impl Runtime {
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
-                else if plan.kind == "patch" { "This action changes a project file through the bounded patch executor" }
+                else if plan.kind == "patch" { "This action changes project files through the bounded patch executor" }
                 else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
                 else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only. Public TCP requires separate destination approval" }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
@@ -1580,18 +1346,11 @@ impl Runtime {
     fn denied_patch_paths(&self) -> impl Iterator<Item = &str> {
         self.task_history.iter().flat_map(|task| {
             task.local_refusals.iter().flat_map(|i| {
-                let single = self
-                    .events
-                    .get(*i)
-                    .filter(|event| event["tool"] == "apply_patch")
-                    .and_then(|event| event["result"]["path"].as_str());
-                single.into_iter().chain(
-                    task.batches
-                        .get(i)
-                        .into_iter()
-                        .flatten()
-                        .flat_map(patch::Effect::paths),
-                )
+                task.batches
+                    .get(i)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(patch::Effect::paths)
             })
         })
     }
@@ -1711,10 +1470,10 @@ impl Runtime {
         });
     }
 
-    pub(crate) fn protect_completed_patches(&mut self) {
+    pub(crate) fn protect_denied_updates(&mut self) {
         if let Some(history) = &mut self.task_history {
-            // An edit can still match its original span after being applied.
-            history.protect_completed_patches = true;
+            // After recovery, also guard equivalent denied edits proposed with a new hash.
+            history.protect_denied_updates = true;
         }
     }
 
@@ -1743,10 +1502,7 @@ impl Runtime {
             let result = &event["result"];
             let reason = if result["status"] == "denied" {
                 "This action was already denied in this task"
-            } else if name == "apply_patch"
-                && (task.protect_completed_patches || self.patch_mode == PatchMode::V2)
-                && result["executed"] == true
-            {
+            } else if name == "apply_patch" && result["executed"] == true {
                 "This patch already ran. Check the recorded result before continuing"
             } else if command.is_some()
                 && self.approval_mode == ApprovalMode::Auto
@@ -1787,7 +1543,7 @@ impl Runtime {
                     task.commands.get(&index),
                     |left, right| self.same_project_file(left, right) == Some(true),
                 ),
-                None => self.same_action(name, previous, args, task.edits.get(&index)),
+                None => self.same_action(name, previous, args),
             };
             if same {
                 return Some(reason);
@@ -1847,42 +1603,15 @@ impl Runtime {
         if left == right {
             return Some(true);
         }
-        if self.patch_mode == PatchMode::V2 {
-            return patch::same_planned_path(&self.root_fd, &left, &right);
-        }
-        let (a, a_dirs) = left.split_last()?;
-        let (b, b_dirs) = right.split_last()?;
-        let parent = self.directory(a_dirs).ok()?;
-        if a_dirs != b_dirs {
-            let other = self.directory(b_dirs).ok()?;
-            if !identity(&parent.metadata().ok()?, &other.metadata().ok()?) {
-                return Some(false);
-            }
-        }
-        Some(patch::same_entry(&parent, a, b))
+        patch::same_planned_path(&self.root_fd, &left, &right)
     }
 
     // Compare effective arguments without changing the proposal or approval evidence.
-    fn same_action(
-        &self,
-        name: &str,
-        left: &Value,
-        right: &Value,
-        edit: Option<&EditEffect>,
-    ) -> bool {
+    fn same_action(&self, name: &str, left: &Value, right: &Value) -> bool {
         if left == right {
             return true;
         }
         match name {
-            "apply_patch" => {
-                left["path"]
-                    .as_str()
-                    .zip(right["path"].as_str())
-                    .is_some_and(|(a, b)| self.same_project_file(a, b) == Some(true))
-                    && ((left.get("old_text") == right.get("old_text")
-                        && left.get("new_text") == right.get("new_text"))
-                        || edit.is_some_and(|effect| effect.matches(right)))
-            }
             "web_search" => {
                 left["query"] == right["query"]
                     && (left["provider"] == "both") == (right["provider"] == "both")
@@ -2042,7 +1771,7 @@ impl Runtime {
                 args["query"] = json!("[REDACTED]");
             }
         }
-        if name == "apply_patch" && self.patch_mode == PatchMode::V2 {
+        if name == "apply_patch" {
             patch::complete_report(&args, &mut result);
         }
         self.events

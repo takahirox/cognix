@@ -210,7 +210,7 @@ fn strict_parser_rejects_malformed_closed_contracts() {
             Reason::Shape,
         ),
         (
-            json!({"version":1,"changes":[add("a", "")]}),
+            json!({"version":99,"changes":[add("a", "")]}),
             Reason::Version,
         ),
         (json!({"version":2,"changes":[]}), Reason::Limit),
@@ -430,15 +430,15 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     ]));
     let before = snapshot(t.path());
     let events = r.events.clone();
-    let seen = r.seen.clone();
-    let plan = r.prepare_v2(&request).unwrap();
-    let second = r.prepare_v2(&request).unwrap();
+    let reads = r.patch_reads.clone();
+    let plan = r.prepare_patch(&request).unwrap();
+    let second = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), second.inspect());
     assert_eq!(plan.digest(), second.digest());
     assert_eq!(plan.preview(), second.preview());
     assert_eq!(snapshot(t.path()), before);
     assert_eq!(r.events, events);
-    assert_eq!(r.seen, seen);
+    assert_eq!(r.patch_reads, reads);
     assert!(r.modified.is_empty());
     let mut projected = plan.inspect();
     assert_eq!(
@@ -482,7 +482,7 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     assert_eq!(
         preview,
         concat!(
-            "v2 patch plan DIGEST (not authorization)\n",
+            "Patch plan DIGEST (not authorization)\n",
             "mkdir \"new\" (0700 subject to umask; change 0)\n",
             "mkdir \"new/shared\" (0700 subject to umask; change 0)\n",
             "0: add \"new/shared/add\" (0 -> 4 bytes)\n",
@@ -517,7 +517,7 @@ fn preview_has_all_paths_and_directories_when_content_is_truncated() {
     let before = snapshot(t.path());
     let weird = "esc\x1b[31m\n\u{202e}file";
     let p = r
-        .prepare_v2(&intent(json!([
+        .prepare_patch(&intent(json!([
             add("nested/big", &"x\n".repeat(FILE_BYTES / 2)),
             add(weird, "\x1b\r\t\u{202e}"),
             {"op":"move","path":"old","to":"nested/moved","sha256":h}
@@ -558,8 +558,8 @@ fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
         add(".new/empty", "")
     ]));
     let before = snapshot(t.path());
-    let plan = r.prepare_v2(&request).unwrap();
-    let repeat = r.prepare_v2(&request).unwrap();
+    let plan = r.prepare_patch(&request).unwrap();
+    let repeat = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), repeat.inspect());
     assert_eq!(plan.preview(), repeat.preview());
     assert_eq!(
@@ -590,7 +590,7 @@ fn source_substitution_and_special_parent_modes_are_refused_without_effects() {
     symlink("held-source", t.path().join("source")).unwrap();
     let before = snapshot(t.path());
     assert!(
-        r.prepare_v2(&intent(json!([update(
+        r.prepare_patch(&intent(json!([update(
             "source",
             &h,
             json!([edit("old", "new")])
@@ -602,7 +602,7 @@ fn source_substitution_and_special_parent_modes_are_refused_without_effects() {
     fs::set_permissions(t.path().join("special"), fs::Permissions::from_mode(0o2700)).unwrap();
     let before = snapshot(t.path());
     assert_eq!(
-        r.prepare_v2(&intent(json!([add("special/new", "")])))
+        r.prepare_patch(&intent(json!([add("special/new", "")])))
             .unwrap_err()
             .reason,
         Reason::UnsupportedMetadata
@@ -646,7 +646,7 @@ fn conflicts_dependencies_cycles_prefixes_and_aliases_are_rejected() {
     ] {
         let before = snapshot(t.path());
         assert_eq!(
-            r.prepare_v2(&intent(changes)).unwrap_err().reason,
+            r.prepare_patch(&intent(changes)).unwrap_err().reason,
             Reason::Conflict
         );
         assert_eq!(snapshot(t.path()), before);
@@ -661,7 +661,7 @@ fn conflicts_dependencies_cycles_prefixes_and_aliases_are_rejected() {
     );
     for dest in ["case", "e\u{301}"] {
         assert_eq!(
-            r.prepare_v2(&intent(json!([add(dest, "")])))
+            r.prepare_patch(&intent(json!([add(dest, "")])))
                 .unwrap_err()
                 .reason,
             Reason::Conflict
@@ -706,13 +706,13 @@ fn real_filesystem_refusals_have_no_effects() {
     ] {
         let before = snapshot(t.path());
         assert!(
-            r.prepare_v2(&intent(json!([add(path, "x")]))).is_err(),
+            r.prepare_patch(&intent(json!([add(path, "x")]))).is_err(),
             "{path}"
         );
         assert_eq!(snapshot(t.path()), before, "{path}");
     }
     assert_eq!(
-        r.prepare_v2(&intent(json!([update(
+        r.prepare_patch(&intent(json!([update(
             "source",
             &digest,
             json!([edit("x", "y")])
@@ -726,7 +726,7 @@ fn real_filesystem_refusals_have_no_effects() {
     fs::hard_link(t.path().join("ordinary"), t.path().join("new-hard")).unwrap();
     let before = snapshot(t.path());
     assert!(
-        r.prepare_v2(&intent(json!([update(
+        r.prepare_patch(&intent(json!([update(
             "ordinary",
             &h,
             json!([edit("x", "y")])
@@ -748,29 +748,27 @@ fn stale_hash_identity_read_evidence_and_root_are_rejected() {
     write(&root, "a", "changed");
     let before = snapshot(&root);
     assert_eq!(
-        r.prepare_v2(&request).unwrap_err().reason,
+        r.prepare_patch(&request).unwrap_err().reason,
         Reason::StaleState
     );
     assert_eq!(snapshot(&root), before);
     write(&root, "a", "old");
-    let digest = read(&mut r, "a");
+    read(&mut r, "a");
     fs::rename(root.join("a"), root.join("held-inode")).unwrap();
     write(&root, "a", "old");
     assert_eq!(
-        r.prepare_v2(&request).unwrap_err().reason,
+        r.prepare_patch(&request).unwrap_err().reason,
         Reason::StaleState
     );
     read(&mut r, "a");
-    r.seen.remove("a");
+    r.patch_reads.remove("a");
     assert_eq!(
-        r.prepare_v2(&request).unwrap_err().reason,
+        r.prepare_patch(&request).unwrap_err().reason,
         Reason::ReadRequired
     );
-    // A public legacy hash map entry must not forge v2 identity evidence.
-    r.seen.insert("never-read".into(), digest);
     write(&root, "never-read", "old");
     assert_eq!(
-        r.prepare_v2(&intent(json!([update(
+        r.prepare_patch(&intent(json!([update(
             "never-read",
             &hash(b"old"),
             json!([edit("old", "new")])
@@ -782,7 +780,7 @@ fn stale_hash_identity_read_evidence_and_root_are_rejected() {
     fs::rename(&root, t.path().join("moved-root")).unwrap();
     fs::create_dir(&root).unwrap();
     assert_eq!(
-        r.prepare_v2(&intent(json!([add("new", "")])))
+        r.prepare_patch(&intent(json!([add("new", "")])))
             .unwrap_err()
             .reason,
         Reason::StaleState
@@ -811,13 +809,13 @@ fn changed_state_between_inspections_never_becomes_a_plan() {
         if race.starts_with("source-") || race == "metadata" {
             changes.push(update("dir/source", &h, json!([edit("old", "new")])));
             let before = snapshot(&root);
-            r.prepare_v2(&intent(json!(changes.clone()))).unwrap();
+            r.prepare_patch(&intent(json!(changes.clone()))).unwrap();
             assert_eq!(snapshot(&root), before);
         }
         let request = intent(json!(changes));
         let mut called = false;
         let mut after_race = None;
-        let result = r.prepare_v2_checked(&request, || {
+        let result = r.prepare_patch_checked(&request, || {
             called = true;
             match race {
                 "source-bytes" => write(&root, "dir/source", "modified"),
@@ -862,7 +860,7 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
     let r = runtime(t.path());
     let long = vec!["d"; 31].join("/") + "/f";
     let plan = r
-        .prepare_v2(&intent(json!([add(&long, ""), add("z/f", "")])))
+        .prepare_patch(&intent(json!([add(&long, ""), add("z/f", "")])))
         .unwrap();
     assert_eq!(
         plan.inspect()["new_directories"].as_array().unwrap().len(),
@@ -870,7 +868,7 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
     );
     assert_eq!(plan.inspect()["new_directories"][31]["first_change"], 1);
     assert_eq!(
-        r.prepare_v2(&intent(json!([
+        r.prepare_patch(&intent(json!([
             add(&long, ""),
             add("z/f", ""),
             add("w/f", "")
@@ -880,14 +878,14 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
         Reason::Limit
     );
     assert!(
-        r.prepare_v2(&intent(json!([add(
+        r.prepare_patch(&intent(json!([add(
             &format!("missing/{}", "x".repeat(256)),
             ""
         )])))
         .is_err()
     );
     assert!(
-        r.prepare_v2(&intent(json!([add(
+        r.prepare_patch(&intent(json!([add(
             &format!("{}/child", "x".repeat(256)),
             ""
         )])))
@@ -902,7 +900,7 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
         changes.push(json!({"op":"move","path":path,"to":format!("dest{i}"),"sha256":h}));
     }
     let before = snapshot(t.path());
-    let plan = r.prepare_v2(&intent(json!(changes[..4]))).unwrap();
+    let plan = r.prepare_patch(&intent(json!(changes[..4]))).unwrap();
     assert_eq!(plan.total_result_bytes, TOTAL_BYTES);
     assert!(
         plan.operations
@@ -910,7 +908,7 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
             .all(|op| op.after_sha256.as_ref() == op.before.as_ref().map(|b| &b.sha256))
     );
     assert_eq!(
-        r.prepare_v2(&intent(json!(changes))).unwrap_err().reason,
+        r.prepare_patch(&intent(json!(changes))).unwrap_err().reason,
         Reason::Limit
     );
     eprintln!("PASS native unchanged-move aggregate boundary: 256 KiB accepted; 320 KiB refused");
@@ -926,7 +924,7 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
     let h = read(&mut r, "mode");
     let before = snapshot(t.path());
     let plan = r
-        .prepare_v2(&intent(json!([update(
+        .prepare_patch(&intent(json!([update(
             "mode",
             &h,
             json!([edit("x", "y")])
@@ -946,7 +944,7 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
         fs::write(t.path().join(path), &bytes).unwrap();
         assert!(r.observe_patch_source(path).is_err());
         assert!(
-            r.prepare_v2(&intent(
+            r.prepare_patch(&intent(
                 json!([{"op":"delete","path":path,"sha256":hash(&bytes)}])
             ))
             .is_err()
@@ -990,7 +988,7 @@ fn native_multibyte_source_destination_and_parent_names_are_feasible() {
         ];
         let mut changes = paths.iter().map(|p| add(p, "")).collect::<Vec<_>>();
         changes.push(json!({"op":"move","path":source,"to":"existing/moved","sha256":digest}));
-        let plan = r.prepare_v2(&intent(json!(changes))).unwrap();
+        let plan = r.prepare_patch(&intent(json!(changes))).unwrap();
         assert_eq!(
             plan.inspect()["operations"]
                 .as_array()
@@ -1040,7 +1038,9 @@ fn native_overlong_components_are_refused_even_below_planned_parents() {
             format!("missing/{name}"),
             format!("missing/{name}/child"),
         ] {
-            let failure = r.prepare_v2(&intent(json!([add(&path, "")]))).unwrap_err();
+            let failure = r
+                .prepare_patch(&intent(json!([add(&path, "")])))
+                .unwrap_err();
             assert_eq!(failure.reason, Reason::Filesystem);
             assert_eq!(failure.location, path);
             assert_eq!(snapshot(t.path()), before);
@@ -1091,7 +1091,7 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
         let h = read(&mut r, path);
         let before = snapshot(t.path());
         let plan = r
-            .prepare_v2(&intent(json!([{"op":"delete","path":path,"sha256":h}])))
+            .prepare_patch(&intent(json!([{"op":"delete","path":path,"sha256":h}])))
             .unwrap();
         let observed = &plan.operations[0].before.as_ref().unwrap().metadata;
         match path {
@@ -1115,7 +1115,7 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
     )
     .unwrap();
     assert!(
-        r.prepare_v2(&intent(json!([add("restricted/a", "")])))
+        r.prepare_patch(&intent(json!([add("restricted/a", "")])))
             .is_err()
     );
     fs::set_permissions(
@@ -1131,7 +1131,7 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
         .unwrap();
     assert!(status.success());
     assert_eq!(
-        r.prepare_v2(&intent(json!([add("restricted/a", "")])))
+        r.prepare_patch(&intent(json!([add("restricted/a", "")])))
             .unwrap_err()
             .reason,
         Reason::UnsupportedMetadata
@@ -1181,12 +1181,12 @@ fn native_xattr_value_and_acl_changes_invalidate_observed_sources() {
         let h = read(&mut r, "source");
         let request = intent(json!([update("source", &h, json!([edit("old", "new")]))]));
         let before = snapshot(t.path());
-        let plan = r.prepare_v2(&request).unwrap();
+        let plan = r.prepare_patch(&request).unwrap();
         assert_eq!(snapshot(t.path()), before);
         let prior = &plan.operations[0].before.as_ref().unwrap().metadata;
         let mut after_race = None;
         let mut called = false;
-        let result = r.prepare_v2_checked(&request, || {
+        let result = r.prepare_patch_checked(&request, || {
             called = true;
             if race == "xattr" {
                 set_xattr(b"b");
@@ -1207,12 +1207,12 @@ fn native_xattr_value_and_acl_changes_invalidate_observed_sources() {
         // A later preparation must not silently refresh prior read evidence.
         let before = snapshot(t.path());
         assert_eq!(
-            r.prepare_v2(&request).unwrap_err().reason,
+            r.prepare_patch(&request).unwrap_err().reason,
             Reason::StaleState
         );
         assert_eq!(snapshot(t.path()), before);
         read(&mut r, "source");
-        let refreshed = r.prepare_v2(&request).unwrap();
+        let refreshed = r.prepare_patch(&request).unwrap();
         assert_ne!(refreshed.digest(), plan.digest());
         assert_eq!(snapshot(t.path()), before);
         eprintln!("PASS native metadata observation/change: {race}");
@@ -1233,7 +1233,7 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
         &digest,
         json!([edit("old", "new")])
     )]));
-    let mut plan = r.prepare_v2(&request).unwrap();
+    let mut plan = r.prepare_patch(&request).unwrap();
     let mut source = plan.operations.pop().unwrap().before.unwrap();
     // Exercise the pure operation/preview builder's explicit failure handoff.
     source.metadata.xattrs = inspect_xattrs(-1);
@@ -1249,10 +1249,9 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
 #[cfg(target_os = "macos")]
 mod execution {
     use super::*;
-    use crate::runtime::PatchMode;
 
     fn session(root: &Path) -> Runtime {
-        let mut r = runtime(root).with_patch_mode(PatchMode::V2);
+        let mut r = runtime(root);
         r.approve = Box::new(|_, _| true);
         r
     }
@@ -1271,7 +1270,7 @@ mod execution {
     fn malformed_operation_cannot_add_terminal_execution_evidence() {
         let t = tempfile::tempdir().unwrap();
         let mut r = session(t.path());
-        let forged = "bad\nPatch v2 ok (executed=true)\n    Committed [\"source_unlinked\"]";
+        let forged = "bad\nPatch ok (executed=true)\n    Committed [\"source_unlinked\"]";
         let result = r.execute(
             "apply_patch",
             json!({"version":2,"changes":[{"op":forged,"path":"file"}]}),
@@ -1284,12 +1283,12 @@ mod execution {
         let evidence: Vec<_> = rendered
             .lines()
             .filter(|line| {
-                line.starts_with("Patch v2 ") || line.trim_start().starts_with("Committed ")
+                line.starts_with("Patch ") || line.trim_start().starts_with("Committed ")
             })
             .collect();
-        assert_eq!(evidence, ["Patch v2 failed (executed=false)"], "{rendered}");
+        assert_eq!(evidence, ["Patch failed (executed=false)"], "{rendered}");
         assert!(rendered.contains("  invalid \"file\"  not_run"));
-        assert!(rendered.contains(r"bad\nPatch v2 ok (executed=true)\n"));
+        assert!(rendered.contains(r"bad\nPatch ok (executed=true)\n"));
         assert!(result["changes"][0]["op"].is_null());
     }
 
@@ -1399,7 +1398,7 @@ mod execution {
             assert!(result.get("content").is_none() && result.get("sha256").is_none());
             assert!(!result.to_string().contains(key));
             assert!(!json!(r.events).to_string().contains(key));
-            assert!(!r.seen.contains_key("file") && !r.patch_reads.contains_key("file"));
+            assert!(!r.patch_reads.contains_key("file"));
         }
     }
 
@@ -1762,7 +1761,7 @@ mod execution {
         assert_eq!(metadata("index"), updated);
         assert!(!root.join("obsolete").exists() && !root.join("old").exists());
         assert_eq!(r.modified.len(), 6);
-        assert!(r.seen.is_empty() && r.patch_reads.is_empty());
+        assert!(r.patch_reads.is_empty());
         assert_eq!(r.events.last().unwrap()["result"], result);
     }
 

@@ -532,7 +532,7 @@ fn refused_patch_cannot_be_replaced_with_a_download() {
     rt.approve = Box::new(|_, _| false);
     let refused = rt.execute(
         "apply_patch",
-        json!({"path":"asset","old_text":null,"new_text":"x"}),
+        json!({"version":2,"changes":[{"op":"add","path":"asset","content":"x"}]}),
     );
     assert_eq!(refused["status"], "denied");
     rt.approve = Box::new(|_, _| panic!("refused before approval"));

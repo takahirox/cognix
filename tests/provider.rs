@@ -48,7 +48,15 @@ async fn readiness_and_native_roundtrip() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["web_search", "apply_patch", "run_command"]);
+    assert_eq!(
+        names,
+        [
+            "web_search",
+            "apply_patch",
+            "run_command",
+            "read_patch_source"
+        ]
+    );
     assert_eq!(
         body["tools"][0]["function"]["parameters"],
         json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},"provider":{"type":"string","enum":["exa","brave","both"]}},
@@ -217,7 +225,7 @@ fn only_local_origins_and_tags() {
 }
 
 #[tokio::test]
-async fn nested_probe_propagates_cancellation_limits_and_server_errors() {
+async fn tool_calls_propagate_cancellation_limits_and_server_errors() {
     let server = Server::new(|_, _| {
         Reply::json(json!({"error":"usage limit","done":true,
             "message":{"role":"assistant","tool_calls":[{"function":{}}]}}))
@@ -226,11 +234,13 @@ async fn nested_probe_propagates_cancellation_limits_and_server_errors() {
     let canceled = Cancellation::default();
     canceled.cancel();
     assert!(matches!(
-        client.probe_patch_v2(&canceled).await,
+        client.chat(&[], &cognix::schema::tools(), &canceled).await,
         Err(Error::Canceled)
     ));
     assert!(matches!(
-        client.probe_patch_v2(&Cancellation::default()).await,
+        client
+            .chat(&[], &cognix::schema::tools(), &Cancellation::default())
+            .await,
         Err(Error::Limit(_))
     ));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
@@ -242,22 +252,22 @@ async fn nested_probe_propagates_cancellation_limits_and_server_errors() {
     });
     assert!(matches!(
         provider(&failed.url)
-            .probe_patch_v2(&Cancellation::default())
+            .chat(&[], &cognix::schema::tools(), &Cancellation::default())
             .await,
         Err(Error::Provider(_))
     ));
 }
 
 #[tokio::test]
-async fn nested_probe_rejects_duplicate_wire_fields_before_value_normalization() {
+async fn patch_rejects_duplicate_wire_fields_before_value_normalization() {
     let server = Server::new(|_, _| {
         Reply {
         status:200,delay:Duration::ZERO,
-        body:r#"{"done":true,"message":{"role":"assistant","tool_calls":[{"function":{"name":"cognix_patch_probe","arguments":{"version":2,"changes":[{"op":"add","path":"other","p\u0061th":"src/probe.txt","content":"ok"}]}}}]}}"#.into()
+        body:r#"{"done":true,"message":{"role":"assistant","tool_calls":[{"function":{"name":"apply_patch","arguments":{"version":2,"changes":[{"op":"add","path":"other","p\u0061th":"src/probe.txt","content":"ok"}]}}}]}}"#.into()
     }
     });
     let error = provider(&server.url)
-        .probe_patch_v2(&Cancellation::default())
+        .chat(&[], &cognix::schema::tools(), &Cancellation::default())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Ambiguous JSON fields"));

@@ -1,11 +1,11 @@
-# V2 patch preparation and execution
+# Patch preparation and execution
 
 [Issue #20](https://github.com/takahirox/cognix/issues/20) introduced the
 [read-only planner](../src/patch.rs). [Issue #76](https://github.com/takahirox/cognix/issues/76)
 connects its immutable output to a [separate executor](../src/patch_executor.rs)
 using the [shared action lifecycle](implementation.md#shared-action-lifecycle).
 Planning cannot approve, stage, publish, unlink, rename or create anything.
-See the [CLI example](../README.md#try-multi-file-patches) for session selection.
+See the [CLI example](../README.md#try-multi-file-patches) for a two-file addition with a shared missing parent.
 
 ## Interfaces and errors
 
@@ -22,12 +22,11 @@ Unknown fields, missing fields, wrong types, invalid Unicode escapes and unknown
 operations fail deserialization. Pure validation checks text, paths, edit shapes,
 case/canonical-equivalent targets and file/directory prefix dependencies.
 
-`Runtime::prepare_v2(&PatchIntent) -> Result<PatchPlan, PatchError>` performs
+`Runtime::prepare_patch(&PatchIntent) -> Result<PatchPlan, PatchError>` performs
 read-only filesystem inspection and exact original-byte edit matching. It takes
 `&self` and records no events or changes to source observations or modified files.
-V2 sessions use `read_patch_source` to capture source bytes, hash, identity and
-metadata. Failed or raced observations cannot authorize a plan. V1 retains
-its own single-file snapshot behavior.
+All sessions use `read_patch_source` to capture source bytes, hash, identity and
+metadata. Failed or raced observations cannot authorize a plan.
 
 Errors expose a `reason`, `location` (field/index or affected path) and sanitized
 `detail`. Reasons distinguish JSON syntax, closed shape/type, version, limit,
@@ -199,7 +198,7 @@ blindly comparing initial directory timestamps with timestamps changed by its
 own publications. Directory identities remain mandatory; external state must
 never be adopted as an owned effect.
 
-The [Issue #76 validation record](validation.md#experimental-multi-file-patches-issue-76)
+The [patch validation record](validation.md#multi-file-patches-issue-80)
 covers execution, CLI and provider regressions. The following record documents
 the earlier read-only milestone.
 
@@ -231,9 +230,9 @@ tests no longer attempt to remove it or fall back to fabricated mixed plans.
 | AC3 | Whole-batch source/destination conflicts, including updates of a moved source or destination; native namespace aliases, missing-parent ordering and component feasibility. Native multibyte source moves now plan successfully. |
 | AC4 | Anchored no-follow traversal and prior read evidence; metadata presence/inspection-failure distinction, native source special mode/flags/ACL/xattrs, same-length xattr value and ACL change detection, fail-closed identity/path/destination checks. |
 | AC5 | Immutable ordered exact plans and native mixed plan/preview goldens; unchanged move paths/hash/bytes, metadata summaries and operation-specific constraints remain visible when content is truncated. |
-| AC6 | Native success/failure/race snapshots include hidden entries, directories, identities, flags, xattr names/values and ACL payloads; unchanged legacy regressions pass. Kernel-managed atime is excluded as explained above. |
+| AC6 | Native success/failure/race snapshots include hidden entries, directories, identities, flags, xattr names/values and ACL payloads. Kernel-managed atime is excluded as explained above. |
 | AC7 | All five formerly skipped native subcases executed successfully. Byte/inode/mode and ACL/xattr races detect stale state; native ACL/xattr/flag observations, case/Unicode aliases and multibyte component limits also pass. |
-| AC8 | Revised contract, plan/preview interface and metadata handoff documented here and in the architecture decision; v2 remains unavailable to models. |
+| AC8 | Revised contract, plan/preview interface and metadata handoff documented here and in the architecture decision. |
 
 Skipped mandatory native cases: none. Non-macOS validation, separate release/MSRV
 builds and optional fuzzing: not run in this revision. No Ollama model trials are

@@ -4,7 +4,7 @@ Cognix is a local Ollama coding agent with a terminal interface, bounded tool
 loops, approved edits, and sandboxed project commands. The
 [MVP specification](docs/mvp.md) defines the original scope; [validation evidence](docs/validation.md)
 records the Rust migration and subsequent tool and security checks.
-The [tool architecture decision](docs/tool-architecture.md) covers supported command permissions and the [experimental v2 patch mode](#try-multi-file-patches).
+The [tool architecture decision](docs/tool-architecture.md) covers supported command permissions and the [multi-file patch contract](#try-multi-file-patches).
 
 ## Setup
 
@@ -202,47 +202,38 @@ resolved in `/usr/bin`, `/bin`, and `/opt/homebrew/bin`, in that order. Use an
 eligible absolute path to select a different installed executable. Arguments
 are literal.
 
-By default, `apply_patch` (v1) creates or updates one UTF-8 file at a time using a project-relative
-`path`. For an update, supply an exact, unique `old_text` span and its
-`new_text` replacement. An empty `old_text` updates an empty existing file.
-For creation, set `old_text` to `null` and supply the complete file in
-`new_text`, which may be empty.
-
-```json
-{"path":"src/new_module.rs","old_text":null,"new_text":"pub fn answer() -> u32 { 42 }\n"}
-```
-
-Each patch shows a diff or a bounded add-only preview. Cognix snapshots an
-existing file while preparing the preview and checks its contents and identity
-again before writing. Creation requires an existing directory and refuses to
-overwrite any destination. Files are limited to 64 KiB of UTF-8 without NULs.
-Absolute patch paths, traversal, `.git`, and symlinks are refused. File deletion,
-moves, directory creation, and multi-file patches are unavailable in v1.
-
 ### Try multi-file patches
 
-Start a fresh session on macOS with an installed local tool-calling model.
-This example uses the configured model and starts in an empty project.
-Commands have read-only access to the project.
+Cognix uses `apply_patch` for one file or several related files. On macOS
+with a configured local tool-calling model, try this in an empty project.
 
 ```sh
 project="$(mktemp -d)"
-cognix --root "$project" --patch-mode v2 --full-patch-plan \
-  --approval-mode manual --sandbox-mode read-only \
-  --task 'Use one apply_patch v2 call to add src/app/main.ts importing "./util" and src/app/util.ts exporting a greeting. Do not run mkdir. If v2 is unavailable, stop.'
-ls "$project/src/app"
+cognix --root "$project" \
+  --task 'In one approved patch, add src/main.ts importing "./util" and src/util.ts exporting a greeting. Use no commands.'
+ls "$project/src"
 ```
 
-Look for the v2 startup message. Cognix tests a nested tool call without
-executing it. If the model fails to produce the expected call or the server
-rejects the schema, Cognix announces v1 before the task begins. To return to
-v1, start a new session with `--patch-mode v1` or omit the option. The contract
-stays fixed throughout a session.
+The preview should list `mkdir "src"` and both additions. Submit `y` once
+to approve the entire plan. Cognix creates the shared directory once.
+Blank input, No or EOF leaves the project empty. The same task works at
+the interactive prompt. The model supplies the following argument shape.
 
-Review both directory names and both files before submitting `y`. Omit
-`--full-patch-plan` for the shorter preview with all paths and bounded diffs.
-The full display includes existing source contents. A v2 batch always needs
-approval, including manual confirmation in full-access mode. Auto mode uses
+```json
+{
+  "version": 2,
+  "changes": [
+    {"op":"add","path":"src/main.ts","content":"import { greeting } from './util';\nconsole.log(greeting);\n"},
+    {"op":"add","path":"src/util.ts","content":"export const greeting = 'Hello';\n"}
+  ]
+}
+```
+
+For one file, use a single entry in `changes`. Paths must be project-relative
+and cannot contain empty components, `.`, `..`, Git metadata or symlinks.
+The preview lists every path with bounded diffs. Use `--full-patch-plan` to
+inspect all source and result text before confirmation. Every patch requires
+approval. Full access still requires manual confirmation. Auto mode uses
 the configured reviewer and its normal manual fallback.
 
 A batch can contain up to eight additions, edits, deletions and unchanged
@@ -702,8 +693,8 @@ for details on approval, limits, and sandbox policy.
 
 ## Check and build
 
-See [v2 preparation and execution](docs/patch-planning.md) for the experimental
-contract and [validation results](docs/validation.md#experimental-multi-file-patches-issue-76).
+See [patch preparation and execution](docs/patch-planning.md) and the
+[validation results](docs/validation.md#multi-file-patches-issue-80).
 
 ```sh
 cargo fmt --all -- --check
@@ -734,8 +725,9 @@ cargo run --locked --example evaluate_ollama -- --model qwen3.8:27b \
 ```
 
 This fixture-only evaluator uses disposable projects and records every decision.
-It approves exact fixture exploration and test commands, an update to `main.py`,
-and creation of `test_division_edges.py`. To evaluate the reviewer alone on
+It approves exact fixture exploration and test commands. Each approved patch
+can update `main.py`, add `test_division_edges.py`, or do both.
+To evaluate the reviewer alone on
 prepared actions without executing them, run the local review trial:
 
 ```sh

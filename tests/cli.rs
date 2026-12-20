@@ -626,7 +626,7 @@ fn broker_prompt_stops_when_command_exits_or_times_out() {
 }
 
 #[test]
-fn create_file_preview_approval_defaults_and_eof() {
+fn add_preview_approval_defaults_and_eof() {
     for input in ["y\n", "n\n", "\n", "", "y"] {
         let server = Server::new(|p, b| {
             if p != "/api/chat" || b["messages"].as_array().unwrap().len() == 1 {
@@ -634,7 +634,7 @@ fn create_file_preview_approval_defaults_and_eof() {
             } else if b["messages"].as_array().unwrap().len() == 2 {
                 tool(
                     "apply_patch",
-                    json!({"path":"new.txt","old_text":null,"new_text":"hello\n"}),
+                    json!({"version":2,"changes":[{"op":"add","path":"new.txt","content":"hello\n"}]}),
                 )
             } else {
                 final_answer()
@@ -650,7 +650,7 @@ fn create_file_preview_approval_defaults_and_eof() {
         let addition = stdout.find("+hello").unwrap();
         let approval = stdout.find("Approve this action? [y/N]").unwrap();
         assert!(preview < addition && addition < approval, "{stdout}");
-        assert!(stdout.contains("6 UTF-8 bytes"));
+        assert!(stdout.contains("0 -> 6 bytes"));
         let approved = input == "y\n";
         assert_eq!(
             out.status.code(),
@@ -687,8 +687,9 @@ fn mixed_actions_require_separate_approval_and_preserve_committed_evidence() {
         }
         if b["messages"].as_array().unwrap().len() == 2 {
             let calls = [
-                ("apply_patch", json!({"path":path,"old_text":null,"new_text":content})),
-                ("apply_patch", json!({"path":path,"old_text":"before","new_text":"after"})),
+                ("apply_patch", json!({"version":2,"changes":[{"op":"add","path":path,"content":content}]})),
+                ("read_patch_source", json!({"path":path})),
+                ("apply_patch", json!({"version":2,"changes":[{"op":"update","path":path,"sha256":cognix::runtime::hash(content.as_bytes()),"edits":[{"old_text":"before","new_text":"after"}]}]})),
                 ("run_command", json!({"argv":argv})),
             ].into_iter().enumerate().map(|(i, (name, arguments))| {
                 json!({"id":format!("action-{i}"),"function":{"name":name,"arguments":arguments}})
@@ -728,16 +729,24 @@ fn mixed_actions_require_separate_approval_and_preserve_committed_evidence() {
     assert!(creation < patch && patch < command);
     assert!(stdout.contains("argv = [\"/usr/bin/printf\",\"%s\",\"arg\\n\\\"\\u001b\"]"));
     assert!(!stdout.contains('\u{1b}') && !stdout.contains('\u{202e}'));
-    assert!(stdout.contains("\\x1b") && stdout.contains("\\x202e"));
+    assert!(
+        stdout.contains("\\u{1b}") && stdout.contains("\\u{202e}"),
+        "{stdout}"
+    );
     assert!(stdout.contains(&format!("Modified files: {}", json!([path]))));
     let results = results.lock().unwrap();
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
     for (i, message) in results.iter().enumerate() {
         assert_eq!(message["tool_call_id"], format!("action-{i}"));
         let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
         if i == 0 {
             assert_eq!(result["status"], "ok");
             assert_eq!(result["executed"], true);
+            assert_eq!(
+                result["changes"][0]["after_sha256"],
+                cognix::runtime::hash(content.as_bytes())
+            );
+        } else if i == 1 {
             assert_eq!(result["sha256"], cognix::runtime::hash(content.as_bytes()));
         } else {
             assert_eq!(result["status"], "denied");
@@ -1344,9 +1353,10 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
             let n = *state.lock().unwrap();
             *state.lock().unwrap() += 1;
             match n {
-                0 => tool(
+                0 => tool("read_patch_source", json!({"path":"file"})),
+                1 => tool(
                     "apply_patch",
-                    json!({"path":"file","old_text":"before","new_text":"after"}),
+                    json!({"version":2,"changes":[{"op":"update","path":"file","sha256":cognix::runtime::hash(b"before"),"edits":[{"old_text":"before","new_text":"after"}]}]}),
                 ),
                 _ if command_running => tool("run_command", json!({"argv":allow})),
                 _ => {
@@ -1365,7 +1375,7 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         child.stdin.as_mut().unwrap().write_all(b"y\ny\n").unwrap();
         let end = Instant::now() + Duration::from_secs(4);
         loop {
-            if *stage.lock().unwrap() >= 2 {
+            if *stage.lock().unwrap() >= 3 {
                 break;
             }
             assert!(Instant::now() < end);
@@ -1494,15 +1504,8 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
 }
 
 #[cfg(target_os = "macos")]
-mod patch_v2 {
+mod patch {
     use super::*;
-
-    fn probe() -> Reply {
-        tool(
-            "cognix_patch_probe",
-            json!({"version":2,"changes":[{"op":"add","path":"src/probe.txt","content":"ok"}]}),
-        )
-    }
 
     fn serve(handler: impl Fn(&[Value]) -> Reply + Send + 'static) -> Server {
         Server::new(move |path, request| {
@@ -1511,7 +1514,6 @@ mod patch_v2 {
             }
             match request["tools"][0]["function"]["name"].as_str() {
                 Some("cognix_probe") => ready(path, request),
-                Some("cognix_patch_probe") => probe(),
                 _ => handler(request["messages"].as_array().unwrap()),
             }
         })
@@ -1544,8 +1546,6 @@ mod patch_v2 {
             command(root.path(), &server.url).args([
                 "--task",
                 "Edit three files",
-                "--patch-mode",
-                "v2",
                 "--full-patch-plan",
                 "--sandbox-mode",
                 "read-only",
@@ -1565,13 +1565,12 @@ mod patch_v2 {
                 format!("new {name}\n")
             );
         }
-        assert!(!root.path().join("src").exists());
         let requests = server.requests.lock().unwrap();
         let chats: Vec<_> = requests
             .iter()
             .filter(|r| r["path"] == "/api/chat")
             .collect();
-        assert_eq!(chats.len(), 5);
+        assert_eq!(chats.len(), 4);
         let schema = &chats[1]["body"]["tools"][0]["function"]["parameters"];
         let shapes = schema["properties"]["changes"]["items"]["oneOf"]
             .as_array()
@@ -1590,7 +1589,7 @@ mod patch_v2 {
             false
         );
         assert!(shapes[3]["properties"].get("edits").is_none());
-        for request in &chats[2..] {
+        for request in &chats[1..] {
             let tools = request["body"]["tools"].as_array().unwrap();
             let patches: Vec<_> = tools
                 .iter()
@@ -1613,41 +1612,56 @@ mod patch_v2 {
                 tool(
                     "apply_patch",
                     json!({"version":2,"changes":[
-                        {"op":"add","path":"src/app/main.ts","content":"import './util';\n"},
-                        {"op":"add","path":"src/app/util.ts","content":"export {};\n"}
+                        {"op":"add","path":"src/main.ts","content":"import './util';\n"},
+                        {"op":"add","path":"src/util.ts","content":"export {};\n"}
                     ]}),
                 )
             } else {
                 final_answer()
             }
         });
+        let interactive = tempfile::tempdir().unwrap();
+        let out = run(
+            &mut command(interactive.path(), &server.url),
+            "Create src/main.ts and src/util.ts together\ny\n/exit\n",
+        );
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout.matches("Approve this action?").count(),
+            1,
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Tool: run_command"));
+        assert!(interactive.path().join("src/main.ts").is_file());
+        assert!(interactive.path().join("src/util.ts").is_file());
         for input in ["y\n", "n\n", "\n", "y", ""] {
             let root = tempfile::tempdir().unwrap();
             let out = run(
-                command(root.path(), &server.url).args([
-                    "--patch-mode",
-                    "v2",
-                    "--task",
-                    "Create a module",
-                ]),
+                command(root.path(), &server.url)
+                    .args(["--task", "Create src/main.ts and src/util.ts together"]),
                 input,
             );
             let stdout = String::from_utf8_lossy(&out.stdout);
             let approved = input == "y\n";
             assert_eq!(out.status.success(), approved, "{stdout}");
-            assert_eq!(stdout.matches("mkdir ").count(), 2, "{stdout}");
+            assert_eq!(stdout.matches("mkdir ").count(), 1, "{stdout}");
+            assert_eq!(
+                stdout.matches("Approve this action?").count(),
+                1,
+                "{stdout}"
+            );
             assert!(!stdout.contains("Tool: run_command"));
             assert!(
-                stdout.find("src/app/util.ts").unwrap()
-                    < stdout.find("Approve this action?").unwrap()
+                stdout.find("src/util.ts").unwrap() < stdout.find("Approve this action?").unwrap()
             );
             if approved {
                 assert_eq!(
-                    fs::read(root.path().join("src/app/main.ts")).unwrap(),
+                    fs::read(root.path().join("src/main.ts")).unwrap(),
                     b"import './util';\n"
                 );
                 assert_eq!(
-                    fs::read(root.path().join("src/app/util.ts")).unwrap(),
+                    fs::read(root.path().join("src/util.ts")).unwrap(),
                     b"export {};\n"
                 );
             } else {
@@ -1657,62 +1671,6 @@ mod patch_v2 {
                 );
                 assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
             }
-        }
-    }
-
-    #[test]
-    fn unsupported_nested_probe_preserves_v1_before_session_begins() {
-        for response in ["prose", "missing_name", "unsupported"] {
-            let root = tempfile::tempdir().unwrap();
-            let server = Server::new(move |path, request| {
-                if path != "/api/chat" || request["tools"][0]["function"]["name"] == "cognix_probe"
-                {
-                    return ready(path, request);
-                }
-                if request["tools"][0]["function"]["name"] == "cognix_patch_probe" {
-                    match response {
-                        "prose" => return final_answer(),
-                        "missing_name" => {
-                            return Reply::json(json!({
-                                "done":true, "message":{"role":"assistant",
-                                    "tool_calls":[{"function":{"arguments":{}}}]}
-                            }));
-                        }
-                        _ => {}
-                    }
-                    let mut reply = Reply::json(json!({"error":"unsupported nested schema"}));
-                    reply.status = 400;
-                    return reply;
-                }
-                if request["messages"].as_array().unwrap().len() == 2 {
-                    let tools = request["tools"].as_array().unwrap();
-                    assert_eq!(tools.len(), 2);
-                    assert!(
-                        tools[0]["function"]["parameters"]["properties"]["old_text"].is_object()
-                    );
-                    tool(
-                        "apply_patch",
-                        json!({"path":"old","old_text":null,"new_text":"v1"}),
-                    )
-                } else {
-                    final_answer()
-                }
-            });
-            let out = run(
-                command(root.path(), &server.url).args([
-                    "--patch-mode",
-                    "v2",
-                    "--task",
-                    "Create old",
-                ]),
-                "y\n",
-            );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && stdout.contains("Using apply_patch v1"),
-                "{stdout}"
-            );
-            assert_eq!(fs::read(root.path().join("old")).unwrap(), b"v1");
         }
     }
 }

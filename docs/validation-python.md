@@ -37,7 +37,7 @@ a disposable project. No external dataset is required.
 | AC1 — CLI | `cli.py`, package entry point; `test_cli.py` exercises interactive task input, real approval prompt, visible tool activity/results, EOF, invalid options/root/task, and SIGINT at input/model wait. Installed executable smoke and wheel build below. | Pass on this Mac. |
 | AC2 — Ollama/model selection | `provider.py`; local HTTP fixtures validate selected/default tag, payloads, server/model errors, unsupported tools/cloud tags, malformed/oversized responses, timeout/cancel and real tool behavior probe. Actual `qwen3-coder:30b` and `qwen3.8:27b` passed the startup behavior probe with Ollama 0.34.4. | Pass on both recorded local tags, including the target-model setup. |
 | AC3 — Loop/context | `agent.py`, `test_agent.py`: call IDs and ordering, full result round trip, multi-turn history, normal stop, malformed batch, schema errors, duplicate IDs, tool failure, step/context/provider stops and cancellation. | Pass. |
-| AC4 — Tools | `runtime.py`, `commands.py`; `test_runtime.py` and fixture integration exercise all four tools, preview-before-write, argument failures, missing/binary/large files, stale hashes and ambiguous patches. | Pass; targeted existing-file edits only, as documented. |
+| AC4 — Tools | `runtime.py`, `commands.py`; `test_runtime.py` and fixture integration exercise all four tools, preview-before-write, argument failures, missing/binary/large files, stale hashes and ambiguous patches. | Pass. |
 | AC5 — Safety | Directory-FD path operations; exact argv policy plus OS sandbox. SIGINT regressions cover launch before ownership, repeated interruption during cleanup, and patch interruption before/after commit with truthful execution and modified-file evidence. Real subprocess tests deny outside reads, symlink escapes, root/outside writes, network, Git metadata, inherited secrets, forks/spawns; enforce time/output limits and cancellation. Fixtures exercise denial, queued unrun calls, parent swaps and preservation of existing edits. | Pass on macOS Seatbelt. Linux backend **Not run** on a real Linux host; no Linux guarantee claimed. |
 | AC6 — Edit/verify/recovery | Deterministic provider runs actual sandboxed failing tests, reads/patches with approvals and reruns to pass; assertions check failure returned to model and unrelated changes preserved. Three actual-model trials per tag are recorded below; every Qwen3.8 trial observed a failed check, patched main.py and reran to pass. | Pass on both recorded models; observed counts do not establish general success rates. |
 | AC7 — Evidence reporting | `Agent.report`, `cli.render`, `test_cli.py`: passed/failed/not_run/denied/canceled/limit_reached; invalid args; SIGINT launch/commit regressions preserve executed and modified-file evidence; model's false “tests passed” prose is not rendered as evidence. | Pass. |
@@ -45,21 +45,12 @@ a disposable project. No external dataset is required.
 
 ## Actual-model trials
 
-Run from repository root:
+The links below point to archived copies of the original transcripts. For current trial commands see the
+[Rust evaluator](../README.md#check-and-build).
 
-```sh
-.venv/bin/python scripts/evaluate_ollama.py --model qwen3-coder:30b \
-  --python /opt/homebrew/bin/python3 --runs 3 --output docs/ollama-trials.json
-ollama pull qwen3.8:27b
-.venv/bin/python scripts/evaluate_ollama.py --model qwen3.8:27b \
-  --python /opt/homebrew/bin/python3 --runs 3 --output docs/ollama-qwen3.8-trials.json
-```
-
-The [raw trial record](ollama-trials.json) includes the exact task, provider
+The [raw trial record](https://github.com/takahirox/cognix/blob/1ac1c447d1efa192fd7f2db63c9b2b7629b33bfa/docs/ollama-trials.json) includes the exact task, provider
 messages, tool results, commands, approval previews/decisions, hardware, provider
-version, elapsed time and success/failure counts. The harness automatically
-approves only `main.py` diffs and its exact sandboxed fixture check, within
-disposable directories. Normal CLI sessions still prompt for each action.
+version, elapsed time and success/failure counts. The harness ran in disposable directories.
 
 **Pass:** 3 attempts, 3 observed successes, 0 failures on `qwen3-coder:30b`.
 Each attempt inspected fixture files, applied an approved `main.py` correction,
@@ -76,7 +67,7 @@ passed before each of the three target trials; capabilities alone were not
 used as compatibility evidence.
 
 **Pass:** 3 attempts, 3 observed successes, 0 failures on `qwen3.8:27b`, recorded
-in the [target trial record](ollama-qwen3.8-trials.json). Each attempt read the
+in the [target trial record](https://github.com/takahirox/cognix/blob/1ac1c447d1efa192fd7f2db63c9b2b7629b33bfa/docs/ollama-qwen3.8-trials.json). Each attempt read the
 fixture source and tests, ran an approved check that failed with the intentional
 zero-denominator error, applied an approved `main.py` patch, and reran the approved
 sandboxed check to pass (exit 0, two tests). Tests were preserved byte for byte,

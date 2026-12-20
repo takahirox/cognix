@@ -31,12 +31,14 @@ fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
     assert_eq!(runtime.events[0]["result"], result);
 }
 
-fn edit(r: &mut Runtime, overrides: Value) -> Value {
-    let mut a = json!({"path":"main.py","old_text":"return a / b","new_text":"return a / b if b else None"});
-    for (k, v) in overrides.as_object().unwrap() {
-        a[k] = v.clone();
-    }
-    r.execute("apply_patch", a)
+fn update(r: &mut Runtime, path: &str, old: &str, new: &str) -> Value {
+    let source = r.execute("read_patch_source", json!({"path":path}));
+    json!({"version":2,"changes":[{"op":"update","path":path,"sha256":source["sha256"],"edits":[{"old_text":old,"new_text":new}]}]})
+}
+
+fn edit(r: &mut Runtime) -> Value {
+    let args = update(r, "main.py", "return a / b", "return a / b if b else None");
+    r.execute("apply_patch", args)
 }
 #[test]
 fn preview_and_unrelated_changes() {
@@ -49,7 +51,7 @@ fn preview_and_unrelated_changes() {
         assert!(!fs::read_to_string(&path).unwrap().contains("if b"));
         true
     });
-    assert_eq!(edit(&mut r, json!({}))["status"], "ok");
+    assert_eq!(edit(&mut r)["status"], "ok");
     assert!(
         fs::read_to_string(t.path().join("main.py"))
             .unwrap()
@@ -66,13 +68,13 @@ fn denial_and_cancellation_at_approval() {
     let (t, mut r) = setup();
     let original = fs::read(t.path().join("main.py")).unwrap();
     r.approve = Box::new(|_, _| false);
-    assert_eq!(edit(&mut r, json!({}))["status"], "denied");
+    assert_eq!(edit(&mut r)["status"], "denied");
     let cancel = r.cancel.clone();
     r.approve = Box::new(move |_, _| {
         cancel.cancel();
         true
     });
-    assert_eq!(edit(&mut r, json!({}))["status"], "canceled");
+    assert_eq!(edit(&mut r)["status"], "canceled");
     assert_eq!(fs::read(t.path().join("main.py")).unwrap(), original);
     assert!(r.modified.is_empty());
 }
@@ -84,7 +86,7 @@ fn concurrent_edit_and_parent_swap_are_preserved() {
         fs::write(&path, "new user content").unwrap();
         true
     });
-    assert_eq!(edit(&mut r, json!({}))["status"], "failed");
+    assert_eq!(edit(&mut r)["status"], "failed");
     assert_eq!(
         fs::read_to_string(t.path().join("main.py")).unwrap(),
         "new user content"
@@ -97,13 +99,8 @@ fn concurrent_edit_and_parent_swap_are_preserved() {
         symlink(root.join("old"), root.join("dir")).unwrap();
         true
     });
-    assert_eq!(
-        r.execute(
-            "apply_patch",
-            json!({"path":"dir/file","old_text":"before","new_text":"after"})
-        )["status"],
-        "failed"
-    );
+    let args = update(&mut r, "dir/file", "before", "after");
+    assert_eq!(r.execute("apply_patch", args)["status"], "failed");
     assert_eq!(
         fs::read_to_string(t.path().join("old/file")).unwrap(),
         "before"
@@ -138,10 +135,7 @@ fn root_symlink_hardlink_and_git_boundaries() {
         ".GIT/config",
         "nested/.GiT",
     ] {
-        let result = r.execute(
-            "apply_patch",
-            json!({"path":p,"old_text":"outside","new_text":"bad"}),
-        );
+        let result = r.execute("read_patch_source", json!({"path":p}));
         assert_eq!(result["status"], "failed", "{p}: {result}");
         assert_eq!(result["policy_refusal"], true, "{p}: {result}");
     }
@@ -154,10 +148,9 @@ fn invalid_schema_and_file_types() {
         ("unknown", json!({})),
         ("list_files", json!({"path":"."})),
         ("read_file", json!({"path":"main.py"})),
-        ("create_file", json!({"path":"new","content":"text"})),
         (
             "apply_patch",
-            json!({"path":2,"old_text":null,"new_text":"text"}),
+            json!({"version":2,"changes":[{"op":"add","path":2,"content":"text"}]}),
         ),
         ("run_command", json!({"argv":"sh"})),
         ("run_command", json!({"argv":[]})),
@@ -172,7 +165,7 @@ fn invalid_schema_and_file_types() {
         ("bad_utf8", vec![255], "invalid utf-8"),
     ] {
         fs::write(t.path().join(name), data).unwrap();
-        let result = edit(&mut r, json!({"path":name}));
+        let result = r.execute("read_patch_source", json!({"path":name}));
         assert_eq!(result["status"], "failed");
         assert!(
             result["error"].as_str().unwrap().contains(detail),
@@ -183,7 +176,7 @@ fn invalid_schema_and_file_types() {
     unsafe {
         assert_eq!(libc::mkfifo(fifo.as_ptr(), 0o600), 0);
     }
-    let result = edit(&mut r, json!({"path":"fifo"}));
+    let result = r.execute("read_patch_source", json!({"path":"fifo"}));
     assert_eq!(result["status"], "failed");
     assert!(
         result["error"]
@@ -192,39 +185,10 @@ fn invalid_schema_and_file_types() {
             .contains("Only regular files")
     );
     assert!(
-        edit(&mut r, json!({"path":"missing"}))["error"]
+        r.execute("read_patch_source", json!({"path":"missing"}))["error"]
             .as_str()
             .unwrap()
             .contains("No such file")
-    );
-}
-#[test]
-fn patch_preconditions_staleness_and_bounds() {
-    let (t, mut r) = setup();
-    let previews = Rc::new(RefCell::new(0));
-    let count = previews.clone();
-    r.approve = Box::new(move |_, _| {
-        *count.borrow_mut() += 1;
-        true
-    });
-    for a in [
-        json!({"old_text":""}),
-        json!({"old_text":"missing"}),
-        json!({"sha256":"bad"}),
-        json!({"new_text":"x".repeat(65537)}),
-        json!({"new_text":"\0"}),
-    ] {
-        assert_eq!(edit(&mut r, a)["status"], "failed");
-    }
-    fs::write(t.path().join("main.py"), "あああ").unwrap();
-    assert_eq!(edit(&mut r, json!({"old_text":"ああ"}))["status"], "failed");
-    assert_eq!(*previews.borrow(), 0);
-    fs::write(t.path().join("main.py"), "").unwrap();
-    let result = edit(&mut r, json!({"old_text":"","new_text":"first line\n"}));
-    assert_eq!(result["status"], "ok", "{result}");
-    assert_eq!(
-        fs::read_to_string(t.path().join("main.py")).unwrap(),
-        "first line\n"
     );
 }
 #[test]
@@ -373,14 +337,14 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             );
             let (args, expected_kind, expected_preview) = match tool {
                 "update" => (
-                    json!({"path":"./file","old_text":"before","new_text":"after"}),
+                    update(&mut r, "file", "before", "after"),
                     "patch",
-                    "--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n\nExact replacement: \"before\" -> \"after\"",
+                    "-before\n+after\n",
                 ),
                 "create" => (
-                    json!({"path":"./new","old_text":null,"new_text":"after\n"}),
+                    json!({"version":2,"changes":[{"op":"add","path":"new","content":"after\n"}]}),
                     "patch",
-                    "Create \"new\" (6 UTF-8 bytes)\n--- /dev/null\n+++ \"new\"\n+after\n",
+                    "--- /dev/null\n+++ new\n@@ -0,0 +1 @@\n+after\n",
                 ),
                 _ => (
                     json!({"argv":["/usr/bin/true"]}),
@@ -395,7 +359,11 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             r.approve = Box::new(move |kind, preview| {
                 *calls.borrow_mut() += 1;
                 assert_eq!(kind, expected_kind);
-                assert_eq!(preview, expected_preview);
+                if kind == "patch" {
+                    assert!(preview.contains(&expected_preview), "{preview}");
+                } else {
+                    assert_eq!(preview, expected_preview);
+                }
                 // Preparation must leave neither targets nor staging effects.
                 assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
                 assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "before\n");
@@ -410,19 +378,23 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
                 "apply_patch"
             };
             let result = r.execute(name, args.clone());
-            let mut expected =
-                json!({"status":if interrupt {"canceled"} else {"denied"},"executed":false});
+            assert_eq!(
+                result["status"],
+                if interrupt { "canceled" } else { "denied" }
+            );
+            assert_eq!(result["executed"], false);
             if tool != "run_command" {
-                expected["path"] = json!(if tool == "create" { "new" } else { "file" });
+                assert_eq!(result["changes"][0]["path"], args["changes"][0]["path"]);
+                assert_eq!(result["changes"][0]["status"], "not_run");
+                assert!(result["plan_sha256"].is_string());
             }
-            assert_eq!(result, expected, "{tool}");
             assert_eq!(*count.borrow(), 1);
             assert!(r.modified.is_empty());
             assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
-            assert_eq!(r.events.len(), 1);
+            assert_eq!(r.events.len(), if tool == "update" { 2 } else { 1 });
             assert_eq!(
-                r.events[0],
-                json!({"tool":name,"arguments":args,"result":expected})
+                r.events.last().unwrap(),
+                &json!({"tool":name,"arguments":args,"result":result})
             );
         }
     }

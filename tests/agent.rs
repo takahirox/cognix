@@ -12,6 +12,18 @@ impl Provider for Script {
 fn call(name: &str, args: Value) -> Value {
     json!({"function":{"name":name,"arguments":args}})
 }
+fn read_source(path: &str) -> Value {
+    call("read_patch_source", json!({"path":path}))
+}
+fn update(path: &str, source: &str, old: &str, new: &str) -> Value {
+    call(
+        "apply_patch",
+        json!({"version":2,"changes":[{
+            "op":"update","path":path,"sha256":cognix::runtime::hash(source.as_bytes()),
+            "edits":[{"old_text":old,"new_text":new}]
+        }]}),
+    )
+}
 fn calls(calls: Vec<Value>) -> Value {
     json!({"role":"assistant","content":"","thinking":"retained","tool_calls":calls})
 }
@@ -39,7 +51,7 @@ impl Provider for CreateFixture {
         let reply = match self.0 {
             0 => calls(vec![call(
                 "apply_patch",
-                json!({"path":"new.rs","old_text":null,"new_text":"// new\n"}),
+                json!({"version":2,"changes":[{"op":"add","path":"new.rs","content":"// new\n"}]}),
             )]),
             1 => {
                 let result: Value =
@@ -47,13 +59,19 @@ impl Provider for CreateFixture {
                         .unwrap();
                 assert_eq!(result["status"], "ok");
                 assert_eq!(result["executed"], true);
-                assert_eq!(result["path"], "new.rs");
+                assert_eq!(result["changes"][0]["path"], "new.rs");
+                calls(vec![read_source("new.rs")])
+            }
+            2 => {
+                let source: Value =
+                    serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                        .unwrap();
                 calls(vec![call(
                     "apply_patch",
-                    json!({"path":"new.rs","old_text":"new","new_text":"created"}),
+                    json!({"version":2,"changes":[{"op":"update","path":"new.rs","sha256":source["sha256"],"edits":[{"old_text":"new","new_text":"created"}]}]}),
                 )])
             }
-            2 => answer("Created and updated new.rs"),
+            3 => answer("Created and updated new.rs"),
             _ => panic!("unexpected request"),
         };
         self.0 += 1;
@@ -69,7 +87,10 @@ async fn model_requested_creation_in_multistep_task_is_reported() {
     assert_eq!(result["modified_files"], json!(["new.rs"]));
     assert_eq!(result["events"][0]["tool"], "apply_patch");
     assert_eq!(result["events"][0]["result"]["status"], "ok");
-    assert_eq!(result["events"][0]["arguments"]["new_text"], "// new\n");
+    assert_eq!(
+        result["events"][0]["arguments"]["changes"][0]["content"],
+        "// new\n"
+    );
     assert_eq!(result["checks"], json!([]));
     assert_eq!(
         fs::read_to_string(t.path().join("new.rs")).unwrap(),
@@ -84,17 +105,11 @@ async fn model_requested_creation_in_multistep_task_is_reported() {
 async fn ordering_ids_history_and_final_prose() {
     let mut explicit = call(
         "apply_patch",
-        json!({"path":"new","old_text":null,"new_text":"new"}),
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":"new"}]}),
     );
     explicit["id"] = json!("native-id");
     let (_t, mut a) = setup(vec![
-        calls(vec![
-            explicit,
-            call(
-                "apply_patch",
-                json!({"path":"file","old_text":"content","new_text":"updated"}),
-            ),
-        ]),
+        calls(vec![explicit, create("another", "updated")]),
         answer("inspected"),
         answer("followup"),
     ]);
@@ -116,12 +131,12 @@ async fn invalid_arguments_and_tool_errors_are_recoverable() {
         calls(vec![
             call(
                 "apply_patch",
-                json!({"path":2,"old_text":null,"new_text":"content"}),
+                json!({"version":2,"changes":[{"op":"add","path":2,"content":"content"}]}),
             ),
             call("unknown", json!({})),
             call(
                 "apply_patch",
-                json!({"path":"missing","old_text":"content","new_text":"updated"}),
+                json!({"version":2,"changes":[{"op":"delete","path":"missing","sha256":"0".repeat(64)}]}),
             ),
         ]),
         answer("blocked"),
@@ -137,10 +152,7 @@ async fn invalid_arguments_and_tool_errors_are_recoverable() {
 }
 #[tokio::test]
 async fn malformed_batches_execute_nothing() {
-    let valid = call(
-        "apply_patch",
-        json!({"path":"file","old_text":"content","new_text":"updated"}),
-    );
+    let valid = create("another", "updated");
     let mut duplicate = valid.clone();
     duplicate["id"] = json!("same");
     for batch in [
@@ -149,9 +161,7 @@ async fn malformed_batches_execute_nothing() {
         calls(vec![valid.clone(); 9]),
         json!({"role":"assistant","tool_calls":{}}),
         json!({"role":"assistant","content":3}),
-        calls(vec![
-            json!({"id":"","function":{"name":"apply_patch","arguments":{"path":"file","old_text":"content","new_text":"updated"}}}),
-        ]),
+        calls(vec![json!({"id":"","function":valid["function"]})]),
     ] {
         let (_t, mut a) = setup(vec![batch]);
         assert_eq!(a.run("try").await["status"], "error");
@@ -160,10 +170,7 @@ async fn malformed_batches_execute_nothing() {
 }
 #[tokio::test]
 async fn duplicate_across_turns_fails_before_execution() {
-    let mut c = call(
-        "apply_patch",
-        json!({"path":"file","old_text":"content","new_text":"updated"}),
-    );
+    let mut c = create("another", "updated");
     c["id"] = json!("same");
     let (_t, mut a) = setup(vec![calls(vec![c.clone()]), calls(vec![c])]);
     assert_eq!(a.run("try").await["status"], "error");
@@ -171,10 +178,7 @@ async fn duplicate_across_turns_fails_before_execution() {
 }
 #[tokio::test]
 async fn step_context_and_provider_stops() {
-    let (_t, mut a) = setup(vec![calls(vec![call(
-        "apply_patch",
-        json!({"path":"file","old_text":"content","new_text":"updated"}),
-    )])]);
+    let (_t, mut a) = setup(vec![calls(vec![create("another", "updated")])]);
     a.max_steps = 1;
     assert_eq!(a.run("try").await["status"], "limit_reached");
     let (_t, mut a) = setup(vec![]);
@@ -194,10 +198,7 @@ struct CancelProvider;
 impl Provider for CancelProvider {
     async fn chat(&mut self, _: &[Value], _: &Value, c: &Cancellation) -> Result<Value, Error> {
         c.cancel();
-        Ok(calls(vec![call(
-            "apply_patch",
-            json!({"path":"file","old_text":"content","new_text":"updated"}),
-        )]))
+        Ok(calls(vec![create("another", "updated")]))
     }
 }
 #[tokio::test]
@@ -215,10 +216,7 @@ async fn cancellation_before_and_during_model() {
 async fn cancellation_at_approval_records_queued_unrun_calls() {
     let (_t, mut a) = setup(vec![calls(vec![
         call("run_command", json!({"argv":["/usr/bin/true"]})),
-        call(
-            "apply_patch",
-            json!({"path":"file","old_text":"content","new_text":"updated"}),
-        ),
+        create("another", "updated"),
     ])]);
     a.runtime.allowed_commands = vec![vec!["/usr/bin/true".into()]];
     let c = a.cancellation();
@@ -272,6 +270,7 @@ impl Provider for Fixture {
         };
         let v = match self.phase {
             0 => calls(vec![
+                read_source("main.py"),
                 call("run_command", json!({"argv":["ls","-1"]})),
                 call("run_command", json!({"argv":["cat","main.py"]})),
                 call(
@@ -304,17 +303,16 @@ impl Provider for Fixture {
                 calls(vec![
                     call(
                         "apply_patch",
-                        json!({"path":"main.py","old_text":"return numerator / denominator","new_text":"return numerator / denominator if denominator else None"}),
-                    ),
-                    call(
-                        "apply_patch",
-                        json!({"path":"test_division_edges.py","old_text":null,"new_text":"import unittest\nfrom main import divide\n\nclass DivisionEdgeTests(unittest.TestCase):\n    def test_negative_denominator(self):\n        self.assertEqual(divide(6, -2), -3)\n"}),
+                        json!({"version":2,"changes":[
+                            {"op":"update","path":"main.py","sha256":result(5)["sha256"],"edits":[{"old_text":"return numerator / denominator","new_text":"return numerator / denominator if denominator else None"}]},
+                            {"op":"add","path":"test_division_edges.py","content":"import unittest\nfrom main import divide\n\nclass DivisionEdgeTests(unittest.TestCase):\n    def test_negative_denominator(self):\n        self.assertEqual(divide(6, -2), -3)\n"}]}),
                     ),
                     call("run_command", self.check.clone()),
                 ])
             }
             2 => {
-                assert_eq!(result(3)["executed"], true);
+                assert_eq!(result(2)["changes"][0]["executed"], true);
+                assert_eq!(result(2)["changes"][1]["executed"], true);
                 assert_eq!(result(2)["executed"], true);
                 let success = result(1);
                 assert_eq!(success["status"], "passed");
@@ -385,7 +383,7 @@ async fn fixture_inspect_fail_patch_verify_recovery() {
 fn create(path: &str, text: &str) -> Value {
     call(
         "apply_patch",
-        json!({"path":path,"old_text":null,"new_text":text}),
+        json!({"version":2,"changes":[{"op":"add","path":path,"content":text}]}),
     )
 }
 
@@ -467,7 +465,7 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     let mut agent = Agent::new(ollama(&server), a.runtime);
     let mut approvals = [true, false, true].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
-    let task = "惑星を作成してください。".repeat(220);
+    let task = "惑星を作成してください。".repeat(120);
     assert_eq!(agent.run(&task).await["status"], "final_answer");
     let report = agent.run("Correction: keep assets. Test the build.").await;
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
@@ -477,7 +475,7 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
             .contains("History compacted")
     );
     let events = report["events"].as_array().unwrap();
-    assert_eq!(events[0]["arguments"]["new_text"], code);
+    assert_eq!(events[0]["arguments"]["changes"][0]["content"], code);
     assert_eq!(events[1]["result"]["status"], "denied");
     assert_eq!(events[2]["result"]["status"], "not_run");
     assert_eq!(events[3]["result"]["status"], "not_run");
@@ -490,11 +488,11 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     assert_eq!(view[3], agent.messages[3]);
     assert_eq!(view[4]["content"], "Pending: test the build");
     assert_ne!(
-        view[4]["tool_calls"][0]["function"]["arguments"]["new_text"],
+        view[4]["tool_calls"][0]["function"]["arguments"]["changes"][0]["content"],
         code
     );
     assert_eq!(
-        agent.messages[4]["tool_calls"][0]["function"]["arguments"]["new_text"],
+        agent.messages[4]["tool_calls"][0]["function"]["arguments"]["changes"][0]["content"],
         code
     );
     for (index, status) in ["ok", "denied"].iter().enumerate() {
@@ -781,10 +779,7 @@ async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() 
 
 // A replay would still match the original span and turn "ab" into "abb".
 fn replace(path: &str) -> Value {
-    call(
-        "apply_patch",
-        json!({"path":path,"old_text":"a","new_text":"ab"}),
-    )
+    update(path, "a", "a", "ab")
 }
 
 #[tokio::test]
@@ -793,7 +788,11 @@ async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
     fs::write(t.path().join("sample"), "a").unwrap();
     agent.provider.0.extend([
         Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![replace("sample"), replace("sample")])),
+        Ok(calls(vec![
+            read_source("sample"),
+            replace("sample"),
+            replace("sample"),
+        ])),
         Ok(calls(vec![replace("sample")])),
         Ok(answer("done")),
     ]);
@@ -801,28 +800,19 @@ async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
     assert_eq!(report["status"], "final_answer");
     assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
     let events = &report["events"];
-    assert_eq!(events[0]["result"]["status"], "ok");
-    assert_eq!(events[1]["result"]["status"], "not_run");
+    assert_eq!(events[1]["result"]["status"], "ok");
     assert_eq!(events[2]["result"]["status"], "not_run");
+    assert_eq!(events[3]["result"]["status"], "not_run");
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn v2_recovery_blocks_equivalent_edits_after_a_fresh_read() {
-    use cognix::runtime::{PatchMode, hash};
+async fn recovery_blocks_equivalent_edits_after_a_fresh_read() {
+    use cognix::runtime::hash;
     let (root, mut agent) = setup(vec![]);
     fs::write(root.path().join("file"), "x a c").unwrap();
-    agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
     let read = call("read_patch_source", json!({"path":"file"}));
-    let edit = |before: &str, old: &str, new: &str| {
-        call(
-            "apply_patch",
-            json!({"version":2,"changes":[{
-                "op":"update","path":"file","sha256":hash(before.as_bytes()),
-                "edits":[{"old_text":old,"new_text":new}]
-            }]}),
-        )
-    };
+    let edit = |before: &str, old: &str, new: &str| update("file", before, old, new);
     agent.provider.0.extend([
         Ok(calls(vec![read.clone(), edit("x a c", "a", "ab")])),
         Err(Error::Length("Provider length".into())),
@@ -850,30 +840,28 @@ async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     for path in ["saved", "denied"] {
         fs::write(t.path().join(path), original).unwrap();
     }
-    let edit = |path: &str, old: &str, new: &str| {
-        call(
-            "apply_patch",
-            json!({"path":path,"old_text":old,"new_text":new}),
-        )
-    };
+    let edit = |path: &str, old: &str, new: &str| update(path, original, old, new);
     let mut approvals = [true, false, true].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
     agent.provider.0.extend([
         Ok(calls(vec![
+            read_source("saved"),
+            read_source("denied"),
             edit("saved", "let a", "let ab"),
             edit("denied", "let a", "let ab"),
         ])),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
-            replace("saved"),
-            replace("denied"),
-            edit("saved", "c", "cb"),
+            read_source("saved"),
+            update("saved", "let ab = 1;\nlet c = 2;", "a", "ab"),
+            edit("denied", "a", "ab"),
+            update("saved", "let ab = 1;\nlet c = 2;", "c", "cb"),
         ])),
         Ok(answer("done")),
     ]);
     let report = agent.run("Edit both files").await;
     assert_eq!(report["status"], "final_answer");
-    for (index, status) in ["ok", "denied", "not_run", "not_run", "ok"]
+    for (index, status) in ["ok", "ok", "ok", "denied", "ok", "not_run", "not_run", "ok"]
         .iter()
         .enumerate()
     {
@@ -887,30 +875,6 @@ async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
         fs::read_to_string(t.path().join("denied")).unwrap(),
         original
     );
-}
-
-#[tokio::test]
-async fn recovery_recognizes_equivalent_denied_and_completed_patch_paths() {
-    let (t, mut agent) = setup(vec![]);
-    fs::write(t.path().join("sample"), "a").unwrap();
-    let mut approvals = [false, true].into_iter();
-    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
-    agent.provider.0.extend([
-        Ok(calls(vec![create("denied", "no"), replace("sample")])),
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![create("./denied", "no"), replace(".//sample")])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit sample").await;
-    assert_eq!(report["status"], "final_answer");
-    let events = &report["events"];
-    assert_eq!(events[0]["result"]["status"], "denied");
-    assert_eq!(events[1]["result"]["status"], "ok");
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(events[3]["result"]["status"], "not_run");
-    assert_eq!(events[3]["arguments"]["path"], ".//sample");
-    assert!(!t.path().join("denied").exists());
-    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
 }
 
 #[tokio::test]
@@ -936,12 +900,16 @@ async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() 
     });
     agent.provider.0.extend([
         Ok(calls(vec![
+            read_source("sample"),
+            read_source("src/blocked"),
             replace("sample"),
             replace("src/blocked"),
             create("missing", "new"),
         ])),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
+            read_source("Sample"),
+            read_source("Src/Blocked"),
             replace("Sample"),
             replace("Src/Blocked"),
             create("Missing", "new"),
@@ -952,13 +920,13 @@ async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() 
     assert_eq!(report["status"], "final_answer");
     let events = &report["events"];
     for (index, status) in ["ok", "denied", "denied"].iter().enumerate() {
-        assert_eq!(events[index]["result"]["status"], *status);
+        assert_eq!(events[index + 2]["result"]["status"], *status);
         assert_eq!(
-            events[index + 3]["result"]["status"],
+            events[index + 7]["result"]["status"],
             if aliases { "not_run" } else { "ok" }
         );
     }
-    assert_eq!(events[3]["arguments"]["path"], "Sample");
+    assert_eq!(events[7]["arguments"]["changes"][0]["path"], "Sample");
     assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
     assert_eq!(
         fs::read_to_string(t.path().join("src/blocked")).unwrap(),
@@ -1464,12 +1432,7 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
     let alias = call("run_command", json!({"argv":["cat","file"]}));
     let absolute = json!(["cat", "--", agent.runtime.root.join("alias")]);
     let inspect = call("run_command", json!({"argv":absolute}));
-    let patch = |old: &str, new: &str| {
-        call(
-            "apply_patch",
-            json!({"path":"./file","old_text":old,"new_text":new}),
-        )
-    };
+    let patch = |old: &str, new: &str| update("file", old, old, new);
     let mut inspections = [
         (json!(["cat", "./file"]), true),
         (json!(["cat", "./file"]), true),
@@ -1491,16 +1454,23 @@ async fn recovery_allows_fresh_reads_of_a_patched_file_through_normal_approval()
         Ok(calls(vec![read.clone()])),
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
+            read_source("file"),
             patch("content", "edited"),
             read.clone(),
             alias.clone(),
         ])),
         Ok(calls(vec![
+            read_source("file"),
             patch("edited", "updated"),
             inspect,
             alias.clone(),
         ])),
-        Ok(calls(vec![patch("updated", "final"), read, alias])),
+        Ok(calls(vec![
+            read_source("file"),
+            patch("updated", "final"),
+            read,
+            alias,
+        ])),
         Ok(answer("done")),
     ]);
     let report = agent.run("Read and verify edits").await;
@@ -1535,10 +1505,8 @@ async fn recovery_allows_fresh_checks_after_failure_and_success_without_edits() 
         Err(Error::Length("Provider length".into())),
         Ok(calls(vec![
             check("before-edit"),
-            call(
-                "apply_patch",
-                json!({"path":"file","old_text":"content","new_text":"fixed"}),
-            ),
+            read_source("file"),
+            update("file", "content", "content", "fixed"),
             check("after-edit"),
         ])),
         Err(Error::Length("Provider length".into())),
@@ -1597,14 +1565,14 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 #[tokio::test]
 async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
     // The instruction alone adds either 45 or 105 tokens. Once removed,
-    // only the shorter reply and its tool result fit alongside the 5970-token prefix.
+    // only the shorter reply and its tool result fit alongside the 5860-token prefix.
     for (retry_prompt, generated, expected, requests) in [
-        (6015, 95, "context_limit", 2),
-        (6075, 95, "context_limit", 2),
-        (6075, 65, "final_answer", 3),
+        (5905, 95, "context_limit", 2),
+        (5965, 95, "context_limit", 2),
+        (5965, 65, "final_answer", 3),
     ] {
         let responses = std::cell::RefCell::new(VecDeque::from([
-            json!({"done":true,"done_reason":"length","prompt_eval_count":5970}),
+            json!({"done":true,"done_reason":"length","prompt_eval_count":5860}),
             json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
                 "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
             json!({"done":true,"message":answer("finished")}),
@@ -1746,7 +1714,7 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     ]));
     let server = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
     let (t, a) = setup(vec![]);
-    let output = "x".repeat(12_500);
+    let output = "x".repeat(10_000);
     fs::write(t.path().join("file"), &output).unwrap();
     let mut agent = Agent::new(ollama(&server), a.runtime);
     let report = agent.run("Read file and create test.ts").await;
@@ -1832,7 +1800,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
         Ok(proposal),
         Err(Error::Length("discard".into())),
         Ok(calls(vec![
-            create("./blocked", "no"),
+            create("blocked", "no"),
             call(
                 "run_command",
                 json!({"argv":["/bin/sh","-c","printf no > blocked"]}),
@@ -1901,7 +1869,7 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_calls() {
+async fn missing_source_is_recoverable_but_symlink_refusal_stops_pending_calls() {
     let read = |path| call("read_patch_source", json!({"path":path}));
     let add = |path| {
         call(
@@ -1918,9 +1886,6 @@ async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_call
         add("blocked"),
     ])]);
     std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
-    agent.runtime = agent
-        .runtime
-        .with_patch_mode(cognix::runtime::PatchMode::V2);
     let report = agent.run("Edit files. Stop on denial.").await;
     let events = &report["events"];
     assert_eq!(events[0]["result"]["status"], "failed");
@@ -1933,8 +1898,8 @@ async fn v2_missing_source_is_recoverable_but_symlink_refusal_stops_pending_call
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn v2_destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
-    use cognix::runtime::{PatchMode, hash};
+async fn destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
+    use cognix::runtime::hash;
     let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
     let add = |path| patch(json!({"op":"add","path":path,"content":"new"}));
     for (destination, target) in [
@@ -1955,7 +1920,6 @@ async fn v2_destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() 
         ]);
         let link = root.path().join("link");
         std::os::unix::fs::symlink(target, &link).unwrap();
-        agent.runtime = agent.runtime.with_patch_mode(PatchMode::V2);
         let report = agent.run("Edit files. Stop on denial.").await;
         let events = &report["events"];
         assert_eq!(events[0]["result"]["status"], "failed", "{report}");
@@ -1973,31 +1937,10 @@ async fn v2_destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() 
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn patch_sessions_reject_other_contract_and_recover_from_stale_observations() {
-    use cognix::runtime::{PatchMode, hash};
-    let (root, mut v1) = setup(vec![
-        calls(vec![
-            call("read_patch_source", json!({"path":"file"})),
-            call(
-                "apply_patch",
-                json!({"version":2,"changes":[{"op":"add","path":"a","content":"bad"}]}),
-            ),
-        ]),
-        answer("done"),
-    ]);
-    let result = v1.run("legacy session").await;
-    assert!(
-        result["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|e| e["result"]["executed"] == false)
-    );
-    assert!(!root.path().join("a").exists());
-
-    let mut r = Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default())
-        .unwrap()
-        .with_patch_mode(PatchMode::V2);
+async fn malformed_patch_and_stale_observations_are_recoverable() {
+    use cognix::runtime::hash;
+    let (root, agent) = setup(vec![]);
+    let mut r = agent.runtime;
     let read = call("read_patch_source", json!({"path":"file"}));
     let edit = |bytes: &[u8]| {
         call(
@@ -2011,10 +1954,7 @@ async fn patch_sessions_reject_other_contract_and_recover_from_stale_observation
     fs::write(root.path().join("file"), "user content").unwrap();
     let script = Script(VecDeque::from([
         Ok(calls(vec![
-            call(
-                "apply_patch",
-                json!({"path":"file","old_text":"content","new_text":"wrong"}),
-            ),
+            call("apply_patch", json!({"path":"file","content":"wrong"})),
             edit(b"content"),
             read,
         ])),
@@ -2025,6 +1965,11 @@ async fn patch_sessions_reject_other_contract_and_recover_from_stale_observation
     let result = a.run("Edit file").await;
     let events = &result["events"];
     assert_eq!(events[1]["result"]["reason"], "invalid_arguments");
+    let error = events[1]["result"]["error"].as_str().unwrap();
+    assert!(
+        error.contains("version") && error.contains("changes"),
+        "{error}"
+    );
     assert_eq!(events[2]["result"]["reason"], "stale_state");
     assert_eq!(events[3]["result"]["content"], "user content");
     assert_eq!(events[4]["result"]["changes"][0]["status"], "ok");

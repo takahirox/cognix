@@ -81,13 +81,10 @@ stopped. A verification failure can inform another attempt within the same limit
 | `apply_patch` | Apply a targeted, approved patch; avoid uncontrolled whole-file replacement. |
 | `run_command` | Execute an approved verification command within the command policy. |
 
-The current implementation also supports the approved `create_file` extension
-from [Issue #14](https://github.com/takahirox/cognix/issues/14); see its
-[tool contract and constraints](implementation.md#tools-and-context). The table
-above records the original MVP tool scope.
-The later [tool architecture decision](tool-architecture.md) defines the next
-general-purpose patch/command direction and its migration gates. It leaves this
-historical MVP scope and the current runtime contracts intact.
+The table records the original MVP scope. See the
+[current tool contract](implementation.md#tools-and-context) and
+[architecture decision](tool-architecture.md) for project inspection,
+source reads and reviewed changes across files.
 
 Validate arguments and return structured success/failure data for every tool,
 including useful errors for invalid calls. Semantic indexing and Git write tools

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{future::Future, time::Duration};
 
 // Value silently keeps the last occurrence of a JSON field. Check the wire
-// representation before a duplicate can turn a malformed v2 call into a valid
+// representation before a duplicate can turn a malformed patch call into a valid
 // patch, including duplicates in envelopes and nested edits.
 struct UniqueFields;
 impl<'de> serde::Deserialize<'de> for UniqueFields {
@@ -427,39 +427,6 @@ impl Ollama {
         }
         Ok(())
     }
-    /// Exercise the actual nested schema without ever dispatching the answer.
-    pub async fn probe_patch_v2(&mut self, cancel: &Cancellation) -> Result<bool, Error> {
-        let tools = json!([crate::schema::patch_v2("cognix_patch_probe")]);
-        let messages = [
-            json!({"role":"user","content":"Call cognix_patch_probe once with version 2 and one add change for path src/probe.txt with content ok (no newline). No prose."}),
-        ];
-        let mut context = crate::context::Context::new(&tools, self.num_ctx, self.num_predict);
-        context.prepare(&messages, 0)?;
-        let (status, response) = self.chat_request(&messages, &tools, cancel).await?;
-        let message = match self.completed_message(status, response) {
-            Ok(message) => message,
-            Err(Error::Provider(_))
-                if matches!(
-                    status,
-                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-                ) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
-        // A completed response with malformed tool calls fails only the
-        // optional schema probe. Request and completion errors still propagate.
-        let Ok(msg) = normalize(message) else {
-            return Ok(false);
-        };
-        let calls = &msg["tool_calls"];
-        Ok(calls.as_array().is_some_and(|calls| calls.len() == 1)
-            && calls[0]["function"]["name"] == "cognix_patch_probe"
-            && calls[0]["function"]["arguments"]
-                == json!({"version":2,"changes":[{"op":"add","path":"src/probe.txt","content":"ok"}]}))
-    }
-
     pub async fn validate_local_model(
         &mut self,
         tools: bool,
