@@ -1057,7 +1057,7 @@ fn patch_reports_target_and_recovery_when_a_later_save_prevents_restoration() {
             Runtime::new(t.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
         let file = target.clone();
         runtime.hook = Some(Box::new(move |phase| match phase {
-            "before_publish" => std::fs::rename(&first, &file).unwrap(),
+            "after_exchange_check" => std::fs::rename(&first, &file).unwrap(),
             "after_exchange" if replace_target => std::fs::rename(&second, &file).unwrap(),
             "after_exchange" => std::fs::OpenOptions::new()
                 .append(true)

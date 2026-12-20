@@ -209,6 +209,11 @@ struct PatchSource {
 }
 
 impl PatchSource {
+    fn matches(&self, before: &Self) -> bool {
+        self.bytes == before.bytes
+            && patch::Fingerprint::new(&self.info) == patch::Fingerprint::new(&before.info)
+    }
+
     // Keep the pre-rename descriptor open so a replacement cannot reuse its inode.
     fn matches_renamed_entry(&self, parent: &File, name: &str) -> bool {
         Runtime::read(parent, name).is_ok_and(|current| {
@@ -754,9 +759,7 @@ impl Runtime {
             return Self::destination_absent(parent, target).map_err(err);
         };
         let current = Self::read(parent, name).map_err(|_| STALE_PATCH)?;
-        if current.bytes != before.bytes
-            || patch::Fingerprint::new(&current.info) != patch::Fingerprint::new(&before.info)
-        {
+        if !current.matches(before) {
             return Err(STALE_PATCH.into());
         }
         Ok(())
@@ -767,16 +770,27 @@ impl Runtime {
         path: &str,
         target: &CString,
         before: &PatchSource,
-        metadata_matches: impl FnOnce(&PatchSource) -> bool,
+        metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staging = temporary.name.to_str().map_err(err)?;
         let staged_info = temporary.file.metadata().map_err(err)?;
-        // A save since the final plan check can be restored only if it is
-        // still the entry we actually exchanged, never a later staging save.
+        // Refuse an observed save before exchanging names. Keep checking the
+        // displaced entry below for races after this final read.
         let target_name = target.to_str().map_err(err)?;
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("before_exchange");
+        }
         let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
-        if !self.patch_parent_unchanged(path, temporary.parent) {
+        if !at_exchange.matches(before)
+            || !metadata_matches(&at_exchange)
+            || !self.patch_parent_unchanged(path, temporary.parent)
+        {
             return Err(STALE_PATCH.into());
+        }
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("after_exchange_check");
         }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
