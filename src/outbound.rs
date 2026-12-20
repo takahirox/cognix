@@ -118,7 +118,8 @@ struct Review {
     plan: ActionPlan,
 }
 
-const SESSION: &str = "all ordinary sandboxed commands and children for this session";
+const SESSION: &str =
+    "all sandboxed proxy commands and children, including local development, for this session";
 const ACCESS: &str = "Public TCP including HTTP and CONNECT, multiple requests and uploads, no path or TLS inspection";
 pub(super) const MAX_REPORT: usize = 32;
 
@@ -366,7 +367,7 @@ impl Runtime {
             #[cfg(test)]
             fixtures: self.outbound.fixtures.clone(),
         };
-        let session = Session::new(policy, relay)
+        let session = Session::new(policy, relay, command.local_dev_port())
             .map_err(|e| format!("Cannot set up sandboxed command proxy. Command not run: {e}"))?;
         #[cfg(test)]
         {
