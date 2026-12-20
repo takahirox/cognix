@@ -1,0 +1,489 @@
+//! Sequential execution of one immutable, approved plan.
+use super::*;
+use crate::action::ActionPlan;
+use crate::runtime::{PatchPublication, PatchSource, StagedFile};
+use std::{io::Write, os::unix::fs::PermissionsExt, path::Path};
+
+impl PatchError {
+    pub(crate) fn report(&self) -> Value {
+        let (status, reason) = match self.reason {
+            Reason::StaleState => ("failed", "stale_state"),
+            Reason::ReadRequired => ("failed", "read_required"),
+            Reason::UnsupportedMetadata => ("failed", "unsupported_metadata"),
+            Reason::Filesystem => ("failed", "io_error"),
+            Reason::Limit => ("limit_reached", "limit_reached"),
+            Reason::Canceled => ("canceled", "canceled"),
+            _ => ("failed", "invalid_arguments"),
+        };
+        let mut result = json!({"status":status,"reason":reason,"executed":false,
+            "error":format!("{}: {}",quoted(&self.location),self.detail).chars().take(1000).collect::<String>()});
+        if matches!(self.reason, Reason::Path | Reason::UnsupportedMetadata) {
+            result["policy_refusal"] = json!(true);
+        }
+        result
+    }
+}
+
+// Even refused and unstarted calls retain their input order. Do not echo
+// arbitrary malformed objects or claim proposed hashes were actually written.
+pub(in crate::runtime) fn complete_report(args: &Value, result: &mut Value) {
+    result["version"] = json!(2);
+    if result.get("changes").is_some() {
+        return;
+    }
+    if result["reason"].is_null() {
+        result["reason"] = result["status"].clone();
+    }
+    let field = |v: &Value| v.as_str().filter(|s| s.len() <= 4096).map(str::to_owned);
+    let changes: Vec<_> = args["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+        .map(|c| {
+            json!({"op":field(&c["op"]),"path":field(&c["path"]),"to":field(&c["to"]),
+            "status":"not_run","executed":false,"created_directories":[],"committed_substeps":[],
+            "before_sha256":null,"after_sha256":null})
+        })
+        .collect();
+    result["changes"] = json!(changes);
+}
+
+fn stale(path: &str) -> PatchError {
+    error(
+        Reason::StaleState,
+        path,
+        "Approved state changed. Inspect current files before proposing another patch",
+    )
+}
+
+fn unsupported(path: &str) -> PatchError {
+    error(
+        Reason::UnsupportedMetadata,
+        path,
+        "Cannot safely preserve permissions, ownership, flags, ACL or extended attributes",
+    )
+}
+
+// macOS can attach provenance automatically. Accept it only if the staged
+// replacement has the exact same observed attributes, including value hashes.
+fn supported(metadata: &MetadataObservation) -> bool {
+    metadata.special_mode_bits == 0
+        && matches!(metadata.flags, Observation::Observed(0))
+        && matches!(&metadata.acl,Observation::Observed(acl) if acl.bytes == 0)
+        && matches!(&metadata.xattrs,Observation::Observed(attrs) if attrs.iter().all(|a|a.name==b"com.apple.provenance"))
+}
+
+impl Runtime {
+    pub(in crate::runtime) fn plan_batch(&self, args: &Value) -> Result<(PatchPlan, ActionPlan)> {
+        let intent = PatchIntent::parse(args.to_string().as_bytes())?;
+        let plan = self.prepare_v2(&intent)?;
+        for op in &plan.operations {
+            if let Some(source) = &op.before {
+                // On macOS the new file inherits its parent directory's group.
+                let mut dir = split(op.to.as_ref().unwrap_or(&op.path)).0;
+                while !dir.is_empty() && !plan.parents.contains_key(dir) {
+                    dir = split(dir).0;
+                }
+                let parent = plan.parents.get(dir).unwrap_or(&plan.root);
+                if !supported(&source.metadata)
+                    || (op.after.is_some()
+                        && (source.state.uid != unsafe { libc::geteuid() }
+                            || source.state.gid != parent.gid))
+                {
+                    return Err(unsupported(&op.path));
+                }
+            }
+        }
+        let mut preview = plan.preview();
+        if self.full_patch_plan {
+            preview.push_str("\nComplete escaped plan\n");
+            preview.push_str(&plan.complete_escaped());
+        }
+        let action = ActionPlan {
+            kind: "patch",
+            path: None,
+            preview,
+            evidence: json!({"plan_sha256":plan.digest(),"plan":plan.inspect()}),
+        };
+        Ok((plan, action))
+    }
+
+    pub(in crate::runtime) fn commit_batch(&mut self, plan: &PatchPlan) -> Value {
+        let mut directories = plan.parents.clone();
+        directories.insert(String::new(), plan.root.clone());
+        let mut batch = Batch {
+            runtime: self,
+            plan,
+            directories,
+            created: 0,
+        };
+        let mut changes:Vec<_> = plan.operations.iter().map(|op|json!({
+            "op":op.op,"path":op.path,"to":op.to,"before_sha256":op.before.as_ref().map(|s|&s.sha256),
+            "before_bytes":op.before_bytes,"after_sha256":null,"status":"not_run",
+            "executed":false,"committed_substeps":[],"created_directories":[]
+        })).collect();
+        for (i, change) in changes.iter_mut().enumerate() {
+            match batch.apply(i, change) {
+                Ok(()) => change["status"] = json!("ok"),
+                Err(e) => {
+                    if change["op"] == "move"
+                        && change["after_sha256"].is_string()
+                        && !change["committed_substeps"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| v == "source_unlinked")
+                    {
+                        let source = &plan.operations[i].path;
+                        batch.runtime.seen.remove(source);
+                        batch.runtime.patch_reads.remove(source);
+                        change["move_incomplete"] = json!(true);
+                    }
+                    let mut report = e.report();
+                    change["status"] = if change["executed"] == true {
+                        json!("partial")
+                    } else {
+                        report["status"].clone()
+                    };
+                    change["reason"] = report["reason"].clone();
+                    change["error"] = report["error"].clone();
+                    if i > 0 || change["executed"] == true {
+                        report["status"] = json!("partial");
+                        report["executed"] = json!(true);
+                    }
+                    report["changes"] = json!(changes);
+                    report["plan_sha256"] = json!(plan.digest());
+                    return report;
+                }
+            }
+        }
+        json!({"status":"ok","executed":true,"changes":changes,"plan_sha256":plan.digest()})
+    }
+}
+
+struct Batch<'a> {
+    runtime: &'a mut Runtime,
+    plan: &'a PatchPlan,
+    // Initial fingerprints plus only changes made through our own descriptors.
+    directories: BTreeMap<String, Fingerprint>,
+    created: usize,
+}
+
+fn split(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn committed(change: &mut Value, step: &str) {
+    change["executed"] = json!(true);
+    change["committed_substeps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(step));
+}
+
+impl Batch<'_> {
+    fn check_cancel(&self) -> Result<()> {
+        if self.runtime.cancel.is_canceled() {
+            return Err(error(Reason::Canceled, "patch", "Canceled"));
+        }
+        Ok(())
+    }
+
+    // Inspect the entire remaining batch, including any parents that are still
+    // expected to be absent. A move destination already published is checked
+    // separately against the staged file before the source unlink.
+    fn revalidate(&self, i: usize, published: bool) -> Result<()> {
+        self.check_cancel()?;
+        let root = &self.directories[""];
+        let mut check = Inspection {
+            runtime: self.runtime,
+            root: root.clone(),
+            parents: BTreeMap::new(),
+            missing: vec![],
+            names: BTreeMap::new(),
+            sources: HashSet::new(),
+            targets: HashSet::new(),
+        };
+        check.root_unchanged().map_err(|_| stale("root"))?;
+        for (index, op) in self.plan.operations.iter().enumerate().skip(i) {
+            if let Some(source) = &op.before {
+                let current = check
+                    .source(&op.path, &source.sha256, index)
+                    .map_err(|_| stale(&op.path))?;
+                if current != *source {
+                    return Err(stale(&op.path));
+                }
+            }
+            if op.destination_absent && !(published && index == i) {
+                let target = op.to.as_ref().unwrap_or(&op.path);
+                check
+                    .destination(target, index)
+                    .map_err(|_| stale(target))?;
+            }
+        }
+        if check
+            .missing
+            .iter()
+            .map(|d| &d.path)
+            .ne(self.plan.new_directories[self.created..]
+                .iter()
+                .map(|d| &d.path))
+            || check
+                .parents
+                .iter()
+                .any(|(path, state)| self.directories.get(path) != Some(state))
+        {
+            return Err(stale("parents"));
+        }
+        for (path, state) in &self.directories {
+            if path.is_empty() {
+                continue;
+            }
+            let dir = self
+                .runtime
+                .directory(&path.split('/').collect::<Vec<_>>())
+                .map_err(|_| stale(path))?;
+            if Fingerprint::new(&dir.metadata().map_err(|_| stale(path))?) != *state {
+                return Err(stale(path));
+            }
+        }
+        check.root_unchanged().map_err(|_| stale("root"))?;
+        self.check_cancel()
+    }
+
+    fn parent(&self, path: &str) -> Result<File> {
+        let (dir, _) = split(path);
+        let parts: Vec<_> = dir.split_terminator('/').collect();
+        let fd = self.runtime.directory(&parts).map_err(|_| stale(path))?;
+        let current = Fingerprint::new(&fd.metadata().map_err(|_| stale(path))?);
+        if self.directories.get(dir) != Some(&current) {
+            return Err(stale(path));
+        }
+        creation_feasible(&fd, path)?;
+        Ok(fd)
+    }
+
+    // Creation, link, exchange and cleanup can change directory timestamps,
+    // size and link count. Never refresh from a newly resolved path.
+    fn changed_parent(&mut self, path: &str, fd: &File) -> Result<()> {
+        let state = self.directories.get_mut(split(path).0).unwrap();
+        let current = Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?);
+        if current.identity != state.identity
+            || current.mode != state.mode
+            || current.uid != state.uid
+            || current.gid != state.gid
+        {
+            return Err(stale(path));
+        }
+        *state = current;
+        Ok(())
+    }
+
+    fn apply(&mut self, i: usize, change: &mut Value) -> Result<()> {
+        let op = &self.plan.operations[i];
+        while let Some(dir) = self
+            .plan
+            .new_directories
+            .get(self.created)
+            .filter(|d| d.first_change == i)
+        {
+            let path = &dir.path;
+            self.before("before_mkdir")?;
+            self.revalidate(i, false)?;
+            let parent = self.parent(path)?;
+            let name = CString::new(split(path).1).unwrap();
+            self.check_cancel()?;
+            // SAFETY: validated single component under the approved parent.
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), dir.mode as libc::mode_t) }
+                != 0
+            {
+                return Err(publication_error(path));
+            }
+            committed(change, "mkdir");
+            change["created_directories"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(path));
+            let fd = openat(
+                &parent,
+                split(path).1,
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )
+            .map_err(|e| io(path, e))?;
+            let info = fd.metadata().map_err(|e| io(path, e))?;
+            if info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
+                return Err(unsupported(path));
+            }
+            creation_feasible(&fd, path)?;
+            self.directories
+                .insert(path.clone(), Fingerprint::new(&info));
+            self.created += 1;
+            self.changed_parent(path, &parent)?;
+        }
+        let published = if let Some(content) = &op.after {
+            Some(self.publish(i, op, content, change)?)
+        } else {
+            None
+        };
+        if op.after.is_none() || op.to.is_some() {
+            self.before("before_unlink")?;
+            self.revalidate(i, published.is_some())?;
+            if let (Some(target), Some(state)) = (&op.to, published) {
+                let parent = self.parent(target)?;
+                let file = Runtime::read(&parent, split(target).1).map_err(|_| stale(target))?;
+                if Fingerprint::new(&file.info) != state
+                    || file.bytes != op.after.as_ref().unwrap().as_bytes()
+                    || inspect_metadata(&file.file, &file.info)
+                        != op.before.as_ref().unwrap().metadata
+                {
+                    return Err(stale(target));
+                }
+            }
+            let parent = self.parent(&op.path)?;
+            let name = CString::new(split(&op.path).1).unwrap();
+            self.source(&parent, op)?;
+            self.check_cancel()?;
+            // SAFETY: no-follow source checks above, one component relative to a live fd.
+            if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                return Err(io(&op.path, std::io::Error::last_os_error()));
+            }
+            self.runtime.record_file_change(&op.path);
+            committed(change, "source_unlinked");
+            self.changed_parent(&op.path, &parent)?;
+        }
+        Ok(())
+    }
+
+    fn source(&self, parent: &File, op: &Operation) -> Result<PatchSource> {
+        let path = &op.path;
+        let file = Runtime::read(parent, split(path).1).map_err(|_| stale(path))?;
+        let source = op.before.as_ref().unwrap();
+        if Fingerprint::new(&file.info) != source.state
+            || file.bytes != source.content.as_bytes()
+            || inspect_metadata(&file.file, &file.info) != source.metadata
+        {
+            return Err(stale(path));
+        }
+        Ok(file)
+    }
+
+    fn publish(
+        &mut self,
+        i: usize,
+        op: &Operation,
+        content: &str,
+        change: &mut Value,
+    ) -> Result<Fingerprint> {
+        let path = op.to.as_ref().unwrap_or(&op.path);
+        let target = CString::new(split(path).1).unwrap();
+        self.before("before_stage")?;
+        self.revalidate(i, false)?;
+        let parent = self.parent(path)?;
+        self.check_cancel()?;
+        let (name, mut temp) = StagedFile::create(&parent, "patch").map_err(|e| io(path, e))?;
+        self.changed_parent(path, &parent)?;
+        temp.file
+            .write_all(content.as_bytes())
+            .map_err(|e| io(path, e))?;
+        if let Some(source) = &op.before {
+            temp.file
+                .set_permissions(std::fs::Permissions::from_mode(source.state.mode & 0o777))
+                .map_err(|e| io(path, e))?;
+        }
+        temp.file.sync_all().map_err(|e| io(path, e))?;
+        let info = temp.file.metadata().map_err(|e| io(path, e))?;
+        let staged = Fingerprint::new(&info);
+        let metadata = inspect_metadata(&temp.file, &info);
+        if !supported(&metadata)
+            || op.before.as_ref().is_some_and(|s| {
+                s.metadata != metadata
+                    || s.state.mode != info.mode()
+                    || s.state.uid != info.uid()
+                    || s.state.gid != info.gid()
+            })
+        {
+            return Err(unsupported(path));
+        }
+        self.before("before_publish")?;
+        self.revalidate(i, false)?;
+        let checked = Runtime::read(&parent, &name).map_err(|_| stale(path))?;
+        if Fingerprint::new(&checked.info) != staged
+            || checked.bytes != content.as_bytes()
+            || inspect_metadata(&checked.file, &checked.info) != metadata
+            || !temp.owns_name()
+        {
+            return Err(stale(path));
+        }
+        let publication = if op.destination_absent {
+            self.check_cancel()?;
+            temp.publish_new(&target).map_err(|e| io(path, e))?;
+            PatchPublication::Applied
+        } else {
+            let before = self.source(&parent, op)?;
+            self.check_cancel()?;
+            self.runtime
+                .publish_update(&mut temp, &name, &target, &before, |displaced| {
+                    inspect_metadata(&displaced.file, &displaced.info)
+                        == op.before.as_ref().unwrap().metadata
+                })
+                .map_err(|e| {
+                    if e == crate::runtime::STALE_PATCH {
+                        stale(path)
+                    } else {
+                        io(path, e)
+                    }
+                })?
+        };
+        self.runtime.record_file_change(path);
+        let recovery = Path::new(path).with_file_name(&name);
+        if matches!(publication, PatchPublication::RecoveryRequired) {
+            committed(change, "exchange_requires_recovery");
+            change["recovery_path"] = json!(recovery);
+            self.runtime.record_file_change(recovery.to_str().unwrap());
+            return Err(stale(path));
+        }
+        committed(
+            change,
+            if op.destination_absent {
+                "destination_published"
+            } else {
+                "replaced"
+            },
+        );
+        change["after_sha256"] = json!(op.after_sha256);
+        change["after_bytes"] = json!(op.after_bytes);
+        if let Err(e) = temp.cleanup() {
+            change["recovery_path"] = json!(recovery);
+            return Err(io(path, e));
+        }
+        self.changed_parent(path, &parent)?;
+        let published = Fingerprint::new(&checked.file.metadata().map_err(|e| io(path, e))?);
+        if !published.clone().matches_after_rename(&staged) {
+            return Err(stale(path));
+        }
+        Ok(published)
+    }
+
+    fn before(&mut self, _step: &str) -> Result<()> {
+        #[cfg(test)]
+        if let Some(h) = &mut self.runtime.hook {
+            h(_step);
+        }
+        #[cfg(test)]
+        if self.runtime.fail_patch_step == Some(_step) {
+            return Err(io(_step, "Injected I/O failure"));
+        }
+        self.check_cancel()
+    }
+}
+
+fn publication_error(path: &str) -> PatchError {
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        stale(path)
+    } else {
+        io(path, err)
+    }
+}

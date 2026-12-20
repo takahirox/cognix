@@ -1,7 +1,7 @@
 //! Terminal adapter helpers. Untrusted text never emits terminal controls.
 use crate::Cancellation;
 use serde_json::Value;
-use std::io::Write;
+use std::{fmt::Write as _, io::Write};
 
 pub fn text(value: &str) -> String {
     value
@@ -203,7 +203,66 @@ pub fn render(report: &Value) -> String {
             continue;
         }
         let result = &e["result"];
-        if result["status"] != "ok" {
+        if let Some(changes) = result["changes"].as_array() {
+            writeln!(
+                out,
+                "Patch v2 {} (executed={})",
+                result["status"].as_str().unwrap_or("unknown"),
+                result["executed"]
+            )
+            .unwrap();
+            if let Some(digest) = result["plan_sha256"].as_str() {
+                writeln!(out, "  Plan {digest}").unwrap();
+            }
+            for change in changes {
+                write!(
+                    out,
+                    "  {} {}",
+                    change["op"].as_str().unwrap_or("invalid"),
+                    change["path"]
+                )
+                .unwrap();
+                if change["to"].is_string() {
+                    write!(out, " -> {}", change["to"]).unwrap();
+                }
+                writeln!(out, "  {}", change["status"].as_str().unwrap_or("unknown")).unwrap();
+                if change["created_directories"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    writeln!(
+                        out,
+                        "    Created directories {}",
+                        change["created_directories"]
+                    )
+                    .unwrap();
+                }
+                if change["executed"] == true {
+                    writeln!(out, "    Committed {}", change["committed_substeps"]).unwrap();
+                }
+                if change["before_sha256"].is_string() || change["after_sha256"].is_string() {
+                    writeln!(
+                        out,
+                        "    SHA-256 before {}  published {}",
+                        change["before_sha256"], change["after_sha256"]
+                    )
+                    .unwrap();
+                }
+                if change["move_incomplete"] == true {
+                    out.push_str("    Move incomplete. Inspect both paths before continuing.\n");
+                }
+                if change["recovery_path"].is_string() {
+                    writeln!(out, "    Inspect recovery path {}", change["recovery_path"]).unwrap();
+                }
+            }
+            if let Some(reason) = result["reason"].as_str() {
+                writeln!(out, "  Stop reason {reason}").unwrap();
+            }
+            if let Some(message) = result["error"].as_str() {
+                writeln!(out, "  {message}").unwrap();
+            }
+            render_review(&mut out, result);
+        } else if result["status"] != "ok" {
             out.push_str(&format!("{}: {}\n", e["tool"], result));
         } else if e["tool"] == "web_search" {
             let count = result["results"].as_array().map_or(0, Vec::len);

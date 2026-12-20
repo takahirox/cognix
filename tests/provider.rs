@@ -215,3 +215,18 @@ fn only_local_origins_and_tags() {
         .is_ok()
     );
 }
+
+#[tokio::test]
+async fn nested_probe_rejects_duplicate_wire_fields_before_value_normalization() {
+    let server = Server::new(|_, _| {
+        Reply {
+        status:200,delay:Duration::ZERO,
+        body:r#"{"done":true,"message":{"role":"assistant","tool_calls":[{"function":{"name":"cognix_patch_probe","arguments":{"version":2,"changes":[{"op":"add","path":"other","p\u0061th":"src/probe.txt","content":"ok"}]}}}]}}"#.into()
+    }
+    });
+    let error = provider(&server.url)
+        .probe_patch_v2(&Cancellation::default())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Ambiguous JSON fields"));
+}

@@ -1861,3 +1861,64 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
         assert!(!root.path().join("also").exists());
     }
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn patch_sessions_reject_other_contract_and_recover_from_stale_observations() {
+    use cognix::runtime::{PatchMode, hash};
+    let (root, mut v1) = setup(vec![
+        calls(vec![
+            call("read_patch_source", json!({"path":"file"})),
+            call(
+                "apply_patch",
+                json!({"version":2,"changes":[{"op":"add","path":"a","content":"bad"}]}),
+            ),
+        ]),
+        answer("done"),
+    ]);
+    let result = v1.run("legacy session").await;
+    assert!(
+        result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["result"]["executed"] == false)
+    );
+    assert!(!root.path().join("a").exists());
+
+    let mut r = Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default())
+        .unwrap()
+        .with_patch_mode(PatchMode::V2);
+    let read = call("read_patch_source", json!({"path":"file"}));
+    let edit = |bytes: &[u8]| {
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{
+                "op":"update","path":"file","sha256":hash(bytes),"edits":[{"old_text":"content","new_text":"edited"}]
+            }]}),
+        )
+    };
+    r.execute("read_patch_source", json!({"path":"file"}));
+    fs::write(root.path().join("file"), "user content").unwrap();
+    let script = Script(VecDeque::from([
+        Ok(calls(vec![
+            call(
+                "apply_patch",
+                json!({"path":"file","old_text":"content","new_text":"wrong"}),
+            ),
+            edit(b"content"),
+            read,
+        ])),
+        Ok(calls(vec![edit(b"user content")])),
+        Ok(answer("No edits made")),
+    ]));
+    let mut a = Agent::new(script, r);
+    let result = a.run("Edit file").await;
+    let events = &result["events"];
+    assert_eq!(events[1]["result"]["reason"], "invalid_arguments");
+    assert_eq!(events[2]["result"]["reason"], "stale_state");
+    assert_eq!(events[3]["result"]["content"], "user content");
+    assert_eq!(events[4]["result"]["changes"][0]["status"], "ok");
+    assert_eq!(result["modified_files"], json!(["file"]));
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"user edited");
+}

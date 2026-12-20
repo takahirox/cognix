@@ -1,5 +1,8 @@
-//! Internal v2 preparation. No approval, staging, or mutation capability lives here.
+//! Read-only v2 preparation. Execution lives in a separate child module.
+#[path = "patch_executor.rs"]
+mod executor;
 use super::{Runtime, hash, openat};
+pub(super) use executor::complete_report;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -35,6 +38,7 @@ pub(crate) enum Reason {
     StaleState,
     UnsupportedMetadata,
     Filesystem,
+    Canceled,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PatchError {
@@ -48,6 +52,12 @@ fn error(reason: Reason, location: &str, detail: impl std::fmt::Display) -> Patc
         reason,
         location: location.into(),
         detail: crate::terminal::text(&detail.to_string()),
+    }
+}
+fn traversal_error(path: &str, e: crate::action::PrepareError) -> PatchError {
+    match e {
+        crate::action::PrepareError::Refused(reason) => error(Reason::Path, path, reason),
+        other => io(path, other),
     }
 }
 fn io(location: &str, e: impl std::fmt::Display) -> PatchError {
@@ -139,7 +149,7 @@ fn folded(path: &str) -> String {
         .nfd()
         .collect()
 }
-fn validate_path(path: &str) -> Result<()> {
+pub(super) fn validate_path(path: &str) -> Result<()> {
     if path.len() > 4096 || path.split('/').count() > 32 {
         return Err(error(
             Reason::Limit,
@@ -372,6 +382,9 @@ pub(super) struct ReadEvidence {
     metadata: Option<MetadataObservation>,
 }
 impl ReadEvidence {
+    pub(super) fn captured(&self) -> bool {
+        self.metadata.is_some()
+    }
     pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
         // An internal observation needs both file identity and metadata.
         // A raced or failed descriptor capture leaves v2 evidence unavailable.
@@ -593,7 +606,7 @@ impl<'a> Inspection<'a> {
                 let entry = lookup(&fd, component, path)?;
                 if entry.is_some() {
                     fd = openat(&fd, component, libc::O_RDONLY | libc::O_DIRECTORY, 0)
-                        .map_err(|e| io(path, e))?;
+                        .map_err(|e| traversal_error(path, e))?;
                     let state = Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?);
                     if self
                         .parents
@@ -670,8 +683,8 @@ impl<'a> Inspection<'a> {
         let name = path.rsplit('/').next().unwrap();
         lookup(&parent, name, path)?
             .ok_or_else(|| error(Reason::StaleState, path, "Source disappeared"))?;
-        let file =
-            openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0).map_err(|e| io(path, e))?;
+        let file = openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+            .map_err(|e| traversal_error(path, e))?;
         let m = file.metadata().map_err(|e| io(path, e))?;
         let state = Fingerprint::new(&m);
         if state != prior.state {
@@ -810,7 +823,7 @@ const PLAN_CONSTRAINTS: &[&str] = &[
 ];
 
 impl Runtime {
-    /// Read-only preparation, intentionally not dispatched or advertised to models.
+    /// Read-only preparation. A returned plan grants no authority.
     pub(crate) fn prepare_v2(&self, intent: &PatchIntent) -> Result<PatchPlan> {
         self.prepare_v2_checked(intent, || {})
     }

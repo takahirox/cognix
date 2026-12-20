@@ -1,3 +1,4 @@
+use crate::runtime::PatchMode;
 use serde_json::{Value, json};
 
 pub(crate) const PATCH_FILE_BYTES: usize = 65536;
@@ -30,8 +31,50 @@ pub fn tools() -> Value {
     }).collect())
 }
 
-pub(crate) fn session_tools(providers: &[&str]) -> Value {
+fn closed(properties: Value) -> Value {
+    let required: Vec<_> = properties.as_object().unwrap().keys().collect();
+    json!({"type":"object","additionalProperties":false,"required":required,"properties":properties})
+}
+
+pub(crate) fn patch_v2(name: &str) -> Value {
+    let path = json!({"type":"string","minLength":1,"maxLength":4096});
+    let text = json!({"type":"string","maxLength":PATCH_FILE_BYTES});
+    let digest = json!({"type":"string","pattern":"^[a-f0-9]{64}$"});
+    let edit = closed(
+        json!({"old_text":{"type":"string","minLength":1,"maxLength":PATCH_FILE_BYTES},"new_text":text}),
+    );
+    let changes = json!({"type":"array","minItems":1,"maxItems":8,"items":{"oneOf":[
+        closed(json!({"op":{"type":"string","enum":["add"]},"path":path,"content":text})),
+        closed(json!({"op":{"type":"string","enum":["update"]},"path":path,"sha256":digest,"edits":{"type":"array","minItems":1,"maxItems":16,"items":edit}})),
+        closed(json!({"op":{"type":"string","enum":["delete"]},"path":path,"sha256":digest})),
+        closed(json!({"op":{"type":"string","enum":["move"]},"path":path,"to":path,"sha256":digest}))
+    ]}});
+    let description = json!(
+        "Submit version 2 and 1-8 ordered changes for one approval. Use project-relative paths and UTF-8 text up to 64 KiB per file. add: path, content. update: path, sha256, edits of unique original old_text to new_text. delete: path, sha256. move: path, sha256, to (unchanged bytes). Copy each source hash from read_patch_source. Adds and moves create missing parents and never overwrite. Inspect partial results before continuing."
+    );
+    let parameters = closed(json!({"version":{"type":"integer","enum":[2]},"changes":changes}));
+    json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}})
+}
+
+pub(crate) fn tools_for(mode: PatchMode) -> Value {
     let mut definitions = tools();
+    if mode == PatchMode::V2 {
+        let path = json!({"type":"string","minLength":1,"maxLength":4096});
+        let tools = definitions.as_array_mut().unwrap();
+        let patch = tools
+            .iter_mut()
+            .find(|d| d["function"]["name"] == "apply_patch")
+            .unwrap();
+        *patch = patch_v2("apply_patch");
+        tools.push(json!({"type":"function","function":{"name":"read_patch_source",
+            "description":"Read one project-relative regular UTF-8 file (64 KiB maximum) and obtain its sha256 for apply_patch. Read again after changes.",
+            "parameters":closed(json!({"path":path}))}}));
+    }
+    definitions
+}
+
+pub(crate) fn session_tools(providers: &[&str], mode: PatchMode) -> Value {
+    let mut definitions = tools_for(mode);
     if providers.is_empty() {
         definitions
             .as_array_mut()

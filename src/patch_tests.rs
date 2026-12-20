@@ -26,7 +26,10 @@ fn add(path: &str, content: &str) -> Value {
     json!({"op":"add","path":path,"content":content})
 }
 fn read(r: &mut Runtime, path: &str) -> String {
-    r.observe_patch_source(path).unwrap()
+    r.observe_patch_source(path).unwrap()["sha256"]
+        .as_str()
+        .unwrap()
+        .into()
 }
 fn update(path: &str, digest: &str, edits: Value) -> Value {
     json!({"op":"update","path":path,"sha256":digest,"edits":edits})
@@ -1241,4 +1244,335 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
     plan.operations.push(operation);
     assert!(plan.preview().contains("xattrs inspection unavailable"));
     assert!(plan.complete_escaped().contains("unavailable"));
+}
+
+#[cfg(target_os = "macos")]
+mod execution {
+    use super::*;
+    use crate::runtime::PatchMode;
+
+    fn session(root: &Path) -> Runtime {
+        let mut r = runtime(root).with_patch_mode(PatchMode::V2);
+        r.approve = Box::new(|_, _| true);
+        r
+    }
+
+    fn observe(r: &mut Runtime, path: &str) -> Value {
+        let result = r.execute("read_patch_source", json!({"path":path}));
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(
+            result["sha256"],
+            hash(result["content"].as_str().unwrap().as_bytes())
+        );
+        result["sha256"].clone()
+    }
+
+    #[test]
+    fn mixed_batch_preserves_move_and_update_metadata_and_owns_every_effect() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for (path, contents) in [
+            ("old", "line\r\n"),
+            ("index", "import old"),
+            ("obsolete", "remove"),
+        ] {
+            write(root, path, contents);
+        }
+        fs::set_permissions(root.join("old"), fs::Permissions::from_mode(0o751)).unwrap();
+        let metadata = |name: &str| {
+            let file = File::open(root.join(name)).unwrap();
+            let info = file.metadata().unwrap();
+            (info.mode(), inspect_metadata(&file, &info))
+        };
+        let moved = metadata("old");
+        let updated = metadata("index");
+        let mut r = session(root);
+        let m = observe(&mut r, "old");
+        let u = observe(&mut r, "index");
+        let d = observe(&mut r, "obsolete");
+        let args = json!({"version":2,"changes":[
+            {"op":"move","path":"old","to":"new/pkg/item","sha256":m},
+            update("index",u.as_str().unwrap(),json!([edit("old","new/pkg/item")])),
+            {"op":"delete","path":"obsolete","sha256":d},
+            add("new/pkg/test","test"),add("new/pkg/doc","doc")
+        ]});
+        let before = snapshot(root);
+        let approved = r.plan_batch(&args).unwrap().0.digest();
+        let dir = root.to_owned();
+        let digest = approved.clone();
+        r.approve = Box::new(move |kind, preview| {
+            assert_eq!(kind, "patch");
+            assert_eq!(snapshot(&dir), before);
+            assert!(preview.contains(&digest));
+            assert_eq!(preview.matches("mkdir ").count(), 2);
+            assert!(preview.contains("old") && preview.contains("new/pkg/item"));
+            true
+        });
+        let result = r.execute("apply_patch", args);
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["plan_sha256"], approved);
+        assert_eq!(
+            result["changes"][0]["created_directories"],
+            json!(["new", "new/pkg"])
+        );
+        assert_eq!(
+            result["changes"][0]["committed_substeps"],
+            json!(["mkdir", "mkdir", "destination_published", "source_unlinked"])
+        );
+        assert_eq!(result["changes"][0]["after_sha256"], m);
+        assert!(result["changes"][2]["after_sha256"].is_null());
+        assert_eq!(fs::read(root.join("new/pkg/item")).unwrap(), b"line\r\n");
+        assert_eq!(
+            fs::read(root.join("index")).unwrap(),
+            b"import new/pkg/item"
+        );
+        assert_eq!(metadata("new/pkg/item"), moved);
+        assert_eq!(metadata("index"), updated);
+        assert!(!root.join("obsolete").exists() && !root.join("old").exists());
+        assert_eq!(r.modified.len(), 6);
+        assert!(r.seen.is_empty() && r.patch_reads.is_empty());
+        assert_eq!(r.events.last().unwrap()["result"], result);
+    }
+
+    #[test]
+    fn whole_plan_metadata_gate_and_post_consent_races_precede_any_mkdir() {
+        for race in ["xattr", "mode", "destination", "parent", "source", "deny"] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().to_owned();
+            write(&root, "src", "source");
+            let mut r = session(&root);
+            if race == "xattr" {
+                let f = File::open(root.join("src")).unwrap();
+                assert_eq!(
+                    unsafe {
+                        libc::fsetxattr(
+                            f.as_raw_fd(),
+                            c"user.cognix-test".as_ptr(),
+                            b"v".as_ptr().cast(),
+                            1,
+                            0,
+                            0,
+                        )
+                    },
+                    0
+                );
+            }
+            let digest = observe(&mut r, "src");
+            let before = snapshot(&root);
+            let dir = root.clone();
+            r.approve = Box::new(move |_, _| {
+                match race {
+                    "xattr" => panic!("unsupported metadata reached approval"),
+                    "mode" => {
+                        fs::set_permissions(dir.join("src"), fs::Permissions::from_mode(0o600))
+                            .unwrap()
+                    }
+                    "destination" => write(&dir, "out", "user"),
+                    "parent" => fs::create_dir(dir.join("new")).unwrap(),
+                    "source" => write(&dir, "src", "user"),
+                    "deny" => return false,
+                    _ => unreachable!(),
+                }
+                true
+            });
+            let result=r.execute("apply_patch",json!({"version":2,"changes":[add("new/sub/a","a"),{"op":"move","path":"src","to":"out","sha256":digest}]}));
+            assert_eq!(result["executed"], false, "{race} {result}");
+            assert_eq!(
+                result["reason"],
+                match race {
+                    "xattr" => "unsupported_metadata",
+                    "deny" => "denied",
+                    _ => "stale_state",
+                },
+                "{race} {result}"
+            );
+            assert!(!root.join("new/sub").exists());
+            if matches!(race, "deny" | "xattr") {
+                assert_eq!(snapshot(&root), before);
+            }
+            if race == "destination" {
+                assert_eq!(fs::read(root.join("out")).unwrap(), b"user");
+            }
+            if race == "source" {
+                assert_eq!(fs::read(root.join("src")).unwrap(), b"user");
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_and_races_report_exact_prefix_and_never_replay() {
+        for (step, count, race, expected) in [
+            ("before_mkdir", 1, "cancel", 0),
+            ("before_mkdir", 2, "cancel", 1),
+            ("before_stage", 1, "parent", 2),
+            ("before_publish", 1, "cancel", 2),
+            ("before_publish", 1, "destination", 2),
+            ("before_unlink", 1, "source", 3),
+            ("before_unlink", 1, "destination", 3),
+            ("before_unlink", 1, "cancel", 3),
+            ("before_stage", 2, "cancel", 4),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().to_owned();
+            write(&root, "a", "original");
+            let mut r = session(&root);
+            r.begin_task(false);
+            let digest = observe(&mut r, "a");
+            let args = json!({"version":2,"changes":[{"op":"move","path":"a","to":"new/dir/b","sha256":digest},add("later","later")]});
+            let cancel = r.cancel.clone();
+            let dir = root.clone();
+            let mut calls = 0;
+            r.hook = Some(Box::new(move |phase| {
+                if phase != step {
+                    return;
+                }
+                calls += 1;
+                if calls != count {
+                    return;
+                }
+                match race {
+                    "cancel" => cancel.cancel(),
+                    "parent" => {
+                        fs::rename(dir.join("new/dir"), dir.join("original")).unwrap();
+                        fs::create_dir(dir.join("new/dir")).unwrap();
+                    }
+                    "source" => write(&dir, "a", "user"),
+                    "destination" => write(&dir, "new/dir/b", "user"),
+                    _ => unreachable!(),
+                }
+            }));
+            let result = r.execute("apply_patch", args.clone());
+            assert_eq!(
+                result["changes"][0]["committed_substeps"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                expected,
+                "{step} {race} {result}"
+            );
+            assert_eq!(result["executed"], expected != 0);
+            assert_eq!(
+                result["reason"],
+                if race == "cancel" {
+                    "canceled"
+                } else {
+                    "stale_state"
+                },
+                "{result}"
+            );
+            assert_eq!(
+                result["status"],
+                if expected == 0 { "canceled" } else { "partial" }
+            );
+            assert_eq!(r.modified.contains("new/dir/b"), expected >= 3);
+            assert_eq!(r.modified.contains("a"), expected == 4);
+            assert!(!root.join("later").exists());
+            if expected < 4 {
+                assert_eq!(
+                    fs::read_to_string(root.join("a")).unwrap(),
+                    if race == "source" { "user" } else { "original" }
+                );
+            }
+            if race == "destination" {
+                assert_eq!(fs::read(root.join("new/dir/b")).unwrap(), b"user");
+            }
+            assert!(!snapshot(&root).to_string().contains(".cognix-patch-"));
+            if race != "cancel" {
+                assert_eq!(r.execute("apply_patch", args)["status"], "not_run");
+            }
+        }
+    }
+
+    #[test]
+    fn io_failure_stops_before_each_visible_substep() {
+        for (step, prefix) in [
+            ("before_mkdir", 0),
+            ("before_stage", 1),
+            ("before_publish", 1),
+            ("before_unlink", 2),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let mut r = session(t.path());
+            write(t.path(), "source", "bytes");
+            let digest = observe(&mut r, "source");
+            r.fail_patch_step = Some(step);
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    {"op":"move","path":"source","to":"dir/dest","sha256":digest},
+                    add("untouched","never")
+                ]}),
+            );
+            assert_eq!(result["reason"], "io_error", "{result}");
+            assert_eq!(result["executed"], prefix > 0);
+            assert_eq!(
+                result["changes"][0]["committed_substeps"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                prefix
+            );
+            assert_eq!(result["changes"][1]["status"], "not_run");
+            assert_eq!(t.path().join("dir").exists(), prefix > 0);
+            assert_eq!(t.path().join("dir/dest").exists(), prefix == 2);
+            if prefix == 2 {
+                assert_eq!(result["changes"][0]["move_incomplete"], true);
+                assert!(!r.patch_reads.contains_key("source"));
+            }
+            assert_eq!(fs::read(t.path().join("source")).unwrap(), b"bytes");
+            assert!(!snapshot(t.path()).to_string().contains(".cognix-patch-"));
+        }
+    }
+
+    #[test]
+    fn changed_staging_and_concurrent_update_are_never_published_or_cleaned_as_ours() {
+        for race in ["staging", "update", "after_exchange"] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().to_owned();
+            write(&root, "file", "old");
+            let mut r = session(&root);
+            let digest = observe(&mut r, "file");
+            let dir = root.clone();
+            r.hook = Some(Box::new(move |step| {
+                if step == "before_publish" && race == "staging" {
+                    let tmp = fs::read_dir(&dir)
+                        .unwrap()
+                        .flatten()
+                        .find(|e| e.file_name().to_str().unwrap().starts_with(".cognix-"))
+                        .unwrap()
+                        .path();
+                    fs::rename(&tmp, dir.join("original")).unwrap();
+                    write(&dir, tmp.file_name().unwrap().to_str().unwrap(), "other");
+                }
+                if (step == "before_publish" && race == "update")
+                    || (step == "after_exchange" && race == "after_exchange")
+                {
+                    write(&dir, "file", "user");
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    update("file",digest.as_str().unwrap(),json!([edit("old","new")]))
+                ]}),
+            );
+            assert_eq!(result["reason"], "stale_state", "{result}");
+            if race == "staging" {
+                assert_eq!(fs::read(root.join("file")).unwrap(), b"old");
+                assert!(
+                    fs::read_dir(&root)
+                        .unwrap()
+                        .flatten()
+                        .any(|f| fs::read(f.path()).unwrap() == b"other")
+                );
+            } else {
+                assert_eq!(fs::read(root.join("file")).unwrap(), b"user");
+            }
+            if race == "after_exchange" {
+                assert_eq!(result["status"], "partial");
+                let path = result["changes"][0]["recovery_path"].as_str().unwrap();
+                assert_eq!(fs::read(root.join(path)).unwrap(), b"old");
+            }
+        }
+    }
 }
