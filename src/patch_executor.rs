@@ -41,7 +41,7 @@ pub(in crate::runtime) fn complete_report(args: &Value, result: &mut Value) {
         .flatten()
         .take(8)
         .map(|c| {
-            json!({"op":field(&c["op"]),"path":field(&c["path"]),"to":field(&c["to"]),
+            json!({"op":operation_name(&c["op"]),"path":field(&c["path"]),"to":field(&c["to"]),
             "status":"not_run","executed":false,"created_directories":[],"committed_substeps":[],
             "before_sha256":null,"after_sha256":null})
         })
@@ -345,12 +345,10 @@ impl Batch<'_> {
         {
             return Err(stale(target));
         }
-        self.runtime
-            .parent_unchanged(
-                &split(target).0.split_terminator('/').collect::<Vec<_>>(),
-                &parent,
-            )
-            .map_err(|_| stale(target))
+        if !self.runtime.patch_parent_unchanged(target, &parent) {
+            return Err(stale(target));
+        }
+        Ok(())
     }
 
     fn remove_source(
@@ -380,6 +378,9 @@ impl Batch<'_> {
         // source. It can be restored, but never unlinked as approved content.
         let at_displacement = Runtime::read(&parent, split(path).1).map_err(|_| stale(path))?;
         self.check_cancel()?;
+        if !self.runtime.patch_parent_unchanged(path, &parent) {
+            return Err(stale(path));
+        }
         rename_entry(&parent, &name, &displaced.name, RenameMode::Exclusive).map_err(
             |e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists => stale(path),
@@ -407,29 +408,55 @@ impl Batch<'_> {
         if let Err(error) = verified {
             // Only return the entry we displaced to a still-vacant source.
             if !at_displacement.matches_renamed_entry(&parent, &staging)
+                || !self.runtime.patch_parent_unchanged(path, &parent)
                 || rename_entry(&parent, &displaced.name, &name, RenameMode::Exclusive).is_err()
             {
                 self.runtime.record_file_change(path);
                 committed(change, "source_displaced");
-                self.recovery(change, path, &staging);
+                self.recovery(change, path, &parent, &staging, true);
             }
             return Err(error);
         }
         self.runtime.record_file_change(path);
         displaced.preserve = false;
-        if let Err(e) = displaced.cleanup_checked(Some(&before.bytes)) {
+        if let Err(e) = self.cleanup(path, &mut displaced, &before.bytes) {
             committed(change, "source_displaced");
-            self.recovery(change, path, &staging);
-            return Err(io(path, e));
+            self.recovery(change, path, &parent, &staging, true);
+            return Err(e);
         }
         committed(change, "source_unlinked");
         self.changed_parent(path, &parent)
     }
 
-    fn recovery(&mut self, change: &mut Value, path: &str, staging: &str) {
+    fn cleanup(&self, path: &str, temp: &mut StagedFile<'_>, bytes: &[u8]) -> Result<()> {
+        let parent = temp.parent;
+        temp.cleanup_checked(Some(bytes), || {
+            self.runtime.patch_parent_unchanged(path, parent)
+        })
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ESTALE) => stale(path),
+            _ => io(path, e),
+        })
+    }
+
+    fn recovery(
+        &mut self,
+        change: &mut Value,
+        path: &str,
+        parent: &File,
+        staging: &str,
+        record_change: bool,
+    ) {
+        if !self.runtime.patch_parent_unchanged(path, parent) {
+            // The approved path now points elsewhere. Only the basename is known.
+            change["recovery_name"] = json!(staging);
+            return;
+        }
         let recovery = Path::new(path).with_file_name(staging);
         change["recovery_path"] = json!(recovery);
-        self.runtime.record_file_change(recovery.to_str().unwrap());
+        if record_change {
+            self.runtime.record_file_change(recovery.to_str().unwrap());
+        }
     }
 
     fn source(&self, parent: &File, op: &Operation) -> Result<PatchSource> {
@@ -463,17 +490,18 @@ impl Batch<'_> {
         } else {
             op.after.as_ref().unwrap()
         };
-        if let Err(e) = temp.cleanup_checked(Some(expected.as_bytes())) {
-            if temp.owns_name() {
+        if let Err(e) = self.cleanup(path, &mut temp, expected.as_bytes()) {
+            let owned = temp.owns_name();
+            if owned {
                 committed(change, "staging_retained");
-                self.recovery(change, path, &name);
-            } else {
-                // Do not claim another writer's replacement as our effect.
-                change["recovery_path"] = json!(Path::new(path).with_file_name(&name));
             }
-            let mut error = outcome.err().unwrap_or_else(|| io(path, "Patch published"));
+            self.recovery(change, path, &parent, &name, owned);
+            let mut error = outcome
+                .err()
+                .unwrap_or_else(|| error(e.reason, path, "Patch published"));
             error.detail.push_str(&format!(
-                ". Staging cleanup failed ({e}). Inspect the recovery path"
+                ". Staging cleanup failed ({}). Inspect the retained entry",
+                e.detail
             ));
             return Err(error);
         }
@@ -539,7 +567,7 @@ impl Batch<'_> {
             let before = self.source(parent, op)?;
             self.check_cancel()?;
             self.runtime
-                .publish_update(temp, name, &target, &before, |displaced| {
+                .publish_update(temp, path, &target, &before, |displaced| {
                     inspect_metadata(&displaced.file, &displaced.info)
                         == op.before.as_ref().unwrap().metadata
                 })
@@ -554,7 +582,7 @@ impl Batch<'_> {
         self.runtime.record_file_change(path);
         if matches!(publication, PatchPublication::RecoveryRequired) {
             committed(change, "exchange_requires_recovery");
-            self.recovery(change, path, name);
+            self.recovery(change, path, parent, name, true);
             return Err(stale(path));
         }
         committed(

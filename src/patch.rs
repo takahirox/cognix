@@ -134,6 +134,13 @@ struct Edit {
     old_text: String,
     new_text: String,
 }
+
+// Rejected calls have no parsed Change. Only expose known operation labels.
+pub(crate) fn operation_name(op: &Value) -> Option<&str> {
+    op.as_str()
+        .filter(|name| matches!(*name, "add" | "update" | "delete" | "move"))
+}
+
 impl Change {
     fn path(&self) -> &str {
         match self {
