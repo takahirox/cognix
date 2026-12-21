@@ -653,7 +653,7 @@ impl Session {
         profile
     }
 
-    pub(super) fn configure(&self, command: &mut Command) {
+    pub(super) fn configure(&self, command: &mut Command) -> String {
         let url = format!("http://127.0.0.1:{}", self.proxy.port);
         for key in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
             command.env(key, &url);
@@ -661,6 +661,7 @@ impl Session {
         if let Some(endpoint) = &self.relay {
             command.env("COGNIX_TCP_PORT", endpoint.port.to_string());
         }
+        url
     }
 
     pub(super) fn attach(&self, owner: Owner) {

@@ -322,6 +322,78 @@ async fn sandbox_scratch_paths_do_not_hide_repeated_command_failures() {
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
+async fn repeated_failed_broker_gets_stop_even_when_curl_exits_zero() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let script = r#"exec /usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/"#;
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",script,"get",server.url],"http_get":true}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("fetch").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("run_command") && error.contains("HTTP 503"),
+        "{error}"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["status"], "passed");
+        assert_eq!(result["exit_code"], 0);
+        let request = &result["network_requests"][0];
+        assert_eq!(request["status"], "failed");
+        assert_eq!(request["http_status"], 503);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_only_the_assigned_sandbox_proxy() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"echo "$HTTPS_PROXY"; /bin/cat file missing"#]}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let path = t.path().join("file");
+    fs::write(&path, "http://127.0.0.1:8080\n").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "http://127.0.0.1:8081\n").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    for (i, check) in report["checks"].as_array().unwrap().iter().enumerate() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let proxy = lines
+            .next()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap();
+        assert!(proxy.parse::<u16>().is_ok());
+        assert_eq!(
+            lines.next(),
+            Some(if i == 0 {
+                "http://127.0.0.1:8080"
+            } else {
+                "http://127.0.0.1:8081"
+            })
+        );
+        assert!(lines.next().unwrap().contains("missing"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
 async fn omitted_and_explicit_command_scope_share_retries_but_session_is_distinct() {
     let check = |scope: Option<&str>| {
         let mut args = json!({"argv":["/bin/cat","missing"]});

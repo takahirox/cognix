@@ -49,7 +49,9 @@ impl Progress {
             }
             let previous = self.latest.insert((tool.into(), args), index);
             let same = previous.filter(|&i| same_outcome(runtime, i, index));
-            let success = !refused && matches!(result["status"].as_str(), Some("ok" | "passed"));
+            let success = !refused
+                && matches!(result["status"].as_str(), Some("ok" | "passed"))
+                && failed_request(result).is_none();
             if (success && same.is_none()) || (tool == "apply_patch" && result["executed"] == true)
             {
                 self.failures.clear();
@@ -86,14 +88,26 @@ impl Progress {
     }
 }
 
-// Compare the text around standalone occurrences of this command's own PID.
-// Keep other numbers (including test names and counts) and the raw ledger intact.
-fn pid_parts<'a>(output: &'a str, pid: &str) -> Vec<&'a str> {
+// A client such as curl can exit zero even when the broker recorded a failure.
+fn failed_request(result: &Value) -> Option<&Value> {
+    result["network_requests"]
+        .as_array()?
+        .iter()
+        .find(|request| {
+            matches!(
+                request["status"].as_str(),
+                Some("failed" | "not_run" | "denied" | "stopped")
+            )
+        })
+}
+
+// Compare only standalone tokens so other ports, test names and counts survive.
+fn token_parts<'a>(output: &'a str, token: &str) -> Vec<&'a str> {
     let in_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut parts = Vec::new();
     let mut start = 0;
-    for (i, _) in output.match_indices(pid) {
-        let end = i + pid.len();
+    for (i, _) in output.match_indices(token) {
+        let end = i + token.len();
         if output[..i].ends_with(in_word) || output[end..].starts_with(in_word) {
             continue;
         }
@@ -104,18 +118,29 @@ fn pid_parts<'a>(output: &'a str, pid: &str) -> Vec<&'a str> {
     parts
 }
 
-// Split on the exact scratch path before comparing PIDs. Keep filenames and
-// unrelated paths, and distinguish a scratch path from a PID in the same spot.
-fn output_parts(runtime: &Runtime, index: usize) -> Option<Vec<Vec<&str>>> {
+// Split in layers so a scratch path, proxy URL and PID at the same position
+// remain distinct. Only this command's assigned values are incidental.
+fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
     let result = &runtime.events[index]["result"];
     let output = result["output"].as_str()?;
     let pid = result["pid"].as_u64()?.to_string();
-    let scratch = runtime
+    let sandbox = runtime
         .task_command(index)
-        .and_then(|command| command.scratch_path());
-    Some(match scratch {
-        Some(path) => output.split(path).map(|s| pid_parts(s, &pid)).collect(),
-        None => vec![pid_parts(output, &pid)],
+        .and_then(|command| command.sandbox.get());
+    let proxy = sandbox.and_then(|env| env.proxy_url.as_deref());
+    let parts = |text| {
+        let chunks = match proxy {
+            Some(url) => token_parts(text, url),
+            None => vec![text],
+        };
+        chunks
+            .into_iter()
+            .map(|s| token_parts(s, &pid))
+            .collect::<Vec<_>>()
+    };
+    Some(match sandbox.and_then(|env| env.scratch.to_str()) {
+        Some(path) => output.split(path).map(parts).collect(),
+        None => vec![parts(output)],
     })
 }
 
@@ -159,11 +184,23 @@ fn blocker(kind: &str, event: &Value) -> Error {
         "web_search" => &result["provider"],
         _ => &Value::Null,
     };
-    let detail = format!(
-        "{tool} {target} returned {}. {}",
-        result["status"],
-        result["error"].as_str().unwrap_or_default()
-    );
+    let detail = if let Some(request) = failed_request(result) {
+        let http = request["http_status"]
+            .as_u64()
+            .map(|code| format!(" (HTTP {code})"))
+            .unwrap_or_default();
+        format!(
+            "{tool} network request {}{http}. {target} {}",
+            request["status"],
+            request["error"].as_str().unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{tool} {target} returned {}. {}",
+            result["status"],
+            result["error"].as_str().unwrap_or_default()
+        )
+    };
     Error::Limit(format!(
         "Repeated {kind} without progress. {}\nSee the recorded execution evidence before retrying.",
         detail.chars().take(400).collect::<String>().trim_end()
