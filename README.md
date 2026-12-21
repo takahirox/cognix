@@ -236,13 +236,25 @@ inspect all source and result text before confirmation. Every patch requires
 approval. Full access still requires manual confirmation. Auto mode uses
 the configured reviewer and its normal manual fallback.
 
-A batch can contain up to eight additions, edits, deletions and unchanged
-moves. Cognix can add missing parents for additions and moves. The agent
+A batch can contain up to eight additions, edits, replacements, deletions
+and unchanged moves. Cognix can add missing parents for additions and moves. The agent
 uses `read_patch_source` to obtain the exact text and SHA-256 of each existing
 source before proposing a change. This bounded project read needs no prompt.
 Updates use one to sixteen unique spans from the original file. A move can
 include reference edits in other files. Each file is limited to 64 KiB and
 total resulting content to 256 KiB. Unsupported metadata blocks execution.
+
+For a whole-file rewrite, use one `replace` change in `apply_patch`. Supply
+`path`, the current `sha256` from `read_patch_source` and the complete new
+`content`, including any final newline. Cognix previews the diff and publishes
+the approved bytes in one atomic swap. A stale source or interruption before
+the swap leaves the current file in place. Deleting and adding in separate
+calls would leave a gap if the second call failed.
+
+When history is shortened, the agent can still see which edits ran. It should
+read the current file again for missing source. Cognix rejects standalone
+omission markers in proposed text before approval. Quoted examples and
+comments discussing a marker are allowed.
 
 Changes commit in order. If a batch stops, check **Recorded execution evidence**
 for created directories, published files, completed removals and recovery paths.

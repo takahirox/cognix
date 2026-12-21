@@ -54,6 +54,133 @@ fn response(content: &str) -> Reply {
 }
 const ALLOW: &str = r#"{"decision":"allow","reason":"In scope"}"#;
 
+#[tokio::test]
+async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement() {
+    use cognix::runtime::hash;
+    let root = tempfile::tempdir().unwrap();
+    let path = "api.test.ts";
+    let original = "// earlier source\n".repeat(40);
+    let sha = hash(original.as_bytes());
+    let final_text = "test('api', check);\r\n";
+    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
+    let replace =
+        |content| patch(json!({"op":"replace","path":path,"sha256":sha,"content":content}));
+    let read = call("read_patch_source", json!({"path":path}));
+    let reply = |message| Reply::json(json!({"done":true,"message":message}));
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        reply(propose(vec![
+            patch(json!({"op":"add","path":path,"content":original})),
+            read.clone(),
+        ])),
+        Reply {
+            status: 400,
+            ..Reply::json(json!({"error":"input length exceeds maximum context length"}))
+        },
+        reply(propose(vec![replace("[patch text omitted from history]")])),
+        reply(propose(vec![read])),
+        reply(propose(vec![replace(final_text)])),
+        reply(json!({"role":"assistant","content":"Finished"})),
+    ]));
+    let model = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let timeout = Duration::from_secs(3);
+    let mut fixture = task(root.path(), vec![]);
+    setup_review(&mut fixture, &reviewer, timeout);
+    let mut agent = Agent::new(
+        Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
+        fixture.runtime,
+    );
+    let report = agent.run("Create and then rewrite api.test.ts").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    let requests = model.requests.lock().unwrap();
+    let view = &requests[2]["body"]["messages"];
+    let result = |message: &Value| {
+        serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(view[2]["tool_calls"][0]["id"], view[3]["tool_call_id"]);
+    assert_eq!(view[2]["tool_calls"][1]["id"], view[4]["tool_call_id"]);
+    assert!(!view.to_string().contains("earlier source"));
+    assert!(!view.to_string().contains("omitted from history"));
+    let edit = &result(&view[3])["changes"][0];
+    assert_eq!(edit["path"], path);
+    assert_eq!(edit["status"], "ok");
+    assert_eq!(edit["committed_substeps"], json!(["destination_published"]));
+    assert_eq!(result(&view[4])["content_omitted"], true);
+    assert!(result(&view[4]).get("content").is_none());
+    assert_eq!(result(&agent.messages[4])["content"], original);
+
+    let events = &report["events"];
+    assert_eq!(events[0]["arguments"]["changes"][0]["content"], original);
+    let blocked = &events[2]["result"];
+    assert_eq!(blocked["executed"], false);
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
+    );
+    assert_eq!(blocked["changes"][0]["committed_substeps"], json!([]));
+    assert_eq!(events[3]["result"]["content"], original);
+    assert_eq!(
+        result(&requests[4]["body"]["messages"][8])["content"],
+        original
+    );
+    let replaced = &events[4]["result"];
+    assert_eq!(replaced["automatic_review"]["decision"], "allow");
+    let change = &replaced["changes"][0];
+    assert_eq!(change["op"], "replace");
+    assert_eq!(change["committed_substeps"], json!(["replaced"]));
+    assert_eq!(change["before_sha256"], sha);
+    assert_eq!(change["after_sha256"], hash(final_text.as_bytes()));
+    assert_eq!(
+        fs::read(root.path().join(path)).unwrap(),
+        final_text.as_bytes()
+    );
+    let reviews = reviewer.requests.lock().unwrap();
+    assert_eq!(reviews.len(), 2); // Initial add and recovery only.
+    let evidence = result(&reviews[1]["body"]["messages"][1]);
+    let plan = &evidence["prepared_action"]["prepared"];
+    assert_eq!(plan["plan_sha256"], replaced["plan_sha256"]);
+    let operation = &plan["plan"]["operations"][0];
+    assert_eq!(operation["before"]["content"], original);
+    assert_eq!(operation["after"], final_text);
+}
+
+#[tokio::test]
+async fn allowing_reviewer_cannot_publish_a_marker_after_deletion() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "api.test.ts";
+    fs::write(root.path().join(path), "old").unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![call("read_patch_source", json!({"path":path}))]),
+            propose(vec![patch(
+                json!({"op":"delete","path":path,"sha256":cognix::runtime::hash(b"old")}),
+            )]),
+            propose(vec![patch(
+                json!({"op":"add","path":path,"content":"[patch text omitted from history]"}),
+            )]),
+        ],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent
+        .run("Remove the obsolete test and add its successor")
+        .await;
+    assert_eq!(
+        report["events"][1]["result"]["automatic_review"]["decision"],
+        "allow"
+    );
+    let rejected = &report["events"][2]["result"];
+    assert_eq!(rejected["status"], "failed");
+    assert_eq!(rejected["executed"], false);
+    assert!(rejected["changes"][0]["after_sha256"].is_null());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert!(!root.path().join(path).exists());
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn search_denials_block_outbound_requests_and_same_url_retries() {

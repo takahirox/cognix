@@ -1575,7 +1575,7 @@ mod patch {
         let shapes = schema["properties"]["changes"]["items"]["oneOf"]
             .as_array()
             .unwrap();
-        assert_eq!(shapes.len(), 4);
+        assert_eq!(shapes.len(), 5);
         assert_eq!(schema["additionalProperties"], false);
         for shape in shapes {
             assert_eq!(shape["additionalProperties"], false);
@@ -1589,6 +1589,11 @@ mod patch {
             false
         );
         assert!(shapes[3]["properties"].get("edits").is_none());
+        assert_eq!(shapes[4]["properties"]["op"]["enum"], json!(["replace"]));
+        assert_eq!(
+            shapes[4]["required"],
+            json!(["content", "op", "path", "sha256"])
+        );
         for request in &chats[1..] {
             let tools = request["body"]["tools"].as_array().unwrap();
             let patches: Vec<_> = tools
