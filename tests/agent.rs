@@ -361,10 +361,11 @@ async fn repeated_failed_broker_gets_stop_even_when_curl_exits_zero() {
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
-async fn repeated_failures_ignore_only_the_assigned_sandbox_proxy() {
+async fn repeated_failures_ignore_only_the_assigned_proxy_and_tcp_relay_port() {
     let check = calls(vec![call(
         "run_command",
-        json!({"argv":["/bin/sh","-c",r#"echo "$HTTPS_PROXY"; /bin/cat file missing"#]}),
+        json!({"argv":["/bin/sh","-c",r#"echo "$HTTPS_PROXY"; echo "$COGNIX_TCP_PORT"; /bin/cat file missing"#],
+            "tcp_relay":"relay.test:443"}),
     )]);
     let (t, mut agent) = setup(vec![check; 5]);
     let path = t.path().join("file");
@@ -387,6 +388,9 @@ async fn repeated_failures_ignore_only_the_assigned_sandbox_proxy() {
             .strip_prefix("http://127.0.0.1:")
             .unwrap();
         assert!(proxy.parse::<u16>().is_ok());
+        let relay = lines.next().unwrap();
+        assert!(relay.parse::<u16>().is_ok());
+        assert_ne!(proxy, relay);
         assert_eq!(
             lines.next(),
             Some(if i == 0 {
@@ -396,6 +400,40 @@ async fn repeated_failures_ignore_only_the_assigned_sandbox_proxy() {
             })
         );
         assert!(lines.next().unwrap().contains("missing"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_assigned_loopback_sockets() {
+    let argv = json!([
+        "/bin/sh",
+        "-c",
+        r#"echo "$COGNIX_LOOPBACK_CONNECT"; echo "$COGNIX_LOOPBACK_LISTEN"; exit 1"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    agent.runtime.loopback = Some(
+        json!({"argv":argv,"address":"127.0.0.1","port":port,"operation":"both"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let directory = lines.next().unwrap().strip_suffix("/connect").unwrap();
+        assert!(directory.starts_with("/private/tmp/cognix-tcp-"));
+        assert_eq!(lines.next().unwrap(), format!("{directory}/listen"));
     }
 }
 

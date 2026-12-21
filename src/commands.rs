@@ -410,8 +410,7 @@ impl FileOperand {
 // for output comparison without adding them to model-visible results.
 pub(crate) struct SandboxEnvironment {
     pub scratch: PathBuf,
-    // The command proxy and the private GET broker are mutually exclusive.
-    pub endpoint: Option<String>,
+    pub endpoints: Vec<(String, String)>,
 }
 
 pub(crate) struct PreparedCommand {
@@ -1417,21 +1416,12 @@ fn capture(
         }
         sandbox_environment(&mut command, &scratch)?;
         #[cfg(target_os = "macos")]
-        let proxy_url = prepared
-            .proxy
-            .as_ref()
-            .map(|proxy| proxy.configure(&mut command));
-        #[cfg(not(target_os = "macos"))]
-        let proxy_url = None;
-        let endpoint = if let Some((path, _)) = broker {
+        if let Some(proxy) = &prepared.proxy {
+            proxy.configure(&mut command);
+        }
+        if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
-            path.to_str().map(str::to_owned)
-        } else {
-            proxy_url
-        };
-        let _ = prepared
-            .sandbox
-            .set(SandboxEnvironment { scratch, endpoint });
+        }
         #[cfg(target_os = "macos")]
         if let Some(session) = &local_dev {
             session.configure(&mut command);
@@ -1441,6 +1431,27 @@ fn capture(
         if let Some(paths) = &paths {
             paths.configure(&mut command);
         }
+        // Record only the endpoints actually assigned to this command. All
+        // proxy aliases carry the same URL, so one of them suffices.
+        let endpoints = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                let name = key.to_str()?;
+                match name {
+                    "HTTPS_PROXY"
+                    | "COGNIX_HTTP_SOCKET"
+                    | "COGNIX_TCP_PORT"
+                    | "COGNIX_LOOPBACK_LISTEN"
+                    | "COGNIX_LOOPBACK_CONNECT" => {
+                        Some((name.to_owned(), value?.to_str()?.to_owned()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let _ = prepared
+            .sandbox
+            .set(SandboxEnvironment { scratch, endpoints });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
