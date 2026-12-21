@@ -1018,29 +1018,40 @@ async fn recovery_blocks_replays_inside_one_replacement_before_approval() {
     for approved in [true, false] {
         let (root, a) = setup(vec![]);
         let path = root.path().join("app");
-        let anchor = "start();\n";
-        let first = "registerX();\nstart();\n";
-        fs::write(&path, anchor).unwrap();
-        let current = if approved { first } else { anchor };
+        let anchor = "  start();\n";
+        let original = "  start();\n  end();\n";
+        let first = "  registerX();\n  start();\n  end();\n";
+        fs::write(&path, original).unwrap();
+        let current = if approved { first } else { original };
         let mut combined = update(
             "app",
             current,
             anchor,
-            "registerX();\nregisterY();\nstart();\n",
+            "  registerX();\n  registerY();\n  start();\n",
         );
-        combined["function"]["arguments"]["changes"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"op":"add","path":"sibling","content":"must not run"}));
+        // The updated anchor only exists after the checkpoint. In the
+        // denied case, the same insertion is bundled with a separate rename.
+        let retry = if approved {
+            format!("  registerX();\n{current}")
+        } else {
+            first.replace("end()", "finish()")
+        };
+        let mut full = update("app", current, current, &retry);
+        for proposal in [&mut combined, &mut full] {
+            proposal["function"]["arguments"]["changes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"op":"add","path":"sibling","content":"must not run"}));
+        }
         let responses = std::cell::RefCell::new(VecDeque::from([
             json!({"done":true,"message":calls(vec![read_source("app")])}),
             json!({"done":true,"done_reason":"length","message":calls(vec![
-                update("app", anchor, anchor, first), create("tail", "discard")
+                update("app", original, original, first), create("tail", "discard")
             ])}),
             json!({"done":true,"message":calls(vec![read_source("app")])}),
-            json!({"done":true,"message":calls(vec![combined])}),
+            json!({"done":true,"message":calls(vec![combined, full])}),
             json!({"done":true,"message":calls(vec![
-                update("app", current, anchor, "registerY();\nstart();\n")
+                update("app", current, anchor, "  registerY();\n  start();\n")
             ])}),
             json!({"done":true,"message":answer("done")}),
         ]));
@@ -1060,15 +1071,50 @@ async fn recovery_blocks_replays_inside_one_replacement_before_approval() {
             events[1]["result"]["status"],
             if approved { "ok" } else { "denied" }
         );
-        assert_eq!(events[3]["result"]["status"], "not_run");
-        assert_eq!(events[3]["result"]["policy_refusal"], true);
+        for index in [3, 4] {
+            assert_eq!(events[index]["result"]["status"], "not_run");
+            assert_eq!(events[index]["result"]["executed"], false);
+            assert_eq!(events[index]["result"]["policy_refusal"], true);
+        }
         assert!(!root.path().join("sibling").exists());
-        assert_eq!(events[4]["result"]["status"], "ok");
+        assert_eq!(events[5]["result"]["status"], "ok");
         assert_eq!(
             fs::read_to_string(path).unwrap(),
-            current.replace(anchor, "registerY();\nstart();\n")
+            current.replace(anchor, "  registerY();\n  start();\n")
         );
     }
+}
+
+#[tokio::test]
+async fn recovery_distinguishes_inserted_identifiers_with_a_common_suffix() {
+    let (root, mut agent) = setup(vec![]);
+    let path = root.path().join("flags");
+    let original = "flags = [default]";
+    let current = "flags = [read, default]";
+    fs::write(&path, original).unwrap();
+    let insert = |source, text| update("flags", source, "default", text);
+    agent.provider.0.extend([
+        Ok(calls(vec![
+            read_source("flags"),
+            insert(original, "read, default"),
+        ])),
+        Err(Error::Length("Provider length".into())),
+        Ok(calls(vec![
+            read_source("flags"),
+            insert(current, "read, default"),
+            insert(current, "thread, default"),
+        ])),
+        Ok(answer("done")),
+    ]);
+    let report = agent.run("Add read and thread flags").await;
+    let events = &report["events"];
+    assert_eq!(events[1]["result"]["status"], "ok");
+    assert_eq!(events[3]["result"]["status"], "not_run");
+    assert_eq!(events[4]["result"]["status"], "ok");
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "flags = [read, thread, default]"
+    );
 }
 
 #[tokio::test]

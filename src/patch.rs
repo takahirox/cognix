@@ -446,13 +446,20 @@ impl Fingerprint {
 pub(super) struct ReadEvidence {
     state: Fingerprint,
     sha256: String,
+    content: String,
     metadata: Option<MetadataObservation>,
 }
 impl ReadEvidence {
     pub(super) fn captured(&self) -> bool {
         self.metadata.is_some()
     }
-    pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
+    pub(super) fn new(
+        parent: &File,
+        name: &str,
+        m: &Metadata,
+        sha256: &str,
+        content: &str,
+    ) -> Self {
         // An internal observation needs both file identity and metadata.
         // A raced or failed descriptor capture leaves read evidence unavailable.
         let state = Fingerprint::new(m);
@@ -467,6 +474,7 @@ impl ReadEvidence {
         Self {
             state,
             sha256: sha256.into(),
+            content: content.into(),
             metadata,
         }
     }
@@ -534,9 +542,12 @@ struct Replacement {
 
 impl Replacement {
     fn new(original: &str, edit: &Edit) -> Self {
-        let mut range = edit.range_in(original).expect("validated edit");
-        let mut old = edit.old_text.as_str();
-        let mut new = edit.new_text.as_str();
+        let range = edit.range_in(original).expect("validated edit");
+        Self::between(original, range, &edit.new_text)
+    }
+
+    fn between(original: &str, mut range: std::ops::Range<usize>, mut new: &str) -> Self {
+        let mut old = &original[range.clone()];
         while let Some(ch) = old.chars().next_back() {
             let Some(rest) = new.strip_suffix(ch) else {
                 break;
@@ -553,27 +564,86 @@ impl Replacement {
             old = &old[ch.len_utf8()..];
             new = rest;
         }
-        Self {
-            range,
-            text: new.to_owned(),
-        }
+        // Equivalent insertions can put shared indentation or a newline
+        // on either side of the anchor. Use the leftmost equivalent offset.
+        let text = if range.is_empty() && !new.is_empty() {
+            let shift: usize = original[..range.start]
+                .chars()
+                .rev()
+                .zip(new.chars().rev().cycle())
+                .take_while(|(a, b)| a == b)
+                .map(|(c, _)| c.len_utf8())
+                .sum();
+            let start = range.start - shift;
+            range = start..start;
+            let (head, tail) = new.split_at(new.len() - shift % new.len());
+            [tail, head].concat()
+        } else {
+            new.to_owned()
+        };
+        Self { range, text }
     }
 
-    fn repeated_in(&self, original: &str, after: &str) -> bool {
-        // Compare only what the proposal puts at this original location.
-        // An insertion beside unchanged text doesn't repeat its replacement.
-        let removed = &original[self.range.clone()];
-        after
-            .strip_prefix(&original[..self.range.start])
-            .and_then(|rest| rest.strip_suffix(&original[self.range.end..]))
-            .is_some_and(|replacement| {
-                if self.text.is_empty() {
-                    return replacement.is_empty();
-                }
-                (removed.is_empty()
-                    || !(replacement.starts_with(removed) || replacement.ends_with(removed)))
-                    && replacement.contains(&self.text)
+    // A wider anchor can include several independent changes. Split those
+    // at unchanged words and keep offsets in the original file.
+    fn changes(original: &str, target: &str) -> Vec<Self> {
+        if original == target {
+            return vec![];
+        }
+        let whole = Self::between(original, 0..original.len(), target);
+        if whole.range.is_empty() || whole.text.is_empty() {
+            return vec![whole];
+        }
+        // Statements and list items can be adjacent without whitespace.
+        fn tokens(text: &str) -> Vec<&str> {
+            use similar::DiffableStr;
+            text.tokenize_words()
+                .into_iter()
+                .flat_map(|word| word.split_inclusive([';', ',']))
+                .collect()
+        }
+        let old = tokens(original);
+        let new = tokens(target);
+        let diff = similar::TextDiff::from_slices(&old, &new);
+        let mut offset = 0;
+        let mut changes = Vec::new();
+        for op in diff.ops() {
+            let len = old[op.old_range()].iter().map(|s| s.len()).sum::<usize>();
+            if op.tag() != similar::DiffTag::Equal {
+                let replacement = new[op.new_range()].concat();
+                changes.push(Self::between(original, offset..offset + len, &replacement));
+            }
+            offset += len;
+        }
+        changes
+    }
+
+    fn occurrences(&self, text: &str) -> usize {
+        // An embedded insertion must be a complete unit. In particular
+        // "read, " is not an insertion inside the identifier "thread".
+        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        text.match_indices(&self.text)
+            .filter(|&(start, matched)| {
+                !(matched.starts_with(identifier) && text[..start].ends_with(identifier)
+                    || matched.ends_with(identifier)
+                        && text[start + matched.len()..].starts_with(identifier))
             })
+            .count()
+    }
+
+    fn repeated_in(&self, existing: &[Self], proposed: &[Self]) -> bool {
+        let at_location = |change: &&Self| change.range == self.range;
+        let Some(change) = proposed.iter().find(at_location) else {
+            return false;
+        };
+        let current = existing.iter().find(at_location);
+        if self.text.is_empty() {
+            return change.text.is_empty() && current.is_none();
+        }
+        let before = current.map_or("", |old| old.text.as_str());
+        // Exact additions also cover edits within an identifier (a -> ab -> abb).
+        Self::between(before, 0..before.len(), &change.text).text == self.text
+            || self.occurrences(&change.text) > self.occurrences(before)
     }
 }
 
@@ -594,30 +664,36 @@ impl Effect {
         std::iter::once(self.path.as_str()).chain(self.to.as_deref())
     }
 
-    fn replays_update(&self, edits: &[Edit], protect_edits: bool) -> bool {
+    fn replays_update(&self, edits: &[Edit], protect_edits: bool, current: Option<&str>) -> bool {
         let Some(prior) = &self.update else {
             return false;
         };
+        // Resolve fresh anchors against the bytes bound to the requested
+        // hash. Stale retries must still be recognized without a fresh read.
+        let source = current.unwrap_or(&prior.original);
+        let existing = Replacement::changes(&prior.original, source);
         let matches = |after: String| {
-            self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
-                || (protect_edits
-                    && prior
-                        .replacements
-                        .iter()
-                        .any(|r| r.repeated_in(&prior.original, &after)))
-        };
-        // Check edits independently. A sibling's anchor may only exist in
-        // the newly read version, so the entire update may not match at all.
-        if protect_edits && edits.len() > 1 {
-            let mut results = edits
+            if self.after_sha256.as_ref() == Some(&hash(after.as_bytes())) {
+                return true;
+            }
+            if !protect_edits {
+                return false;
+            }
+            let proposed = Replacement::changes(&prior.original, &after);
+            prior
+                .replacements
                 .iter()
-                .filter_map(|edit| edit.isolated_result(&prior.original));
+                .any(|r| r.repeated_in(&existing, &proposed))
+        };
+        // Check edits independently, even if a sibling anchor is stale.
+        if protect_edits && edits.len() > 1 {
+            let mut results = edits.iter().filter_map(|edit| edit.isolated_result(source));
             if results.any(matches) {
                 return true;
             }
         }
         // Also catch the same result expressed with different edit boundaries.
-        edited(&prior.original, edits, &self.path).is_ok_and(matches)
+        edited(source, edits, &self.path).is_ok_and(matches)
     }
 
     pub(super) fn replayed(
@@ -676,7 +752,15 @@ impl Effect {
                 (protected("replaced") || protected("exchange_requires_recovery"))
                     && (protect_edits || self.before_sha256.as_ref() == Some(sha256))
                     && same(&self.path, path)
-                    && self.replays_update(edits, protect_edits)
+                    && self.replays_update(
+                        edits,
+                        protect_edits,
+                        runtime
+                            .patch_reads
+                            .get(path)
+                            .filter(|read| read.sha256 == *sha256)
+                            .map(|read| read.content.as_str()),
+                    )
             }
         })
     }
