@@ -59,12 +59,27 @@ pub struct Usage {
     pub generated: Option<usize>,
 }
 
+pub enum Generation {
+    Complete(Value),
+    Length {
+        reason: String,
+        checkpoint: Option<Value>,
+    },
+}
+
 pub trait Provider {
     fn context_window(&self) -> Option<usize> {
         None
     }
     fn num_predict(&self) -> usize {
         DEFAULT_NUM_PREDICT
+    }
+    /// Compact history if there is less room than this for a response.
+    fn minimum_output(&self) -> usize {
+        self.num_predict()
+    }
+    fn output_target(&self, _capacity: usize, _recovering: bool) -> usize {
+        self.num_predict()
     }
     fn last_usage(&self) -> Usage {
         Usage::default()
@@ -77,6 +92,25 @@ pub trait Provider {
         tools: &Value,
         cancel: &Cancellation,
     ) -> impl Future<Output = Result<Value, Error>>;
+
+    /// Fixed-budget providers can keep implementing just chat.
+    fn chat_step(
+        &mut self,
+        messages: &[Value],
+        tools: &Value,
+        _budget: usize,
+        cancel: &Cancellation,
+    ) -> impl Future<Output = Result<Generation, Error>> {
+        async move {
+            match self.chat(messages, tools, cancel).await {
+                Err(Error::Length(reason)) => Ok(Generation::Length {
+                    reason,
+                    checkpoint: None,
+                }),
+                other => other.map(Generation::Complete),
+            }
+        }
+    }
 }
 
 pub fn normalize(mut message: Value) -> Result<Value, Error> {
@@ -305,7 +339,7 @@ impl Ollama {
             model: model.into(),
             version: "unknown".into(),
             num_ctx,
-            num_predict: DEFAULT_NUM_PREDICT,
+            num_predict: num_ctx / 2,
             usage: Usage::default(),
             url,
             client,
@@ -411,7 +445,11 @@ impl Ollama {
         let messages = [
             json!({"role":"user","content":"Call cognix_probe with value ok now. Do not answer with prose."}),
         ];
-        let mut context = crate::context::Context::new(&tools, self.num_ctx, self.num_predict);
+        let mut context = crate::context::Context::new(
+            &tools,
+            self.num_ctx,
+            self.output_target(self.num_ctx, false),
+        );
         context.prepare(&messages, 0)?;
         let message = self.chat(&messages, &tools, cancel).await?;
         if message["tool_calls"]
@@ -578,6 +616,16 @@ impl Provider for Ollama {
     fn num_predict(&self) -> usize {
         self.num_predict
     }
+    fn minimum_output(&self) -> usize {
+        self.num_predict.min(DEFAULT_NUM_PREDICT)
+    }
+    fn output_target(&self, capacity: usize, recovering: bool) -> usize {
+        if recovering {
+            self.num_predict
+        } else {
+            (capacity / 4).clamp(self.minimum_output(), self.num_predict)
+        }
+    }
     fn last_usage(&self) -> Usage {
         self.usage
     }
@@ -588,8 +636,22 @@ impl Provider for Ollama {
         tools: &Value,
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
-        let (status, response) = self.chat_request(messages, tools, cancel).await?;
-        normalize(self.completed_message(status, response)?)
+        let budget = self.output_target(self.num_ctx, false);
+        match self.chat_step(messages, tools, budget, cancel).await? {
+            Generation::Complete(message) => Ok(message),
+            Generation::Length { reason, .. } => Err(Error::Length(reason)),
+        }
+    }
+
+    async fn chat_step(
+        &mut self,
+        messages: &[Value],
+        tools: &Value,
+        budget: usize,
+        cancel: &Cancellation,
+    ) -> Result<Generation, Error> {
+        let (status, response) = self.chat_request(messages, tools, budget, cancel).await?;
+        self.completed_message(status, response, messages)
     }
 }
 
@@ -598,10 +660,11 @@ impl Ollama {
         &mut self,
         messages: &[Value],
         tools: &Value,
+        budget: usize,
         cancel: &Cancellation,
     ) -> Result<(StatusCode, Value), Error> {
         self.usage = Usage::default();
-        if self.num_predict == 0 || self.num_predict >= self.num_ctx {
+        if budget == 0 || budget > self.num_predict || self.num_predict >= self.num_ctx {
             return Err(Error::Provider(
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));
@@ -611,14 +674,19 @@ impl Ollama {
             Some(json!({
                 "model":self.model, "messages":messages, "tools":tools, "stream":false,
                 "truncate":false, "shift":false,
-                "options":{"num_ctx":self.num_ctx,"num_predict":self.num_predict,"temperature":0}
+                "options":{"num_ctx":self.num_ctx,"num_predict":budget,"temperature":0}
             })),
             cancel,
         )
         .await
     }
 
-    fn completed_message(&mut self, status: StatusCode, response: Value) -> Result<Value, Error> {
+    fn completed_message(
+        &mut self,
+        status: StatusCode,
+        mut response: Value,
+        history: &[Value],
+    ) -> Result<Generation, Error> {
         // Chat errors can echo private prompt text. Never infer truncation from free text.
         if !status.is_success() || response.get("error").is_some() {
             let detail = response["error"]
@@ -658,9 +726,10 @@ impl Ollama {
             ));
         }
         if response["done_reason"] == "length" {
-            return Err(Error::Length(
-                "Ollama stopped for length. The incomplete response was discarded".into(),
-            ));
+            return Ok(Generation::Length {
+                reason: "Ollama stopped for length. Incomplete output discarded".into(),
+                checkpoint: patch_prefix(response["message"].take(), history),
+            });
         }
         if response
             .get("done_reason")
@@ -670,6 +739,35 @@ impl Ollama {
                 "Unexpected Ollama termination reason".into(),
             ));
         }
-        Ok(response["message"].clone())
+        normalize(response["message"].take()).map(Generation::Complete)
     }
+}
+
+// A following native call establishes a boundary. Even a plausible final
+// object could be a partially generated group. Never parse text or salvage
+// individual changes from a patch, and keep all reasoning and prose out.
+fn patch_prefix(message: Value, history: &[Value]) -> Option<Value> {
+    let mut message = normalize(message).ok()?;
+    let calls = message["tool_calls"].as_array_mut()?;
+    let mut ids = std::collections::HashSet::new();
+    if calls.len() < 2
+        || calls.iter().any(|call| {
+            call["function"]["name"] != "apply_patch"
+                || call["id"].as_str().is_some_and(|id| !ids.insert(id))
+        })
+        // The agent checks retained calls again. Check the discarded IDs
+        // here too, before accepting any part of the batch.
+        || history.iter().any(|m| m["tool_call_id"].as_str().is_some_and(|id| ids.contains(id)))
+    {
+        return None;
+    }
+    calls.pop();
+    let complete = calls
+        .iter()
+        .take_while(|call| {
+            crate::schema::validate("apply_patch", &call["function"]["arguments"]).is_ok()
+        })
+        .count();
+    calls.truncate(complete);
+    (!calls.is_empty()).then(|| json!({"role":"assistant","content":"","tool_calls":calls}))
 }

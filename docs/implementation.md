@@ -457,16 +457,21 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
-| Context accounting | Estimated prompt including tool schemas plus the configured response reserve. |
-| Generated response | `--num-predict` defaults to 2,048 tokens. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
+| Context accounting | Measured or estimated prompt including tool schemas and history, plus the effective response allowance. |
+| Generated response | `--num-predict` caps each response and defaults to half of `--num-ctx`. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
 | Provider JSON response | 1 MiB; larger response rejected. |
 | File size / patch result / new-file content | 64 KiB of UTF-8 bytes; oversized files rejected, not silently shortened. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command time | 30 seconds; `--command-timeout` (maximum 86,400 seconds). |
 | Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
 
-Working requests reserve the full output limit inside the context window and
-ask Ollama to disable silent truncation. Across interactive turns, Cognix
+Working requests initially target a quarter of the context window. After a
+length stop the target rises to the response ceiling for the remaining task.
+The actual `num_predict` sent to Ollama always fits the estimated space left
+after the prompt and never exceeds the ceiling. Cognix reserves at least
+2,048 tokens or the explicit ceiling if lower. If this minimum would not fit,
+it tries compaction first. Cognix asks Ollama to disable silent truncation.
+Across interactive turns, Cognix
 keeps the working history and uses Ollama's
 `prompt_eval_count` for the previous prompt and `eval_count` for an accepted
 reply when available. It estimates new messages, missing counts and changed
@@ -502,12 +507,26 @@ because the actual excess is unknown. It retries once within the model step
 limit if the history shrank and still fits the local budget. A second
 rejection stops the task.
 
-Ollama's `done_reason: "length"` does not identify which limit was hit. Cognix
-discards the entire response, including apparently complete calls, and requests
-a smaller self-contained step from the last valid state. Two consecutive retries
-are allowed within the task's model step limit. Another length stop returns
-`provider_length`. Cancellation, provider errors and usage limits do not trigger
-these retries.
+The initial instructions ask for independently verifiable edits, keeping
+dependent changes in one patch. Ollama's `done_reason: "length"` does not
+identify which limit was hit. On a length stop, Cognix accepts only a leading
+sequence of complete, schema-valid `apply_patch` calls in a well-formed
+patch-only response. Each needs a following native call to establish its end.
+The last call is always discarded, even if its arguments look valid. Cognix
+never extracts individual changes from an incomplete group, parses prose as
+calls or joins arguments across requests. Commands and mixed batches are
+ineligible. Each retained patch still goes through normal planning, approval,
+cancellation and replay checks as a single group.
+
+Only retained calls and their actual tool results enter history. The next
+request accounts for those calls separately from the discarded generation.
+Diagnostics count length stops and successfully executed changes in the task.
+The model is asked for only unfinished work, one smaller step at a time.
+The second stop strengthens that guidance for the rest of the task. A complete
+response resets the consecutive retry counter. Two consecutive retries are
+allowed within the task's model step limit. Another length stop returns
+`provider_length`. Cancellation, provider errors and usage limits do not
+trigger these retries.
 
 Recovery requests a new model response and never dispatches calls from
 history. The agent keeps call IDs across compaction and rejects the entire

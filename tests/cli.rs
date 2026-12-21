@@ -1040,6 +1040,17 @@ fn invalid_options_fail() {
 fn startup_configuration_precedence_from_a_project_directory() {
     let handler = |p: &str, b: &Value| {
         if p == "/api/chat" && b["messages"].as_array().unwrap().len() > 1 {
+            // Both explicit limits equal the initial target. Only recovery
+            // with ample headroom distinguishes them from the default ceiling.
+            if !b["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("cut off")
+            {
+                return Reply::json(
+                    json!({"done":true,"done_reason":"length","prompt_eval_count":2500}),
+                );
+            }
             final_answer()
         } else {
             ready(p, b)
