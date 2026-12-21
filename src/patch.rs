@@ -541,11 +541,6 @@ struct Replacement {
 }
 
 impl Replacement {
-    fn new(original: &str, edit: &Edit) -> Self {
-        let range = edit.range_in(original).expect("validated edit");
-        Self::between(original, range, &edit.new_text)
-    }
-
     fn between(original: &str, mut range: std::ops::Range<usize>, mut new: &str) -> Self {
         let mut old = &original[range.clone()];
         while let Some(ch) = old.chars().next_back() {
@@ -631,7 +626,36 @@ impl Replacement {
             .count()
     }
 
-    fn repeated_in(&self, existing: &[Self], proposed: &[Self]) -> bool {
+    fn insertion_count(&self, original: &str, changes: &[Self]) -> usize {
+        let at = self.range.start;
+        changes
+            .iter()
+            .map(|change| {
+                if change.range.end < at {
+                    return 0;
+                }
+                if change.range.start <= at {
+                    return self.occurrences(&change.text);
+                }
+                // A rename can absorb the insertion into a wider replacement.
+                // Restore any shared prefix (e.g. indentation) trimmed from
+                // that replacement but retained by the left-aligned insertion.
+                let prefix = &original[at..change.range.start];
+                if prefix.len() < self.text.len() && self.text.starts_with(prefix) {
+                    self.occurrences(&[prefix, &change.text].concat())
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+
+    fn repeated_in(&self, original: &str, existing: &[Self], proposed: &[Self]) -> bool {
+        if self.range.is_empty()
+            && self.insertion_count(original, proposed) > self.insertion_count(original, existing)
+        {
+            return true;
+        }
         let at_location = |change: &&Self| change.range == self.range;
         let Some(change) = proposed.iter().find(at_location) else {
             return false;
@@ -643,7 +667,7 @@ impl Replacement {
         let before = current.map_or("", |old| old.text.as_str());
         // Exact additions also cover edits within an identifier (a -> ab -> abb).
         Self::between(before, 0..before.len(), &change.text).text == self.text
-            || self.occurrences(&change.text) > self.occurrences(before)
+            || (!self.range.is_empty() && self.occurrences(&change.text) > self.occurrences(before))
     }
 }
 
@@ -651,9 +675,14 @@ impl UpdateEffect {
     fn new(original: &str, edits: &[Edit]) -> Self {
         Self {
             original: original.to_owned(),
+            // Use the same boundaries as replay checks, including separate
+            // insertions on either side of an unchanged anchor.
             replacements: edits
                 .iter()
-                .map(|edit| Replacement::new(original, edit))
+                .flat_map(|edit| {
+                    let target = edit.isolated_result(original).expect("validated edit");
+                    Replacement::changes(original, &target)
+                })
                 .collect(),
         }
     }
@@ -683,7 +712,7 @@ impl Effect {
             prior
                 .replacements
                 .iter()
-                .any(|r| r.repeated_in(&existing, &proposed))
+                .any(|r| r.repeated_in(&prior.original, &existing, &proposed))
         };
         // Check edits independently, even if a sibling anchor is stale.
         if protect_edits && edits.len() > 1 {
