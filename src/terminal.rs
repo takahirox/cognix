@@ -83,6 +83,16 @@ pub fn render(report: &Value) -> String {
     if let Some(e) = report["error"].as_str() {
         out.push_str(&format!("{e}\n"));
     }
+    if let Some(remaining) = report["outstanding"].as_str() {
+        writeln!(out, "Outstanding: {remaining}").unwrap();
+    }
+    if let Some(plan) = report["last_plan"].as_str() {
+        writeln!(
+            out,
+            "\nLast model note before tool results (unverified):\n{plan}"
+        )
+        .unwrap();
+    }
     if let Some(reply) = report["model_reply"].as_str().filter(|s| !s.is_empty()) {
         out.push_str(&format!(
             "\nModel response (not verification evidence):\n{reply}\n"
