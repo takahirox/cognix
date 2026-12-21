@@ -70,13 +70,15 @@ even inside expressions. The parser checks the full `content` of adds and
 replacements. For updates the planner checks the assembled result, so it catches
 markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
-common delimiters. Python floor division, Makefile globs and slashes inside
-JavaScript and TypeScript regex literals do not start comments. The scanner
-checks expressions in Python f-strings and JavaScript and TypeScript template
-literals as code. Examples can appear in triple-quoted Python strings,
-multiline Rust strings and closed Markdown fences. For other file types the
-check recognizes quotes and backticks paired on one line and common comment
-delimiters such as `//`, `# `, `/* … */` and `<!-- … -->`.
+common delimiters. Python floor division, globs in Makefiles, shell scripts
+and ignore files, and slashes inside JavaScript and TypeScript regex literals
+do not start comments. The scanner checks expressions in Python f-strings,
+JavaScript and TypeScript template literals and JSX, including after a closing
+tag. Rust labels and lifetimes leave code visible to the scanner. Examples
+can appear in triple-quoted Python strings, multiline Rust strings, nested
+Rust comments and closed Markdown fences. For other file types the check
+recognizes quotes and backticks paired on one line and common comment
+delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`.
 
 An update may leave a pre-existing marker unchanged alongside other text or
 match it with `old_text` to repair the file. It cannot leave just the marker.

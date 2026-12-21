@@ -5,6 +5,7 @@ use std::ops::Range;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Syntax {
     HashComments,
+    Globs,
     Python,
     JavaScript,
     Rust,
@@ -20,6 +21,10 @@ impl Syntax {
         }
         match name.rsplit_once('.').map(|(_, ext)| ext) {
             Some("mk" | "mak") => Self::HashComments,
+            Some(
+                "sh" | "bash" | "zsh" | "ksh" | "fish" | "gitignore" | "dockerignore" | "npmignore"
+                | "ignore",
+            ) => Self::Globs,
             Some("py" | "pyi" | "pyw") => Self::Python,
             Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => Self::JavaScript,
             Some("rs") => Self::Rust,
@@ -34,6 +39,7 @@ impl Syntax {
         let mut interpolations = Vec::<(Literal, usize)>::new();
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
+        let mut scan_blocks = true;
         let slash_comments = matches!(self, Self::Rust | Self::JavaScript | Self::Common);
         std::iter::from_fn(move || {
             while let Some(ch) = rest.chars().next() {
@@ -53,8 +59,14 @@ impl Syntax {
                 }
                 // Comments and whitespace leave the preceding JS token in effect.
                 if slash_comments && ch == '/' {
-                    if let Some(body) = rest.strip_prefix('*') {
-                        rest = body.split_once("*/").map_or("", |(_, tail)| tail);
+                    if scan_blocks && rest.starts_with('*') {
+                        match after_block_comment(&rest[1..], self == Self::Rust) {
+                            Some(tail) => rest = tail,
+                            // An unmatched /* in an unknown format may be a glob.
+                            // No later opener can have a matching end either.
+                            None if self == Self::Common => scan_blocks = false,
+                            None => rest = "",
+                        }
                         continue;
                     }
                     if rest.starts_with('/') {
@@ -100,6 +112,15 @@ impl Syntax {
                         }
                     }
                     'r' if self == Self::Rust => rest = after_raw_string(rest).unwrap_or(rest),
+                    // A label or lifetime has no closing quote. Only a single
+                    // character or an escape can start a Rust character literal.
+                    '\'' if self == Self::Rust && !rest.starts_with('\\') => {
+                        let mut chars = rest.chars();
+                        chars.next();
+                        if let Some(tail) = chars.as_str().strip_prefix('\'') {
+                            rest = tail;
+                        }
+                    }
                     '\\' if rest.starts_with(['\\', '"', '\'', '`']) => rest = &rest[1..],
                     '"' | '\'' | '`' => {
                         let literal = Literal::open(self, &text[..start], token);
@@ -115,7 +136,7 @@ impl Syntax {
                         rest = after_line(rest)
                     }
                     '#' if matches!(self, Self::HashComments | Self::Python)
-                        || (self == Self::Common
+                        || (matches!(self, Self::Common | Self::Globs)
                             && (start == 0 || text[..start].ends_with(char::is_whitespace))) =>
                     {
                         rest = after_line(rest);
@@ -151,6 +172,15 @@ impl JsContext {
     fn consume<'a>(&mut self, ch: char, token: &'a str) -> Option<&'a str> {
         use JsPosition::*;
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        // Consume a JSX closing tag (including </>) before its slash
+        // can start a regex spanning the next expression.
+        if let Some(tag) = token.strip_prefix("</") {
+            let end = tag.trim_start_matches(|c| word(c) || matches!(c, '-' | '.' | ':'));
+            if let Some(tail) = end.trim_start().strip_prefix('>') {
+                self.position = AfterValue;
+                return Some(tail);
+            }
+        }
         if word(ch) {
             let tail = token.trim_start_matches(word);
             self.position = match &token[..token.len() - tail.len()] {
@@ -209,6 +239,31 @@ fn after_regex(text: &str) -> Option<&str> {
 
 fn after_line(text: &str) -> &str {
     text.split_once(['\r', '\n']).map_or("", |(_, tail)| tail)
+}
+
+fn after_block_comment(body: &str, nested: bool) -> Option<&str> {
+    if !nested {
+        return body.split_once("*/").map(|(_, tail)| tail);
+    }
+    let mut depth = 1;
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.as_str().starts_with('*') => {
+                chars.next();
+                depth += 1;
+            }
+            '*' if chars.as_str().starts_with('/') => {
+                chars.next();
+                depth -= 1;
+                if depth == 0 {
+                    return Some(chars.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn after_raw_string(after_r: &str) -> Option<&str> {

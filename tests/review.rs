@@ -181,6 +181,13 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
         ("label.ts", "const label = `count: ${42}`;\n"),
         ("Makefile", "sources = $(wildcard src/*.rs)\n42\n"),
+        ("build.sh", "ls src/*.rs\necho 42\n"),
+        (".gitignore", "dist/*\n42\n"),
+        (
+            "index.tsx",
+            "const view = <div><span>Count</span>{42}</div>;\n",
+        ),
+        ("loop.rs", "'outer: loop { let n = 42; break 'outer; }\n"),
     ] {
         let (rejected, bytes, reviews) = attempt_marker_update(path, original, "42").await;
         assert_eq!(rejected["status"], "failed", "{path}: {rejected}");
@@ -200,8 +207,9 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 }
 
 #[tokio::test]
-async fn reviewed_multiline_marker_examples_keep_the_exact_source_bytes() {
+async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
+        ("comment.rs", "/* outer /* nested */ example: old */\n"),
         (
             "example.rs",
             "const HELP: &str = \"Never paste this marker:\nold\ninto a file.\";\n",
