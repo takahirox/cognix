@@ -440,6 +440,54 @@ let raw = r#"{marker}"#;"##
 }
 
 #[test]
+fn marker_checks_use_the_target_path_for_adds_and_replacements() {
+    let marker = "[... omitted ...]";
+    let digest = "0".repeat(64);
+    intent(json!([
+        add("docs/HELP.MD", &format!("  ~~~text\n{marker}\n  ~~~~\n")),
+        add(
+            "src/help.rs",
+            &format!("const HELP: &str = r#\"Example \"only\":\n{marker}\n\"#;")
+        ),
+        replace(
+            "label.ts",
+            &digest,
+            r"const s = `\${escaped} ${{n: 1}.n} [... omitted ...]`;"
+        ),
+        replace(
+            "count.py",
+            &digest,
+            &format!("count = total // 2  # never use {marker}")
+        ),
+    ]));
+    for change in [
+        add("src/count.py", &format!("count = total // {marker}")),
+        replace(
+            "build/Makefile",
+            &digest,
+            &format!("sources = $(wildcard src/*.rs)\n{marker}"),
+        ),
+        add(
+            "label.ts",
+            "const s = `${render({n: 1}, `${[... omitted ...]}`)}`;",
+        ),
+        add(
+            "help.rs",
+            &format!("let help = \"Example:\n{marker}\"; let n = {marker};"),
+        ),
+        add("README.md", &format!("```\n{marker}\n```\n{marker}\n")),
+        add("README.md", &format!("~~~~\n{marker}\n~~~\n")),
+    ] {
+        let args = json!({"version":2,"changes":[change]}).to_string();
+        assert_eq!(
+            PatchIntent::parse(args.as_bytes()).unwrap_err().reason,
+            Reason::Text,
+            "{args}"
+        );
+    }
+}
+
+#[test]
 fn marker_lines_can_shift_but_removing_a_comment_prefix_exposes_a_new_one() {
     let original = "start\r\n  [... omitted ...] \r\n// [... omitted ...]\n";
     let apply = |edits: Value| {
