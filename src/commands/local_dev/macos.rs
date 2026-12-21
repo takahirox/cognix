@@ -21,6 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     thread,
     time::{Duration, Instant},
 };
@@ -173,33 +174,38 @@ impl Session {
     }
 
     fn poll_handoffs(&mut self, coalition: u64) -> Result<(), String> {
-        if self.pending.len() < 64 {
-            match self.listener.accept() {
-                Ok((channel, _)) => {
-                    // SAFETY: only a member of this job may claim a listener.
-                    let pid = unsafe { cognix_peer_pid(channel.as_raw_fd()) };
-                    if pid > 1 && workspace::process_coalition(pid).ok() == Some(coalition) {
-                        channel.set_nonblocking(true).map_err(|e| e.to_string())?;
+        match self.listener.accept() {
+            Ok((mut channel, _)) => {
+                // SAFETY: only a member of this job may claim a socket.
+                let pid = unsafe { cognix_peer_pid(channel.as_raw_fd()) };
+                if pid > 1 && workspace::process_coalition(pid).ok() == Some(coalition) {
+                    channel.set_nonblocking(true).map_err(|e| e.to_string())?;
+                    if self.pending.len() < 64 {
                         self.pending.push(Handoff {
                             request: [0; 3],
                             received: 0,
                             socket: None,
                             channel,
                         });
+                    } else {
+                        // A bound socket can wait indefinitely for listen().
+                        // Refuse excess handoffs instead of blocking bind().
+                        let _ = channel.write(&[libc::EMFILE as u8]);
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
         }
         let mut index = 0;
         while index < self.pending.len() {
             let handoff = &mut self.pending[index];
             match handoff.advance(&self.rule) {
-                Ok(Some(address)) => {
+                Ok(Poll::Ready(Some(address))) => {
                     self.endpoint.get_or_insert(address);
                 }
-                Ok(None) => {
+                Ok(Poll::Ready(None)) => {}
+                Ok(Poll::Pending) => {
                     index += 1;
                     continue;
                 }
@@ -271,7 +277,7 @@ impl Session {
 }
 
 impl Handoff {
-    fn advance(&mut self, rule: &LocalDevPolicy) -> io::Result<Option<SocketAddr>> {
+    fn advance(&mut self, rule: &LocalDevPolicy) -> io::Result<Poll<Option<SocketAddr>>> {
         let mut ack = [0];
         let buffer = if self.socket.is_some() {
             &mut ack[..]
@@ -279,20 +285,23 @@ impl Handoff {
             &mut self.request[self.received..]
         };
         let n = match self.channel.read(buffer) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(0) => return Ok(Poll::Ready(None)),
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Poll::Pending),
             Err(e) => return Err(e),
         };
         if let Some(socket) = &self.socket {
             if ack != [1] {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            return Ok(socket.local_addr()?.as_socket());
+            // Only the receiver knows whether a bound socket will serve.
+            // Listen on our original descriptor, never a client-supplied fd.
+            socket.listen(511)?;
+            return Ok(Poll::Ready(socket.local_addr()?.as_socket()));
         }
         self.received += n;
         if self.received != self.request.len() {
-            return Ok(None);
+            return Ok(Poll::Pending);
         }
         let [family, hi, lo] = self.request;
         let ip = match family {
@@ -310,13 +319,12 @@ impl Handoff {
             if rule.excluded.contains(&actual.port()) {
                 continue;
             }
-            socket.listen(511)?;
             // SAFETY: both descriptors remain live through the nonblocking send.
             if !unsafe { cognix_send_socket(self.channel.as_raw_fd(), socket.as_raw_fd()) } {
                 return Err(io::Error::last_os_error());
             }
             self.socket = Some(socket);
-            return Ok(None);
+            return Ok(Poll::Pending);
         }
         Err(io::ErrorKind::AddrNotAvailable.into())
     }

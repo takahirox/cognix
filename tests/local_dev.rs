@@ -162,6 +162,29 @@ for (const port of [0, fixed, fixed, fixed]) {
     await Promise.all([check(first, 'one'), check(second, 'two')]);
     await new Promise(resolve => second.close(resolve));
 }
+for (const args of [[], [null], [{host, port: undefined}]]) {
+    second.listen(...args);
+    await once(second, 'listening');
+    await check(second, 'two');
+    await new Promise(resolve => second.close(resolve));
+}
+await new Promise(resolve => second.listen(resolve));
+await check(second, 'two');
+await new Promise(resolve => second.close(resolve));
+
+const controller = new AbortController();
+second.listen({host, port: 0, signal: controller.signal});
+await once(second, 'listening');
+const {port} = second.address();
+await check(second, 'two');
+const closed = once(second, 'close');
+controller.abort();
+assert.equal(second.listening, false);
+await closed;
+second.listen(port, host);
+await once(second, 'listening');
+await check(second, 'two');
+second.close();
 first.close();
 "#;
         fs::write(root.join("test.mjs"), script).unwrap();
@@ -226,7 +249,8 @@ with HTTPServer(('127.0.0.1', 0), Handler) as first:
             for server in (first, second):
                 worker = Thread(target=server.handle_request)
                 worker.start()
-                client = HTTPConnection(*server.server_address, timeout=2)
+                client = HTTPConnection(*server.server_address, timeout=2,
+                                        source_address=('127.0.0.1', 0))
                 client.request('GET', '/ready')
                 response = client.getresponse()
                 assert response.status == 200 and response.read() == b'hello from the project'
@@ -241,7 +265,18 @@ with HTTPServer(('127.0.0.1', 0), Handler) as first:
             json!({
             "argv":[PYTHON, "-c", r#"
 from app import HTTPServer, Handler
+import errno
 import socket
+with socket.socket() as temporary:
+    temporary.bind(('127.0.0.1', 0))
+    assert temporary.getsockname()[1] != 0
+    temporary.setblocking(False)
+    try:
+        temporary.accept()
+    except OSError as exc:
+        assert exc.errno == errno.EINVAL, exc
+    else:
+        raise AssertionError('bind started a listener')
 HTTPServer.address_family = socket.AF_INET6
 with HTTPServer(('::1', 0), Handler) as server:
     print(server.server_port, flush=True)
@@ -868,7 +903,8 @@ if sys.argv[2] == "cancel":
 if os.fork() == 0:
     c,_ = s.accept()
     assert c.recv(256).startswith(b"GET /ready ")
-    with open("ready","w") as marker: marker.write(str(s.getsockname()[1]))
+    with open("ready.tmp","w") as marker: marker.write(str(s.getsockname()[1]))
+    os.replace("ready.tmp", "ready")
     if sys.argv[2]=="overflow": print("x"*2048,flush=True)
 time.sleep(15)
 "#,
