@@ -235,6 +235,49 @@ first.close();
     }
 
     #[test]
+    fn node_localhost_respects_dns_order_and_client_source() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            "node",
+            "--dns-result-order=ipv6first",
+            "--input-type=module",
+            "-e",
+            r#"
+import http from 'node:http';
+import dns from 'node:dns';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const port = Number(process.argv[1]);
+const servers = ['127.0.0.1', 'localhost'].map(host =>
+    http.createServer((req, res) => res.end(req.socket.remoteAddress)).listen(port, host));
+await Promise.all(servers.map(server => once(server, 'listening')));
+assert.equal(servers[1].address().address, '::1');
+
+async function check(options, expected) {
+    const request = http.get({host: 'localhost', port, agent: false, ...options});
+    const [res] = await once(request, 'response');
+    let body = '';
+    for await (const chunk of res) body += chunk;
+    assert.equal(body, expected);
+}
+await check({autoSelectFamily: false}, '::1');
+await check({autoSelectFamily: false, lookup: (host, opts, cb) =>
+    dns.lookup(host, {...opts, order: 'ipv4first'}, cb)}, '127.0.0.1');
+await check({localAddress: '::1'}, '::1');
+await check({localAddress: '127.0.0.1'}, '127.0.0.1');
+dns.setDefaultResultOrder('ipv4first');
+await check({autoSelectFamily: false}, '127.0.0.1');
+await check({localAddress: '::1'}, '::1');
+for (const server of servers) server.close();
+"#,
+            port().to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn node_http_clients_bind_loopback_sources() {
         let project = tempfile::tempdir().unwrap();
         let mut rt = session(project.path());
