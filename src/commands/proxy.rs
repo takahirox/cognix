@@ -188,7 +188,7 @@ impl KnownAddresses {
 }
 
 pub(crate) type Decision = Result<(), &'static str>;
-#[derive(Clone, Copy, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Transport {
     Proxy,
@@ -263,11 +263,12 @@ impl Policy {
             policy: self.clone(),
             dest: dest.clone(),
             transport,
-            pending: Some("Command stopped during connection setup"),
+            pending: Some("Command stopped while waiting for destination approval"),
         };
+        transfer.wait(self.decision(dest, transport)).await?;
+        transfer.pending = Some("Command stopped during connection setup");
         let upstream = transfer
             .wait(async {
-                self.decision(dest, transport).await?;
                 timeout(Duration::from_secs(15), self.connect(dest))
                     .await
                     .unwrap_or(Err(TIMEOUT))
