@@ -86,12 +86,14 @@ pub fn render(report: &Value) -> String {
     if let Some(remaining) = report["outstanding"].as_str() {
         writeln!(out, "Outstanding: {remaining}").unwrap();
     }
-    if let Some(plan) = report["last_plan"].as_str() {
-        writeln!(
-            out,
-            "\nLast model note before tool results (unverified):\n{plan}"
-        )
-        .unwrap();
+    if let Some(notes) = report["unverified_notes"]
+        .as_array()
+        .filter(|n| !n.is_empty())
+    {
+        out.push_str("\nModel notes before tool results (unverified):\n");
+        for note in notes.iter().filter_map(Value::as_str) {
+            writeln!(out, "{note}").unwrap();
+        }
     }
     if let Some(reply) = report["model_reply"].as_str().filter(|s| !s.is_empty()) {
         out.push_str(&format!(

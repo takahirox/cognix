@@ -469,15 +469,18 @@ Each interactive task and each `--task` starts with a fresh budget. Each working
 model request counts once, including retries and the final response. Tool calls
 in the last response still run under the session policy. Exhaustion returns
 `limit_reached` without an extra request. The report keeps the execution ledger,
-identifies outstanding work and labels the latest available model note as
-unverified. The reported step count remains cumulative across the session.
+identifies outstanding work and shows the task's model notes in order, labeled
+as unverified. Earlier notes can mention pending work omitted from later updates.
+The reported step count remains cumulative across the session.
 
 The [progress check](../src/agent/progress.rs) tracks failures per task across
 model responses, including after history compaction. Four equivalent failures
 without progress return `limit_reached` with the blocking action and its result.
 One response counts at most once per action. Comparison uses the tool and
 arguments, treating omitted `http_get` as false. It ignores call IDs, process IDs
-and model narration. Changed failure evidence such as a different exit code,
+and model narration. A command's own process ID also counts as incidental when
+it appears as a standalone number in output. The ledger retains the original
+output. Changed failure evidence such as a different exit code,
 output or HTTP status starts a new count for that action. A committed patch or
 a new or changed successful observation clears prior failure counts. Repeating
 an unchanged successful read does not clear them. These comparisons grant no

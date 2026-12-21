@@ -110,14 +110,14 @@ impl<P: Provider> Agent<P> {
                 let mut report = self.report("limit_reached", Some(e), "");
                 report["outstanding"] =
                     json!(progress::outstanding(&self.runtime.events[first_event..]));
-                // A plan can mention pending work, but it predates the last results.
-                report["last_plan"] = json!(
-                    self.messages[first_message..]
-                        .iter()
-                        .rev()
-                        .filter(|m| m["role"] == "assistant")
-                        .find_map(|m| m["content"].as_str().filter(|s| !s.trim().is_empty()))
-                );
+                // Later status updates can omit unfinished items from earlier plans.
+                let notes: Vec<_> = self.messages[first_message..]
+                    .iter()
+                    .filter(|m| m["role"] == "assistant")
+                    .filter_map(|m| m["content"].as_str().filter(|s| !s.trim().is_empty()))
+                    .collect();
+                report["last_plan"] = json!(notes.last());
+                report["unverified_notes"] = json!(notes);
                 report
             }
             Err(Error::Length(e)) => self.report("provider_length", Some(e), ""),
