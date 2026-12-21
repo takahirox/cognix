@@ -146,11 +146,10 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(operation["after"], final_text);
 }
 
-#[tokio::test]
-async fn allowing_reviewer_cannot_insert_a_marker_into_an_expression() {
+const MARKER: &str = "[patch text omitted from history]";
+
+async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value, Vec<u8>, usize) {
     let root = tempfile::tempdir().unwrap();
-    let path = "count.ts";
-    let original = "const count = 42;\n";
     fs::write(root.path().join(path), original).unwrap();
     let reviewer = Server::new(|_, _| response(ALLOW));
     let mut agent = task(
@@ -159,29 +158,67 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_an_expression() {
             propose(vec![call("read_patch_source", json!({"path":path}))]),
             propose(vec![call(
                 "apply_patch",
-                update(path, original, "42", "[patch text omitted from history]"),
+                update(path, original, old, MARKER),
             )]),
         ],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Update the count").await;
-    let rejected = &report["events"][1]["result"];
-    assert_eq!(rejected["status"], "failed", "{rejected}");
-    assert_eq!(rejected["reason"], "invalid_arguments");
-    assert_eq!(rejected["executed"], false);
-    assert_eq!(rejected["changes"][0]["committed_substeps"], json!([]));
-    assert!(rejected["changes"][0]["after_sha256"].is_null());
-    assert!(
-        rejected["error"]
-            .as_str()
-            .unwrap()
-            .contains("read_patch_source")
-    );
-    assert!(reviewer.requests.lock().unwrap().is_empty());
-    assert_eq!(
+    let mut report = agent.run("Update the example").await;
+    let reviews = reviewer.requests.lock().unwrap().len();
+    (
+        report["events"][1]["result"].take(),
         fs::read(root.path().join(path)).unwrap(),
-        original.as_bytes()
-    );
+        reviews,
+    )
+}
+
+#[tokio::test]
+async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
+    for (path, original) in [
+        ("count.ts", "const count = 42;\n"),
+        ("count.py", "count = total // 42\n"),
+        ("label.ts", "const label = `count: ${42}`;\n"),
+        ("Makefile", "sources = $(wildcard src/*.rs)\n42\n"),
+    ] {
+        let (rejected, bytes, reviews) = attempt_marker_update(path, original, "42").await;
+        assert_eq!(rejected["status"], "failed", "{path}: {rejected}");
+        assert_eq!(rejected["reason"], "invalid_arguments");
+        assert_eq!(rejected["executed"], false);
+        assert_eq!(rejected["changes"][0]["committed_substeps"], json!([]));
+        assert!(rejected["changes"][0]["after_sha256"].is_null());
+        assert!(
+            rejected["error"]
+                .as_str()
+                .unwrap()
+                .contains("read_patch_source")
+        );
+        assert_eq!(reviews, 0);
+        assert_eq!(bytes, original.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn reviewed_multiline_marker_examples_keep_the_exact_source_bytes() {
+    for (path, original) in [
+        (
+            "example.rs",
+            "const HELP: &str = \"Never paste this marker:\nold\ninto a file.\";\n",
+        ),
+        (
+            "README.md",
+            "Never paste this marker:\r\n```text\r\nold\r\n```\r\n",
+        ),
+    ] {
+        let (result, bytes, reviews) = attempt_marker_update(path, original, "old").await;
+        assert_eq!(result["status"], "ok", "{path}: {result}");
+        assert_eq!(result["automatic_review"]["decision"], "allow");
+        assert_eq!(
+            result["changes"][0]["committed_substeps"],
+            json!(["replaced"])
+        );
+        assert_eq!(reviews, 1);
+        assert_eq!(bytes, original.replace("old", MARKER).as_bytes());
+    }
 }
 
 #[tokio::test]
