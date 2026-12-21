@@ -408,9 +408,10 @@ A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
 the descriptor at bind time. Only `listen()` asks the host to start
 listening. Connecting, closing or detaching releases the host's copy
 without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
-uses a [Node-API addon](../src/commands/local_dev/claim.c) to request
-listening immediately and accept on that descriptor. Both hooks wait
-for channel EOF so the host drops its copy before `listen()` returns.
+uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain a
+bound socket for an explicit loopback client source or request listening
+for a server. Both hooks resolve `localhost` for clients locally and wait
+for channel EOF so the host drops its copy before connecting or serving.
 The regular libuv listener would call the
 denied `listen` syscall again. The preload passes accepted sockets to
 Node's TCP handler using its internal `tcp_wrap` binding, tested on Node

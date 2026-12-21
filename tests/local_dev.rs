@@ -139,16 +139,17 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 const host = '127.0.0.1';
-async function check(server, body) {
+async function check(server, body, hostname = host) {
     const {address, port} = server.address();
     assert.equal(address, host);
     assert.ok(port > 0);
-    const res = await fetch('http://' + address + ':' + port + '/', {headers:{connection:'close'}});
+    const res = await fetch('http://' + hostname + ':' + port + '/', {headers:{connection:'close'}});
     assert.equal(res.status, 200);
     assert.equal(await res.text(), body);
 }
-const first = http.createServer((_, res) => res.end('one')).listen(0, host);
+const first = http.createServer((_, res) => res.end('one')).listen(0, 'localhost');
 await once(first, 'listening');
+await check(first, 'one', 'localhost');
 const second = http.createServer((_, res) => res.end('two'));
 const fixed = Number(process.argv[2]);
 second.listen(first.address().port, host);
@@ -228,6 +229,52 @@ first.close();
     }
 
     #[test]
+    fn node_http_clients_bind_loopback_sources() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        rt.ollama_port = port();
+        let argv = json!([
+            "node",
+            "--input-type=module",
+            "-e",
+            r#"
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const [fixed, excluded] = process.argv.slice(1).map(Number);
+for (const host of ['127.0.0.1', '::1']) {
+    const server = http.createServer(({socket}, res) => {
+        res.end(JSON.stringify([socket.remoteAddress, socket.remotePort]));
+    }).listen(0, host);
+    await once(server, 'listening');
+    const options = {host, port: server.address().port, localAddress: host, agent: false};
+    const family = host === '::1' ? 6 : 4;
+    for (const source of [{}, {localPort: 0}, {host: 'localhost', family, localPort: fixed}]) {
+        const [res] = await once(http.get({...options, ...source}), 'response');
+        assert.equal(res.statusCode, 200);
+        let body = '';
+        for await (const chunk of res) body += chunk;
+        const [address, port] = JSON.parse(body);
+        assert.equal(address, host);
+        assert.ok(port > 0);
+        if (source.localPort) assert.equal(port, fixed);
+    }
+    for (const blocked of [{localPort: excluded}, {port: excluded},
+                           {localAddress: family === 6 ? '::' : '0.0.0.0'}]) {
+        await assert.rejects(once(http.get({...options, ...blocked}), 'response'),
+                             {code: 'EPERM', syscall: blocked.port ? 'connect' : 'bind'});
+    }
+    await new Promise(resolve => server.close(resolve));
+}
+"#,
+            port().to_string(),
+            rt.ollama_port.to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn python_concurrent_http_and_ipv6_verification() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
@@ -240,16 +287,17 @@ first.close();
 from app import HTTPServer, Handler
 from http.client import HTTPConnection
 from threading import Thread
-with HTTPServer(('127.0.0.1', 0), Handler) as first:
+with HTTPServer(('localhost', 0), Handler) as first:
     port = 0
     for _ in range(3):
         with HTTPServer(('127.0.0.1', port), Handler) as second:
             port = second.server_port
             assert port and port != first.server_port
             for server in (first, second):
-                worker = Thread(target=server.handle_request)
+                worker = Thread(target=server.handle_request, daemon=True)
                 worker.start()
-                client = HTTPConnection(*server.server_address, timeout=2,
+                host = 'localhost' if server is first else '127.0.0.1'
+                client = HTTPConnection(host, server.server_port, timeout=2,
                                         source_address=('127.0.0.1', 0))
                 client.request('GET', '/ready')
                 response = client.getresponse()
@@ -317,6 +365,8 @@ def blocked(op):
     else: raise AssertionError('permission missing')
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
     pass
+with socket.socket() as s:
+    blocked(lambda: s.connect(('localhost', int(sys.argv[2]))))
 for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
     family = socket.AF_INET6 if ':' in host else socket.AF_INET
     for port in map(int, sys.argv[2:]):
