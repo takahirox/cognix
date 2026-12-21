@@ -657,7 +657,7 @@ impl Runtime {
             ));
         }
         let digest = hash(&source.bytes);
-        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest);
+        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest, text);
         self.parent_unchanged(parent_parts, &parent)?;
         if !evidence.captured() {
             return Err("Source changed during observation".into());
