@@ -1,12 +1,43 @@
-// Adopt a host listener. libuv's normal fd path calls listen() a second
-// time, which Seatbelt must deny to prevent implicit wildcard listeners.
+const dns = require('node:dns');
 const { Server } = require('node:net');
 const { addAbortListener } = require('node:events');
 const { setInterval, clearInterval } = require('node:timers');
 const { errno } = require('node:os').constants;
 const { getSystemErrorName } = require('node:util');
+const { TCP, constants } = process.binding('tcp_wrap');
 const listen = Server.prototype.listen;
+const lookup = dns.lookup;
 
+// Keep the hostname in HTTP requests. Only resolve localhost locally,
+// preferring the same IPv4 address as listen('localhost') by default.
+dns.lookup = function (host, options, callback) {
+    if (host !== 'localhost') return lookup.apply(this, arguments);
+    const family = typeof options === 'number' ? options : options?.family;
+    if (!family && options?.all) {
+        const addresses = [{address: '127.0.0.1', family: 4}, {address: '::1', family: 6}];
+        if ((options.order ?? dns.getDefaultResultOrder()) === 'ipv6first') addresses.reverse();
+        return process.nextTick(callback, null, addresses);
+    }
+    return lookup(family === 6 || family === 'IPv6' ? '::1' : '127.0.0.1', options, callback);
+};
+
+// Node binds the source on its TCP handle just before connect(). Adopt a
+// host-bound socket here so Node still connects under the job's outbound rules.
+for (const [method, address, family] of [['bind', '127.0.0.1', 4], ['bind6', '::1', 6]]) {
+    const bind = TCP.prototype[method];
+    TCP.prototype[method] = function (host, port = 0) {
+        if (host !== address || !Number.isInteger(port) || port < 0 || port > 65535 || this.fd >= 0)
+            return bind.apply(this, arguments);
+        const fd = require('./claim.node').claim(__dirname + '/claim', family, port, false);
+        if (fd < 0) return fd;
+        const status = this.open(fd);
+        if (status) require('node:fs').closeSync(fd);
+        return status;
+    };
+}
+
+// Adopt a host listener. libuv's normal fd path calls listen() a second
+// time, which Seatbelt must deny to prevent implicit wildcard listeners.
 Server.prototype.listen = function (...args) {
     // An omitted host defaults to loopback here. An explicit wildcard
     // still goes through the native (denied) path.
@@ -22,7 +53,6 @@ Server.prototype.listen = function (...args) {
         return listen.apply(this, args);
 
     const addon = require('./claim.node');
-    const { TCP, constants } = process.binding('tcp_wrap');
     // Node skips its signal handling when listen() adopts a TCP handle.
     // Scope the subscription to this listen, even if the server is reused.
     const signal = options.signal;
@@ -31,7 +61,7 @@ Server.prototype.listen = function (...args) {
     };
     const subscription = signal === undefined || signal?.aborted
         ? undefined : addAbortListener(signal, abort);
-    const fd = addon.claim(__dirname + '/claim', family, port);
+    const fd = addon.claim(__dirname + '/claim', family, port, true);
     if (fd < 0) {
         subscription?.[Symbol.dispose]();
         const code = getSystemErrorName(fd);

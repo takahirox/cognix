@@ -4,6 +4,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -16,11 +17,12 @@ extern int napi_create_function(napi_env, const char *, size_t, napi_callback, v
 extern int napi_get_cb_info(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
 extern int napi_get_value_string_utf8(napi_env, napi_value, char *, size_t, size_t *);
 extern int napi_get_value_int32(napi_env, napi_value, int32_t *);
+extern int napi_get_value_bool(napi_env, napi_value, bool *);
 extern int napi_create_int32(napi_env, int32_t, napi_value *);
 
 extern int napi_set_named_property(napi_env, napi_value, const char *, napi_value);
 
-// Neither the received listener nor accepted clients should survive exec.
+// No received or accepted socket should survive exec.
 static napi_value adopt(napi_env env, int fd) {
     napi_value result;
     if (fd >= 0 && (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
@@ -36,7 +38,7 @@ static napi_value adopt(napi_env env, int fd) {
     return result;
 }
 
-static int receive_fd(int channel) {
+static int receive_fd(int channel, bool listener) {
     unsigned char byte;
     struct iovec data = { &byte, 1 };
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
@@ -49,11 +51,12 @@ static int receive_fd(int channel) {
         header->cmsg_len != CMSG_LEN(sizeof(int))) return -EIO;
     int fd;
     memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    // Request listen on the shared socket. EOF means the host has
-    // dropped its copy, while a byte reports the listen error.
+    // A client needs only the bind. Send EOF instead of asking the host
+    // to listen, then wait for it to drop its copy in either case.
     byte = 1;
-    ssize_t status = send(channel, &byte, 1, MSG_NOSIGNAL) == 1
-        ? recv(channel, &byte, 1, 0) : -1;
+    bool sent = listener ? send(channel, &byte, 1, MSG_NOSIGNAL) == 1
+                         : shutdown(channel, SHUT_WR) == 0;
+    ssize_t status = sent ? recv(channel, &byte, 1, 0) : -1;
     if (status == 0) return fd;
     close(fd);
     return status == 1 && byte ? -byte : -EIO;
@@ -61,12 +64,14 @@ static int receive_fd(int channel) {
 
 static napi_value claim(napi_env env, napi_callback_info info) {
     struct sockaddr_un address = { .sun_family = AF_UNIX };
-    size_t count = 3;
-    napi_value args[3];
+    size_t count = 4;
+    napi_value args[4];
     int32_t family, port;
-    if (napi_get_cb_info(env, info, &count, args, NULL, NULL) || count != 3 ||
+    bool listener;
+    if (napi_get_cb_info(env, info, &count, args, NULL, NULL) || count != 4 ||
         napi_get_value_string_utf8(env, args[0], address.sun_path, sizeof(address.sun_path), NULL) ||
-        napi_get_value_int32(env, args[1], &family) || napi_get_value_int32(env, args[2], &port))
+        napi_get_value_int32(env, args[1], &family) || napi_get_value_int32(env, args[2], &port) ||
+        napi_get_value_bool(env, args[3], &listener))
         return NULL;
     unsigned char request[] = {family, port >> 8, port};
     int fd = -EIO;
@@ -74,7 +79,7 @@ static napi_value claim(napi_env env, napi_callback_info info) {
     if (channel >= 0) {
         if (!connect(channel, (struct sockaddr *)&address, sizeof(address)) &&
             send(channel, request, sizeof(request), MSG_NOSIGNAL) == sizeof(request))
-            fd = receive_fd(channel);
+            fd = receive_fd(channel, listener);
         close(channel);
     }
     return adopt(env, fd);

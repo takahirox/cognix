@@ -6,9 +6,22 @@ import weakref
 
 _bind = socket.socket.bind
 _listen = socket.socket.listen
+_getaddrinfo = socket.getaddrinfo
 _directory = os.path.dirname(__file__)
 _bound = weakref.WeakKeyDictionary()
 _listeners = weakref.WeakSet()
+_loopbacks = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
+
+
+def _loopback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    # create_connection tries each result. Keep service and socket type
+    # handling in Python's resolver without needing DNS for localhost.
+    if host in ("localhost", b"localhost") and not flags & socket.AI_NUMERICHOST:
+        if family == socket.AF_UNSPEC:
+            return [result for af, ip in _loopbacks.items()
+                    for result in _getaddrinfo(ip, port, af, type, proto, flags)]
+        host = _loopbacks.get(family, host)
+    return _getaddrinfo(host, port, family, type, proto, flags)
 
 
 def _loopback_bind(sock, address):
@@ -57,7 +70,7 @@ def _loopback_listen(sock, backlog=socket.SOMAXCONN):
         return _listen(sock, backlog)
 
 
-def _release_binding(method):
+def _release_binding(method, *, connecting=False):
     @functools.wraps(method)
     def release(sock, *args, **kwargs):
         channel = _bound.pop(sock, None)
@@ -66,13 +79,19 @@ def _release_binding(method):
             with channel:
                 channel.shutdown(socket.SHUT_WR)
                 channel.recv(1)
+        # Direct connect and connect_ex resolve names in C, bypassing getaddrinfo above.
+        if connecting and sock.family in _loopbacks and len(args) == 1:
+            address = args[0]
+            if isinstance(address, tuple) and address and address[0] in ("localhost", b"localhost"):
+                args = ((_loopbacks[sock.family], *address[1:]),)
         return method(sock, *args, **kwargs)
     return release
 
 
+socket.getaddrinfo = _loopback_getaddrinfo
 socket.socket.bind = _loopback_bind
 socket.socket.listen = _loopback_listen
-socket.socket.connect = _release_binding(socket.socket.connect)
-socket.socket.connect_ex = _release_binding(socket.socket.connect_ex)
+socket.socket.connect = _release_binding(socket.socket.connect, connecting=True)
+socket.socket.connect_ex = _release_binding(socket.socket.connect_ex, connecting=True)
 socket.socket.close = _release_binding(socket.socket.close)
 socket.socket.detach = _release_binding(socket.socket.detach)
