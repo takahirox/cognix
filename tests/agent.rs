@@ -1016,14 +1016,15 @@ async fn recovery_blocks_regrouped_checkpoint_edits_before_approval() {
 async fn check_checkpoint_replays(
     approved: bool,
     original: &str,
-    checkpoint: &str,
+    checkpoint: (&str, &str),
     retries: &[(&str, &str)],
     remaining: (&str, &str),
 ) {
     let (root, a) = setup(vec![]);
     let path = root.path().join("app");
     fs::write(&path, original).unwrap();
-    let current = if approved { checkpoint } else { original };
+    let expected = original.replacen(checkpoint.0, checkpoint.1, 1);
+    let current = if approved { &expected } else { original };
     let replays = retries
         .iter()
         .map(|(old, new)| {
@@ -1036,16 +1037,21 @@ async fn check_checkpoint_replays(
         })
         .collect();
     let (old, new) = remaining;
-    let responses = std::cell::RefCell::new(VecDeque::from([
+    let mut responses = VecDeque::from([
         json!({"done":true,"message":calls(vec![read_source("app")])}),
         json!({"done":true,"done_reason":"length","message":calls(vec![
-            update("app", original, original, checkpoint), create("tail", "discard")
+            update("app", original, checkpoint.0, checkpoint.1), create("tail", "discard")
         ])}),
         json!({"done":true,"message":calls(vec![read_source("app")])}),
-        json!({"done":true,"message":calls(replays)}),
+    ]);
+    if !retries.is_empty() {
+        responses.push_back(json!({"done":true,"message":calls(replays)}));
+    }
+    responses.extend([
         json!({"done":true,"message":calls(vec![update("app", current, old, new)])}),
         json!({"done":true,"message":answer("done")}),
-    ]));
+    ]);
+    let responses = std::cell::RefCell::new(responses);
     let server = common::Server::new(move |_, _| {
         common::Reply::json(responses.borrow_mut().pop_front().unwrap())
     });
@@ -1078,12 +1084,66 @@ async fn check_checkpoint_replays(
 }
 
 #[tokio::test]
+async fn recovery_blocks_a_deletion_that_still_matches_after_a_fresh_read() {
+    let deletion = ("audit();\nrun();", "run();");
+    check_checkpoint_replays(
+        true,
+        "audit();\naudit();\nrun();\n",
+        deletion,
+        &[deletion],
+        ("run();", "finish();"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_distinguishes_a_replayed_replacement_from_a_new_setting() {
+    check_checkpoint_replays(
+        false,
+        "enabled=false\n",
+        ("false", "true"),
+        &[
+            ("enabled=false", "enabled=true\nvalue=2"),
+            ("enabled=false", "value=2\nenabled=true"),
+        ],
+        ("enabled=false", "enabled=false\nvalue=2"),
+    )
+    .await;
+    check_checkpoint_replays(
+        true,
+        "enabled=false\n",
+        ("false", "true"),
+        &[],
+        ("enabled=true", "enabled=true\nvisible=true\nvalue=2"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_allows_new_statements_after_completing_a_terminator() {
+    for (original, completed, repeated, remaining) in [
+        ("start()", "start();", "start();;", "start();\nrun();"),
+        ("first", "first\n", "first\n\n", "first\nsecond\n"),
+    ] {
+        let bundled = remaining.replacen(completed, repeated, 1);
+        check_checkpoint_replays(
+            true,
+            original,
+            (original, completed),
+            &[(completed, repeated), (completed, &bundled)],
+            (completed, remaining),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn recovery_blocks_replays_around_unchanged_and_renamed_anchors() {
     let wrapped = "before(); run(); after();";
     check_checkpoint_replays(
         true,
         "run();",
-        wrapped,
+        ("run();", wrapped),
         &[("run();", wrapped)],
         ("run();", "work();"),
     )
@@ -1092,7 +1152,7 @@ async fn recovery_blocks_replays_around_unchanged_and_renamed_anchors() {
         check_checkpoint_replays(
             approved,
             "start();",
-            "registerX();\nstart();",
+            ("start();", "registerX();\nstart();"),
             &[("start();", "registerX();\nrun();")],
             ("start();", "run();"),
         )
@@ -1117,7 +1177,7 @@ async fn recovery_blocks_replays_inside_one_replacement_before_approval() {
         check_checkpoint_replays(
             approved,
             original,
-            first,
+            (original, first),
             &[
                 (anchor, "  registerX();\n  registerY();\n  start();\n"),
                 (current, &retry),
