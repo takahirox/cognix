@@ -98,6 +98,7 @@ pub(crate) struct Connections {
     session: HashSet<Destination>,
     pub(crate) blocked: HashSet<Destination>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
+    reviewing: Option<(Destination, Transport)>,
     stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
     report_truncated: bool,
@@ -154,6 +155,15 @@ impl Connections {
         transport: Transport,
         reason: &'static str,
     ) {
+        // Once the runtime takes a review, it reports interruption with the
+        // full requested scope. The proxy still owns queued requests.
+        if self
+            .reviewing
+            .as_ref()
+            .is_some_and(|(target, via)| dest == Some(target) && transport == *via)
+        {
+            return;
+        }
         self.record(json!({"scope":diagnostic_scope(dest, transport),
             "status":"stopped","error":reason}));
     }
@@ -421,6 +431,7 @@ impl Runtime {
                 connections.pending.remove(&dest);
                 return None;
             }
+            connections.reviewing = Some((dest.clone(), transport));
         }
         let duration = if job.session {
             SESSION
@@ -445,12 +456,14 @@ impl Runtime {
         let mut connections = job.connections.lock().unwrap();
         let reply = connections.pending.remove(&dest).unwrap();
         if job.lifetime.is_canceled() {
+            // Keep ownership through shutdown, even if the transfer drops later.
             connections.record(
                 json!({"scope":plan.evidence["requested_network"],"status":"stopped",
                 "error":"Command ended or timed out during destination approval"}),
             );
             return;
         }
+        connections.reviewing = None;
         let mut event = json!({"scope":plan.evidence["requested_network"],
             "status":if allowed {"approved"} else {"denied"}});
         if let Some(audit) = audit {

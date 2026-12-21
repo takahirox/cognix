@@ -935,8 +935,11 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session"});
     let result = rt.execute("run_command", args.clone());
     assert_eq!(result["status"], "limit_reached", "{result}");
+    let events = result["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{result}");
+    assert_eq!(events[0]["status"], "stopped", "{result}");
     assert_eq!(
-        result["network_requests"][0]["status"], "stopped",
+        events[0]["error"], "Command ended or timed out during destination approval",
         "{result}"
     );
     rt.cancellable_approval = None;
