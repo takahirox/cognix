@@ -101,25 +101,35 @@ fn failed_request(result: &Value) -> Option<&Value> {
         })
 }
 
-// Compare only standalone tokens so other ports, test names and counts survive.
-fn token_parts<'a>(output: &'a str, token: &str) -> Vec<&'a str> {
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (i, _) in output.match_indices(token) {
-        let end = i + token.len();
-        if output[..i].ends_with(in_word) || output[end..].starts_with(in_word) {
-            continue;
-        }
-        parts.push(&output[start..i]);
-        start = end;
-    }
-    parts.push(&output[start..]);
-    parts
+#[derive(PartialEq)]
+enum OutputPart<'a> {
+    Text(&'a str),
+    Assigned(&'a str),
 }
 
-// Split in layers so a scratch path, endpoint and PID at the same position
-// remain distinct. Only this command's assigned values are incidental.
+// Match only standalone tokens and keep their roles distinct. For example,
+// switching from the connect socket to the listen socket changes the outcome.
+fn mark_token<'a>(parts: &mut Vec<OutputPart<'a>>, name: &'a str, token: &str) {
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    for part in std::mem::take(parts) {
+        let OutputPart::Text(output) = part else {
+            parts.push(part);
+            continue;
+        };
+        let mut start = 0;
+        for (i, _) in output.match_indices(token) {
+            let end = i + token.len();
+            if output[..i].ends_with(in_word) || output[end..].starts_with(in_word) {
+                continue;
+            }
+            parts.push(OutputPart::Text(&output[start..i]));
+            parts.push(OutputPart::Assigned(name));
+            start = end;
+        }
+        parts.push(OutputPart::Text(&output[start..]));
+    }
+}
+
 fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
     let result = &runtime.events[index]["result"];
     let output = result["output"].as_str()?;
@@ -127,16 +137,15 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let sandbox = runtime
         .task_command(index)
         .and_then(|command| command.sandbox.get());
-    let endpoint = sandbox.and_then(|env| env.endpoint.as_deref());
     let parts = |text| {
-        let chunks = match endpoint {
-            Some(value) => token_parts(text, value),
-            None => vec![text],
-        };
-        chunks
-            .into_iter()
-            .map(|s| token_parts(s, &pid))
-            .collect::<Vec<_>>()
+        let mut parts = vec![OutputPart::Text(text)];
+        if let Some(env) = sandbox {
+            for (name, value) in &env.endpoints {
+                mark_token(&mut parts, name, value);
+            }
+        }
+        mark_token(&mut parts, "pid", &pid);
+        parts
     };
     Some(match sandbox.and_then(|env| env.scratch.to_str()) {
         Some(path) => output.split(path).map(parts).collect(),
@@ -144,7 +153,35 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     })
 }
 
-// Network requests and search attempts carry their own review audits.
+// Fixed GETs combine curl diagnostics and raw HTTP output on one pipe.
+// Ignore per-request metadata only inside the parsed response headers.
+fn fixed_get_parts(result: &Value) -> Option<impl PartialEq + '_> {
+    if !result["source_url"].is_string() || !result["content_format"].is_null() {
+        return None;
+    }
+    let output = result["output"].as_str()?;
+    let start = if output.starts_with("HTTP/") {
+        0
+    } else {
+        output.find("\nHTTP/")? + 1
+    };
+    let (prefix, response) = output.split_at(start);
+    let head = crate::network::response_head(response.as_bytes())?;
+    let (headers, body) = response.split_at(head.body_start);
+    let stable = headers
+        .lines()
+        .filter(|line| {
+            !line.split_once(':').is_some_and(|(name, _)| {
+                ["date", "age", "request-id", "x-request-id"]
+                    .iter()
+                    .any(|field| name.eq_ignore_ascii_case(field))
+            })
+        })
+        .collect::<Vec<_>>();
+    Some((prefix, stable, body))
+}
+
+// Network requests and search attempts carry review audits and capture PIDs.
 // Compare the ordered execution records without altering the ledger.
 fn same_records(previous: &Value, current: &Value) -> bool {
     fn fields(record: &Value) -> impl Iterator<Item = (&String, &Value)> {
@@ -152,7 +189,7 @@ fn same_records(previous: &Value, current: &Value) -> bool {
             .as_object()
             .unwrap()
             .iter()
-            .filter(|(key, _)| *key != "automatic_review")
+            .filter(|(key, _)| !matches!(key.as_str(), "automatic_review" | "pid"))
     }
     match (previous.as_array(), current.as_array()) {
         (Some(a), Some(b)) => {
@@ -165,10 +202,15 @@ fn same_records(previous: &Value, current: &Value) -> bool {
 fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
     let previous = &runtime.events[prior]["result"];
     let current = &runtime.events[index]["result"];
-    if previous["output"] != current["output"]
-        && !matches!((output_parts(runtime, prior), output_parts(runtime, index)), (Some(a), Some(b)) if a == b)
-    {
-        return false;
+    if previous["output"] != current["output"] {
+        let same = if current["source_url"].is_string() {
+            matches!((fixed_get_parts(previous), fixed_get_parts(current)), (Some(a), Some(b)) if a == b)
+        } else {
+            matches!((output_parts(runtime, prior), output_parts(runtime, index)), (Some(a), Some(b)) if a == b)
+        };
+        if !same {
+            return false;
+        }
     }
     [
         "status",
@@ -252,6 +294,64 @@ mod tests {
             Cancellation::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn fixed_get_retries_ignore_volatile_headers_but_keep_diagnostics_and_body() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for i in 0..7 {
+            let code = if i == 0 { 502 } else { 503 };
+            let diagnostic = if i < 2 { "unavailable" } else { "busy" };
+            let body = if i < 3 { "first" } else { "second" };
+            let output = format!(
+                "curl: (22) {diagnostic}\nHTTP/1.1 {code} Error\r\ndAtE: Mon, 21 Dec 2026 00:00:0{i} GMT\r\nX-Request-Id: {i}\r\n\r\nDate: {body}"
+            );
+            runtime.events.push(json!({
+                "tool":"run_command", "arguments":{"argv":["curl","https://example.org/"]},
+                "result":{"status":"failed","source_url":"https://example.org/",
+                    "pid":100+i,"exit_code":22,"output":output}
+            }));
+            if i > 0 {
+                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 4);
+            }
+            let outcome = progress.observe(&runtime, i);
+            if i == 6 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"]["output"], output);
+        }
+    }
+
+    #[test]
+    fn combined_search_transport_failures_ignore_only_process_changes() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for i in 0..5 {
+            let failure = |pid: usize, code: i32| {
+                json!({
+                    "status":"failed","executed":true,"pid":pid,"exit_code":code,
+                    "error":"Could not complete search request."
+                })
+            };
+            let result = crate::web_search::combine(
+                failure(100 + i, if i == 0 { 6 } else { 7 }),
+                failure(200 + i, 7),
+                true,
+            );
+            runtime.events.push(json!({
+                "tool":"web_search", "arguments":{"query":"example"}, "result":result
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i == 4 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"], result);
+        }
     }
 
     #[test]
