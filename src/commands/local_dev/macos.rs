@@ -144,8 +144,6 @@ impl Session {
         // Node's default HTTP(S) agents and fetch opt in at process startup.
         // Seatbelt still enforces the mode and port for direct connections.
         command.env("NODE_USE_ENV_PROXY", "1");
-        // A fresh sandbox home otherwise triggers a registry check even for npm start.
-        command.env("npm_config_update_notifier", "false");
         for key in ["NO_PROXY", "no_proxy"] {
             command.env(key, "localhost,127.0.0.1,::1,[::1]");
         }

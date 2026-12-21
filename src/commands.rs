@@ -1282,6 +1282,8 @@ fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), Stri
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        // Each fresh HOME would otherwise prompt npm to check for updates.
+        ("npm_config_update_notifier", "false"),
     ]);
     Ok(())
 }

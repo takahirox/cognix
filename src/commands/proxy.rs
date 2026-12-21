@@ -22,6 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::{OwnedSemaphorePermit, broadcast, mpsc},
     time::timeout,
@@ -211,6 +212,7 @@ const PRIVATE: &str =
 pub(crate) const BLOCKED: &str =
     "Destination explicitly denied or conflicts with a prior refusal (tunnels hide URL paths)";
 const UPSTREAM: Failure = (StatusCode::BAD_GATEWAY, "Upstream connection failed");
+const STOPPED: Failure = (StatusCode::SERVICE_UNAVAILABLE, "Command stopped");
 const TIMEOUT: Failure = (
     StatusCode::GATEWAY_TIMEOUT,
     "Upstream lookup or connection timed out",
@@ -230,12 +232,12 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), Failure> {
 
 impl Policy {
     fn report(&self, dest: Option<&Destination>, transport: Transport, error: Failure) {
-        self.connections.lock().unwrap().failure(
-            dest,
-            transport,
-            error.1,
-            error.0 == StatusCode::FORBIDDEN,
-        );
+        let mut connections = self.connections.lock().unwrap();
+        if error == STOPPED {
+            connections.stopped(dest, transport, error.1);
+        } else {
+            connections.failure(dest, transport, error.1, error.0 == StatusCode::FORBIDDEN);
+        }
     }
 
     async fn open(&self, dest: &Destination, transport: Transport) -> Result<TcpStream, Failure> {
@@ -287,7 +289,13 @@ impl Policy {
         answer
             .recv()
             .await
-            .map_err(|_| UPSTREAM)?
+            .map_err(|_| {
+                if self.lifetime.is_canceled() {
+                    STOPPED
+                } else {
+                    UPSTREAM
+                }
+            })?
             .map_err(|reason| (StatusCode::FORBIDDEN, reason))
     }
 
@@ -322,12 +330,68 @@ impl Policy {
             return Err((StatusCode::FORBIDDEN, BLOCKED));
         }
         if self.lifetime.is_canceled() {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "Command stopped"));
+            return Err(STOPPED);
         }
         // Connect to the vetted numeric answers, never a second name lookup.
         TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|_| UPSTREAM)
+    }
+
+    async fn forward(
+        &self,
+        dest: &Destination,
+        transport: Transport,
+        mut client: impl AsyncRead + AsyncWrite + Unpin,
+        mut upstream: TcpStream,
+    ) {
+        // The worker drops pending transfers when the command ends. Only that
+        // cancellation is incidental. A completed I/O error remains a failure
+        // even if shutdown races with reporting it.
+        struct Transfer<'a> {
+            policy: &'a Policy,
+            dest: &'a Destination,
+            transport: Transport,
+            pending: bool,
+        }
+        impl Drop for Transfer<'_> {
+            fn drop(&mut self) {
+                if self.pending && self.policy.lifetime.is_canceled() {
+                    self.policy.connections.lock().unwrap().stopped(
+                        Some(self.dest),
+                        self.transport,
+                        "Command stopped with an open TCP stream",
+                    );
+                }
+            }
+        }
+        let mut transfer = Transfer {
+            policy: self,
+            dest,
+            transport,
+            pending: true,
+        };
+        // A socket wakeup can run before the worker processes its shutdown
+        // notification. Don't resume I/O on a stream already being torn down.
+        let mut copy = std::pin::pin!(copy_bidirectional(&mut client, &mut upstream));
+        let Some(result) = std::future::poll_fn(|cx| {
+            if self.lifetime.is_canceled() {
+                return std::task::Poll::Ready(None);
+            }
+            copy.as_mut().poll(cx).map(Some)
+        })
+        .await
+        else {
+            return;
+        };
+        transfer.pending = false;
+        if result.is_err() {
+            let reason = match transport {
+                Transport::Proxy => "TCP tunnel interrupted",
+                Transport::TcpRelay => "TCP relay interrupted",
+            };
+            self.report(Some(dest), transport, (StatusCode::BAD_GATEWAY, reason));
+        }
     }
 }
 
@@ -363,7 +427,7 @@ async fn request(
                 "Use an absolute HTTP URI or CONNECT host:port",
             ));
         };
-        let mut upstream = policy.open(target, Transport::Proxy).await?;
+        let upstream = policy.open(target, Transport::Proxy).await?;
         if tunnel {
             let upgrade = hyper::upgrade::on(&mut req);
             let policy = policy.clone();
@@ -371,16 +435,9 @@ async fn request(
             tokio::spawn(async move {
                 let _slot = slot;
                 if let Ok(client) = upgrade.await {
-                    if tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut upstream)
-                        .await
-                        .is_err()
-                    {
-                        policy.report(
-                            Some(&target),
-                            Transport::Proxy,
-                            (StatusCode::BAD_GATEWAY, "TCP tunnel interrupted"),
-                        );
-                    }
+                    policy
+                        .forward(&target, Transport::Proxy, TokioIo::new(client), upstream)
+                        .await;
                 }
             });
             return Ok(Response::new(body(b"")));
@@ -494,7 +551,7 @@ async fn serve(
     let slots = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
         let permit = slots.clone().acquire_owned().await.unwrap();
-        let (mut stream, peer) = listener.accept().await?;
+        let (stream, peer) = listener.accept().await?;
         // Match the *client* end of this connected four-tuple, before even
         // parsing a request. A local process knowing the port has no grant.
         if !workspace::owns_tcp_client(owner.coalition, owner.pid, peer, port).unwrap_or(false) {
@@ -506,17 +563,10 @@ async fn serve(
             let slot = Arc::new(permit);
             if let Some(dest) = relay {
                 match policy.open(&dest, Transport::TcpRelay).await {
-                    Ok(mut upstream) => {
-                        if tokio::io::copy_bidirectional(&mut stream, &mut upstream)
-                            .await
-                            .is_err()
-                        {
-                            policy.report(
-                                Some(&dest),
-                                Transport::TcpRelay,
-                                (StatusCode::BAD_GATEWAY, "TCP relay interrupted"),
-                            );
-                        }
+                    Ok(upstream) => {
+                        policy
+                            .forward(&dest, Transport::TcpRelay, stream, upstream)
+                            .await;
                     }
                     Err(error) => policy.report(Some(&dest), Transport::TcpRelay, error),
                 }

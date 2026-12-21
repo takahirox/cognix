@@ -534,7 +534,8 @@ async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
     let root = dir.path();
     let cert = root.join("ca.pem");
     let (_server, addr) = tls_registry(root);
-    std::fs::write(root.join(".npmrc"),"registry=https://registry.test/\ncafile=ca.pem\naudit=false\nfetch-retries=0\nupdate-notifier=false\n").unwrap();
+    let npmrc = "registry=https://registry.test/\ncafile=ca.pem\naudit=false\nfetch-retries=0\nupdate-notifier=true\n";
+    std::fs::write(root.join(".npmrc"), npmrc).unwrap();
     std::fs::write(root.join("package.json"),r#"{"name":"fixture","version":"1.0.0","dependencies":{"widget":"1.0.0"},"scripts":{"build":"node build.js"}}"#).unwrap();
     std::fs::write(
         root.join("build.js"),
@@ -562,6 +563,9 @@ async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
                 result["output"].as_str().unwrap().contains("PONG"),
                 "{result}"
             );
+        } else if args["argv"][1] == "run" {
+            assert!(result.get("network_requests").is_none(), "{result}");
+            assert_eq!(std::fs::read_to_string(root.join(".npmrc")).unwrap(), npmrc);
         } else if args["argv"][0] == "git" {
             assert!(
                 result["output"]
@@ -730,43 +734,67 @@ curl -fsS http://allowed.test/
 }
 
 #[test]
-fn proxy_cancellation_closes_active_tunnels() {
+fn proxy_distinguishes_command_teardown_from_upstream_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let cancel = Cancellation::default();
-    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
-    route(
-        &mut rt,
-        "cancel.test:443",
-        &server.local_addr().unwrap().to_string(),
-    );
-    let peer = thread::spawn(move || {
-        let (mut stream, _) = server.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut buf = [0; 2];
-        stream.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"ok");
-        cancel.cancel();
-        assert_eq!(stream.read(&mut buf).unwrap(), 0);
-    });
     let script = r#"
-import os,socket,urllib.parse
+import http.client,os,sys,urllib.parse
 url=urllib.parse.urlsplit(os.environ['https_proxy'])
-s=socket.create_connection((url.hostname,url.port),timeout=4)
-s.sendall(b'CONNECT cancel.test:443 HTTP/1.1\r\nHost: cancel.test:443\r\n\r\n')
-assert b'200' in s.recv(1024)
-s.sendall(b'ok')
-s.recv(1)
+conn=http.client.HTTPConnection(url.hostname,url.port,timeout=4)
+conn.set_tunnel('fixture.test',443)
+conn.connect()
+conn.sock.sendall(b'ok')
+assert conn.sock.recv(1) == (b'!' if sys.argv[1]=='exit' else b'')
 "#;
-    let result = rt.execute(
-        "run_command",
-        json!({"argv":["/opt/homebrew/bin/python3","-c",script]}),
-    );
-    assert_eq!(result["status"], "canceled", "{result}");
-    peer.join().unwrap();
-    assert_proxy_closed(&rt);
+    for (case, status, network) in [
+        ("exit", "passed", "stopped"),
+        ("cancel", "canceled", "stopped"),
+        ("reset", "passed", "failed"),
+    ] {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = Cancellation::default();
+        let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
+        route(
+            &mut rt,
+            "fixture.test:443",
+            &server.local_addr().unwrap().to_string(),
+        );
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut buf = [0; 2];
+            stream.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ok");
+            match case {
+                "reset" => {
+                    socket2::SockRef::from(&stream)
+                        .set_linger(Some(Duration::ZERO))
+                        .unwrap();
+                    return None;
+                }
+                "cancel" => cancel.cancel(),
+                _ => stream.write_all(b"!").unwrap(),
+            }
+            assert_eq!(stream.read(&mut buf).unwrap(), 0);
+            // Keep the response side open through command cleanup.
+            Some(stream)
+        });
+        let result = rt.execute(
+            "run_command",
+            json!({"argv":["/opt/homebrew/bin/python3","-c",script,case]}),
+        );
+        assert_eq!(result["status"], status, "{case} {result}");
+        let event = &result["network_requests"][1];
+        assert_eq!(event["status"], network, "{case} {result}");
+        peer.join().unwrap();
+        assert_eq!(event["scope"]["host"], "fixture.test");
+        assert!(!was_refused(&result));
+        if case == "reset" {
+            assert_eq!(event["error"], "TCP tunnel interrupted");
+        }
+        assert_proxy_closed(&rt);
+    }
 }
 
 #[test]

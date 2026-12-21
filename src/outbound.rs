@@ -128,6 +128,10 @@ fn scope(dest: &Destination, transport: Transport, duration: &str) -> Value {
         "duration":duration,"access":ACCESS})
 }
 
+fn diagnostic_scope(dest: Option<&Destination>, transport: Transport) -> Option<Value> {
+    dest.map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp","transport":transport}))
+}
+
 impl Connections {
     pub(crate) fn known(
         &mut self,
@@ -142,6 +146,16 @@ impl Connections {
             self.grants.insert(dest.clone(), Grant::SessionReused);
         }
         self.grants.contains_key(dest).then_some(Ok(()))
+    }
+
+    pub(crate) fn stopped(
+        &mut self,
+        dest: Option<&Destination>,
+        transport: Transport,
+        reason: &'static str,
+    ) {
+        self.record(json!({"scope":diagnostic_scope(dest, transport),
+            "status":"stopped","error":reason}));
     }
 
     pub(crate) fn failure(
@@ -163,8 +177,7 @@ impl Connections {
         {
             return;
         }
-        let scope = dest
-            .map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp","transport":transport}));
+        let scope = diagnostic_scope(dest, transport);
         self.record(
             json!({"scope":scope,"status":if refusal {"not_run"} else {"failed"},
             "policy_refusal":refusal,"error":reason}),
