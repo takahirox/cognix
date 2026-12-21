@@ -403,6 +403,47 @@ with HTTPServer(('::1', 0), Handler) as server:
     }
 
     #[test]
+    fn python_byte_addresses_and_duplicated_bindings_serve_http() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("app.py"), APP).unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+from app import Handler
+from http.client import HTTPConnection
+import socket
+
+for family, host in [(socket.AF_INET, b'127.0.0.1'), (socket.AF_INET6, b'::1')]:
+    with socket.socket(family) as original:
+        original.bind((host, 0))
+        address = original.getsockname()
+        assert address[0] == host.decode() and address[1] != 0
+        pending = original.dup()
+    # Closing the last duplicate without listening must release the port.
+    pending.close()
+    with socket.socket(family) as original:
+        original.bind((host, address[1]))
+        listener = original.dup()
+    with listener, listener.dup() as sibling:
+        listener.listen()
+        sibling.listen()
+        client = HTTPConnection(*address[:2], timeout=2)
+        client.request('GET', '/ready')
+        conn, peer = listener.accept()
+        with conn:
+            Handler(conn, peer, None)
+        response = client.getresponse()
+        assert response.status == 200 and response.read() == b'hello from the project'
+        client.close()
+"#
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn session_keeps_denials_and_native_listener_isolation() {
         let project = tempfile::tempdir().unwrap();
         let mut rt = session(project.path());
@@ -442,6 +483,7 @@ for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
 for host in ['0.0.0.0', '::']:
     with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as s:
         blocked(lambda: s.bind((host, 0)))
+        blocked(lambda: s.bind((host.encode(), 0)))
 with socket.socket() as s:
     s.settimeout(1)
     blocked(lambda: s.connect(('192.0.2.1', 80)))
