@@ -295,10 +295,11 @@ async fn changing_process_ids_do_not_hide_repeated_command_failures() {
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
-async fn sandbox_scratch_paths_do_not_hide_repeated_command_failures() {
+async fn sandbox_scratch_and_broker_paths_do_not_hide_repeated_command_failures() {
     let check = calls(vec![call(
         "run_command",
-        json!({"argv":["/bin/sh","-c",r#"/bin/cat "$HOME/missing""#]}),
+        json!({"argv":["/bin/sh","-c",r#"echo "$COGNIX_HTTP_SOCKET"; /bin/cat "$HOME/missing""#],
+            "http_get":true}),
     )]);
     let (_t, mut agent) = setup(vec![check; 4]);
     let report = agent.run("check").await;
@@ -310,14 +311,20 @@ async fn sandbox_scratch_paths_do_not_hide_repeated_command_failures() {
             .unwrap()
             .contains("without progress")
     );
-    let checks = report["checks"].as_array().unwrap();
-    for event in checks {
+    let mut previous = None;
+    for event in report["checks"].as_array().unwrap() {
         let result = &event["result"];
         assert_eq!(result["exit_code"], 1);
         let output = result["output"].as_str().unwrap();
-        assert!(output.contains("/cognix-check-") && output.contains("/missing"));
+        let (socket, diagnostic) = output.split_once('\n').unwrap();
+        assert!(socket.contains("/cognix-http-") && socket.ends_with("/get"));
+        assert!(diagnostic.contains("/cognix-check-") && diagnostic.contains("/missing"));
+        if let Some((last_socket, last_diagnostic)) = previous {
+            assert_ne!(socket, last_socket);
+            assert_ne!(diagnostic, last_diagnostic);
+        }
+        previous = Some((socket, diagnostic));
     }
-    assert_ne!(checks[0]["result"]["output"], checks[1]["result"]["output"]);
 }
 
 #[tokio::test]

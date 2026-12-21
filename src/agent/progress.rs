@@ -118,7 +118,7 @@ fn token_parts<'a>(output: &'a str, token: &str) -> Vec<&'a str> {
     parts
 }
 
-// Split in layers so a scratch path, proxy URL and PID at the same position
+// Split in layers so a scratch path, endpoint and PID at the same position
 // remain distinct. Only this command's assigned values are incidental.
 fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
     let result = &runtime.events[index]["result"];
@@ -127,10 +127,10 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let sandbox = runtime
         .task_command(index)
         .and_then(|command| command.sandbox.get());
-    let proxy = sandbox.and_then(|env| env.proxy_url.as_deref());
+    let endpoint = sandbox.and_then(|env| env.endpoint.as_deref());
     let parts = |text| {
-        let chunks = match proxy {
-            Some(url) => token_parts(text, url),
+        let chunks = match endpoint {
+            Some(value) => token_parts(text, value),
             None => vec![text],
         };
         chunks
@@ -142,6 +142,24 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
         Some(path) => output.split(path).map(parts).collect(),
         None => vec![parts(output)],
     })
+}
+
+// Network requests and search attempts carry their own review audits.
+// Compare the ordered execution records without altering the ledger.
+fn same_records(previous: &Value, current: &Value) -> bool {
+    fn fields(record: &Value) -> impl Iterator<Item = (&String, &Value)> {
+        record
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| *key != "automatic_review")
+    }
+    match (previous.as_array(), current.as_array()) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fields(x).eq(fields(y)))
+        }
+        _ => previous == current,
+    }
 }
 
 fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
@@ -162,15 +180,16 @@ fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
         "policy_refusal",
         "sha256",
         "http_status",
+        "redirect_location",
         "body_matched",
         "bytes",
         "provider",
         "results",
-        "attempts",
-        "network_requests",
     ]
     .iter()
     .all(|&key| previous[key] == current[key])
+        && same_records(&previous["attempts"], &current["attempts"])
+        && same_records(&previous["network_requests"], &current["network_requests"])
 }
 
 fn blocker(kind: &str, event: &Value) -> Error {
@@ -218,4 +237,74 @@ pub(super) fn outstanding(events: &[Value]) -> &'static str {
         }
     }
     "No command ran during this task. Check remaining requirements and complete the final response."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cancellation;
+    use serde_json::json;
+
+    fn runtime() -> Runtime {
+        Runtime::new(
+            std::path::Path::new("."),
+            Box::new(|_, _| unreachable!()),
+            Cancellation::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repeated_http_failures_ignore_review_reasons_but_preserve_changed_statuses() {
+        for (tool, key, status) in [
+            ("run_command", "network_requests", "passed"),
+            ("web_search", "attempts", "failed"),
+        ] {
+            let mut runtime = runtime();
+            let mut progress = Progress::default();
+            for (i, code) in [502, 503, 503, 503, 503].into_iter().enumerate() {
+                runtime.events.push(json!({
+                    "tool":tool, "arguments":{},
+                    "result":{"status":status, key:[{
+                        "status":"failed","http_status":code,
+                        "automatic_review":{"decision":"allow","reason":format!("Allowed {i}")}
+                    }]}
+                }));
+                let outcome = progress.observe(&runtime, i);
+                if i == 4 {
+                    assert!(matches!(outcome, Err(Error::Limit(_))), "{tool}");
+                } else {
+                    outcome.unwrap();
+                }
+            }
+            assert_eq!(
+                runtime.events[4]["result"][key][0]["automatic_review"]["reason"],
+                "Allowed 4"
+            );
+        }
+    }
+
+    #[test]
+    fn new_redirect_destinations_reset_failures_until_the_destination_repeats() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for (i, dest) in [1, 2, 3, 4, 4, 4, 4].into_iter().enumerate() {
+            let start = runtime.events.len();
+            runtime.events.push(json!({
+                "tool":"run_command", "arguments":{"argv":["curl","https://example.org/"]},
+                "result":{"status":"passed","http_status":302,
+                    "redirect_location":format!("https://example.org/{dest}")}
+            }));
+            runtime.events.push(json!({
+                "tool":"read_patch_source", "arguments":{"path":"missing"},
+                "result":{"status":"failed","error":"missing file"}
+            }));
+            let outcome = progress.observe(&runtime, start);
+            if i == 6 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
 }
