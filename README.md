@@ -252,9 +252,9 @@ the swap leaves the current file in place. Deleting and adding in separate
 calls would leave a gap if the second call failed.
 
 When history is shortened, the agent can still see which edits ran. It should
-read the current file again for missing source. Cognix rejects standalone
-omission markers in proposed text before approval. Quoted examples and
-comments discussing a marker are allowed.
+read the current file again for missing source. Before approval, Cognix rejects
+new unquoted omission markers, including those inside expressions. Quoted
+examples and comments discussing a marker are allowed.
 
 Changes commit in order. If a batch stops, check **Recorded execution evidence**
 for created directories, published files, completed removals and recovery paths.

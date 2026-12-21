@@ -703,17 +703,19 @@ impl Runtime {
         metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staging = temporary.name.to_str().map_err(err)?;
-        // Refuse an observed save before exchanging names. Keep checking the
-        // displaced entry below for races after this final read.
         let target_name = target.to_str().map_err(err)?;
+        let check_target = || {
+            let current = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
+            if !current.matches(before) || !metadata_matches(&current) {
+                return Err(STALE_PATCH);
+            }
+            Ok(current)
+        };
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("before_exchange");
         }
-        let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
-        if !at_exchange.matches(before) || !metadata_matches(&at_exchange) {
-            return Err(STALE_PATCH.into());
-        }
+        check_target()?;
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange_check");
@@ -725,14 +727,23 @@ impl Runtime {
         if !staged.matches(checked)
             || !metadata_matches(&staged)
             || !self.patch_parent_unchanged(path, temporary.parent)
-            || patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?)
-                != staged_fingerprint
+        {
+            return Err(STALE_PATCH.into());
+        }
+        // An editor may have saved during staging inspection. Reopen the target
+        // by name before the final staging identity and cancellation checks.
+        let at_exchange = check_target()?;
+        if patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?) != staged_fingerprint
             || !temporary.owns_name()
         {
             return Err(STALE_PATCH.into());
         }
         if self.cancel.is_canceled() {
             return Ok(PatchPublication::Canceled);
+        }
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("at_exchange");
         }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {

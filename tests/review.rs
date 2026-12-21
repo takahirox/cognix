@@ -147,6 +147,44 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
 }
 
 #[tokio::test]
+async fn allowing_reviewer_cannot_insert_a_marker_into_an_expression() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "count.ts";
+    let original = "const count = 42;\n";
+    fs::write(root.path().join(path), original).unwrap();
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![call("read_patch_source", json!({"path":path}))]),
+            propose(vec![call(
+                "apply_patch",
+                update(path, original, "42", "[patch text omitted from history]"),
+            )]),
+        ],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Update the count").await;
+    let rejected = &report["events"][1]["result"];
+    assert_eq!(rejected["status"], "failed", "{rejected}");
+    assert_eq!(rejected["reason"], "invalid_arguments");
+    assert_eq!(rejected["executed"], false);
+    assert_eq!(rejected["changes"][0]["committed_substeps"], json!([]));
+    assert!(rejected["changes"][0]["after_sha256"].is_null());
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
+    );
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read(root.path().join(path)).unwrap(),
+        original.as_bytes()
+    );
+}
+
+#[tokio::test]
 async fn allowing_reviewer_cannot_publish_a_marker_after_deletion() {
     let root = tempfile::tempdir().unwrap();
     let path = "api.test.ts";
