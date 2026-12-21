@@ -300,8 +300,14 @@ fn single_task_exit_code_keeps_teardown_separate_from_command_and_network_failur
     let build = json!({"tool":"run_command","result":{"status":"passed","exit_code":0}});
     assert_eq!(single_task_exit_code(std::slice::from_ref(&build)), 0);
     let mut event = build.clone();
-    event["result"]["network_requests"] = json!([{"status":"reused"},{"status":"stopped"}]);
-    assert_eq!(single_task_exit_code(std::slice::from_ref(&event)), 0);
+    for requests in [
+        json!([{"status":"stopped"}]),
+        json!([{"status":"approved"},{"status":"stopped"}]),
+        json!([{"status":"reused"},{"status":"stopped"}]),
+    ] {
+        event["result"]["network_requests"] = requests;
+        assert_eq!(single_task_exit_code(std::slice::from_ref(&event)), 0);
+    }
     for status in ["failed", "denied", "not_run"] {
         event["result"]["network_requests"][0]["status"] = json!(status);
         assert_eq!(

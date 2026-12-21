@@ -216,7 +216,7 @@ impl Connections {
         }
     }
 
-    fn attach_report(&mut self, result: &mut Value) {
+    pub(crate) fn attach_report(&mut self, result: &mut Value) {
         if !self.report.is_empty() {
             result["network_requests"] = Value::Array(std::mem::take(&mut self.report));
         }

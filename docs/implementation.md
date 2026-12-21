@@ -286,8 +286,9 @@ Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
 The proxy records `stopped` in `network_requests` when the command lifetime
-ends during approval, prevents a connection after DNS, or cancels an open
-CONNECT tunnel or TCP relay. A clean stream close adds no error. An observed
+ends during approval, DNS lookup, connection setup, a CONNECT upgrade or
+tunnel, a TCP relay, or an HTTP exchange including its response body.
+A clean stream close adds no error. An observed
 I/O error remains `failed` even if the command exits successfully. The proxy
 does not infer request success or purpose from the destination or exit code.
 For `--task`, `failed`, `denied` and `not_run` network events cause exit 1.
