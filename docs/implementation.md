@@ -285,6 +285,14 @@ The ordinary command deadline, output ceiling and cancellation apply.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
+The proxy records `stopped` in `network_requests` when the command lifetime
+ends during approval, prevents a connection after DNS, or cancels an open
+CONNECT tunnel or TCP relay. A clean stream close adds no error. An observed
+I/O error remains `failed` even if the command exits successfully. The proxy
+does not infer request success or purpose from the destination or exit code.
+For `--task`, `failed`, `denied` and `not_run` network events cause exit 1.
+A `stopped` event leaves the command result and other failures in effect.
+
 Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
 The fixed GET client, private GET socket, `--allow-loopback` relay and
 full-access mode run separately. Proxy setup errors stop launch without a retry.
@@ -390,8 +398,9 @@ The local rule and probe results remain separate from `network_requests`.
 For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
 the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
 `127.0.0.1` and IPv6 loopback. Seatbelt still enforces direct client access.
-Node verifies TLS with its own trust store. Cognix disables npm's update
-notifier in these jobs to avoid a registry check on local-only launches.
+Node verifies TLS with its own trust store. Like all sandboxed commands,
+these jobs inherit `npm_config_update_notifier=false` from the rebuilt
+environment to avoid a registry check on local-only launches.
 
 Seatbelt's `localhost` filter also matches wildcard and assigned LAN
 addresses on the tested Mac. An address inventory can become stale while

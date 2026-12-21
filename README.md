@@ -333,6 +333,12 @@ or extra flags are needed. The same settings apply to build scripts and
 other children. Clients perform their own TLS certificate checks with
 access to public CA bundles and the macOS certificate validation service.
 
+Cognix sets `npm_config_update_notifier=false` for sandboxed commands and
+their children, including local development. This skips npm's background
+update check in each fresh home directory. It leaves user and project
+`.npmrc` files untouched. Installs and explicit requests such as `npm ping`
+still use the normal network approval process.
+
 Manual mode asks about new destinations as the command runs. Auto mode
 sends them to the configured reviewer, with the usual confirmation fallback.
 Check the command and public host and port carefully. **A grant permits
@@ -442,10 +448,14 @@ to end the session, or `--task 'request'` for one task. Reports record patch pat
 and command exit codes and output. Commands with write access may also change
 files directly, outside the patch ledger. In single-task mode, any failed or
 denied action makes the exit code 1, even if a later action succeeds. This
-includes failures and denials from the proxy and private GET broker,
-even when the parent command
-handles them and exits with code 0. HTTP 4xx and 5xx responses are reported as
-failed GETs with their HTTP status.
+includes failures and denials from the proxy and private GET broker, even
+when the parent command handles them and exits with code 0. HTTP 4xx and
+5xx responses are reported as failed GETs with their HTTP status.
+
+A `stopped` entry in `network_requests` means command cleanup ended pending
+network work, such as an open TCP tunnel. It does not confirm that a request
+completed and does not by itself fail the task. A transport error recorded
+before cleanup still counts as a failure.
 
 ### Run an unchanged local server or HTTP test on macOS
 
