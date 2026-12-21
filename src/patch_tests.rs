@@ -422,6 +422,24 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
 }
 
 #[test]
+fn marker_lines_can_shift_but_removing_a_comment_prefix_exposes_a_new_one() {
+    let original = "start\r\n  [... omitted ...] \r\n// [... omitted ...]\n";
+    let apply = |edits: Value| {
+        let edits: Vec<Edit> = serde_json::from_value(edits).unwrap();
+        edited(original, &edits, "file")
+    };
+    assert_eq!(
+        apply(json!([edit("start", "longer header")])).unwrap(),
+        original.replace("start", "longer header")
+    );
+    let exposed = apply(json!([
+        edit("  [... omitted ...] ", "fixed"),
+        edit("// ", "")
+    ]));
+    assert_eq!(exposed.unwrap_err().reason, Reason::Text);
+}
+
+#[test]
 fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "update", "mod old;\n");
@@ -1330,6 +1348,58 @@ mod execution {
         );
         assert_eq!(result["status"], "ok");
         assert_eq!(fs::read(path).unwrap(), code.as_bytes());
+    }
+
+    #[test]
+    fn marker_fragments_in_literals_and_comments_use_the_final_line_context() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("file");
+        let marker = "[patch text omitted from history]";
+        for original in ["const example = \"old\";\n", "// old\n"] {
+            fs::write(&path, original).unwrap();
+            let mut r = session(t.path());
+            let digest = read(&mut r, "file");
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    update("file", &digest, json!([edit("old", marker)]))
+                ]}),
+            );
+            assert_eq!(result["status"], "ok", "{result}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original.replace("old", marker).as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn removing_one_marker_does_not_allow_assembling_another() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("file");
+        let original = "[... omitted ...]\nstart\n[... gap ...]\nend\n";
+        fs::write(&path, original).unwrap();
+        let mut r = session(t.path());
+        let digest = read(&mut r, "file");
+        let result = r.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                update("file", &digest, json!([
+                    edit("[... omitted ...]", "fixed"), edit("gap", "omitted")
+                ]))
+            ]}),
+        );
+        assert_eq!(result["executed"], false, "{result}");
+        assert_eq!(result["reason"], "invalid_arguments");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("read_patch_source")
+        );
+        assert_eq!(result["changes"][0]["committed_substeps"], json!([]));
+        assert!(r.modified.is_empty());
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
     }
 
     #[test]

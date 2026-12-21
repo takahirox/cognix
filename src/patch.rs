@@ -10,6 +10,7 @@ use std::{
     ffi::{CStr, CString},
     fs::{File, Metadata},
     io::Read,
+    ops::Range,
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::fs::MetadataExt,
@@ -187,12 +188,7 @@ impl Change {
     }
     fn replacement(&self, before: &str) -> Result<String> {
         match self {
-            Self::Update { path, edits, .. } => {
-                let after = edited(before, edits, path)?;
-                // A span can also complete a placeholder across an edit boundary.
-                validate_publication(&after, before, path)?;
-                Ok(after)
-            }
+            Self::Update { path, edits, .. } => edited(before, edits, path),
             Self::Replace { path, content, .. } => {
                 if content == before {
                     return Err(error(Reason::Edit, path, "Replacement is a no-op"));
@@ -264,22 +260,40 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     Ok(())
 }
 
-// Match only standalone placeholders. A quoted literal, comment or prose
-// discussing one is ordinary source. Never reject reading or removing one.
-fn validate_publication(text: &str, before: &str, location: &str) -> Result<()> {
-    let count = |s: &str, marker: &str| {
-        s.split(['\r', '\n'])
-            .filter(|line| line.trim() == marker)
-            .count()
-    };
-    for marker in crate::context::OMISSION_MARKERS
-        .iter()
-        .copied()
-        .chain([PREVIEW_GAP])
-    {
-        if text.contains(marker)
-            && (text.trim() == marker || count(text, marker) > count(before, marker))
-        {
+// Only complete lines distinguish placeholders from quoted literals or comments.
+fn marker_ranges(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut offset = 0;
+    text.split_inclusive(['\r', '\n']).filter_map(move |line| {
+        let start = offset;
+        offset += line.len();
+        let marker = line.trim();
+        if marker != PREVIEW_GAP && !crate::context::OMISSION_MARKERS.contains(&marker) {
+            return None;
+        }
+        let start = start + (line.len() - line.trim_start().len());
+        Some(start..start + marker.len())
+    })
+}
+
+fn validate_publication(
+    text: &str,
+    before: &str,
+    unchanged: &[(Range<usize>, usize)],
+    location: &str,
+) -> Result<()> {
+    let original: HashSet<_> = marker_ranges(before).collect();
+    let trimmed = text.trim();
+    for marker in marker_ranges(text) {
+        // An existing marker may survive unrelated edits only if its bytes came
+        // from a single unchanged span and it was already standalone there.
+        let retained = unchanged.iter().any(|(output, source)| {
+            if output.start > marker.start || output.end < marker.end {
+                return false;
+            }
+            let start = source + (marker.start - output.start);
+            original.contains(&(start..start + marker.len()))
+        });
+        if !retained || trimmed == &text[marker] {
             return Err(error(
                 Reason::Text,
                 location,
@@ -341,7 +355,7 @@ impl PatchIntent {
             }
             if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
-                validate_publication(content, "", &location)?;
+                validate_publication(content, "", &[], &location)?;
                 total += content.len();
             }
             let edits = change.edits();
@@ -356,7 +370,6 @@ impl PatchIntent {
                 let location = format!("{location}.edits[{j}]");
                 validate_text(&edit.old_text, &location)?;
                 validate_text(&edit.new_text, &location)?;
-                validate_publication(&edit.new_text, "", &location)?;
                 if edit.old_text.is_empty() || edit.old_text == edit.new_text {
                     return Err(error(
                         Reason::Edit,
@@ -431,16 +444,21 @@ fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
         return Err(error(Reason::Limit, location, "Result exceeds 64 KiB"));
     }
     let mut out = String::with_capacity(size as usize);
+    let mut unchanged = Vec::with_capacity(ranges.len() + 1);
     let mut end = 0;
+    // Include the unchanged tail in the same output-to-source mapping.
+    ranges.push((before.len(), before.len(), ""));
     for (a, b, replacement) in ranges {
+        let start = out.len();
         out.push_str(&before[end..a]);
+        unchanged.push((start..out.len(), end));
         out.push_str(replacement);
         end = b;
     }
-    out.push_str(&before[end..]);
     if !edits.is_empty() && out == before {
         return Err(error(Reason::Edit, location, "Combined edits are a no-op"));
     }
+    validate_publication(&out, before, &unchanged, location)?;
     Ok(out)
 }
 
