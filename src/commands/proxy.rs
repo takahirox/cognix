@@ -5,7 +5,7 @@ use crate::Cancellation;
 use http_body_util::{BodyExt, Full, combinators::UnsyncBoxBody};
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
-    body::{Bytes, Incoming},
+    body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
     client, header, server,
     service::service_fn,
 };
@@ -16,8 +16,10 @@ use std::{
     convert::Infallible,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
     process::Command,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     thread,
     time::Duration,
 };
@@ -212,6 +214,7 @@ const PRIVATE: &str =
 pub(crate) const BLOCKED: &str =
     "Destination explicitly denied or conflicts with a prior refusal (tunnels hide URL paths)";
 const UPSTREAM: Failure = (StatusCode::BAD_GATEWAY, "Upstream connection failed");
+const EXCHANGE: Failure = (StatusCode::BAD_GATEWAY, "Upstream HTTP exchange failed");
 const STOPPED: Failure = (StatusCode::SERVICE_UNAVAILABLE, "Command stopped");
 const TIMEOUT: Failure = (
     StatusCode::GATEWAY_TIMEOUT,
@@ -240,7 +243,11 @@ impl Policy {
         }
     }
 
-    async fn open(&self, dest: &Destination, transport: Transport) -> Result<TcpStream, Failure> {
+    async fn open(
+        self: &Arc<Self>,
+        dest: &Destination,
+        transport: Transport,
+    ) -> Result<(TcpStream, Transfer), Failure> {
         let port = dest.port;
         let refusal = if port == self.ollama || port == 11434 {
             Some("Ollama ports are protected")
@@ -252,10 +259,21 @@ impl Policy {
         if let Some(reason) = refusal {
             return Err((StatusCode::FORBIDDEN, reason));
         }
-        self.decision(dest, transport).await?;
-        timeout(Duration::from_secs(15), self.connect(dest))
-            .await
-            .unwrap_or(Err(TIMEOUT))
+        let mut transfer = Transfer {
+            policy: self.clone(),
+            dest: dest.clone(),
+            transport,
+            pending: Some("Command stopped during connection setup"),
+        };
+        let upstream = transfer
+            .wait(async {
+                self.decision(dest, transport).await?;
+                timeout(Duration::from_secs(15), self.connect(dest))
+                    .await
+                    .unwrap_or(Err(TIMEOUT))
+            })
+            .await?;
+        Ok((upstream, transfer))
     }
 
     pub(crate) async fn decision(
@@ -337,61 +355,110 @@ impl Policy {
             .await
             .map_err(|_| UPSTREAM)
     }
+}
+
+// One guard follows the operation from approval through the CONNECT upgrade,
+// relay or HTTP response body, even when the worker drops a spawned task.
+struct Transfer {
+    policy: Arc<Policy>,
+    dest: Destination,
+    transport: Transport,
+    pending: Option<&'static str>,
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if let Some(reason) = self.pending.filter(|_| self.policy.lifetime.is_canceled()) {
+            self.policy.connections.lock().unwrap().stopped(
+                Some(&self.dest),
+                self.transport,
+                reason,
+            );
+        }
+    }
+}
+
+impl Transfer {
+    fn report(&self, error: Failure) {
+        self.policy.report(Some(&self.dest), self.transport, error);
+    }
+
+    async fn wait<T>(
+        &mut self,
+        operation: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
+        // Check before polling. An error returned by the poll remains a
+        // failure even if shutdown races with reporting it.
+        let mut operation = std::pin::pin!(operation);
+        let result = std::future::poll_fn(|cx| {
+            if self.policy.lifetime.is_canceled() {
+                return Poll::Ready(Err(STOPPED));
+            }
+            operation.as_mut().poll(cx)
+        })
+        .await;
+        self.pending = None;
+        result
+    }
 
     async fn forward(
-        &self,
-        dest: &Destination,
-        transport: Transport,
+        mut self,
         mut client: impl AsyncRead + AsyncWrite + Unpin,
         mut upstream: TcpStream,
     ) {
-        // The worker drops pending transfers when the command ends. Only that
-        // cancellation is incidental. A completed I/O error remains a failure
-        // even if shutdown races with reporting it.
-        struct Transfer<'a> {
-            policy: &'a Policy,
-            dest: &'a Destination,
-            transport: Transport,
-            pending: bool,
-        }
-        impl Drop for Transfer<'_> {
-            fn drop(&mut self) {
-                if self.pending && self.policy.lifetime.is_canceled() {
-                    self.policy.connections.lock().unwrap().stopped(
-                        Some(self.dest),
-                        self.transport,
-                        "Command stopped with an open TCP stream",
-                    );
-                }
-            }
-        }
-        let mut transfer = Transfer {
-            policy: self,
-            dest,
-            transport,
-            pending: true,
+        self.pending = Some("Command stopped with an open TCP stream");
+        let reason = match self.transport {
+            Transport::Proxy => "TCP tunnel interrupted",
+            Transport::TcpRelay => "TCP relay interrupted",
         };
-        // A socket wakeup can run before the worker processes its shutdown
-        // notification. Don't resume I/O on a stream already being torn down.
-        let mut copy = std::pin::pin!(copy_bidirectional(&mut client, &mut upstream));
-        let Some(result) = std::future::poll_fn(|cx| {
-            if self.lifetime.is_canceled() {
-                return std::task::Poll::Ready(None);
-            }
-            copy.as_mut().poll(cx).map(Some)
-        })
-        .await
-        else {
-            return;
-        };
-        transfer.pending = false;
-        if result.is_err() {
-            let reason = match transport {
-                Transport::Proxy => "TCP tunnel interrupted",
-                Transport::TcpRelay => "TCP relay interrupted",
-            };
-            self.report(Some(dest), transport, (StatusCode::BAD_GATEWAY, reason));
+        let result = self
+            .wait(async {
+                copy_bidirectional(&mut client, &mut upstream)
+                    .await
+                    .map_err(|_| (StatusCode::BAD_GATEWAY, reason))
+            })
+            .await;
+        if let Err(error) = result {
+            self.report(error);
         }
+    }
+}
+
+struct ResponseBody {
+    inner: Incoming,
+    transfer: Transfer,
+}
+
+impl HttpBody for ResponseBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        if self.transfer.policy.lifetime.is_canceled() {
+            // The worker will drop the body. Don't signal a clean EOF.
+            return Poll::Pending;
+        }
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        match &frame {
+            Some(Ok(data)) if !data.is_trailers() && !self.inner.is_end_stream() => {
+                return Poll::Ready(frame);
+            }
+            Some(Err(_)) => self.transfer.report(EXCHANGE),
+            _ => {}
+        }
+        self.transfer.pending = None;
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -427,17 +494,22 @@ async fn request(
                 "Use an absolute HTTP URI or CONNECT host:port",
             ));
         };
-        let upstream = policy.open(target, Transport::Proxy).await?;
+        let (upstream, mut transfer) = policy.open(target, Transport::Proxy).await?;
         if tunnel {
+            transfer.pending = Some("Command stopped during CONNECT upgrade");
             let upgrade = hyper::upgrade::on(&mut req);
-            let policy = policy.clone();
-            let target = target.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                if let Ok(client) = upgrade.await {
-                    policy
-                        .forward(&target, Transport::Proxy, TokioIo::new(client), upstream)
-                        .await;
+                match transfer
+                    .wait(async {
+                        upgrade
+                            .await
+                            .map_err(|_| (StatusCode::BAD_GATEWAY, "CONNECT upgrade failed"))
+                    })
+                    .await
+                {
+                    Ok(client) => transfer.forward(TokioIo::new(client), upstream).await,
+                    Err(error) => transfer.report(error),
                 }
             });
             return Ok(Response::new(body(b"")));
@@ -465,15 +537,21 @@ async fn request(
             header::CONNECTION,
             header::HeaderValue::from_static("close"),
         );
-        let (mut sender, connection) = client::conn::http1::handshake(TokioIo::new(upstream))
-            .await
-            .map_err(|_| UPSTREAM)?;
-        tokio::spawn(connection);
-        let res = sender
-            .send_request(req)
-            .await
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "Upstream HTTP exchange failed"))?;
-        Ok(res.map(BodyExt::boxed_unsync))
+        transfer.pending = Some("Command stopped during HTTP exchange");
+        let res = transfer
+            .wait(async {
+                let (mut sender, connection) =
+                    client::conn::http1::handshake(TokioIo::new(upstream))
+                        .await
+                        .map_err(|_| UPSTREAM)?;
+                tokio::spawn(connection);
+                sender.send_request(req).await.map_err(|_| EXCHANGE)
+            })
+            .await?;
+        if !res.body().is_end_stream() {
+            transfer.pending = Some("Command stopped during HTTP response body");
+        }
+        Ok(res.map(|inner| ResponseBody { inner, transfer }.boxed_unsync()))
     }
     .await;
     match result {
@@ -563,11 +641,7 @@ async fn serve(
             let slot = Arc::new(permit);
             if let Some(dest) = relay {
                 match policy.open(&dest, Transport::TcpRelay).await {
-                    Ok(upstream) => {
-                        policy
-                            .forward(&dest, Transport::TcpRelay, stream, upstream)
-                            .await;
-                    }
+                    Ok((upstream, transfer)) => transfer.forward(stream, upstream).await,
                     Err(error) => policy.report(Some(&dest), Transport::TcpRelay, error),
                 }
             } else {
@@ -735,6 +809,99 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_distinguishes_pending_setup_and_http_from_completed_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (stage, expected) in [
+            ("CONNECT", "stopped"),
+            ("relay", "stopped"),
+            ("headers", "stopped"),
+            ("body", "stopped"),
+            ("headers", "failed"),
+            ("body", "failed"),
+        ] {
+            let dest = Destination::parse("fixture.test:80", None).unwrap();
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (events, mut reviews) = mpsc::channel(1);
+            let policy = Policy {
+                connections: Arc::default(),
+                addresses: Default::default(),
+                lookups: Arc::default(),
+                events,
+                lifetime: Cancellation::default(),
+                ollama: 11434,
+                fixtures: HashMap::from([(dest.clone(), origin.local_addr().unwrap())]),
+            };
+            let connections = policy.connections.clone();
+            let relay = (stage == "relay").then(|| dest.clone());
+            let session = Session::new(policy, relay, None).unwrap();
+            session.attach(Owner {
+                coalition: None,
+                pid: std::process::id() as i32,
+            });
+            let port = session.relay.as_ref().unwrap_or(&session.proxy).port;
+            let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
+            let request = match stage {
+                "CONNECT" => "CONNECT fixture.test:80 HTTP/1.1\r\nHost: fixture.test:80\r\n\r\n",
+                "relay" => "",
+                _ => {
+                    "GET http://fixture.test/ HTTP/1.1\r\nHost: fixture.test\r\nConnection: close\r\n\r\n"
+                }
+            };
+            client.write_all(request.as_bytes()).await.unwrap();
+            // Keep both peers open through shutdown unless testing an early EOF.
+            let _peer = timeout(Duration::from_secs(5), async {
+                let Event(target, _) = reviews.recv().await.unwrap();
+                assert_eq!(target, dest);
+                if matches!(stage, "CONNECT" | "relay") {
+                    return None;
+                }
+                let reply = connections.lock().unwrap().pending.remove(&dest).unwrap();
+                reply.send(Ok(())).unwrap();
+                let (mut peer, _) = origin.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(peer.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET / "));
+                if stage == "body" {
+                    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
+                        .await
+                        .unwrap();
+                    let mut buf = [0; 4];
+                    client.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(&buf, b"HTTP");
+                }
+                if expected == "failed" {
+                    peer.shutdown().await.unwrap();
+                    client.read_to_end(&mut Vec::new()).await.unwrap();
+                }
+                Some(peer)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {stage} {expected}"));
+            drop(session);
+            let mut result = serde_json::json!({});
+            connections.lock().unwrap().attach_report(&mut result);
+            let events = &result["network_requests"];
+            assert_eq!(events[0]["status"], expected, "{stage} {result}");
+            if expected == "failed" {
+                assert_eq!(events[0]["error"], EXCHANGE.1);
+            }
+            assert_eq!(events[0]["scope"]["host"], dest.host);
+            let transport = if stage == "relay" {
+                "tcp_relay"
+            } else {
+                "proxy"
+            };
+            assert_eq!(events[0]["scope"]["transport"], transport);
+            assert_eq!(events.as_array().unwrap().len(), 1, "{stage} {result}");
+        }
+    }
 
     #[test]
     fn authority_matches_fixed_get_policy_and_requires_unambiguous_routing() {
