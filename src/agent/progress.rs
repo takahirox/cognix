@@ -75,13 +75,36 @@ impl Progress {
     }
 }
 
-// Process IDs and reviewer commentary can differ on every attempt.
+// Compare the text around standalone occurrences of this command's own PID.
+// Keep other numbers (including test names and counts) and the raw ledger intact.
+fn output_parts(result: &Value) -> Option<Vec<&str>> {
+    let output = result["output"].as_str()?;
+    let pid = result["pid"].as_u64()?.to_string();
+    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, _) in output.match_indices(&pid) {
+        let end = i + pid.len();
+        if output[..i].ends_with(in_word) || output[end..].starts_with(in_word) {
+            continue;
+        }
+        parts.push(&output[start..i]);
+        start = end;
+    }
+    parts.push(&output[start..]);
+    Some(parts)
+}
+
 fn same_outcome(previous: &Value, current: &Value) -> bool {
+    if previous["output"] != current["output"]
+        && !matches!((output_parts(previous), output_parts(current)), (Some(a), Some(b)) if a == b)
+    {
+        return false;
+    }
     [
         "status",
         "executed",
         "exit_code",
-        "output",
         "error",
         "reason",
         "limit",

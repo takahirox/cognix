@@ -245,12 +245,13 @@ async fn changing_command_diagnostics_allow_retry_until_the_failure_stalls() {
     let (t, mut agent) = setup((0..6).map(|i| check(i % 2 == 1)).collect());
     agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
     let path = t.path().join("file");
+    fs::write(&path, "failure on line 12").unwrap();
     let mut completed = 0;
     agent.activity = Box::new(move |s| {
         if s.starts_with("Result:") {
             completed += 1;
             if completed == 2 {
-                fs::write(&path, "different error").unwrap();
+                fs::write(&path, "failure on line 13").unwrap();
             }
         }
     });
@@ -259,7 +260,56 @@ async fn changing_command_diagnostics_allow_retry_until_the_failure_stalls() {
     assert_eq!(report["status"], "limit_reached");
     assert!(report["error"].as_str().unwrap().contains("run_command"));
     assert_eq!(report["checks"][5]["result"]["exit_code"], 1);
-    assert_eq!(report["checks"][5]["result"]["output"], "different error");
+    assert_eq!(
+        report["checks"][5]["result"]["output"],
+        "failure on line 13"
+    );
+}
+
+#[tokio::test]
+async fn changing_process_ids_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c","echo \"[pid $$] FAIL test_a\"; exit 1"]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    for event in report["checks"].as_array().unwrap() {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert_eq!(
+            result["output"],
+            format!("[pid {}] FAIL test_a\n", result["pid"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn budget_report_keeps_earlier_pending_work_across_status_updates() {
+    let mut first = calls(vec![read_source("file")]);
+    first["content"] = json!("Pending: run integration tests and update README.");
+    let mut last = calls(vec![read_source("file")]);
+    last["content"] = json!("Checking formatting now.");
+    let (_t, mut agent) = setup(vec![first, last]);
+    agent.max_steps = Some(2);
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 2);
+    assert_eq!(report["last_plan"], "Checking formatting now.");
+    let rendered = cognix::terminal::render(&report);
+    let notes = rendered.split_once("(unverified)").unwrap().1;
+    let notes = notes.split_once("Recorded execution evidence").unwrap().0;
+    assert!(notes.contains("Pending: run integration tests and update README."));
+    assert!(notes.contains("Checking formatting now."));
 }
 
 #[tokio::test]
@@ -284,6 +334,10 @@ async fn last_budgeted_request_keeps_verification_and_unfinished_plan_without_ex
     assert_eq!(report["checks"][0]["result"]["status"], "passed");
     assert_eq!(report["checks"][0]["result"]["output"], "verified");
     assert_eq!(report["model_reply"], "");
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
     let rendered = cognix::terminal::render(&report);
     assert!(rendered.contains("Pending: run integration tests"));
     assert!(rendered.contains("Outstanding:") && rendered.contains("exit=0"));
