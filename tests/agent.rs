@@ -294,6 +294,65 @@ async fn changing_process_ids_do_not_hide_repeated_command_failures() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "macos")]
+async fn sandbox_scratch_paths_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"/bin/cat "$HOME/missing""#]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let checks = report["checks"].as_array().unwrap();
+    for event in checks {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        assert!(output.contains("/cognix-check-") && output.contains("/missing"));
+    }
+    assert_ne!(checks[0]["result"]["output"], checks[1]["result"]["output"]);
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn omitted_and_explicit_command_scope_share_retries_but_session_is_distinct() {
+    let check = |scope: Option<&str>| {
+        let mut args = json!({"argv":["/bin/cat","missing"]});
+        if let Some(scope) = scope {
+            args["network_scope"] = json!(scope);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (_t, mut agent) = setup(vec![
+        check(None),
+        check(Some("command")),
+        check(Some("session")),
+        check(None),
+        check(Some("command")),
+    ]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|event| event["result"]["exit_code"] == 1));
+    assert!(checks[0]["arguments"].get("network_scope").is_none());
+    assert_eq!(checks[4]["arguments"]["network_scope"], "command");
+}
+
+#[tokio::test]
 async fn budget_report_keeps_earlier_pending_work_across_status_updates() {
     let mut first = calls(vec![read_source("file")]);
     first["content"] = json!("Pending: run integration tests and update README.");

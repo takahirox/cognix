@@ -1,5 +1,9 @@
 //! Per-task loop detection from recorded tool evidence, independent of model history.
-use crate::{Error, action::was_refused, runtime::ApprovalMode};
+use crate::{
+    Error,
+    action::was_refused,
+    runtime::{ApprovalMode, Runtime},
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -18,12 +22,8 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub(super) fn observe(
-        &mut self,
-        events: &[Value],
-        start: usize,
-        mode: ApprovalMode,
-    ) -> Result<(), Error> {
+    pub(super) fn observe(&mut self, runtime: &Runtime, start: usize) -> Result<(), Error> {
+        let events = &runtime.events;
         let mut blocked = None;
         let mut progressed = false;
         let batch = events.iter().enumerate().skip(start);
@@ -35,11 +35,20 @@ impl Progress {
                 blocked = Some(event);
             }
             let mut args = event["arguments"].clone();
-            if tool == "run_command" && args["http_get"] == false {
-                args.as_object_mut().unwrap().remove("http_get");
+            if tool == "run_command" {
+                if args["http_get"] == false {
+                    args.as_object_mut().unwrap().remove("http_get");
+                }
+                if args["network_scope"] == "command"
+                    && runtime
+                        .task_command(index)
+                        .is_some_and(|command| command.proxy_enabled)
+                {
+                    args.as_object_mut().unwrap().remove("network_scope");
+                }
             }
             let previous = self.latest.insert((tool.into(), args), index);
-            let same = previous.filter(|&i| same_outcome(&events[i]["result"], result));
+            let same = previous.filter(|&i| same_outcome(runtime, i, index));
             let success = !refused && matches!(result["status"].as_str(), Some("ok" | "passed"));
             if (success && same.is_none()) || (tool == "apply_patch" && result["executed"] == true)
             {
@@ -58,7 +67,9 @@ impl Progress {
         }
 
         // Keep the stricter auto-mode safeguard even for distinct refusals.
-        if let Some(event) = blocked.filter(|_| mode == ApprovalMode::Auto && !progressed) {
+        if let Some(event) =
+            blocked.filter(|_| runtime.approval_mode == ApprovalMode::Auto && !progressed)
+        {
             self.blocked_batches += 1;
             if self.blocked_batches >= MAX_BLOCKED_BATCHES {
                 return Err(blocker("refusals", event));
@@ -77,13 +88,11 @@ impl Progress {
 
 // Compare the text around standalone occurrences of this command's own PID.
 // Keep other numbers (including test names and counts) and the raw ledger intact.
-fn output_parts(result: &Value) -> Option<Vec<&str>> {
-    let output = result["output"].as_str()?;
-    let pid = result["pid"].as_u64()?.to_string();
+fn pid_parts<'a>(output: &'a str, pid: &str) -> Vec<&'a str> {
     let in_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut parts = Vec::new();
     let mut start = 0;
-    for (i, _) in output.match_indices(&pid) {
+    for (i, _) in output.match_indices(pid) {
         let end = i + pid.len();
         if output[..i].ends_with(in_word) || output[end..].starts_with(in_word) {
             continue;
@@ -92,12 +101,29 @@ fn output_parts(result: &Value) -> Option<Vec<&str>> {
         start = end;
     }
     parts.push(&output[start..]);
-    Some(parts)
+    parts
 }
 
-fn same_outcome(previous: &Value, current: &Value) -> bool {
+// Split on the exact scratch path before comparing PIDs. Keep filenames and
+// unrelated paths, and distinguish a scratch path from a PID in the same spot.
+fn output_parts(runtime: &Runtime, index: usize) -> Option<Vec<Vec<&str>>> {
+    let result = &runtime.events[index]["result"];
+    let output = result["output"].as_str()?;
+    let pid = result["pid"].as_u64()?.to_string();
+    let scratch = runtime
+        .task_command(index)
+        .and_then(|command| command.scratch_path());
+    Some(match scratch {
+        Some(path) => output.split(path).map(|s| pid_parts(s, &pid)).collect(),
+        None => vec![pid_parts(output, &pid)],
+    })
+}
+
+fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
+    let previous = &runtime.events[prior]["result"];
+    let current = &runtime.events[index]["result"];
     if previous["output"] != current["output"]
-        && !matches!((output_parts(previous), output_parts(current)), (Some(a), Some(b)) if a == b)
+        && !matches!((output_parts(runtime, prior), output_parts(runtime, index)), (Some(a), Some(b)) if a == b)
     {
         return false;
     }
