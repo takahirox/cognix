@@ -192,6 +192,7 @@ print('HTTP 200 and child reaped')
         let package = r#"{"scripts":{"dev":"exec node server.cjs"}}"#;
         let server = format!(
             r#"
+require('node:assert/strict').equal(process.env.npm_config_update_notifier, 'false');
 // Keep npm's child alive briefly while npm forwards the host's SIGTERM.
 process.on('SIGTERM', () => {{
     console.log('server stopping');
