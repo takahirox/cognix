@@ -22,6 +22,7 @@ pub(crate) const FILE_BYTES: usize = 65536;
 const ARG_BYTES: usize = 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024;
 const PREVIEW_CHARS: usize = 8192;
+const PREVIEW_GAP: &str = "[Content preview truncated; inspect complete_escaped() before approval]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
@@ -124,6 +125,11 @@ enum Change {
         #[serde(deserialize_with = "object_list")]
         edits: Vec<Edit>,
     },
+    Replace {
+        path: String,
+        sha256: String,
+        content: String,
+    },
     Delete {
         path: String,
         sha256: String,
@@ -144,7 +150,7 @@ struct Edit {
 // Rejected calls have no parsed Change. Only expose known operation labels.
 pub(crate) fn operation_name(op: &Value) -> Option<&str> {
     op.as_str()
-        .filter(|name| matches!(*name, "add" | "update" | "delete" | "move"))
+        .filter(|name| matches!(*name, "add" | "update" | "replace" | "delete" | "move"))
 }
 
 impl Change {
@@ -152,6 +158,7 @@ impl Change {
         match self {
             Self::Add { path, .. }
             | Self::Update { path, .. }
+            | Self::Replace { path, .. }
             | Self::Delete { path, .. }
             | Self::Move { path, .. } => path,
         }
@@ -167,6 +174,7 @@ impl Change {
         match self {
             Self::Add { .. } => None,
             Self::Update { sha256, .. }
+            | Self::Replace { sha256, .. }
             | Self::Delete { sha256, .. }
             | Self::Move { sha256, .. } => Some(sha256),
         }
@@ -177,10 +185,28 @@ impl Change {
             _ => &[],
         }
     }
+    fn replacement(&self, before: &str) -> Result<String> {
+        match self {
+            Self::Update { path, edits, .. } => {
+                let after = edited(before, edits, path)?;
+                // A span can also complete a placeholder across an edit boundary.
+                validate_publication(&after, before, path)?;
+                Ok(after)
+            }
+            Self::Replace { path, content, .. } => {
+                if content == before {
+                    return Err(error(Reason::Edit, path, "Replacement is a no-op"));
+                }
+                Ok(content.clone())
+            }
+            _ => unreachable!("only updates and replacements overwrite a source"),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Self::Add { .. } => "add",
             Self::Update { .. } => "update",
+            Self::Replace { .. } => "replace",
             Self::Delete { .. } => "delete",
             Self::Move { .. } => "move",
         }
@@ -237,6 +263,33 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     }
     Ok(())
 }
+
+// Match only standalone placeholders. A quoted literal, comment or prose
+// discussing one is ordinary source. Never reject reading or removing one.
+fn validate_publication(text: &str, before: &str, location: &str) -> Result<()> {
+    let count = |s: &str, marker: &str| {
+        s.split(['\r', '\n'])
+            .filter(|line| line.trim() == marker)
+            .count()
+    };
+    for marker in crate::context::OMISSION_MARKERS
+        .iter()
+        .copied()
+        .chain([PREVIEW_GAP])
+    {
+        if text.contains(marker)
+            && (text.trim() == marker || count(text, marker) > count(before, marker))
+        {
+            return Err(error(
+                Reason::Text,
+                location,
+                "Internal omission marker in proposed text. Use read_patch_source for existing files and submit the actual text, or recover missing content from the original source.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PatchIntent {
     pub(crate) fn parse(arguments: &[u8]) -> Result<Self> {
         if arguments.len() > ARG_BYTES {
@@ -286,8 +339,9 @@ impl PatchIntent {
                     "sha256 must be 64 lowercase hex characters",
                 ));
             }
-            if let Change::Add { content, .. } = change {
+            if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
+                validate_publication(content, "", &location)?;
                 total += content.len();
             }
             let edits = change.edits();
@@ -302,6 +356,7 @@ impl PatchIntent {
                 let location = format!("{location}.edits[{j}]");
                 validate_text(&edit.old_text, &location)?;
                 validate_text(&edit.new_text, &location)?;
+                validate_publication(&edit.new_text, "", &location)?;
                 if edit.old_text.is_empty() || edit.old_text == edit.new_text {
                     return Err(error(
                         Reason::Edit,
@@ -557,13 +612,9 @@ impl Effect {
                         && self.to.as_ref().is_some_and(|prior| same(prior, to))
                         && same(&self.path, path))
             }
-            Change::Update {
-                path,
-                sha256,
-                edits,
-            } => {
-                // A committed update changes the hash even without compaction.
-                // Always compare its proposed spans against the approved source.
+            Change::Update { path, sha256, .. } | Change::Replace { path, sha256, .. } => {
+                // Compare both forms against the original source so changing
+                // the operation or re-reading the file cannot replay an edit.
                 (protected("replaced") || protected("exchange_requires_recovery"))
                     && (!denied
                         || self.before_sha256.as_ref() == Some(sha256)
@@ -573,7 +624,7 @@ impl Effect {
                             .is_some_and(|task| task.protect_denied_updates))
                     && same(&self.path, path)
                     && self.original.as_ref().is_some_and(|before| {
-                        edited(before, edits, &self.path).is_ok_and(|after| {
+                        change.replacement(before).is_ok_and(|after| {
                             self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
                         })
                     })
@@ -594,7 +645,7 @@ impl PatchPlan {
                 original: op
                     .before
                     .as_ref()
-                    .filter(|_| op.op == "update")
+                    .filter(|_| matches!(op.op.as_str(), "update" | "replace"))
                     .map(|s| s.content.clone()),
             })
             .collect()
@@ -683,9 +734,7 @@ impl PatchPlan {
             budget = budget.saturating_sub(count);
         }
         if truncated {
-            out.push_str(
-                "\n[Content preview truncated; inspect complete_escaped() before approval]\n",
-            );
+            out.push_str(&format!("\n{PREVIEW_GAP}\n"));
         }
         out
     }
@@ -910,18 +959,16 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
         Change::Add { content, .. } => Some(content.clone()),
         Change::Delete { .. } => None,
         Change::Move { .. } => Some(before.as_ref().unwrap().content.clone()),
-        Change::Update { .. } => Some(edited(
-            &before.as_ref().unwrap().content,
-            change.edits(),
-            change.path(),
-        )?),
+        Change::Update { .. } | Change::Replace { .. } => {
+            Some(change.replacement(&before.as_ref().unwrap().content)?)
+        }
     };
     let after_bytes = after.as_ref().map_or(0, String::len);
     let mut constraints = vec![match change {
         Change::Add { .. } => {
             "establish destination metadata/inheritance support before writes; create 0600 subject to umask"
         }
-        Change::Update { .. } => {
+        Change::Update { .. } | Change::Replace { .. } => {
             "establish metadata support before writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution"
         }
         Change::Delete { .. } => {

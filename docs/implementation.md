@@ -62,7 +62,7 @@ Every session advertises the following tools, subject to search availability.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
-| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, deletes or unchanged-content moves for one approval. |
+| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves for one approval. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 ### File edits
@@ -71,10 +71,12 @@ The [patch contract](tool-architecture.md#format-choice) uses the same array
 for a single change and a batch. Additions supply complete content, including
 empty text. Adds and moves create missing parents and refuse to overwrite
 destinations. Each update uses one to sixteen exact, unique, non-overlapping
-spans in the original file. Each source and result must be UTF-8 without NULs
+spans in the original file. A replacement supplies the entire new file in
+`content` and uses the same atomic exchange as a span update.
+Each source and result must be UTF-8 without NULs
 and fit in 64 KiB. The combined result limit is 256 KiB.
 
-Before updating, moving or deleting a file, call `read_patch_source(path)`
+Before updating, replacing, moving or deleting a file, call `read_patch_source(path)`
 and copy its SHA-256 into that change. This bounded no-follow project read is
 exempt from approval, returning UTF-8 content and SHA-256 while retaining
 identity and metadata evidence in memory. Command output cannot establish
@@ -488,10 +490,15 @@ and generation, including discarded output, without logging prompt text.
 When the next request would overflow, Cognix makes one oldest-first pass,
 shortening each message at most once per session until the request fits. It
 preserves user instructions and corrections, assistant plans, tool names, IDs,
-result order, statuses and verification metadata. It can omit thinking, long
-patch text or command arguments, search results and URLs, and keep only the
-first and last 192 characters of long command output. The original transcript
-remains available to approval review and the execution ledger stays intact.
+result order, statuses and verification metadata. A shortened `apply_patch`
+call carries only `{"compacted":true}` in its arguments. The paired result
+records paths, per-change outcomes and committed substeps, including partial
+progress. A shortened `read_patch_source` result retains the path and hash
+and flags `content_omitted`. Call `read_patch_source` again for the actual
+source. Cognix can also omit thinking, long command arguments, search results
+and URLs, and keep only the first and last 192 characters of long command
+output. The original transcript remains available to approval review and the
+execution ledger stays intact.
 Tool content remains untrusted. Compaction grants no permissions. A local
 `context_limit` stops before another request if the retained history and reserve
 still exceed the window. Reduce the reserve or increase the supported context.

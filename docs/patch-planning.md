@@ -11,7 +11,7 @@ See the [CLI example](../README.md#try-multi-file-patches) for a two-file additi
 
 `PatchIntent::parse(&[u8]) -> Result<PatchIntent, PatchError>` is pure. It bounds
 raw arguments before decoding UTF-8/JSON and produces private, typed intent.
-Only version 2 and the four closed operation shapes in the
+Only version 2 and the five closed operation shapes in the
 [contract](tool-architecture.md#format-choice) are accepted. A move has exactly
 `op`, `path`, `to` and `sha256`, preserves the source bytes/hash and requires an
 absent destination. `edits` is rejected on a move even when empty; only updates
@@ -61,7 +61,16 @@ NUL. Every nonempty old span must match exactly once, including overlapping
 occurrences. Matched intervals cannot overlap, and replacements use original
 bytes simultaneously, in source order. Neither newline normalization nor fuzzy
 matching occurs. Individual and combined no-ops are refused. Empty files can be
-added/deleted or moved unchanged; an update still needs an existing unique anchor.
+added, deleted, replaced or moved unchanged. An update still needs an existing
+unique anchor. A `replace` change takes exactly `op`, `path`, `sha256` and
+`content`. It can fill or empty a file and rejects byte-identical results.
+
+Before review, the parser rejects internal history or preview omission markers
+on their own lines in `content` and `new_text`, ignoring surrounding whitespace.
+The planner also rejects updates that assemble a marker line across an edit
+boundary or leave only a marker. Quoted strings, inline examples, comments and `old_text` used to
+repair damaged source remain valid. On rejection, retrieve current bytes with
+`read_patch_source` or recover missing text from an original copy.
 
 ## Filesystem inspection and assumptions
 
@@ -146,7 +155,7 @@ and planned directory creations, with source metadata summaries and
 operation-specific execution constraints. An unchanged move shows both paths,
 its unchanged-content SHA-256 and byte count, and has no content diff. Only then
 does the preview spend the shared 8,192 escaped-character content budget on unified
-add/update/delete diffs. Truncation is explicit and never removes summary paths.
+add/update/replace/delete diffs. Truncation is explicit and never removes summary paths.
 Path spelling is quoted;
 controls, bidi and invisible characters are escaped, with real newlines retained
 only as diff line separators. Summary size is bounded by the path/change/directory
@@ -176,7 +185,7 @@ and compares remaining absences against the approved plan. Its checks cover
   (including exact names/value hashes and inspection availability).
 - Metadata support **before any target write**: independently establish safe
   inspection and handling for source attributes and destination/parent inheritance.
-  Preserve attributes safely for update/move or refuse execution with an explicit
+  Preserve attributes safely for update/replace/move or refuse execution with an explicit
   unsupported result. A preview carrying attributes or an unavailable observation
   is never permission to discard them or to bypass metadata safety. Delete must
   establish safe unlink semantics and revalidate its metadata constraints too.
@@ -184,9 +193,10 @@ and compares remaining absences against the approved plan. Its checks cover
   namespace conflicts/creation feasibility. An externally created parent is stale.
 - Exclusive creation of plan-owned directories, mode 0700 subject to umask, in
   ancestor-first first-use order. Retain actual identities for later operations.
-- Exclusive no-clobber destination publication, source-preserving staging, update
-  replacement and move publication-then-source-unlink substeps. Recheck before
-  each substep, including the source before a move unlink.
+- Exclusive no-clobber destination publication, source-preserving staging, atomic
+  exchange for updates and replacements, and move publication followed by
+  source unlink. Recheck before each substep, including the source before a
+  move unlink.
 - Cancellation and unchanged exact consent. A refreshed or edited plan needs new
   approval. Record every visible substep in the existing ledger before any next
   fallible step; preserve partial results, user edits and owned-artifact identity.

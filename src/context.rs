@@ -249,24 +249,21 @@ impl Context {
     }
 }
 
+const OUTPUT_GAP: &str = "[... omitted ...]";
+const ARG_GAP: &str = "[long argument omitted from history]";
+pub(crate) const OMISSION_MARKERS: &[&str] = &[
+    "[patch text omitted from history]", // Older transcripts.
+    OUTPUT_GAP,
+    ARG_GAP,
+];
+
 fn excerpt(text: &str) -> String {
     let head: String = text.chars().take(192).collect();
     let tail: String = text.chars().rev().take(192).collect();
     format!(
-        "{head}\n[... omitted ...]\n{}",
+        "{head}\n{OUTPUT_GAP}\n{}",
         tail.chars().rev().collect::<String>()
     )
-}
-
-fn compact_patch_text(args: &mut Value) {
-    for key in ["old_text", "new_text", "content"] {
-        if let Some(text) = args
-            .get_mut(key)
-            .filter(|v| v.as_str().is_some_and(|s| s.len() > 256))
-        {
-            *text = json!("[patch text omitted from history]");
-        }
-    }
 }
 
 // Keep every role, call ID and result in order. Never turn tool data into instructions.
@@ -278,25 +275,21 @@ fn compact(message: &Value) -> Option<Value> {
             copy.as_object_mut()?.remove("thinking");
             if let Some(calls) = copy.get_mut("tool_calls").and_then(Value::as_array_mut) {
                 for call in calls {
+                    if call["function"]["name"] == "apply_patch"
+                        && call["function"]["arguments"].to_string().len() > 256
+                    {
+                        // The paired tool result owns paths, outcomes and committed
+                        // substeps. Never leave a reusable patch in shortened history.
+                        call["function"]["arguments"] = json!({"compacted":true});
+                        continue;
+                    }
                     let Some(args) = call.pointer_mut("/function/arguments") else {
                         continue;
                     };
-                    if let Some(changes) = args.get_mut("changes").and_then(Value::as_array_mut) {
-                        for change in changes {
-                            compact_patch_text(change);
-                            if let Some(edits) =
-                                change.get_mut("edits").and_then(Value::as_array_mut)
-                            {
-                                for edit in edits {
-                                    compact_patch_text(edit);
-                                }
-                            }
-                        }
-                    }
                     if let Some(argv) = args.get_mut("argv").and_then(Value::as_array_mut) {
                         for arg in argv {
                             if arg.as_str().is_some_and(|s| s.len() > 1024) {
-                                *arg = json!("[long argument omitted from history]");
+                                *arg = json!(ARG_GAP);
                             }
                         }
                     }
@@ -307,13 +300,20 @@ fn compact(message: &Value) -> Option<Value> {
         "tool" => {
             let mut result: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
             let fields = result.as_object_mut()?;
-            for key in ["output", "content"] {
-                if let Some(output) = fields
-                    .get_mut(key)
-                    .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
-                {
-                    *output = json!(excerpt(output.as_str()?));
-                }
+            if message["tool_name"] == "read_patch_source"
+                && fields
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.chars().count() > 420)
+            {
+                fields.remove("content");
+                fields.insert("content_omitted".into(), json!(true));
+            }
+            if let Some(output) = fields
+                .get_mut("output")
+                .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
+            {
+                *output = json!(excerpt(output.as_str()?));
             }
             // Do not truncate URLs into a different destination.
             fields.remove("source_url");

@@ -487,9 +487,9 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     assert_eq!(view[1]["content"], task);
     assert_eq!(view[3], agent.messages[3]);
     assert_eq!(view[4]["content"], "Pending: test the build");
-    assert_ne!(
-        view[4]["tool_calls"][0]["function"]["arguments"]["changes"][0]["content"],
-        code
+    assert_eq!(
+        view[4]["tool_calls"][0]["function"]["arguments"],
+        json!({"compacted":true})
     );
     assert_eq!(
         agent.messages[4]["tool_calls"][0]["function"]["arguments"]["changes"][0]["content"],
