@@ -1,5 +1,5 @@
 const dns = require('node:dns');
-const { Server } = require('node:net');
+const { Server, Socket } = require('node:net');
 const { addAbortListener } = require('node:events');
 const { setInterval, clearInterval } = require('node:timers');
 const { errno } = require('node:os').constants;
@@ -21,11 +21,25 @@ dns.lookup = function (host, options, callback) {
     return lookup(family === 6 || family === 'IPv6' ? '::1' : '127.0.0.1', options, callback);
 };
 
+// Node fills in a wildcard for a missing localAddress after resolving the
+// destination. Remember omissions per socket so explicit wildcards stay denied.
+const implicitSource = new WeakSet();
+const connect = Socket.prototype.connect;
+Socket.prototype.connect = function (...args) {
+    // net.createConnection passes a normalized [options, callback] pair.
+    const options = Array.isArray(args[0]) ? args[0][0] : args[0];
+    if (options?.localPort && options.localAddress === undefined) implicitSource.add(this);
+    else implicitSource.delete(this);
+    return connect.apply(this, args);
+};
+
 // Node binds the source on its TCP handle just before connect(). Adopt a
 // host-bound socket here so Node still connects under the job's outbound rules.
 for (const [method, address, family] of [['bind', '127.0.0.1', 4], ['bind6', '::1', 6]]) {
     const bind = TCP.prototype[method];
     TCP.prototype[method] = function (host, port = 0) {
+        if (host === (family === 4 ? '0.0.0.0' : '::') && implicitSource.has(this.owner))
+            host = address;
         if (host !== address || !Number.isInteger(port) || port < 0 || port > 65535 || this.fd >= 0)
             return bind.apply(this, arguments);
         const fd = require('./claim.node').claim(__dirname + '/claim', family, port, false);
@@ -52,6 +66,9 @@ Server.prototype.listen = function (...args) {
         this.listening || options.fd !== undefined || options.handle || options.path)
         return listen.apply(this, args);
 
+    // Like Node, keep the one-shot callback registered across failed binds.
+    const callback = args.at(-1);
+    if (typeof callback === 'function') this.once('listening', callback);
     const addon = require('./claim.node');
     // Node skips its signal handling when listen() adopts a TCP handle.
     // Scope the subscription to this listen, even if the server is reused.
@@ -106,7 +123,6 @@ Server.prototype.listen = function (...args) {
         return 0;
     };
     if (signal?.aborted) process.nextTick(abort);
-    const callback = args.at(-1);
     const { port: _, host: __, ...rest } = options;
-    return listen.call(this, { ...rest, handle }, typeof callback === 'function' ? callback : undefined);
+    return listen.call(this, { ...rest, handle });
 };

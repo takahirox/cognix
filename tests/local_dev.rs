@@ -152,12 +152,18 @@ await once(first, 'listening');
 await check(first, 'one', 'localhost');
 const second = http.createServer((_, res) => res.end('two'));
 const fixed = Number(process.argv[2]);
-second.listen(first.address().port, host);
+let callbacks = 0;
+second.listen(first.address().port, host, function () {
+    assert.equal(this, second);
+    callbacks++;
+});
 const [busy] = await once(second, 'error');
 assert.equal(busy.code, 'EADDRINUSE');
+assert.equal(callbacks, 0);
 for (const port of [0, fixed, fixed, fixed]) {
-    second.listen({port, host});
+    second.listen(port, host);
     await once(second, 'listening');
+    assert.equal(callbacks, 1);
     assert.notEqual(first.address().port, second.address().port);
     if (port) assert.equal(second.address().port, port);
     await Promise.all([check(first, 'one'), check(second, 'two')]);
@@ -241,15 +247,25 @@ first.close();
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-const [fixed, excluded] = process.argv.slice(1).map(Number);
+import {createConnection} from 'node:net';
+const [fixed, implicit, tcp, excluded] = process.argv.slice(1).map(Number);
 for (const host of ['127.0.0.1', '::1']) {
     const server = http.createServer(({socket}, res) => {
         res.end(JSON.stringify([socket.remoteAddress, socket.remotePort]));
     }).listen(0, host);
     await once(server, 'listening');
-    const options = {host, port: server.address().port, localAddress: host, agent: false};
+    const options = {host, port: server.address().port, agent: false};
     const family = host === '::1' ? 6 : 4;
-    for (const source of [{}, {localPort: 0}, {host: 'localhost', family, localPort: fixed}]) {
+    const client = createConnection({host: 'localhost', family, port: options.port, localPort: tcp});
+    await once(client, 'connect');
+    assert.equal(client.localAddress, host);
+    assert.equal(client.localPort, tcp);
+    client.end();
+    await once(client, 'close');
+
+    for (const source of [{localAddress: host}, {localAddress: host, localPort: 0},
+                          {host: 'localhost', family, localAddress: host, localPort: fixed},
+                          {localPort: implicit}]) {
         const [res] = await once(http.get({...options, ...source}), 'response');
         assert.equal(res.statusCode, 200);
         let body = '';
@@ -257,16 +273,20 @@ for (const host of ['127.0.0.1', '::1']) {
         const [address, port] = JSON.parse(body);
         assert.equal(address, host);
         assert.ok(port > 0);
-        if (source.localPort) assert.equal(port, fixed);
+        if (source.localPort) assert.equal(port, source.localPort);
     }
-    for (const blocked of [{localPort: excluded}, {port: excluded},
-                           {localAddress: family === 6 ? '::' : '0.0.0.0'}]) {
+    const wildcard = family === 6 ? '::' : '0.0.0.0';
+    for (const blocked of [{localAddress: host, localPort: excluded}, {localPort: excluded},
+                           {localAddress: host, port: excluded}, {localAddress: wildcard},
+                           {localAddress: wildcard, localPort: implicit}]) {
         await assert.rejects(once(http.get({...options, ...blocked}), 'response'),
                              {code: 'EPERM', syscall: blocked.port ? 'connect' : 'bind'});
     }
     await new Promise(resolve => server.close(resolve));
 }
 "#,
+            port().to_string(),
+            port().to_string(),
             port().to_string(),
             rt.ollama_port.to_string()
         ]);
@@ -516,6 +536,7 @@ print('HTTP 200 and child reaped')
         let package = r#"{"scripts":{"dev":"exec node server.cjs"}}"#;
         let server = format!(
             r#"
+require('node:assert/strict').equal(process.env.npm_config_update_notifier, 'false');
 // Keep npm's child alive briefly while npm forwards the host's SIGTERM.
 process.on('SIGTERM', () => {{
     console.log('server stopping');
