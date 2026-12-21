@@ -922,10 +922,9 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
 async fn local_dev_auto_reviews_https_during_npm_start_probe() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let port = http_fixture::local_dev_port();
     let (_registry, addr) = tls_registry(root);
     let argv = json!(["npm", "start"]);
-    let rule = json!({"argv":argv,"mode":"serve","port":port,"path":"/","expect":"Orbit"});
+    let rule = json!({"mode":"serve","path":"/","expect":"Orbit"});
     std::fs::write(
         root.join("package.json"),
         r#"{"scripts":{"start":"node app.mjs"}}"#,
@@ -951,24 +950,31 @@ http.createServer(async (_, res) => {
         reply.resume();
         res.end('Orbit');
     });
-}).listen(@PORT@, '127.0.0.1');
-"#
-    .replace("@PORT@", &port.to_string());
-    std::fs::write(root.join("app.mjs"), &app).unwrap();
+}).listen(0, '127.0.0.1');
+"#;
+    std::fs::write(root.join("app.mjs"), app).unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
-    rt.local_dev = Some(rule.to_string().parse().unwrap());
+    rt.local_dev = Some("session".parse().unwrap());
     rt.timeout = Duration::from_secs(8);
     for host in ["registry.test:443", "wrong.test:443"] {
         route(&mut rt, host, &addr);
     }
     let result = rt
-        .execute_with_history("run_command", json!({"argv":argv}), &[])
+        .execute_with_history(
+            "run_command",
+            json!({"argv":argv,"local_http":{"path":"/","expect":"Orbit"}}),
+            &[],
+        )
         .await;
     assert_eq!(result["status"], "passed", "{result}");
     assert_eq!(result["http_status"], 200);
     assert_eq!(result["body_matched"], true);
     assert_eq!(result["server_stopped"], true);
     assert_eq!(result["local_dev"]["rule"], rule);
+    let endpoint = reqwest::Url::parse(result["http_endpoint"].as_str().unwrap()).unwrap();
+    assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+    let port = endpoint.port_or_known_default().unwrap();
+    assert_ne!(port, 0);
     let events = result["network_requests"].as_array().unwrap();
     assert_eq!(events.len(), 2, "{result}");
     for (event, host) in events.iter().zip(["registry.test", "wrong.test"]) {
@@ -979,6 +985,20 @@ http.createServer(async (_, res) => {
     }
     let requests = reviewer.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
+    let command: Value = serde_json::from_str(
+        requests[0]["body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let scope = &command["prepared_action"]["effective_policy"]["additional_network_permission"];
+    assert_eq!(scope, &result["local_dev"]);
+    assert!(
+        scope["client"]
+            .as_str()
+            .unwrap()
+            .contains("existing local services")
+    );
     let review: Value = serde_json::from_str(
         requests[1]["body"]["messages"][1]["content"]
             .as_str()
@@ -986,8 +1006,8 @@ http.createServer(async (_, res) => {
     )
     .unwrap();
     assert_eq!(
-        review["prepared_action"]["prepared"]["parent"]["requested_network"]["rule"],
-        rule
+        &review["prepared_action"]["prepared"]["parent"]["requested_network"],
+        scope
     );
     assert_eq!(std::fs::read_to_string(root.join("app.mjs")).unwrap(), app);
     http_fixture::assert_port_reusable(port);

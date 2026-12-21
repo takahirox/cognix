@@ -33,6 +33,7 @@ pub(crate) mod proxy;
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
 mod workspace;
+pub(crate) use local_dev::HttpCheck;
 pub use local_dev::LocalDevPolicy;
 pub use loopback::LoopbackPolicy;
 
@@ -491,8 +492,13 @@ impl PreparedCommand {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn local_dev_port(&self) -> Option<u16> {
-        self.local_dev.as_ref().map(|(rule, _)| rule.port.get())
+    pub(crate) fn reserved_ports(&self) -> Vec<u16> {
+        self.local_dev.as_ref().map_or_else(Vec::new, |(rule, _)| {
+            rule.port()
+                .into_iter()
+                .chain(rule.excluded.iter().copied())
+                .collect()
+        })
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
@@ -525,7 +531,7 @@ impl PreparedCommand {
             || self.loopback.is_some()
         {
             return Err(PrepareError::Refused(
-                "Use the exact --allow-local-dev workspace-write command without a fixed GET or --allow-loopback.".into(),
+                "Use --allow-local-dev with an eligible workspace-write command without a fixed GET or --allow-loopback.".into(),
             ));
         }
         self.local_dev = Some((Box::new(rule.clone()), timeout));
@@ -1415,7 +1421,7 @@ fn capture(
         #[cfg(target_os = "macos")]
         if let Some(session) = &local_dev {
             session.configure(&mut command);
-            // Preserve the exact local-dev command's existing startup environment.
+            // Keep Homebrew Node independent of host OpenSSL configuration.
             command.env("OPENSSL_CONF", "/dev/null");
         }
         if let Some(paths) = &paths {
@@ -1739,7 +1745,10 @@ fn capture(
     let code = exit.map(|e| e.code().unwrap_or_else(|| -e.signal().unwrap_or(1)));
     let mut result = json!({"status":state.unwrap_or(if io_error.is_some(){"failed"}else if exit.is_some_and(|e|e.success()){"passed"}else{"failed"}),"executed":true,"pid":pid,"exit_code":code,"limit":if state==Some("limit_reached"){Some("time or output")}else{None}});
     #[cfg(target_os = "macos")]
-    if local_dev.as_ref().is_some_and(local_dev::Session::serving) {
+    if let Some(session) = local_dev.as_ref().filter(|s| s.serving()) {
+        if let Some(endpoint) = session.http_endpoint() {
+            result["http_endpoint"] = json!(endpoint);
+        }
         result["server_stopped"] = json!(state != Some("cleanup_failed"));
     }
     #[cfg(target_os = "macos")]

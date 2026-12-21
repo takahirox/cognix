@@ -12,6 +12,24 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Session local development (Issue #82)
+
+Tested source tree `32271f2e0c52` and test tree `e9f42a861813` on Apple
+Silicon macOS 27.2.1 with Rust 1.94.0, Node 26.12.1 and Python 3.15.3.
+The [sandbox tests](../tests/local_dev.rs) use real loopback TCP and HTTP.
+
+| Criterion | Result |
+| --- | --- |
+| AC1 | Pass. One session ran Node tests and a separate Python start command. Command denial and the exact command allowlist remained effective. |
+| AC2 | Pass. Node and Python served HTTP on concurrent listeners, used OS-assigned ports and rebound closed ports. The host reported the IPv4 and IPv6 URLs observed by the servers. |
+| AC3 | Pass. A client reached an existing local service. Configured and default model ports, a denied origin's port, a refused GET's port, direct external TCP, wildcard binds and implicit native listeners remained blocked. The [npm HTTPS fixture](../src/outbound_tests.rs) verified separate public approval with the same local scope as command review and execution. |
+| AC4 | Pass. Cancellation stopped a stalled HTTP check and released both listeners. An ungranted command could neither bind nor enable verification. The [CLI tests](../tests/cli.rs) checked the session warning, review and endpoint display. |
+
+The locked all-target suite passed 342 tests with the existing local model
+evaluation ignored. All 18 local development tests also passed in release
+mode. Formatting, Clippy, documentation checks and the release build
+passed. No post-merge verification is required.
+
 ## Local servers and tests with outbound access (Issue #77)
 
 Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, Homebrew Node.js

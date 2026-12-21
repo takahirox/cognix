@@ -113,6 +113,245 @@ except ConnectionRefusedError:
     fn run(rt: &mut Runtime, argv: &Value) -> Value {
         rt.execute("run_command", json!({"argv":argv}))
     }
+    fn session(root: &Path) -> Runtime {
+        let mut rt = Runtime::new(
+            root,
+            Box::new(|kind, preview| {
+                assert_eq!(kind, "command");
+                assert!(preview.contains("existing local services"), "{preview}");
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        rt.local_dev = Some("session".parse().unwrap());
+        rt.timeout = Duration::from_secs(6);
+        rt
+    }
+
+    #[test]
+    fn session_runs_node_tests_then_verifies_a_different_start_command() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let fixed = port();
+        let script = r#"
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const host = '127.0.0.1';
+async function check(server, body) {
+    const {address, port} = server.address();
+    assert.equal(address, host);
+    assert.ok(port > 0);
+    const res = await fetch('http://' + address + ':' + port + '/', {headers:{connection:'close'}});
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), body);
+}
+const first = http.createServer((_, res) => res.end('one')).listen(0, host);
+await once(first, 'listening');
+const second = http.createServer((_, res) => res.end('two'));
+const fixed = Number(process.argv[2]);
+second.listen(first.address().port, host);
+const [busy] = await once(second, 'error');
+assert.equal(busy.code, 'EADDRINUSE');
+for (const port of [0, fixed, fixed, fixed]) {
+    second.listen({port, host});
+    await once(second, 'listening');
+    assert.notEqual(first.address().port, second.address().port);
+    if (port) assert.equal(second.address().port, port);
+    await Promise.all([check(first, 'one'), check(second, 'two')]);
+    await new Promise(resolve => second.close(resolve));
+}
+first.close();
+"#;
+        fs::write(root.join("test.mjs"), script).unwrap();
+        fs::write(
+            root.join("app.py"),
+            APP.replace("'ready'", "server.server_port"),
+        )
+        .unwrap();
+        let mut rt = session(root);
+        let tests = json!(["node", "test.mjs", fixed.to_string()]);
+        let result = run(&mut rt, &tests);
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_port_reusable(fixed);
+
+        let start = json!({"argv":[PYTHON,"app.py","0"],
+            "local_http":{"path":"/ready","expect":"hello from the project"}});
+        rt.approve = Box::new(|_, _| false);
+        assert_eq!(run(&mut rt, &json!(["pwd"]))["status"], "denied");
+        rt.approve = Box::new(|_, preview| {
+            assert!(preview.contains("hello from the project"));
+            true
+        });
+        let result = rt.execute("run_command", start);
+        assert_eq!(result["status"], "passed", "{result}");
+        let actual: u16 = result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(actual, 0);
+        assert_eq!(
+            result["http_endpoint"],
+            format!("http://127.0.0.1:{actual}/ready")
+        );
+        assert_eq!(result["http_status"], 200);
+        assert_eq!(result["server_stopped"], true);
+        assert_port_reusable(actual);
+    }
+
+    #[test]
+    fn python_concurrent_http_and_ipv6_verification() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::write(root.join("app.py"), APP).unwrap();
+        let mut rt = session(root);
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+from app import HTTPServer, Handler
+from http.client import HTTPConnection
+from threading import Thread
+with HTTPServer(('127.0.0.1', 0), Handler) as first:
+    port = 0
+    for _ in range(3):
+        with HTTPServer(('127.0.0.1', port), Handler) as second:
+            port = second.server_port
+            assert port and port != first.server_port
+            for server in (first, second):
+                worker = Thread(target=server.handle_request)
+                worker.start()
+                client = HTTPConnection(*server.server_address, timeout=2)
+                client.request('GET', '/ready')
+                response = client.getresponse()
+                assert response.status == 200 and response.read() == b'hello from the project'
+                client.close()
+                worker.join()
+"#
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        let result = rt.execute(
+            "run_command",
+            json!({
+            "argv":[PYTHON, "-c", r#"
+from app import HTTPServer, Handler
+import socket
+HTTPServer.address_family = socket.AF_INET6
+with HTTPServer(('::1', 0), Handler) as server:
+    print(server.server_port, flush=True)
+    server.serve_forever()
+"#], "local_http":{"path":"/ready","expect":"hello"}}),
+        );
+        assert_eq!(result["status"], "passed", "{result}");
+        let port = result["output"].as_str().unwrap().lines().next().unwrap();
+        assert_eq!(
+            result["http_endpoint"],
+            format!("http://[::1]:{port}/ready")
+        );
+    }
+
+    #[test]
+    fn session_keeps_denials_and_native_listener_isolation() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let existing = listener();
+        let model = listener();
+        let denied = listener();
+        let refused = listener();
+        let port_of = |l: &TcpListener| l.local_addr().unwrap().port();
+        rt.ollama_port = port_of(&model);
+        rt.denied_network_origins = vec![format!("https://service.invalid:{}", port_of(&denied))];
+        rt.approve = Box::new(|_, _| false);
+        let get = json!(["curl", format!("http://127.0.0.1:{}/", port_of(&refused))]);
+        assert_eq!(run(&mut rt, &get)["status"], "denied");
+        rt.approve = Box::new(|_, _| true);
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+import _socket, socket, sys, errno
+def blocked(op):
+    try: op()
+    except PermissionError as e: assert e.errno == errno.EPERM
+    else: raise AssertionError('permission missing')
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
+    pass
+for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
+    family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    for port in map(int, sys.argv[2:]):
+        with socket.socket(family) as s:
+            blocked(lambda: s.connect((host, port)))
+            blocked(lambda: s.bind((host, port)))
+    with socket.socket(family) as s:
+        blocked(lambda: _socket.socket.listen(s))
+        blocked(lambda: _socket.socket.bind(s, (host, 0)))
+for host in ['0.0.0.0', '::']:
+    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as s:
+        blocked(lambda: s.bind((host, 0)))
+with socket.socket() as s:
+    s.settimeout(1)
+    blocked(lambda: s.connect(('192.0.2.1', 80)))
+"#,
+            port_of(&existing).to_string(),
+            port_of(&model).to_string(),
+            "11434",
+            port_of(&denied).to_string(),
+            port_of(&refused).to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        existing.set_nonblocking(true).unwrap();
+        existing.accept().unwrap();
+        for service in [model, denied, refused] {
+            service.set_nonblocking(true).unwrap();
+            assert_eq!(
+                service.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn local_http_never_grants_access() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| panic!("unexpected review"));
+        let mut args = json!({"argv":["pwd"],"local_http":{"path":"/","expect":"ok"}});
+        assert_eq!(rt.execute("run_command", args.clone())["executed"], false);
+        rt.local_dev = Some("session".parse().unwrap());
+        args["local_http"]["port"] = json!(11434);
+        assert_eq!(rt.execute("run_command", args.clone())["executed"], false);
+        args["local_http"] = json!({"path":"//remote","expect":"ok"});
+        assert_eq!(rt.execute("run_command", args)["executed"], false);
+        rt.allowed_commands = vec![vec!["ls".into()]];
+        assert_eq!(run(&mut rt, &json!(["pwd"]))["status"], "not_run");
+        rt.allowed_commands.clear();
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| true);
+        let result = run(
+            &mut rt,
+            &json!([
+                PYTHON,
+                "-c",
+                "import socket; socket.socket().bind(('127.0.0.1',0))"
+            ]),
+        );
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("PermissionError")
+        );
+    }
+
     #[test]
     fn unchanged_app_and_integration_test_reuse_one_port() {
         let project = tempfile::tempdir().unwrap();
@@ -620,19 +859,27 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
 import socket,sys,os,time
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(("127.0.0.1",int(sys.argv[1])))
+s.bind(("127.0.0.1", 0 if sys.argv[2] == "cancel" else int(sys.argv[1])))
 s.listen()
+if sys.argv[2] == "cancel":
+    second = socket.socket()
+    second.bind(("127.0.0.1", int(sys.argv[1])))
+    second.listen()
 if os.fork() == 0:
     c,_ = s.accept()
     assert c.recv(256).startswith(b"GET /ready ")
-    open("ready","w").close()
+    with open("ready","w") as marker: marker.write(str(s.getsockname()[1]))
     if sys.argv[2]=="overflow": print("x"*2048,flush=True)
 time.sleep(15)
 "#,
                 port.to_string(),
                 mode
             ]);
-            let mut rt = runtime(root, &serve(&argv, port));
+            let mut rt = if mode == "cancel" {
+                session(root)
+            } else {
+                runtime(root, &serve(&argv, port))
+            };
             rt.output_limit = 512;
             if mode == "timeout" {
                 rt.timeout = Duration::from_secs(1);
@@ -648,9 +895,22 @@ time.sleep(15)
                     cancel.cancel();
                 })
             });
-            let result = run(&mut rt, &argv);
+            let result = if mode == "cancel" {
+                rt.execute(
+                    "run_command",
+                    json!({"argv":argv, "local_http":{"path":"/ready","expect":"ok"}}),
+                )
+            } else {
+                run(&mut rt, &argv)
+            };
             if let Some(worker) = worker {
                 worker.join().unwrap();
+                let actual: u16 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+                assert_eq!(
+                    result["http_endpoint"],
+                    format!("http://127.0.0.1:{actual}/ready")
+                );
+                assert_port_reusable(actual);
             }
             assert_eq!(result["status"], status, "{result}");
             assert!(ready.exists(), "{result}");

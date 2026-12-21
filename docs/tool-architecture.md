@@ -343,34 +343,26 @@ cannot survive as a background service.
 ### Direct TCP for local development
 
 [The local development rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
-uses the same `run_command` contract. The CLI owns the exact argv, fixed port,
-mode and any HTTP expectation. No model argument, allowlist entry, failure or
-retry adds this permission. A different argv retains its normal sandbox.
-Only reviewed `workspace-write` commands qualify, including otherwise exempt
-inspections. The host rejects conflicts with the `--allow-loopback` relay,
-private GET broker, configured
-origin denials and inference ports before approval. Session refusals block
-the same GET in serve mode and raw test clients on the refused port.
+is a host grant for the session. Every eligible `workspace-write` command
+requires review, including otherwise exempt inspections. The prepared
+scope in the preview, automatic review and `result.local_dev` discloses
+access to existing local services and lists excluded ports. The previous
+JSON rules retain their exact command, port and direction restrictions.
+No model argument, allowlist entry, failure or retry adds permission.
 
-The prepared command carries the scope into the preview, automatic reviewer
-and `result.local_dev`. It distinguishes incoming TCP from the additional
-raw local client access in test mode. The same restrictions and deadline
-cover descendants. In serve mode the host owns the GET, response checks and
-shutdown. In test mode the project owns its client and runs to normal exit.
-Neither mode creates a persistent service or extends the model tool surface.
+Tests use ordinary `run_command` arguments. With the session grant,
+`local_http` supplies an optional path and expected text for a foreground
+server. Cognix verifies the first listener, records the actual endpoint
+and stops the job. The command deadline and cleanup cover descendants.
+Fixed GETs and the private GET broker stay isolated from direct access.
+The public destination proxy, `network_scope` and optional `tcp_relay`
+retain independent approval and reporting in `network_requests`.
 
-Both modes keep the public destination proxy, `network_scope` and optional
-fixed `tcp_relay`. The local rule grants no public destinations. Public
-grants never change the local rule. A destination review includes the
-parent command and local scope. Its decision appears in `network_requests`
-even when the application handles a refusal and the probe succeeds.
-
-[Direct local TCP](implementation.md#direct-local-tcp) keeps the bind
-operation in the host. Seatbelt denies project binds throughout the job.
-Python and Node startup hooks obtain a TCP descriptor for a fixed loopback
-address and the approved port. The application accepts connections and
-exchanges bytes on that socket. The relay remains available for projects
-that can use Unix sockets and need a host-owned listener.
+[Direct local TCP](implementation.md#direct-local-tcp) keeps bind and
+listen operations in the host. Python and Node startup hooks obtain real
+loopback listeners on demand. The host and Seatbelt enforce exclusions
+for model ports, origin denials and prior HTTP refusals. The separate
+`--allow-loopback` relay remains available for projects using Unix sockets.
 
 ### Future Git inspection
 

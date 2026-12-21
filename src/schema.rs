@@ -19,8 +19,8 @@ pub fn tools() -> Value {
         ),
         (
             "run_command",
-            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. Ordinary sandboxed commands and children use HTTP(S) proxy settings automatically, including npm, pip and Git. Public TCP host:port approval covers multiple requests and uploads for this command. Only request network_scope=session for authorized reuse by other commands. For non-proxy TCP clients set tcp_relay to host:port and connect to 127.0.0.1 at COGNIX_TCP_PORT. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. In workspace-write, use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. The broker blocks direct sockets, tunnels, and automatic redirects. For --allow-local-dev use the exact argv alone. The proxy, network_scope and tcp_relay remain available in serve and test modes. Omit http_get. Fixed GETs, http_get, --allow-loopback and full access cannot use network_scope or tcp_relay.",
-            json!({"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"},"network_scope":{"type":"string","enum":["command","session"]},"tcp_relay":{"type":"string"}}),
+            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a bare installed command name or an eligible absolute executable path. Runs from the project root with no shell expansion. Ordinary sandboxed commands and children use HTTP(S) proxy settings automatically, including npm, pip and Git. Public TCP host:port approval covers multiple requests and uploads for this command. Only request network_scope=session for authorized reuse by other commands. For non-proxy TCP clients set tcp_relay to host:port and connect to 127.0.0.1 at COGNIX_TCP_PORT. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. In workspace-write, use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. The broker blocks direct sockets, tunnels, and automatic redirects. With session --allow-local-dev use argv alone for tests. For a foreground server add local_http with path and expected body text to check the first loopback listener and stop the job. The proxy, network_scope and tcp_relay remain available in serve and test modes. Omit http_get. Fixed GETs, http_get, --allow-loopback and full access cannot use network_scope or tcp_relay.",
+            json!({"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"},"network_scope":{"type":"string","enum":["command","session"]},"tcp_relay":{"type":"string"},"local_http":closed(json!({"path":{"type":"string","maxLength":2048},"expect":{"type":"string","minLength":1,"maxLength":1024}}))}),
         ),
         (
             "read_patch_source",
@@ -30,7 +30,7 @@ pub fn tools() -> Value {
     ];
     Value::Array(defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = properties.as_object().unwrap().keys()
-            .filter(|key| !matches!(key.as_str(), "http_get" | "provider" | "network_scope" | "tcp_relay")).cloned().collect();
+            .filter(|key| !matches!(key.as_str(), "http_get" | "provider" | "network_scope" | "tcp_relay" | "local_http")).cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
 }
@@ -124,6 +124,8 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
     for (key, value) in obj {
         if key == "argv" {
             argv(value)?;
+        } else if key == "local_http" {
+            crate::commands::HttpCheck::parse(value)?;
         } else if key == "http_get" {
             if !value.is_boolean() {
                 return Err("http_get must be a boolean".into());

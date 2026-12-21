@@ -367,7 +367,7 @@ impl Runtime {
             #[cfg(test)]
             fixtures: self.outbound.fixtures.clone(),
         };
-        let session = Session::new(policy, relay, command.local_dev_port())
+        let session = Session::new(policy, relay, command.reserved_ports())
             .map_err(|e| format!("Cannot set up sandboxed command proxy. Command not run: {e}"))?;
         #[cfg(test)]
         {
