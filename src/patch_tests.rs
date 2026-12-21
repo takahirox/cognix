@@ -467,6 +467,11 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "example.js",
             r"const example = /[... omitted ...]/; /* [... omitted ...] */"
         ),
+        add(
+            "example.tsx",
+            "const view = <><b>Test</b>{/[... omitted ...]/.source}</>;"
+        ),
+        add("build.sh", &format!("ls src/*.rs # avoid {marker}\n")),
     ]));
     for change in [
         add("src/count.py", &format!("count = total // {marker}")),
@@ -487,6 +492,12 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "build/Makefile",
             &digest,
             &format!("sources = $(wildcard src/*.rs)\n{marker}"),
+        ),
+        add("patterns", &format!("dist/*\n{marker}\n")),
+        add("paths.gitignore", &format!("dist/*\n{marker}\n*/cache\n")),
+        add(
+            "labels.rs",
+            &format!("/* outer /* nested */ {marker} */ let quote = '\"'; let n = {marker};"),
         ),
         add(
             "label.ts",
