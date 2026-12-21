@@ -440,7 +440,7 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn bind(local_dev_port: Option<u16>) -> io::Result<Self> {
+    fn bind(reserved_ports: &[u16]) -> io::Result<Self> {
         fn reserve(addr: SocketAddr, specific: bool) -> io::Result<Socket> {
             let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
             if addr.is_ipv6() {
@@ -453,8 +453,9 @@ impl Endpoint {
         for _ in 0..16 {
             let wildcard = reserve((Ipv4Addr::UNSPECIFIED, 0).into(), false)?;
             let port = wildcard.local_addr()?.as_socket().unwrap().port();
-            // The local server claims its port later, during startup.
-            if Some(port) == local_dev_port {
+            // The proxy's own Seatbelt allowance must never reopen an
+            // excluded port or claim a preselected server port.
+            if reserved_ports.contains(&port) {
                 continue;
             }
             let v6 = match reserve((Ipv6Addr::UNSPECIFIED, port).into(), false) {
@@ -543,15 +544,15 @@ pub(crate) struct Session {
 impl Session {
     fn bind(
         with_relay: bool,
-        local_dev_port: Option<u16>,
+        reserved_ports: &[u16],
     ) -> io::Result<(tokio::runtime::Runtime, Endpoint, Option<Endpoint>)> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let entered = runtime.enter();
-        let proxy = Endpoint::bind(local_dev_port)?;
+        let proxy = Endpoint::bind(reserved_ports)?;
         let relay = with_relay
-            .then(|| Endpoint::bind(local_dev_port))
+            .then(|| Endpoint::bind(reserved_ports))
             .transpose()?;
         drop(entered);
         Ok((runtime, proxy, relay))
@@ -560,7 +561,7 @@ impl Session {
     pub fn new(
         policy: Policy,
         relay: Option<Destination>,
-        local_dev_port: Option<u16>,
+        reserved_ports: Vec<u16>,
     ) -> io::Result<Self> {
         let lifetime = policy.lifetime.clone();
         let (owner, mut ready) = tokio::sync::watch::channel(None);
@@ -571,7 +572,7 @@ impl Session {
         // an async context, including when thread creation or binding fails.
         let (bound, endpoints) = std::sync::mpsc::sync_channel(1);
         let worker = thread::Builder::new().spawn(move || {
-            let (runtime, proxy, endpoint) = match Self::bind(relay.is_some(), local_dev_port) {
+            let (runtime, proxy, endpoint) = match Self::bind(relay.is_some(), &reserved_ports) {
                 Ok(setup) => setup,
                 Err(error) => {
                     let _ = bound.send(Err(error));

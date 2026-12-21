@@ -125,6 +125,9 @@ pub fn render(report: &Value) -> String {
         }
         if let Some(scope) = r.get("local_dev") {
             out.push_str(&format!("  Direct local TCP: {scope}\n"));
+            if let Some(endpoint) = r["http_endpoint"].as_str() {
+                out.push_str(&format!("  HTTP endpoint: {endpoint}\n"));
+            }
             if let Some(matched) = r.get("body_matched") {
                 out.push_str(&format!("  Expected body text matched: {matched}\n"));
             }

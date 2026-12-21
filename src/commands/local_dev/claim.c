@@ -2,6 +2,8 @@
 // Use only these stable ABI functions so building Cognix needs no Node SDK.
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -13,42 +15,19 @@ typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
 extern int napi_create_function(napi_env, const char *, size_t, napi_callback, void *, napi_value *);
 extern int napi_get_cb_info(napi_env, napi_callback_info, size_t *, napi_value *, napi_value *, void **);
 extern int napi_get_value_string_utf8(napi_env, napi_value, char *, size_t, size_t *);
+extern int napi_get_value_int32(napi_env, napi_value, int32_t *);
 extern int napi_create_int32(napi_env, int32_t, napi_value *);
 
-static int receive_fd(int channel) {
-    char byte;
-    struct iovec data = { &byte, 1 };
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
-    struct msghdr msg = { .msg_iov = &data, .msg_iovlen = 1,
-        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
-    if (recvmsg(channel, &msg, 0) != 1) return -1;
-    struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
-    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
-        header->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
-    int fd;
-    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    // Confirm receipt and wait for the host to drop its copy.
-    byte = 1;
-    if (send(channel, &byte, 1, MSG_NOSIGNAL) != 1 || recv(channel, &byte, 1, 0) != 0) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
+extern int napi_set_named_property(napi_env, napi_value, const char *, napi_value);
 
-static napi_value claim(napi_env env, napi_callback_info info) {
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    size_t count = 1;
-    napi_value path, result;
-    if (napi_get_cb_info(env, info, &count, &path, NULL, NULL) || count != 1 ||
-        napi_get_value_string_utf8(env, path, address.sun_path, sizeof(address.sun_path), NULL))
-        return NULL;
-    int fd = -1;
-    int channel = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (channel >= 0) {
-        if (!connect(channel, (struct sockaddr *)&address, sizeof(address)))
-            fd = receive_fd(channel);
-        close(channel);
+// Neither the received listener nor accepted clients should survive exec.
+static napi_value adopt(napi_env env, int fd) {
+    napi_value result;
+    if (fd >= 0 && (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+                    fcntl(fd, F_SETFL, O_NONBLOCK) < 0)) {
+        int error = errno;
+        close(fd);
+        fd = -error;
     }
     if (napi_create_int32(env, fd, &result)) {
         if (fd >= 0) close(fd);
@@ -57,9 +36,67 @@ static napi_value claim(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static int receive_fd(int channel) {
+    unsigned char byte;
+    struct iovec data = { &byte, 1 };
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+    struct msghdr msg = { .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
+    if (recvmsg(channel, &msg, 0) != 1) return -EIO;
+    if (byte) return -byte;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+    if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int))) return -EIO;
+    int fd;
+    memcpy(&fd, CMSG_DATA(header), sizeof(fd));
+    // Confirm receipt and wait for the host to drop its copy.
+    byte = 1;
+    if (send(channel, &byte, 1, MSG_NOSIGNAL) != 1 || recv(channel, &byte, 1, 0) != 0) {
+        close(fd);
+        return -EIO;
+    }
+    return fd;
+}
+
+static napi_value claim(napi_env env, napi_callback_info info) {
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    size_t count = 3;
+    napi_value args[3];
+    int32_t family, port;
+    if (napi_get_cb_info(env, info, &count, args, NULL, NULL) || count != 3 ||
+        napi_get_value_string_utf8(env, args[0], address.sun_path, sizeof(address.sun_path), NULL) ||
+        napi_get_value_int32(env, args[1], &family) || napi_get_value_int32(env, args[2], &port))
+        return NULL;
+    unsigned char request[] = {family, port >> 8, port};
+    int fd = -EIO;
+    int channel = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (channel >= 0) {
+        if (!connect(channel, (struct sockaddr *)&address, sizeof(address)) &&
+            send(channel, request, sizeof(request), MSG_NOSIGNAL) == sizeof(request))
+            fd = receive_fd(channel);
+        close(channel);
+    }
+    return adopt(env, fd);
+}
+
+// libuv normally calls listen() again even for a listening descriptor.
+// Accept from the host listener directly, keeping that syscall denied.
+static napi_value accept_client(napi_env env, napi_callback_info info) {
+    size_t count = 1;
+    napi_value arg;
+    int32_t server;
+    if (napi_get_cb_info(env, info, &count, &arg, NULL, NULL) || count != 1 ||
+        napi_get_value_int32(env, arg, &server))
+        return NULL;
+    int fd = accept(server, NULL, NULL);
+    return adopt(env, fd < 0 ? -errno : fd);
+}
+
 napi_value napi_register_module_v1(napi_env env, napi_value exports) {
     napi_value function;
-    (void)exports;
-    if (napi_create_function(env, "claim", 5, claim, NULL, &function)) return NULL;
-    return function;
+    if (napi_create_function(env, "claim", 5, claim, NULL, &function) ||
+        napi_set_named_property(env, exports, "claim", function) ||
+        napi_create_function(env, "accept", 6, accept_client, NULL, &function) ||
+        napi_set_named_property(env, exports, "accept", function)) return NULL;
+    return exports;
 }
