@@ -90,6 +90,7 @@ struct TaskHistory {
     start: usize,
     stop_on_denial: bool,
     protect_denied_updates: bool,
+    review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     batches: HashMap<usize, Vec<patch::Effect>>,
@@ -1355,6 +1356,10 @@ impl Runtime {
         })
     }
 
+    pub(crate) fn review_limit(&self) -> Option<&str> {
+        self.task_history.as_ref()?.review_limit.as_deref()
+    }
+
     async fn authorize(
         &mut self,
         plan: &ActionPlan,
@@ -1364,6 +1369,14 @@ impl Runtime {
         cancel: &Cancellation,
     ) -> (bool, Value) {
         let digest = hash(evidence.to_string().as_bytes());
+        // A running command can request more reviews before control returns
+        // to the agent. Never send them after the provider reports a limit.
+        if let Some(reason) = self.review_limit() {
+            return (
+                false,
+                json!({"decision":"limit_reached","reason":reason,"action_sha256":digest}),
+            );
+        }
         let reviewer = self
             .reviewer
             .as_ref()
@@ -1389,6 +1402,12 @@ impl Runtime {
                         }
                     };
                     (allowed, json!(verdict))
+                }
+                Err(crate::Error::Limit(reason)) => {
+                    if let Some(task) = &mut self.task_history {
+                        task.review_limit = Some(reason.clone());
+                    }
+                    (false, json!({"decision":"limit_reached","reason":reason}))
                 }
                 Err(error) => {
                     let reason = error.to_string();
@@ -1683,6 +1702,8 @@ impl Runtime {
             .await;
         let result = if cancel.is_canceled() {
             Ok(plan.stopped("canceled"))
+        } else if self.review_limit().is_some() {
+            Ok(plan.stopped("limit_reached"))
         } else if !allowed {
             Ok(plan.stopped("denied"))
         } else {

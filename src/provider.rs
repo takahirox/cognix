@@ -399,6 +399,12 @@ impl Ollama {
             };
             let mut response = request.send().await.map_err(network)?;
             let status = response.status();
+            // Working and reviewer chats share the same allowance. A 429 is
+            // terminal even if the server did not return a JSON error body.
+            let limit = || Error::Limit("Ollama usage or rate limit reached".into());
+            if path == "/api/chat" && status == StatusCode::TOO_MANY_REQUESTS {
+                return Err(limit());
+            }
             let mut raw = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(network)? {
                 if raw.len() + chunk.len() > 1024 * 1024 {
@@ -408,6 +414,13 @@ impl Ollama {
             }
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
+            if path == "/api/chat"
+                && value["error"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains("usage limit"))
+            {
+                return Err(limit());
+            }
             if nested_patch && value["message"]["tool_calls"].is_array() {
                 serde_json::from_slice::<UniqueFields>(&raw).map_err(|_| {
                     Error::Provider(
@@ -693,9 +706,6 @@ impl Ollama {
                 .as_str()
                 .unwrap_or_default()
                 .to_lowercase();
-            if status == StatusCode::TOO_MANY_REQUESTS || detail.contains("usage limit") {
-                return Err(Error::Limit("Ollama usage or rate limit reached".into()));
-            }
             // Only explicit input overflows warrant resubmitting a shorter prompt.
             // Errors such as "context deadline exceeded" must remain terminal.
             if (status == StatusCode::BAD_REQUEST || status.is_success())

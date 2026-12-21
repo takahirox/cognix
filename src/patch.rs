@@ -156,11 +156,11 @@ impl Edit {
 
     // Compare isolated effects without applying the file size limit to an
     // intermediate result. Another edit in the same update may shrink it.
-    fn result_hash(&self, before: &str) -> Option<String> {
+    fn isolated_result(&self, before: &str) -> Option<String> {
         let range = self.range_in(before).ok()?;
         let mut after = before.to_owned();
         after.replace_range(range, &self.new_text);
-        Some(hash(after.as_bytes()))
+        Some(after)
     }
 }
 
@@ -522,23 +522,69 @@ pub(super) struct Effect {
 
 struct UpdateEffect {
     original: String,
-    edit_hashes: Vec<String>,
+    replacements: Vec<Replacement>,
+}
+
+// Retain only the changed span of each validated edit. Unchanged anchor
+// text must not count as a repeated insertion in a later replacement.
+struct Replacement {
+    range: std::ops::Range<usize>,
+    text: String,
+}
+
+impl Replacement {
+    fn new(original: &str, edit: &Edit) -> Self {
+        let mut range = edit.range_in(original).expect("validated edit");
+        let mut old = edit.old_text.as_str();
+        let mut new = edit.new_text.as_str();
+        while let Some(ch) = old.chars().next_back() {
+            let Some(rest) = new.strip_suffix(ch) else {
+                break;
+            };
+            range.end -= ch.len_utf8();
+            old = &old[..old.len() - ch.len_utf8()];
+            new = rest;
+        }
+        while let Some(ch) = old.chars().next() {
+            let Some(rest) = new.strip_prefix(ch) else {
+                break;
+            };
+            range.start += ch.len_utf8();
+            old = &old[ch.len_utf8()..];
+            new = rest;
+        }
+        Self {
+            range,
+            text: new.to_owned(),
+        }
+    }
+
+    fn repeated_in(&self, original: &str, after: &str) -> bool {
+        // Compare only what the proposal puts at this original location.
+        // An insertion beside unchanged text doesn't repeat its replacement.
+        let removed = &original[self.range.clone()];
+        after
+            .strip_prefix(&original[..self.range.start])
+            .and_then(|rest| rest.strip_suffix(&original[self.range.end..]))
+            .is_some_and(|replacement| {
+                if self.text.is_empty() {
+                    return replacement.is_empty();
+                }
+                (removed.is_empty()
+                    || !(replacement.starts_with(removed) || replacement.ends_with(removed)))
+                    && replacement.contains(&self.text)
+            })
+    }
 }
 
 impl UpdateEffect {
     fn new(original: &str, edits: &[Edit]) -> Self {
-        // A single edit is already covered by the operation's after_sha256.
-        let edit_hashes = if edits.len() > 1 {
-            edits
-                .iter()
-                .map(|edit| edit.result_hash(original).expect("validated edit"))
-                .collect()
-        } else {
-            Vec::new()
-        };
         Self {
             original: original.to_owned(),
-            edit_hashes,
+            replacements: edits
+                .iter()
+                .map(|edit| Replacement::new(original, edit))
+                .collect(),
         }
     }
 }
@@ -552,23 +598,26 @@ impl Effect {
         let Some(prior) = &self.update else {
             return false;
         };
-        let matches = |digest: String| {
-            self.after_sha256.as_ref() == Some(&digest)
-                || (protect_edits && prior.edit_hashes.contains(&digest))
+        let matches = |after: String| {
+            self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
+                || (protect_edits
+                    && prior
+                        .replacements
+                        .iter()
+                        .any(|r| r.repeated_in(&prior.original, &after)))
         };
         // Check edits independently. A sibling's anchor may only exist in
         // the newly read version, so the entire update may not match at all.
         if protect_edits && edits.len() > 1 {
             let mut results = edits
                 .iter()
-                .filter_map(|edit| edit.result_hash(&prior.original));
+                .filter_map(|edit| edit.isolated_result(&prior.original));
             if results.any(matches) {
                 return true;
             }
         }
         // Also catch the same result expressed with different edit boundaries.
-        edited(&prior.original, edits, &self.path)
-            .is_ok_and(|after| matches(hash(after.as_bytes())))
+        edited(&prior.original, edits, &self.path).is_ok_and(matches)
     }
 
     pub(super) fn replayed(

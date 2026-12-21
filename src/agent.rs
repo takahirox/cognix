@@ -288,12 +288,14 @@ impl<P: Provider> Agent<P> {
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap();
             let arguments = call["function"]["arguments"].clone();
-            let result = if self.runtime.cancel.is_canceled() || stopped {
-                let reason = if stopped {
-                    "User requested a stop on denial"
-                } else {
-                    "Session canceled before this call"
-                };
+            let skip = if stopped {
+                Some("User requested a stop on denial")
+            } else if self.runtime.cancel.is_canceled() {
+                Some("Session canceled before this call")
+            } else {
+                self.runtime.review_limit()
+            };
+            let result = if let Some(reason) = skip {
                 let result = json!({"status":"not_run","executed":false,"error":reason});
                 self.runtime.record_result(name, arguments, result)
             } else {
@@ -314,6 +316,9 @@ impl<P: Provider> Agent<P> {
         }
         if self.runtime.cancel.is_canceled() {
             return Err(Error::Canceled);
+        }
+        if let Some(reason) = self.runtime.review_limit() {
+            return Err(Error::Limit(reason.to_owned()));
         }
         if stopped {
             return Ok(Some("Stopped on denial as requested.".into()));

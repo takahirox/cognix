@@ -219,8 +219,11 @@ For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or
 denies the prepared action, or sends it to the same default-No confirmation
-used in manual mode. Review failures, timeouts and oversize contexts also use
-that prompt. When canceled, the request returns without prompting or committing.
+used in manual mode. Invalid verdicts, timeouts and oversize contexts also use
+that prompt. An Ollama usage limit or HTTP 429 during review stops the task
+with `limit_reached`. Cognix keeps completed edits, skips pending calls and
+sends no further review or recovery requests for that task. When canceled,
+the request returns without prompting or committing.
 The review result includes a reason and a digest of the prepared action and
 policy. Manual confirmations recorded by the runtime travel separately from
 assistant claims and untrusted tool output.
@@ -534,8 +537,11 @@ batch before execution if an ID repeats within the batch or session. For
 calls without a provider ID, it generates one from the model step and call
 position. A new complete proposal can repeat a command under the same rules
 as before compaction. Cognix blocks equivalent completed patch operations
-for the rest of the task because the original span may
-still match after an edit.
+for the rest of the task because the original span may still match after
+an edit. During recovery this also protects denied edits. If a replacement
+repeats a protected insertion at the same location alongside new text,
+Cognix rejects the entire patch before approval. The model can propose
+the remaining insertion separately.
 
 ### Continuing after a refusal
 

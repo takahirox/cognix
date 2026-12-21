@@ -1014,6 +1014,64 @@ async fn recovery_blocks_regrouped_checkpoint_edits_before_approval() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_replays_inside_one_replacement_before_approval() {
+    for approved in [true, false] {
+        let (root, a) = setup(vec![]);
+        let path = root.path().join("app");
+        let anchor = "start();\n";
+        let first = "registerX();\nstart();\n";
+        fs::write(&path, anchor).unwrap();
+        let current = if approved { first } else { anchor };
+        let mut combined = update(
+            "app",
+            current,
+            anchor,
+            "registerX();\nregisterY();\nstart();\n",
+        );
+        combined["function"]["arguments"]["changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"op":"add","path":"sibling","content":"must not run"}));
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"message":calls(vec![read_source("app")])}),
+            json!({"done":true,"done_reason":"length","message":calls(vec![
+                update("app", anchor, anchor, first), create("tail", "discard")
+            ])}),
+            json!({"done":true,"message":calls(vec![read_source("app")])}),
+            json!({"done":true,"message":calls(vec![combined])}),
+            json!({"done":true,"message":calls(vec![
+                update("app", current, anchor, "registerY();\nstart();\n")
+            ])}),
+            json!({"done":true,"message":answer("done")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        let mut decisions = [approved, true].into_iter();
+        agent.runtime.approve = Box::new(move |_, preview| {
+            assert!(!preview.contains("sibling"), "replay reached approval");
+            decisions.next().expect("unexpected reapproval")
+        });
+        let report = agent.run("Register X and Y").await;
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        let events = &report["events"];
+        assert_eq!(
+            events[1]["result"]["status"],
+            if approved { "ok" } else { "denied" }
+        );
+        assert_eq!(events[3]["result"]["status"], "not_run");
+        assert_eq!(events[3]["result"]["policy_refusal"], true);
+        assert!(!root.path().join("sibling").exists());
+        assert_eq!(events[4]["result"]["status"], "ok");
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            current.replace(anchor, "registerY();\nstart();\n")
+        );
+    }
+}
+
+#[tokio::test]
 async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     let (t, mut agent) = setup(vec![]);
     let original = "let a = 1;\nlet c = 2;";
@@ -1824,6 +1882,62 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
         assert_eq!(report["steps"], attempts);
         assert_eq!(agent.messages.len(), 2);
         assert!(agent.runtime.events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recovery() {
+    use cognix::{review::Reviewer, runtime::ApprovalMode};
+    use common::{Reply, Server};
+    for limit in [
+        Reply {
+            status: 429,
+            body: "Too many requests PRIVATE_INPUT".into(),
+            delay: std::time::Duration::ZERO,
+        },
+        Reply::json(json!({"error":"usage limit PRIVATE_INPUT"})),
+    ] {
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            Reply::json(
+                json!({"done":true,"done_reason":"length","message":calls(vec![
+                    create("first", "saved"), create("second", "blocked"),
+                    create("third", "pending"), create("tail", "discard")
+                ])}),
+            ),
+            Reply::json(
+                json!({"done":true,"message":answer(r#"{"decision":"allow","reason":"In scope"}"#)}),
+            ),
+            limit,
+        ]));
+        let server = Server::new(move |_, _| {
+            responses.borrow_mut().pop_front().unwrap_or_else(|| {
+                Reply::json(json!({"done":true,"message":answer("unexpected request")}))
+            })
+        });
+        let (root, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        agent.runtime.approval_mode = ApprovalMode::Auto;
+        agent.runtime.reviewer = Some(Reviewer::new(ollama(&server)));
+        agent.runtime.approve = Box::new(|_, _| panic!("unexpected manual approval after limit"));
+        let report = agent.run("Create the files").await;
+        assert_eq!(report["status"], "limit_reached");
+        assert!(!report.to_string().contains("PRIVATE_INPUT"));
+        assert_eq!(server.requests.lock().unwrap().len(), 3);
+        assert_eq!(report["steps"], 1);
+        assert_eq!(report["modified_files"], json!(["first"]));
+        assert_eq!(
+            fs::read_to_string(root.path().join("first")).unwrap(),
+            "saved"
+        );
+        assert_eq!(report["events"].as_array().unwrap().len(), 3);
+        assert_eq!(report["events"][1]["result"]["status"], "limit_reached");
+        assert_eq!(report["events"][2]["result"]["status"], "not_run");
+        for index in [1, 2] {
+            assert_eq!(report["events"][index]["result"]["executed"], false);
+        }
+        for path in ["second", "third", "tail"] {
+            assert!(!root.path().join(path).exists());
+        }
     }
 }
 
