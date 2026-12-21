@@ -134,11 +134,34 @@ enum Change {
         sha256: String,
     },
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     old_text: String,
     new_text: String,
+}
+
+impl Edit {
+    fn range_in(&self, before: &str) -> std::result::Result<std::ops::Range<usize>, &'static str> {
+        let start = before
+            .find(&self.old_text)
+            .ok_or("Anchor is absent from original bytes")?;
+        // Start one character later so overlapping occurrences (aa in aaa) count.
+        let next = start + before[start..].chars().next().unwrap().len_utf8();
+        if before[next..].contains(&self.old_text) {
+            return Err("Anchor must occur exactly once in original bytes");
+        }
+        Ok(start..start + self.old_text.len())
+    }
+
+    // Compare isolated effects without applying the file size limit to an
+    // intermediate result. Another edit in the same update may shrink it.
+    fn result_hash(&self, before: &str) -> Option<String> {
+        let range = self.range_in(before).ok()?;
+        let mut after = before.to_owned();
+        after.replace_range(range, &self.new_text);
+        Some(hash(after.as_bytes()))
+    }
 }
 
 // Rejected calls have no parsed Change. Only expose known operation labels.
@@ -342,24 +365,10 @@ impl PatchIntent {
 fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
     let mut ranges = Vec::new();
     for edit in edits {
-        let Some(start) = before.find(&edit.old_text) else {
-            return Err(error(
-                Reason::Edit,
-                location,
-                "Anchor is absent from original bytes",
-            ));
-        };
-        // Search again one Unicode character after the first start, so overlapping
-        // occurrences (aa in aaa) count without quadratic byte-window comparisons.
-        let next = start + before[start..].chars().next().unwrap().len_utf8();
-        if before[next..].contains(&edit.old_text) {
-            return Err(error(
-                Reason::Edit,
-                location,
-                "Anchor must occur exactly once in original bytes",
-            ));
-        }
-        ranges.push((start, start + edit.old_text.len(), edit.new_text.as_str()));
+        let range = edit
+            .range_in(before)
+            .map_err(|detail| error(Reason::Edit, location, detail))?;
+        ranges.push((range.start, range.end, edit.new_text.as_str()));
     }
     ranges.sort_by_key(|r| r.0);
     if ranges.windows(2).any(|r| r[0].1 > r[1].0) {
@@ -481,7 +490,7 @@ struct Operation {
     after_bytes: usize,
     destination_absent: bool,
     mode: Option<u32>,
-    edits: Vec<Value>,
+    edits: Vec<Edit>,
     constraints: Vec<&'static str>,
 }
 #[derive(Debug, Serialize)]
@@ -501,19 +510,65 @@ pub(crate) struct PatchPlan {
     constraints: Vec<&'static str>,
 }
 
-// Task-private replay evidence. Only updates need the original text to
-// recognize different edit spans that produce the same approved bytes.
+// Task-private replay evidence. Compare edits on the same original bytes
+// even after a fresh read or a change of anchor.
 pub(super) struct Effect {
     path: String,
     to: Option<String>,
     before_sha256: Option<String>,
     after_sha256: Option<String>,
-    original: Option<String>,
+    update: Option<UpdateEffect>,
+}
+
+struct UpdateEffect {
+    original: String,
+    edit_hashes: Vec<String>,
+}
+
+impl UpdateEffect {
+    fn new(original: &str, edits: &[Edit]) -> Self {
+        // A single edit is already covered by the operation's after_sha256.
+        let edit_hashes = if edits.len() > 1 {
+            edits
+                .iter()
+                .map(|edit| edit.result_hash(original).expect("validated edit"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            original: original.to_owned(),
+            edit_hashes,
+        }
+    }
 }
 
 impl Effect {
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.path.as_str()).chain(self.to.as_deref())
+    }
+
+    fn replays_update(&self, edits: &[Edit], protect_edits: bool) -> bool {
+        let Some(prior) = &self.update else {
+            return false;
+        };
+        let matches = |digest: String| {
+            self.after_sha256.as_ref() == Some(&digest)
+                || (protect_edits && prior.edit_hashes.contains(&digest))
+        };
+        // Check edits independently. A sibling's anchor may only exist in
+        // the newly read version, so the entire update may not match at all.
+        if protect_edits && edits.len() > 1 {
+            let mut results = edits
+                .iter()
+                .filter_map(|edit| edit.result_hash(&prior.original));
+            if results.any(matches) {
+                return true;
+            }
+        }
+        // Also catch the same result expressed with different edit boundaries.
+        edited(&prior.original, edits, &self.path)
+            .is_ok_and(|after| matches(hash(after.as_bytes())))
     }
 
     pub(super) fn replayed(
@@ -562,21 +617,17 @@ impl Effect {
                 sha256,
                 edits,
             } => {
-                // A committed update changes the hash even without compaction.
-                // Always compare its proposed spans against the approved source.
+                // Outside recovery a narrower proposal after a denial can
+                // still receive its own review. Committed edits always count.
+                let protect_edits = !denied
+                    || runtime
+                        .task_history
+                        .as_ref()
+                        .is_some_and(|task| task.protect_denied_updates);
                 (protected("replaced") || protected("exchange_requires_recovery"))
-                    && (!denied
-                        || self.before_sha256.as_ref() == Some(sha256)
-                        || runtime
-                            .task_history
-                            .as_ref()
-                            .is_some_and(|task| task.protect_denied_updates))
+                    && (protect_edits || self.before_sha256.as_ref() == Some(sha256))
                     && same(&self.path, path)
-                    && self.original.as_ref().is_some_and(|before| {
-                        edited(before, edits, &self.path).is_ok_and(|after| {
-                            self.after_sha256.as_ref() == Some(&hash(after.as_bytes()))
-                        })
-                    })
+                    && self.replays_update(edits, protect_edits)
             }
         })
     }
@@ -591,11 +642,11 @@ impl PatchPlan {
                 to: op.to.clone(),
                 before_sha256: op.before.as_ref().map(|s| s.sha256.clone()),
                 after_sha256: op.after_sha256.clone(),
-                original: op
+                update: op
                     .before
                     .as_ref()
                     .filter(|_| op.op == "update")
-                    .map(|s| s.content.clone()),
+                    .map(|s| UpdateEffect::new(&s.content, &op.edits)),
             })
             .collect()
     }
@@ -955,7 +1006,7 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
         destination_absent: change.destination().is_some(),
         before,
         after,
-        edits: change.edits().iter().map(|e| json!(e)).collect(),
+        edits: change.edits().to_vec(),
     })
 }
 

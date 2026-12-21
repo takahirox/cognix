@@ -934,6 +934,86 @@ async fn recovery_blocks_equivalent_edits_after_a_fresh_read() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_regrouped_checkpoint_edits_before_approval() {
+    for approved in [true, false] {
+        let (root, a) = setup(vec![]);
+        for path in ["single", "multiple"] {
+            fs::write(root.path().join(path), "a c e").unwrap();
+        }
+        let change = |path: &str, source: &str, edits: &[(&str, &str)]| {
+            let edits: Vec<_> = edits
+                .iter()
+                .map(|(old, new)| json!({"old_text":old,"new_text":new}))
+                .collect();
+            json!({"op":"update","path":path,"sha256":cognix::runtime::hash(source.as_bytes()),"edits":edits})
+        };
+        let patch = |changes: Value| call("apply_patch", json!({"version":2,"changes":changes}));
+        let reads = calls(vec![read_source("single"), read_source("multiple")]);
+        let checkpoint = patch(json!([
+            change("single", "a c e", &[("a", "ab")]),
+            change("multiple", "a c e", &[("a", "ab"), ("e", "ef")])
+        ]));
+        let single = if approved { "ab c e" } else { "a c e" };
+        let multiple = if approved { "ab c ef" } else { "a c e" };
+        let combined = patch(json!([
+            {"op":"add","path":"sibling","content":"must not run"},
+            change("single", single, &[("c", "d"), ("a", "ab")])
+        ]));
+        // Retry just the second edit, with a wider anchor.
+        let split = update("multiple", multiple, "c e", "c ef");
+        let remaining = patch(json!([
+            change("single", single, &[("c", "d")]),
+            change("multiple", multiple, &[("c", "d")])
+        ]));
+        // After progress, even the denied case has a new hash. The new
+        // sibling anchor "d" cannot be resolved on the checkpoint source.
+        let later = patch(json!([change(
+            "single",
+            &single.replace('c', "d"),
+            &[("d", "x"), ("a", "ab")]
+        )]));
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"message":reads}),
+            json!({"done":true,"done_reason":"length",
+                   "message":calls(vec![checkpoint, create("tail", "discard")])}),
+            json!({"done":true,"message":reads}),
+            json!({"done":true,"message":calls(vec![combined, split])}),
+            json!({"done":true,"message":calls(vec![remaining])}),
+            json!({"done":true,"message":calls(vec![read_source("single")])}),
+            json!({"done":true,"message":calls(vec![later])}),
+            json!({"done":true,"message":answer("done")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        let mut decisions = [approved, true].into_iter();
+        agent.runtime.approve = Box::new(move |_, preview| {
+            assert!(preview.contains("single") && preview.contains("multiple"));
+            decisions.next().expect("unexpected reapproval")
+        });
+        let report = agent.run("Edit both files").await;
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        let events = &report["events"];
+        let first = if approved { "ok" } else { "denied" };
+        assert_eq!(events[2]["result"]["status"], first);
+        for index in [5, 6, 9] {
+            assert_eq!(events[index]["result"]["status"], "not_run");
+            assert_eq!(events[index]["result"]["executed"], false);
+            assert_eq!(events[index]["result"]["policy_refusal"], true);
+        }
+        assert_eq!(events[7]["result"]["status"], "ok");
+        assert!(!root.path().join("sibling").exists());
+        for (path, source) in [("single", single), ("multiple", multiple)] {
+            assert_eq!(
+                fs::read_to_string(root.path().join(path)).unwrap(),
+                source.replace('c', "d")
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
     let (t, mut agent) = setup(vec![]);
     let original = "let a = 1;\nlet c = 2;";
