@@ -102,13 +102,7 @@ struct TaskHistory {
 pub(crate) struct TaskCommand {
     identity: commands::ReplayIdentity,
     pub proxy_enabled: bool,
-    scratch: Arc<OnceLock<PathBuf>>,
-}
-
-impl TaskCommand {
-    pub fn scratch_path(&self) -> Option<&str> {
-        self.scratch.get()?.to_str()
-    }
+    pub sandbox: Arc<OnceLock<commands::SandboxEnvironment>>,
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -961,7 +955,7 @@ impl Runtime {
                     TaskCommand {
                         identity,
                         proxy_enabled: prepared.proxy_conflict().is_none(),
-                        scratch: prepared.scratch.clone(),
+                        sandbox: prepared.sandbox.clone(),
                     },
                 );
             }

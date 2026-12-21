@@ -406,6 +406,13 @@ impl FileOperand {
     }
 }
 
+// The worker assigns these values after approval. Keep them in task history
+// for output comparison without adding them to model-visible results.
+pub(crate) struct SandboxEnvironment {
+    pub scratch: PathBuf,
+    pub proxy_url: Option<String>,
+}
+
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     invocation: PathBuf,
@@ -413,9 +420,7 @@ pub(crate) struct PreparedCommand {
     metadata: fs::Metadata,
     root: PathBuf,
     policy: ExecutionPolicy,
-    // The worker creates the directory after approval. Share its exact path
-    // with task history without adding host paths to model-visible results.
-    pub(crate) scratch: Arc<OnceLock<PathBuf>>,
+    pub(crate) sandbox: Arc<OnceLock<SandboxEnvironment>>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -461,7 +466,7 @@ impl PreparedCommand {
             metadata,
             root: root.to_owned(),
             policy,
-            scratch: Arc::default(),
+            sandbox: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -1410,11 +1415,16 @@ fn capture(
                 .args(&wrapped[1..]);
         }
         sandbox_environment(&mut command, &scratch)?;
-        let _ = prepared.scratch.set(scratch);
         #[cfg(target_os = "macos")]
-        if let Some(proxy) = &prepared.proxy {
-            proxy.configure(&mut command);
-        }
+        let proxy_url = prepared
+            .proxy
+            .as_ref()
+            .map(|proxy| proxy.configure(&mut command));
+        #[cfg(not(target_os = "macos"))]
+        let proxy_url = None;
+        let _ = prepared
+            .sandbox
+            .set(SandboxEnvironment { scratch, proxy_url });
         if let Some((path, _)) = broker {
             command.env("COGNIX_HTTP_SOCKET", path);
         }
