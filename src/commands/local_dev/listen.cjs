@@ -1,5 +1,5 @@
 const dns = require('node:dns');
-const { Server, Socket } = require('node:net');
+const { Server, Socket, isIP } = require('node:net');
 const { addAbortListener } = require('node:events');
 const { setInterval, clearInterval } = require('node:timers');
 const { errno } = require('node:os').constants;
@@ -8,17 +8,23 @@ const { TCP, constants } = process.binding('tcp_wrap');
 const listen = Server.prototype.listen;
 const lookup = dns.lookup;
 
-// Keep the hostname in HTTP requests. Only resolve localhost locally,
-// preferring the same IPv4 address as listen('localhost') by default.
+// Use the same order for localhost listeners and clients. Both values of
+// the legacy verbatim option put IPv4 first for our local address list.
+function localhostFamily(options) {
+    if (options?.order == null && options?.verbatim != null) return 4;
+    return (options?.order ?? dns.getDefaultResultOrder()) === 'ipv6first' ? 6 : 4;
+}
+
 dns.lookup = function (host, options, callback) {
     if (host !== 'localhost') return lookup.apply(this, arguments);
     const family = typeof options === 'number' ? options : options?.family;
+    const preferred = family || localhostFamily(options);
     if (!family && options?.all) {
         const addresses = [{address: '127.0.0.1', family: 4}, {address: '::1', family: 6}];
-        if ((options.order ?? dns.getDefaultResultOrder()) === 'ipv6first') addresses.reverse();
+        if (preferred === 6) addresses.reverse();
         return process.nextTick(callback, null, addresses);
     }
-    return lookup(family === 6 || family === 'IPv6' ? '::1' : '127.0.0.1', options, callback);
+    return lookup(preferred === 6 || preferred === 'IPv6' ? '::1' : '127.0.0.1', options, callback);
 };
 
 // Node fills in a wildcard for a missing localAddress after resolving the
@@ -27,9 +33,16 @@ const implicitSource = new WeakSet();
 const connect = Socket.prototype.connect;
 Socket.prototype.connect = function (...args) {
     // net.createConnection passes a normalized [options, callback] pair.
-    const options = Array.isArray(args[0]) ? args[0][0] : args[0];
+    const [options, callback] = Array.isArray(args[0]) ? args[0] : args;
     if (options?.localPort && options.localAddress === undefined) implicitSource.add(this);
     else implicitSource.delete(this);
+
+    // Node omits localAddress from the lookup options. Constrain the default
+    // localhost lookup before Node tries to bind a mismatched source.
+    if (options?.localAddress && (!options.host || options.host === 'localhost') &&
+        !options.family && options.lookup == null) {
+        return connect.call(this, {...options, family: isIP(options.localAddress)}, callback);
+    }
     return connect.apply(this, args);
 };
 
@@ -60,7 +73,8 @@ Server.prototype.listen = function (...args) {
         host: typeof args[1] === 'string' ? args[1] : undefined
     };
     const host = options.host ?? '127.0.0.1';
-    const family = host === '127.0.0.1' || host === 'localhost' ? 4 : host === '::1' ? 6 : 0;
+    const family = host === 'localhost' ? localhostFamily() :
+        host === '127.0.0.1' ? 4 : host === '::1' ? 6 : 0;
     const port = Number(options.port ?? 0);
     if (!family || !('port' in options) || !Number.isInteger(port) || port < 0 || port > 65535 ||
         this.listening || options.fd !== undefined || options.handle || options.path)
