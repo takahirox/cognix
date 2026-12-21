@@ -98,6 +98,7 @@ pub(crate) struct Connections {
     session: HashSet<Destination>,
     pub(crate) blocked: HashSet<Destination>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
+    reviewing: Option<(Destination, Transport)>,
     stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
     report_truncated: bool,
@@ -128,6 +129,10 @@ fn scope(dest: &Destination, transport: Transport, duration: &str) -> Value {
         "duration":duration,"access":ACCESS})
 }
 
+fn diagnostic_scope(dest: Option<&Destination>, transport: Transport) -> Option<Value> {
+    dest.map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp","transport":transport}))
+}
+
 impl Connections {
     pub(crate) fn known(
         &mut self,
@@ -142,6 +147,25 @@ impl Connections {
             self.grants.insert(dest.clone(), Grant::SessionReused);
         }
         self.grants.contains_key(dest).then_some(Ok(()))
+    }
+
+    pub(crate) fn stopped(
+        &mut self,
+        dest: Option<&Destination>,
+        transport: Transport,
+        reason: &'static str,
+    ) {
+        // Once the runtime takes a review, it reports interruption with the
+        // full requested scope. The proxy still owns queued requests.
+        if self
+            .reviewing
+            .as_ref()
+            .is_some_and(|(target, via)| dest == Some(target) && transport == *via)
+        {
+            return;
+        }
+        self.record(json!({"scope":diagnostic_scope(dest, transport),
+            "status":"stopped","error":reason}));
     }
 
     pub(crate) fn failure(
@@ -163,8 +187,7 @@ impl Connections {
         {
             return;
         }
-        let scope = dest
-            .map(|d| json!({"host":d.host,"port":d.port,"protocol":"tcp","transport":transport}));
+        let scope = diagnostic_scope(dest, transport);
         self.record(
             json!({"scope":scope,"status":if refusal {"not_run"} else {"failed"},
             "policy_refusal":refusal,"error":reason}),
@@ -203,7 +226,7 @@ impl Connections {
         }
     }
 
-    fn attach_report(&mut self, result: &mut Value) {
+    pub(crate) fn attach_report(&mut self, result: &mut Value) {
         if !self.report.is_empty() {
             result["network_requests"] = Value::Array(std::mem::take(&mut self.report));
         }
@@ -408,6 +431,7 @@ impl Runtime {
                 connections.pending.remove(&dest);
                 return None;
             }
+            connections.reviewing = Some((dest.clone(), transport));
         }
         let duration = if job.session {
             SESSION
@@ -432,12 +456,14 @@ impl Runtime {
         let mut connections = job.connections.lock().unwrap();
         let reply = connections.pending.remove(&dest).unwrap();
         if job.lifetime.is_canceled() {
+            // Keep ownership through shutdown, even if the transfer drops later.
             connections.record(
                 json!({"scope":plan.evidence["requested_network"],"status":"stopped",
                 "error":"Command ended or timed out during destination approval"}),
             );
             return;
         }
+        connections.reviewing = None;
         let mut event = json!({"scope":plan.evidence["requested_network"],
             "status":if allowed {"approved"} else {"denied"}});
         if let Some(audit) = audit {

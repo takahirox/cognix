@@ -492,13 +492,10 @@ impl PreparedCommand {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn reserved_ports(&self) -> Vec<u16> {
-        self.local_dev.as_ref().map_or_else(Vec::new, |(rule, _)| {
-            rule.port()
-                .into_iter()
-                .chain(rule.excluded.iter().copied())
-                .collect()
-        })
+    pub(crate) fn reserved_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.local_dev
+            .iter()
+            .flat_map(|(rule, _)| rule.port().into_iter().chain(rule.excluded.iter().copied()))
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
@@ -1288,6 +1285,8 @@ fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), Stri
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        // Each fresh HOME would otherwise prompt npm to check for updates.
+        ("npm_config_update_notifier", "false"),
     ]);
     Ok(())
 }

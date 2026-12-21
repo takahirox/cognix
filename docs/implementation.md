@@ -285,6 +285,15 @@ The ordinary command deadline, output ceiling and cancellation apply.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
+The proxy records `stopped` in `network_requests` when the command lifetime
+ends during approval, DNS lookup, connection setup, a CONNECT upgrade or
+tunnel, a TCP relay, or an HTTP exchange including its response body.
+A clean stream close adds no error. An observed
+I/O error remains `failed` even if the command exits successfully. The proxy
+does not infer request success or purpose from the destination or exit code.
+For `--task`, `failed`, `denied` and `not_run` network events cause exit 1.
+A `stopped` event leaves the command result and other failures in effect.
+
 Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
 The fixed GET client, private GET socket, `--allow-loopback` relay and
 full-access mode run separately. Proxy setup errors stop launch without a retry.
@@ -384,13 +393,18 @@ workspace isolation, command approvals and resource coalition cleanup
 apply throughout. A public destination review shares the command deadline
 and can proceed while socket handoffs and HTTP verification continue.
 
-For these jobs Cognix sets `OPENSSL_CONF=/dev/null` for Homebrew Node,
-`NODE_USE_ENV_PROXY=1` and both cases of `NO_PROXY` for `localhost`,
-`127.0.0.1` and IPv6 loopback. Node verifies TLS with its own trust store.
-Cognix disables npm's update notifier to avoid a registry check on startup.
+Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
+can start without reading its host configuration.
 
-Seatbelt's `localhost` filter can match wildcard and assigned LAN addresses
-on this Mac. An unbound socket can also implicitly acquire a wildcard
+For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
+the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
+`127.0.0.1` and IPv6 loopback. Seatbelt still enforces direct client access.
+Node verifies TLS with its own trust store. Like all sandboxed commands,
+these jobs inherit `npm_config_update_notifier=false` from the rebuilt
+environment to avoid a registry check on local-only launches.
+
+Seatbelt's `localhost` filter also matches wildcard and assigned LAN
+addresses on the tested Mac. An unbound socket can acquire a wildcard
 address through `listen`. The sandbox denies native bind and listen calls
 and inbound network permission. The [host](../src/commands/local_dev/macos.rs)
 alone creates listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
@@ -409,9 +423,11 @@ the descriptor at bind time. Only `listen()` asks the host to start
 listening. Connecting, closing or detaching releases the host's copy
 without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
 uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain a
-bound socket for an explicit loopback client source or request listening
-for a server. Both hooks resolve `localhost` for clients locally and wait
-for channel EOF so the host drops its copy before connecting or serving.
+bound socket for a loopback client source or request listening for a
+server. If a Node client sets only a source port, the preload selects
+loopback for the connection's IP family. Both hooks resolve `localhost`
+for clients locally and wait for channel EOF so the host drops its copy
+before connecting or serving.
 The regular libuv listener would call the
 denied `listen` syscall again. The preload passes accepted sockets to
 Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
