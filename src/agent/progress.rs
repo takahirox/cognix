@@ -1,0 +1,135 @@
+//! Per-task loop detection from recorded tool evidence, independent of model history.
+use crate::{Error, action::was_refused, runtime::ApprovalMode};
+use serde_json::Value;
+use std::collections::HashMap;
+
+// Ordinary preparation errors can recover on the fourth response. Keep
+// auto-mode refusals on their existing, stricter schedule.
+const MAX_FAILURES: usize = 4;
+const MAX_BLOCKED_BATCHES: usize = 3;
+
+#[derive(Default)]
+pub(super) struct Progress {
+    // Each action points to its latest ledger event. Keep those observations
+    // across advances so identical successful reads cannot mask a failing loop.
+    latest: HashMap<(String, Value), usize>,
+    failures: HashMap<usize, usize>,
+    blocked_batches: usize,
+}
+
+impl Progress {
+    pub(super) fn observe(
+        &mut self,
+        events: &[Value],
+        start: usize,
+        mode: ApprovalMode,
+    ) -> Result<(), Error> {
+        let mut blocked = None;
+        let mut progressed = false;
+        let batch = events.iter().enumerate().skip(start);
+        for (index, event) in batch.clone() {
+            let tool = event["tool"].as_str().unwrap();
+            let result = &event["result"];
+            let refused = was_refused(result);
+            if refused {
+                blocked = Some(event);
+            }
+            let mut args = event["arguments"].clone();
+            if tool == "run_command" && args["http_get"] == false {
+                args.as_object_mut().unwrap().remove("http_get");
+            }
+            let previous = self.latest.insert((tool.into(), args), index);
+            let same = previous.filter(|&i| same_outcome(&events[i]["result"], result));
+            let success = !refused && matches!(result["status"].as_str(), Some("ok" | "passed"));
+            if (success && same.is_none()) || (tool == "apply_patch" && result["executed"] == true)
+            {
+                self.failures.clear();
+                progressed = true;
+            } else if !success {
+                // Carry the count forward only for equivalent outcomes, at
+                // most once per model response. Later results can supersede it.
+                let prior = previous.and_then(|i| self.failures.remove(&i));
+                let count = match (same, prior) {
+                    (Some(i), Some(n)) => n + usize::from(i < start),
+                    _ => 1,
+                };
+                self.failures.insert(index, count);
+            }
+        }
+
+        // Keep the stricter auto-mode safeguard even for distinct refusals.
+        if let Some(event) = blocked.filter(|_| mode == ApprovalMode::Auto && !progressed) {
+            self.blocked_batches += 1;
+            if self.blocked_batches >= MAX_BLOCKED_BATCHES {
+                return Err(blocker("refusals", event));
+            }
+        } else {
+            self.blocked_batches = 0;
+        }
+        for (i, event) in batch {
+            if self.failures.get(&i).is_some_and(|&n| n >= MAX_FAILURES) {
+                return Err(blocker("failures", event));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Process IDs and reviewer commentary can differ on every attempt.
+fn same_outcome(previous: &Value, current: &Value) -> bool {
+    [
+        "status",
+        "executed",
+        "exit_code",
+        "output",
+        "error",
+        "reason",
+        "limit",
+        "policy_refusal",
+        "sha256",
+        "http_status",
+        "body_matched",
+        "bytes",
+        "provider",
+        "results",
+        "attempts",
+        "network_requests",
+    ]
+    .iter()
+    .all(|&key| previous[key] == current[key])
+}
+
+fn blocker(kind: &str, event: &Value) -> Error {
+    let args = &event["arguments"];
+    let result = &event["result"];
+    let tool = event["tool"].as_str().unwrap();
+    let target = match tool {
+        "run_command" => &args["argv"],
+        "read_patch_source" => &args["path"],
+        "apply_patch" => &args["changes"][0]["path"],
+        "web_search" => &result["provider"],
+        _ => &Value::Null,
+    };
+    let detail = format!(
+        "{tool} {target} returned {}. {}",
+        result["status"],
+        result["error"].as_str().unwrap_or_default()
+    );
+    Error::Limit(format!(
+        "Repeated {kind} without progress. {}\nSee the recorded execution evidence before retrying.",
+        detail.chars().take(400).collect::<String>().trim_end()
+    ))
+}
+
+pub(super) fn outstanding(events: &[Value]) -> &'static str {
+    for event in events.iter().rev() {
+        let result = &event["result"];
+        if event["tool"] == "apply_patch" && result["executed"] == true {
+            return "No command ran after the last patch. Verify the changes and complete the final response.";
+        }
+        if event["tool"] == "run_command" && result["executed"] == true {
+            return "Review the recorded command results against the request and complete the final response.";
+        }
+    }
+    "No command ran during this task. Check remaining requirements and complete the final response."
+}

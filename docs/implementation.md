@@ -6,7 +6,7 @@ and future work. Every session and library caller uses the same
 [patch planner and executor](patch-planning.md).
 
 The supported implementation is the Rust `cognix` Cargo package. `src/agent.rs`
-owns the reusable in-memory conversation and bounded loop; `provider.rs` defines
+owns the reusable in-memory conversation and agent loop. `provider.rs` defines
 the narrow async `Provider` interface and Ollama adapter; `runtime.rs` and
 `commands.rs` enforce tool and sandbox boundaries. `src/main.rs` and `terminal.rs`
 provide terminal input, approval and evidence rendering. `src/lib.rs` exposes the
@@ -453,7 +453,7 @@ Cancellation, time and output limits also stop the probe and drain the job.
 
 | Limit | Default / behavior |
 | --- | --- |
-| Model iterations | 16 per user task; `--max-steps` changes it. |
+| Model iterations | Uncapped by default. A positive `--max-steps` overrides `max_steps` in the config file. |
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
@@ -464,6 +464,24 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command time | 30 seconds; `--command-timeout` (maximum 86,400 seconds). |
 | Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
+
+Each interactive task and each `--task` starts with a fresh budget. Each working
+model request counts once, including retries and the final response. Tool calls
+in the last response still run under the session policy. Exhaustion returns
+`limit_reached` without an extra request. The report keeps the execution ledger,
+identifies outstanding work and labels the latest available model note as
+unverified. The reported step count remains cumulative across the session.
+
+The [progress check](../src/agent/progress.rs) tracks failures per task across
+model responses, including after history compaction. Four equivalent failures
+without progress return `limit_reached` with the blocking action and its result.
+One response counts at most once per action. Comparison uses the tool and
+arguments, treating omitted `http_get` as false. It ignores call IDs, process IDs
+and model narration. Changed failure evidence such as a different exit code,
+output or HTTP status starts a new count for that action. A committed patch or
+a new or changed successful observation clears prior failure counts. Repeating
+an unchanged successful read does not clear them. These comparisons grant no
+permissions and leave the refusal checks in force.
 
 Working requests reserve the full output limit inside the context window and
 ask Ollama to disable silent truncation. Across interactive turns, Cognix
@@ -498,14 +516,14 @@ still exceed the window. Reduce the reserve or increase the supported context.
 
 Ollama can reject a prompt as too long even when the local estimate fits.
 On an explicit overflow, Cognix shortens all remaining eligible messages
-because the actual excess is unknown. It retries once within the model step
+because the actual excess is unknown. It retries once within any configured step
 limit if the history shrank and still fits the local budget. A second
 rejection stops the task.
 
 Ollama's `done_reason: "length"` does not identify which limit was hit. Cognix
 discards the entire response, including apparently complete calls, and requests
 a smaller self-contained step from the last valid state. Two consecutive retries
-are allowed within the task's model step limit. Another length stop returns
+are allowed within any configured step limit. Another length stop returns
 `provider_length`. Cancellation, provider errors and usage limits do not trigger
 these retries.
 

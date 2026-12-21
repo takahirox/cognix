@@ -1,7 +1,7 @@
 # Cognix
 
-Cognix is a local Ollama coding agent with a terminal interface, bounded tool
-loops, approved edits, and sandboxed project commands. The
+Cognix is a local Ollama coding agent with a terminal interface, approved edits,
+and sandboxed project commands. The
 [MVP specification](docs/mvp.md) defines the original scope; [validation evidence](docs/validation.md)
 records the Rust migration and subsequent tool and security checks.
 The [tool architecture decision](docs/tool-architecture.md) covers supported command permissions and the [multi-file patch contract](#try-multi-file-patches).
@@ -88,7 +88,6 @@ model = "qwen3-coder:30b"
 ollama_url = "http://127.0.0.1:11434"
 num_ctx = 16384
 num_predict = 2048
-max_steps = 16
 model_timeout = 120
 command_timeout = 30
 approval_mode = "manual"
@@ -122,6 +121,18 @@ then the config file, then the built-in defaults. For example, run
 `cognix --model qwen3.8:27b` to override a saved model for one session.
 Configuration errors identify the file and the problem.
 
+Interactive requests and `--task` have no fixed step cap by default. To limit
+each task to 40 working model requests, set `max_steps = 40` above `[download]`
+or run `cognix --max-steps 40`. Both take positive integers. Omit the setting
+and flag to remove the cap. Retries and the final answer each use a request.
+If the last request calls tools, Cognix reports their results and outstanding
+work without asking the model for another response.
+
+Cognix stops when the same action fails the same way in four responses
+without progress. A new observation or committed edit allows further attempts.
+Check the reported action and execution evidence before continuing. Ctrl-C
+still cancels the session.
+
 `num_predict` sets the working model's maximum response in tokens. For example,
 `cognix --num-ctx 32768 --num-predict 4096` reserves 4,096 of the 32,768 tokens
 for each response. Use a positive value below `num_ctx` and a context size the
@@ -132,7 +143,7 @@ Cognix reports estimated space before each request and Ollama token counts
 when available. If space runs low, it shortens older tool data in the working
 model's history and keeps the original execution records. If Ollama stops for
 length, Cognix discards the response and asks for a smaller complete step up to
-twice. Each request counts toward `--max-steps`. A repeated `provider_length`
+twice. A repeated `provider_length`
 stop can mean the response or the context was too long. A local `context_limit`
 means the prompt and response reserve still could not fit. Check the recorded
 progress before continuing. See [limits and recovery](docs/implementation.md#limits-cancellation-and-reporting)

@@ -179,7 +179,7 @@ async fn duplicate_across_turns_fails_before_execution() {
 #[tokio::test]
 async fn step_context_and_provider_stops() {
     let (_t, mut a) = setup(vec![calls(vec![create("another", "updated")])]);
-    a.max_steps = 1;
+    a.max_steps = Some(1);
     assert_eq!(a.run("try").await["status"], "limit_reached");
     let (_t, mut a) = setup(vec![]);
     a.context_budget = 1;
@@ -194,6 +194,119 @@ async fn step_context_and_provider_stops() {
         assert_eq!(a.run("try").await["status"], status);
     }
 }
+
+#[tokio::test]
+async fn repeated_failures_ignore_call_ids_and_redundant_reads_but_reset_after_progress() {
+    let mut script = vec![
+        calls(vec![read_source("file"), read_source("missing")]),
+        calls(vec![read_source("missing")]),
+        calls(vec![create("saved", "work")]),
+    ];
+    for i in 0..4 {
+        let mut attempt = read_source("missing");
+        attempt["id"] = json!(format!("retry-{i}"));
+        // Repeating the call within a batch does not spend another retry.
+        script.push(calls(vec![
+            read_source("file"),
+            attempt,
+            read_source("missing"),
+        ]));
+    }
+    let (t, mut agent) = setup(script);
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 7);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("without progress")
+            && error.contains("read_patch_source")
+            && error.contains("missing"),
+        "{error}"
+    );
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "work");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("after the last patch")
+    );
+}
+
+#[tokio::test]
+async fn changing_command_diagnostics_allow_retry_until_the_failure_stalls() {
+    let check = |explicit| {
+        let mut args = json!({"argv":["/bin/sh","-c","/bin/cat file; exit 1"]});
+        if explicit {
+            args["http_get"] = json!(false);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (t, mut agent) = setup((0..6).map(|i| check(i % 2 == 1)).collect());
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let path = t.path().join("file");
+    let mut completed = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            completed += 1;
+            if completed == 2 {
+                fs::write(&path, "different error").unwrap();
+            }
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["steps"], 6, "{report}");
+    assert_eq!(report["status"], "limit_reached");
+    assert!(report["error"].as_str().unwrap().contains("run_command"));
+    assert_eq!(report["checks"][5]["result"]["exit_code"], 1);
+    assert_eq!(report["checks"][5]["result"]["output"], "different error");
+}
+
+#[tokio::test]
+async fn last_budgeted_request_keeps_verification_and_unfinished_plan_without_extra_inference() {
+    let mut script = vec![answer("ready")];
+    script.push(calls(vec![create("saved", "verified")]));
+    script.extend((0..38).map(|_| calls(vec![read_source("saved")])));
+    let mut last = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","saved"]}),
+    )]);
+    last["content"] = json!("Pending: run integration tests");
+    script.push(last);
+    let (_t, mut agent) = setup(script);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(40);
+    assert_eq!(agent.run("start").await["status"], "final_answer");
+    let report = agent.run("edit and verify").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 41); // Session total, budget resets per task.
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "verified");
+    assert_eq!(report["model_reply"], "");
+    let rendered = cognix::terminal::render(&report);
+    assert!(rendered.contains("Pending: run integration tests"));
+    assert!(rendered.contains("Outstanding:") && rendered.contains("exit=0"));
+}
+
+#[tokio::test]
+async fn cancellation_wins_on_the_last_attempt_before_a_stall() {
+    let (_t, mut agent) = setup(vec![calls(vec![read_source("missing")]); 4]);
+    let cancel = agent.cancellation();
+    let mut results = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            results += 1;
+            if results == 4 {
+                cancel.cancel();
+            }
+        }
+    });
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "canceled");
+    assert_eq!(report["events"].as_array().unwrap().len(), 4);
+}
+
 struct CancelProvider;
 impl Provider for CancelProvider {
     async fn chat(&mut self, _: &[Value], _: &Value, c: &Cancellation) -> Result<Value, Error> {
@@ -1621,7 +1734,7 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
         (16, true, "canceled", 1),
     ] {
         let (_t, mut agent) = setup(vec![]);
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         agent
             .provider
             .0
@@ -1682,7 +1795,7 @@ async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
         agent
             .messages
             .push(json!({"role":"assistant","content":"Plan","thinking":"long thought"}));
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         let token = agent.cancellation();
         agent.activity = Box::new(move |s| {
             if cancel && s.contains("History compacted") {
