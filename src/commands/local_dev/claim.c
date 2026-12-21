@@ -49,13 +49,14 @@ static int receive_fd(int channel) {
         header->cmsg_len != CMSG_LEN(sizeof(int))) return -EIO;
     int fd;
     memcpy(&fd, CMSG_DATA(header), sizeof(fd));
-    // Confirm receipt and wait for the host to drop its copy.
+    // Request listen on the shared socket. EOF means the host has
+    // dropped its copy, while a byte reports the listen error.
     byte = 1;
-    if (send(channel, &byte, 1, MSG_NOSIGNAL) != 1 || recv(channel, &byte, 1, 0) != 0) {
-        close(fd);
-        return -EIO;
-    }
-    return fd;
+    ssize_t status = send(channel, &byte, 1, MSG_NOSIGNAL) == 1
+        ? recv(channel, &byte, 1, 0) : -1;
+    if (status == 0) return fd;
+    close(fd);
+    return status == 1 && byte ? -byte : -EIO;
 }
 
 static napi_value claim(napi_env env, napi_callback_info info) {

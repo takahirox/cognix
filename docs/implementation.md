@@ -400,22 +400,24 @@ A private Unix socket outside the project accepts repeated requests from
 members of the job coalition. Each request carries an IP version and a
 two-byte port. The host reserves the wildcard address without listening,
 reads back the assigned port for port zero, binds loopback on that port
-and releases the reservation. It checks the actual port before listening.
-The listener travels via `SCM_RIGHTS`. The receiver acknowledges receipt
-and waits for EOF so the host drops its copy before the application takes
-over. Up to 64 handoffs can be pending. Once transferred, sockets live and
-close independently in the job. A busy port returns an error to the caller.
+and releases the reservation. It checks the actual port before sending
+the bound socket via `SCM_RIGHTS`. Up to 64 handoffs can be pending.
+A busy port returns an error to the caller.
 
 A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
-the listening descriptor at bind time. A [Node preload](../src/commands/local_dev/listen.cjs)
-uses a [Node-API addon](../src/commands/local_dev/claim.c) to receive and
-accept on that descriptor. The regular libuv listener would call the
+the descriptor at bind time. Only `listen()` asks the host to start
+listening. Connecting, closing or detaching releases the host's copy
+without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
+uses a [Node-API addon](../src/commands/local_dev/claim.c) to request
+listening immediately and accept on that descriptor. Both hooks wait
+for channel EOF so the host drops its copy before `listen()` returns.
+The regular libuv listener would call the
 denied `listen` syscall again. The preload passes accepted sockets to
 Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
 26. The host selects the backlog. Custom pre-bind socket options and
 runtimes that bypass the hooks are unsupported.
 
-With `local_http` the host takes the first acknowledged listener's address
+With `local_http` the host takes the first successful listener's address
 from the descriptor and reports the URL as `http_endpoint`. Before sending
 bytes, Cognix waits up to two seconds within the command deadline for an
 established peer socket in the job coalition. The [SDK helper](../src/commands/peer.c)
