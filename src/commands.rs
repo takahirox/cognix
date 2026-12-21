@@ -410,7 +410,8 @@ impl FileOperand {
 // for output comparison without adding them to model-visible results.
 pub(crate) struct SandboxEnvironment {
     pub scratch: PathBuf,
-    pub proxy_url: Option<String>,
+    // The command proxy and the private GET broker are mutually exclusive.
+    pub endpoint: Option<String>,
 }
 
 pub(crate) struct PreparedCommand {
@@ -1422,12 +1423,15 @@ fn capture(
             .map(|proxy| proxy.configure(&mut command));
         #[cfg(not(target_os = "macos"))]
         let proxy_url = None;
+        let endpoint = if let Some((path, _)) = broker {
+            command.env("COGNIX_HTTP_SOCKET", path);
+            path.to_str().map(str::to_owned)
+        } else {
+            proxy_url
+        };
         let _ = prepared
             .sandbox
-            .set(SandboxEnvironment { scratch, proxy_url });
-        if let Some((path, _)) = broker {
-            command.env("COGNIX_HTTP_SOCKET", path);
-        }
+            .set(SandboxEnvironment { scratch, endpoint });
         #[cfg(target_os = "macos")]
         if let Some(session) = &local_dev {
             session.configure(&mut command);
