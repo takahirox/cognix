@@ -2,15 +2,47 @@
 import functools
 import os
 import socket
+import threading
 import weakref
 
 _bind = socket.socket.bind
+_dup = socket.socket.dup
 _listen = socket.socket.listen
 _getaddrinfo = socket.getaddrinfo
 _directory = os.path.dirname(__file__)
 _bound = weakref.WeakKeyDictionary()
-_listeners = weakref.WeakSet()
 _loopbacks = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
+
+
+class _Binding:
+    """All dup() copies share one host handoff and one listen state."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.sockets = weakref.WeakSet()
+        self.listening = False
+        self.lock = threading.Lock()
+
+    def attach(self, sock):
+        self.sockets.add(sock)
+        _bound[sock] = self
+
+    def finish(self, *, listen):
+        with self.lock:
+            if self.channel is None:
+                return
+            with self.channel as channel:
+                self.channel = None
+                # EOF releases the host's copy. Wait for it to close before
+                # returning so callers can immediately reuse the port.
+                if listen:
+                    channel.sendall(b"\x01")
+                else:
+                    channel.shutdown(socket.SHUT_WR)
+                reply = channel.recv(1)
+                if reply:
+                    raise OSError(reply[0], os.strerror(reply[0]))
+                self.listening = listen
 
 
 def _loopback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
@@ -29,12 +61,10 @@ def _loopback_bind(sock, address):
             or len(address) < 2 or not isinstance(address[1], int)
             or not 0 <= address[1] <= 65535 or sock.getsockname()[1] != 0):
         return _bind(sock, address)
-    if sock.family == socket.AF_INET and address[0] in ("127.0.0.1", "localhost"):
-        family = 4
-    elif sock.family == socket.AF_INET6 and address[0] in ("::1", "localhost"):
-        family = 6
-    else:
+    ip = _loopbacks.get(sock.family)
+    if ip is None or address[0] not in (ip, ip.encode(), "localhost", b"localhost"):
         return _bind(sock, address)
+    family = 4 if sock.family == socket.AF_INET else 6
     channel = socket.socket(socket.AF_UNIX)
     try:
         channel.connect(os.path.join(_directory, "claim"))
@@ -47,7 +77,7 @@ def _loopback_bind(sock, address):
         try:
             os.dup2(fds[0], sock.fileno(), inheritable=False)
             sock.settimeout(sock.gettimeout())
-            _bound[sock] = channel
+            _Binding(channel).attach(sock)
         finally:
             os.close(fds[0])
     except BaseException:
@@ -55,30 +85,30 @@ def _loopback_bind(sock, address):
         raise
 
 
+def _loopback_dup(sock):
+    duplicate = _dup(sock)
+    binding = _bound.get(sock)
+    if binding is not None:
+        binding.attach(duplicate)
+    return duplicate
+
+
 def _loopback_listen(sock, backlog=socket.SOMAXCONN):
-    channel = _bound.pop(sock, None)
-    if channel is not None:
-        with channel:
-            # Ask the host to listen on the shared socket, then wait for
-            # it to drop its copy before returning control to the caller.
-            channel.sendall(b"\x01")
-            reply = channel.recv(1)
-            if reply:
-                raise OSError(reply[0], os.strerror(reply[0]))
-            _listeners.add(sock)
-    elif sock not in _listeners or sock.fileno() == -1:
+    binding = _bound.get(sock)
+    if binding is not None:
+        binding.finish(listen=True)
+    if binding is None or not binding.listening or sock.fileno() == -1:
         return _listen(sock, backlog)
 
 
 def _release_binding(method, *, connecting=False):
     @functools.wraps(method)
     def release(sock, *args, **kwargs):
-        channel = _bound.pop(sock, None)
-        if channel is not None:
-            # EOF without a listen request releases the host's copy.
-            with channel:
-                channel.shutdown(socket.SHUT_WR)
-                channel.recv(1)
+        binding = _bound.pop(sock, None)
+        if binding is not None:
+            binding.sockets.discard(sock)
+            if connecting or not binding.sockets:
+                binding.finish(listen=False)
         # Direct connect and connect_ex resolve names in C, bypassing getaddrinfo above.
         if connecting and sock.family in _loopbacks and len(args) == 1:
             address = args[0]
@@ -90,6 +120,7 @@ def _release_binding(method, *, connecting=False):
 
 socket.getaddrinfo = _loopback_getaddrinfo
 socket.socket.bind = _loopback_bind
+socket.socket.dup = _loopback_dup
 socket.socket.listen = _loopback_listen
 socket.socket.connect = _release_binding(socket.socket.connect, connecting=True)
 socket.socket.connect_ex = _release_binding(socket.socket.connect_ex, connecting=True)
