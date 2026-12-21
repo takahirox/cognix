@@ -1013,75 +1013,119 @@ async fn recovery_blocks_regrouped_checkpoint_edits_before_approval() {
     }
 }
 
+async fn check_checkpoint_replays(
+    approved: bool,
+    original: &str,
+    checkpoint: &str,
+    retries: &[(&str, &str)],
+    remaining: (&str, &str),
+) {
+    let (root, a) = setup(vec![]);
+    let path = root.path().join("app");
+    fs::write(&path, original).unwrap();
+    let current = if approved { checkpoint } else { original };
+    let replays = retries
+        .iter()
+        .map(|(old, new)| {
+            let mut proposal = update("app", current, old, new);
+            proposal["function"]["arguments"]["changes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"op":"add","path":"sibling","content":"must not run"}));
+            proposal
+        })
+        .collect();
+    let (old, new) = remaining;
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"message":calls(vec![read_source("app")])}),
+        json!({"done":true,"done_reason":"length","message":calls(vec![
+            update("app", original, original, checkpoint), create("tail", "discard")
+        ])}),
+        json!({"done":true,"message":calls(vec![read_source("app")])}),
+        json!({"done":true,"message":calls(replays)}),
+        json!({"done":true,"message":calls(vec![update("app", current, old, new)])}),
+        json!({"done":true,"message":answer("done")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let mut decisions = [approved, true].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        assert!(!preview.contains("sibling"), "replay reached approval");
+        decisions.next().expect("unexpected reapproval")
+    });
+    let report = agent.run("Apply each edit once").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    let events = &report["events"];
+    assert_eq!(
+        events[1]["result"]["status"],
+        if approved { "ok" } else { "denied" }
+    );
+    assert_eq!(
+        events[2]["result"]["sha256"],
+        cognix::runtime::hash(current.as_bytes())
+    );
+    let last = 3 + retries.len();
+    for index in 3..last {
+        assert_eq!(events[index]["result"]["status"], "not_run");
+        assert_eq!(events[index]["result"]["executed"], false);
+        assert_eq!(events[index]["result"]["policy_refusal"], true);
+    }
+    assert!(!root.path().join("sibling").exists());
+    assert_eq!(events[last]["result"]["status"], "ok");
+    assert_eq!(fs::read_to_string(path).unwrap(), current.replace(old, new));
+}
+
+#[tokio::test]
+async fn recovery_blocks_replays_around_unchanged_and_renamed_anchors() {
+    let wrapped = "before(); run(); after();";
+    check_checkpoint_replays(
+        true,
+        "run();",
+        wrapped,
+        &[("run();", wrapped)],
+        ("run();", "work();"),
+    )
+    .await;
+    for approved in [true, false] {
+        check_checkpoint_replays(
+            approved,
+            "start();",
+            "registerX();\nstart();",
+            &[("start();", "registerX();\nrun();")],
+            ("start();", "run();"),
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn recovery_blocks_replays_inside_one_replacement_before_approval() {
+    let anchor = "  start();\n";
+    let original = "  start();\n  end();\n";
+    let first = "  registerX();\n  start();\n  end();\n";
     for approved in [true, false] {
-        let (root, a) = setup(vec![]);
-        let path = root.path().join("app");
-        let anchor = "  start();\n";
-        let original = "  start();\n  end();\n";
-        let first = "  registerX();\n  start();\n  end();\n";
-        fs::write(&path, original).unwrap();
-        let current = if approved { first } else { original };
-        let mut combined = update(
-            "app",
-            current,
-            anchor,
-            "  registerX();\n  registerY();\n  start();\n",
-        );
         // The updated anchor only exists after the checkpoint. In the
         // denied case, the same insertion is bundled with a separate rename.
+        let current = if approved { first } else { original };
         let retry = if approved {
             format!("  registerX();\n{current}")
         } else {
             first.replace("end()", "finish()")
         };
-        let mut full = update("app", current, current, &retry);
-        for proposal in [&mut combined, &mut full] {
-            proposal["function"]["arguments"]["changes"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"op":"add","path":"sibling","content":"must not run"}));
-        }
-        let responses = std::cell::RefCell::new(VecDeque::from([
-            json!({"done":true,"message":calls(vec![read_source("app")])}),
-            json!({"done":true,"done_reason":"length","message":calls(vec![
-                update("app", original, original, first), create("tail", "discard")
-            ])}),
-            json!({"done":true,"message":calls(vec![read_source("app")])}),
-            json!({"done":true,"message":calls(vec![combined, full])}),
-            json!({"done":true,"message":calls(vec![
-                update("app", current, anchor, "  registerY();\n  start();\n")
-            ])}),
-            json!({"done":true,"message":answer("done")}),
-        ]));
-        let server = common::Server::new(move |_, _| {
-            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
-        });
-        let mut agent = Agent::new(ollama(&server), a.runtime);
-        let mut decisions = [approved, true].into_iter();
-        agent.runtime.approve = Box::new(move |_, preview| {
-            assert!(!preview.contains("sibling"), "replay reached approval");
-            decisions.next().expect("unexpected reapproval")
-        });
-        let report = agent.run("Register X and Y").await;
-        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
-        let events = &report["events"];
-        assert_eq!(
-            events[1]["result"]["status"],
-            if approved { "ok" } else { "denied" }
-        );
-        for index in [3, 4] {
-            assert_eq!(events[index]["result"]["status"], "not_run");
-            assert_eq!(events[index]["result"]["executed"], false);
-            assert_eq!(events[index]["result"]["policy_refusal"], true);
-        }
-        assert!(!root.path().join("sibling").exists());
-        assert_eq!(events[5]["result"]["status"], "ok");
-        assert_eq!(
-            fs::read_to_string(path).unwrap(),
-            current.replace(anchor, "  registerY();\n  start();\n")
-        );
+        check_checkpoint_replays(
+            approved,
+            original,
+            first,
+            &[
+                (anchor, "  registerX();\n  registerY();\n  start();\n"),
+                (current, &retry),
+                (anchor, "  registerX();\n  run();\n"),
+            ],
+            (anchor, "  registerY();\n  start();\n"),
+        )
+        .await;
     }
 }
 
