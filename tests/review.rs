@@ -177,6 +177,8 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
     for (path, original) in [
         ("count.ts", "const count = 42;\n"),
         ("count.py", "count = total // 42\n"),
+        ("label.py", "label = f\"count: {42}\"\n"),
+        ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
         ("label.ts", "const label = `count: ${42}`;\n"),
         ("Makefile", "sources = $(wildcard src/*.rs)\n42\n"),
     ] {
@@ -207,6 +209,10 @@ async fn reviewed_multiline_marker_examples_keep_the_exact_source_bytes() {
         (
             "README.md",
             "Never paste this marker:\r\n```text\r\nold\r\n```\r\n",
+        ),
+        (
+            "example.py",
+            "\"\"\"Never paste this marker:\nold\ninto a file.\"\"\"\n",
         ),
     ] {
         let (result, bytes, reviews) = attempt_marker_update(path, original, "old").await;
