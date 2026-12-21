@@ -398,51 +398,151 @@ fn ollama(server: &common::Server) -> cognix::provider::Ollama {
 }
 
 #[tokio::test]
-async fn ollama_discards_entire_cut_off_batch_and_continues_from_completed_write() {
+async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     use common::{Reply, Server};
+    let mut group = create("second", "saved together");
+    group["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"third","content":"complete"}));
+    let interrupted =
+        json!({"done":true,"done_reason":"length","prompt_eval_count":4000,"eval_count":8192});
     let responses = VecDeque::from([
+        interrupted.clone(),
+        interrupted,
         json!({"done":true,"message":calls(vec![create("first", "saved")])}),
-        json!({"done":true,"done_reason":"length","prompt_eval_count":3100,"eval_count":713,
-        "message":calls(vec![
-            create("never", "PRIVATE_PARTIAL"),
-            call("apply_patch",json!("{\"path\":\"unfinished"))
-        ])}),
-        json!({"done":true,"message":calls(vec![create("second", "complete")])}),
+        json!({"done":true,"done_reason":"length","prompt_eval_count":5000,"eval_count":8192,
+        "message":{"role":"assistant","content":"PRIVATE_TEXT","thinking":"PRIVATE_THOUGHT","tool_calls":[
+            group, call("apply_patch",json!("{\"path\":\"PRIVATE_PARTIAL"))
+        ]}}),
+        json!({"done":true,"message":calls(vec![create("fourth", "finished")])}),
         json!({"done":true,"message":answer("finished")}),
+        json!({"done":true,"message":answer("new task")}),
     ]);
     let responses = std::cell::RefCell::new(responses);
     let server = Server::new(move |_, _| Reply::json(responses.borrow_mut().pop_front().unwrap()));
     let (t, a) = setup(vec![]);
-    let mut agent = Agent::new(ollama(&server), a.runtime);
-    let report = agent.run("PRIVATE_TASK").await;
+    let provider = cognix::provider::Ollama::new(
+        "fixture",
+        &server.url,
+        std::time::Duration::from_secs(3),
+        32768,
+    )
+    .unwrap();
+    let mut agent = Agent::new(provider, a.runtime);
+    let mut approvals = ["first", "second", "fourth"].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let expected = approvals.next().expect("repeated approval");
+        assert!(preview.contains(expected));
+        if expected == "second" {
+            assert!(preview.contains("third"));
+        }
+        true
+    });
+    let report = agent
+        .run("PRIVATE_TASK: create first, second, third and fourth")
+        .await;
     assert_eq!(report["status"], "final_answer");
-    assert_eq!(report["steps"], 4);
-    assert_eq!(report["modified_files"], json!(["first", "second"]));
-    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert_eq!(report["steps"], 6);
+    assert_eq!(
+        report["modified_files"],
+        json!(["first", "fourth", "second", "third"])
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        report["events"][1]["arguments"],
+        group["function"]["arguments"]
+    );
     assert_eq!(
         fs::read_to_string(t.path().join("second")).unwrap(),
+        "saved together"
+    );
+    assert_eq!(
+        fs::read_to_string(t.path().join("third")).unwrap(),
         "complete"
     );
-    assert!(!t.path().join("never").exists());
     let diagnostics = report["diagnostics"].to_string();
-    assert!(diagnostics.contains("prompt 3100, generated 713, used 3813, remaining 4379 of 8192"));
-    assert!(!report.to_string().contains("PRIVATE"));
-    let requests = server.requests.lock().unwrap();
-    let messages = &requests[2]["body"]["messages"];
-    assert_eq!(messages.as_array().unwrap().len(), 4);
-    assert!(messages[0]["content"].as_str().unwrap().contains("smaller"));
-    assert_eq!(messages[1]["content"], "PRIVATE_TASK");
-    assert_eq!(
-        messages[2]["tool_calls"][0]["id"],
-        messages[3]["tool_call_id"]
-    );
-    assert!(!messages.to_string().contains("PRIVATE_PARTIAL"));
     assert!(
-        !json!(agent.messages)
-            .to_string()
-            .contains("PRIVATE_PARTIAL")
+        diagnostics.contains("prompt 4000, generated 8192, used 12192, remaining 20576 of 32768")
     );
-    assert_eq!(requests[3]["body"]["messages"][0], agent.messages[0]);
+    assert!(diagnostics.contains("Length stops: 3. Completed changes: 3"));
+    assert!(diagnostics.contains("16384 reserved for output"));
+    assert!(!report.to_string().contains("PRIVATE"));
+    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    let initial = &requests[0]["body"];
+    assert_eq!(initial["options"]["num_predict"], 8192);
+    assert!(
+        initial["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("independently verifiable")
+    );
+    for (i, request) in requests.iter().enumerate().take(6).skip(1) {
+        let system = request["body"]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("only unfinished work"));
+        assert_eq!(system.contains("smallest verifiable"), i >= 2);
+        assert_eq!(request["body"]["options"]["num_predict"], 16384);
+    }
+    let messages = &requests[4]["body"]["messages"];
+    assert_eq!(messages.as_array().unwrap().len(), 6);
+    assert_eq!(
+        messages[4]["tool_calls"][0]["id"],
+        messages[5]["tool_call_id"]
+    );
+    let result: Value = serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["changes"][1]["path"], "third");
+    assert!(!json!(&agent.messages[2..]).to_string().contains("PRIVATE"));
+    assert_eq!(requests[6]["body"]["messages"][0], agent.messages[0]);
+    assert_eq!(requests[6]["body"]["options"]["num_predict"], 8192);
+}
+
+#[tokio::test]
+async fn checkpoint_respects_approval_replay_guards_and_cancel_before_retry() {
+    for cancel in [false, true] {
+        let saved = create("saved", "once");
+        let denied = create("denied", "never");
+        let tail = create("tail", "unconfirmed");
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"done_reason":"length","prompt_eval_count":3000,
+                "message":calls(vec![saved.clone(), denied.clone(), tail])}),
+            json!({"done":true,"message":calls(vec![saved, denied])}),
+            json!({"done":true,"message":answer("finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (t, a) = setup(vec![]);
+        let mut provider = ollama(&server);
+        provider.num_predict = 2500;
+        let mut agent = Agent::new(provider, a.runtime);
+        let mut decisions = [true, false].into_iter();
+        agent.runtime.approve =
+            Box::new(move |_, _| decisions.next().expect("unexpected approval"));
+        let token = agent.cancellation();
+        agent.activity = Box::new(move |line| {
+            if cancel && line.contains("retry 1/2") {
+                token.cancel();
+            }
+        });
+        let report = agent.run("Create files").await;
+        assert_eq!(report["events"][0]["result"]["status"], "ok");
+        assert_eq!(report["events"][1]["result"]["status"], "denied");
+        assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "once");
+        assert!(!t.path().join("denied").exists());
+        assert!(!t.path().join("tail").exists());
+        let requests = server.requests.lock().unwrap();
+        if cancel {
+            assert_eq!(report["status"], "canceled");
+            assert_eq!(requests.len(), 1);
+        } else {
+            assert_eq!(report["status"], "final_answer");
+            assert_eq!(requests[1]["body"]["options"]["num_predict"], 2500);
+            assert_eq!(report["events"][2]["result"]["status"], "not_run");
+            assert_eq!(report["events"][3]["result"]["status"], "not_run");
+        }
+    }
 }
 
 #[tokio::test]
@@ -1563,18 +1663,13 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 }
 
 #[tokio::test]
-async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
-    // The instruction alone adds either 45 or 105 tokens. Once removed,
-    // only the shorter reply and its tool result fit alongside the 5860-token prefix.
-    for (retry_prompt, generated, expected, requests) in [
-        (5905, 95, "context_limit", 2),
-        (5965, 95, "context_limit", 2),
-        (5965, 65, "final_answer", 3),
-    ] {
+async fn recovery_instruction_is_charged_until_the_next_task() {
+    // The instruction alone adds either 45 or 105 measured tokens.
+    for retry_prompt in [5905, 5965] {
         let responses = std::cell::RefCell::new(VecDeque::from([
             json!({"done":true,"done_reason":"length","prompt_eval_count":5860}),
-            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
-                "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":65,
+                "message":answer("finished")}),
             json!({"done":true,"message":answer("finished")}),
         ]));
         let server = common::Server::new(move |_, _| {
@@ -1582,10 +1677,22 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
         });
         let (_t, a) = setup(vec![]);
         let mut agent = Agent::new(ollama(&server), a.runtime);
-        let report = agent.run("Create saved").await;
-        assert_eq!(report["modified_files"], json!(["saved"]));
-        assert_eq!(report["status"], expected, "{}", report["diagnostics"]);
-        assert_eq!(server.requests.lock().unwrap().len(), requests);
+        assert_eq!(agent.run("Start").await["status"], "final_answer");
+        let report = agent.run("Continue").await;
+        assert_eq!(report["status"], "final_answer");
+        let added = agent.messages[3].to_string().len().div_ceil(3) + 8;
+        assert!(
+            report["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("usage {} tokens", 5860 + 65 + 8 + added))
+        );
+        let requests = server.requests.lock().unwrap();
+        let retry = &requests[1]["body"];
+        let extra = retry["messages"][0].to_string().len().div_ceil(3)
+            - agent.messages[0].to_string().len().div_ceil(3);
+        assert_eq!(retry["options"]["num_predict"], 8192 - 5860 - extra);
+        assert_eq!(requests[2]["body"]["messages"][0], agent.messages[0]);
     }
 }
 
@@ -1593,7 +1700,7 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
 async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "done":true,"done_reason":"length","prompt_eval_count":5100,"eval_count":12
+            "done":true,"done_reason":"length","prompt_eval_count":6100,"eval_count":12
         }))
     });
     let (_t, a) = setup(vec![]);
@@ -1606,7 +1713,7 @@ async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() 
     let error = report["error"].as_str().unwrap();
     assert!(
         error.contains("Local context limit")
-            && error.contains("3072 reserved")
+            && error.contains("2048 reserved")
             && error.contains("0 remaining")
     );
     assert!(!report.to_string().contains("PRIVATE_TASK"));
@@ -1644,7 +1751,7 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
 async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no")])
+            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no"),create("tail","no")])
         }))
     });
     let (_t, a) = setup(vec![]);
