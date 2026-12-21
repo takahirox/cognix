@@ -65,12 +65,19 @@ added, deleted, replaced or moved unchanged. An update still needs an existing
 unique anchor. A `replace` change takes exactly `op`, `path`, `sha256` and
 `content`. It can fill or empty a file and rejects byte-identical results.
 
-Before review, the parser rejects internal history or preview omission markers
-on their own lines in `content` and `new_text`, ignoring surrounding whitespace.
-The planner also rejects updates that assemble a marker line across an edit
-boundary or leave only a marker. Quoted strings, inline examples, comments and `old_text` used to
-repair damaged source remain valid. On rejection, retrieve current bytes with
-`read_patch_source` or recover missing text from an original copy.
+Before review, Cognix rejects new unquoted history or preview omission markers,
+even inside expressions. The parser checks the full `content` of adds and
+replacements. For updates the planner checks the assembled result, so it catches
+markers formed across edit boundaries and allows `new_text` inside an existing
+quoted string or comment. The check uses common delimiters across file types.
+It recognizes single quotes, double quotes and backticks paired on one line,
+line comments such as `//` and `# `, and block comments such as `/* … */` and
+`<!-- … -->`. Use quotes or backticks for inline examples.
+
+An update may leave a pre-existing marker unchanged alongside other text or
+match it with `old_text` to repair the file. It cannot leave just the marker.
+On rejection, use `read_patch_source` to retrieve the current bytes or recover
+missing text from an original copy.
 
 ## Filesystem inspection and assumptions
 

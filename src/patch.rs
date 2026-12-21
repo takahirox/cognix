@@ -260,18 +260,57 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     Ok(())
 }
 
-// Only complete lines distinguish placeholders from quoted literals or comments.
-fn marker_ranges(text: &str) -> impl Iterator<Item = Range<usize>> {
-    let mut offset = 0;
-    text.split_inclusive(['\r', '\n']).filter_map(move |line| {
-        let start = offset;
-        offset += line.len();
-        let marker = line.trim();
-        if marker != PREVIEW_GAP && !crate::context::OMISSION_MARKERS.contains(&marker) {
-            return None;
+// Only skip a quoted example if its closing quote exists on this line.
+fn after_quote(text: &str, quote: char) -> &str {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c == quote => return chars.as_str(),
+            '\r' | '\n' => break,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
         }
-        let start = start + (line.len() - line.trim_start().len());
-        Some(start..start + marker.len())
+    }
+    text
+}
+
+// Inspect the assembled source so the surrounding quotes or comment can come
+// from unchanged bytes. Keep byte offsets for the unchanged-span check below.
+fn marker_ranges(text: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        while let Some(ch) = rest.chars().next() {
+            let start = text.len() - rest.len();
+            let token = rest;
+            rest = &rest[ch.len_utf8()..];
+            if ch == '[' {
+                if let Some(marker) = crate::context::OMISSION_MARKERS
+                    .iter()
+                    .copied()
+                    .chain([PREVIEW_GAP])
+                    .find(|marker| token.starts_with(marker))
+                {
+                    return Some(start..start + marker.len());
+                }
+            } else if ch == '\\' && rest.starts_with(['\\', '"', '\'', '`']) {
+                // An escaped quote cannot start another scan for a closing quote.
+                rest = &rest[1..];
+            } else if matches!(ch, '"' | '\'' | '`') {
+                rest = after_quote(rest, ch);
+            } else if token.starts_with("//")
+                || token.starts_with("-- ")
+                || (ch == '#' && (start == 0 || text[..start].ends_with(char::is_whitespace)))
+            {
+                rest = rest.split_once(['\r', '\n']).map_or("", |(_, tail)| tail);
+            } else if let Some(comment) = token.strip_prefix("/*") {
+                rest = comment.split_once("*/").map_or("", |(_, tail)| tail);
+            } else if let Some(comment) = token.strip_prefix("<!--") {
+                rest = comment.split_once("-->").map_or("", |(_, tail)| tail);
+            }
+        }
+        None
     })
 }
 
@@ -285,7 +324,7 @@ fn validate_publication(
     let trimmed = text.trim();
     for marker in marker_ranges(text) {
         // An existing marker may survive unrelated edits only if its bytes came
-        // from a single unchanged span and it was already standalone there.
+        // from a single unchanged span and it was already exposed there.
         let retained = unchanged.iter().any(|(output, source)| {
             if output.start > marker.start || output.end < marker.end {
                 return false;

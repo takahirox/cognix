@@ -422,6 +422,24 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
 }
 
 #[test]
+fn marker_checks_resume_after_literals_and_comments() {
+    let marker = "[... omitted ...]";
+    let examples = format!(
+        r##"label = "escaped \" {marker}" # {marker}
+<!-- {marker} -->
+/* {marker} */ log('{marker}', `{marker}`);
+let raw = r#"{marker}"#;"##
+    );
+    validate_publication(&examples, "", &[], "file").unwrap();
+    let before = format!("{examples} const count = [... gap ...];");
+    let edits = serde_json::from_value::<Vec<Edit>>(json!([edit("gap", "omitted")])).unwrap();
+    assert_eq!(
+        edited(&before, &edits, "file").unwrap_err().reason,
+        Reason::Text
+    );
+}
+
+#[test]
 fn marker_lines_can_shift_but_removing_a_comment_prefix_exposes_a_new_one() {
     let original = "start\r\n  [... omitted ...] \r\n// [... omitted ...]\n";
     let apply = |edits: Value| {
@@ -2187,6 +2205,7 @@ mod execution {
         for (operation, save_at) in [
             ("update", "before_exchange"),
             ("replace", "before_exchange"),
+            ("replace", "after_exchange_check"),
             ("delete", "before_displace"),
             ("move", "before_displace"),
             ("move", "after_displace_check"),
@@ -2248,6 +2267,12 @@ mod execution {
             } else {
                 let moving = operation == "move";
                 assert_eq!(result["executed"], moving);
+                if !moving {
+                    assert_eq!(result["status"], "failed");
+                    assert_eq!(change["executed"], false);
+                    assert!(change["after_sha256"].is_null());
+                    assert_eq!(r.events.last().unwrap()["result"], result);
+                }
                 assert_eq!(
                     change["committed_substeps"],
                     if moving {
