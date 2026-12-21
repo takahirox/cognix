@@ -459,9 +459,30 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             &digest,
             &format!("count = total // 2  # never use {marker}")
         ),
+        add(
+            "example.py",
+            "help = rf'''{{[... omitted ...]}}\n{value} example: [... omitted ...]'''",
+        ),
+        add(
+            "example.js",
+            r"const example = /[... omitted ...]/; /* [... omitted ...] */"
+        ),
     ]));
     for change in [
         add("src/count.py", &format!("count = total // {marker}")),
+        add(
+            "label.py",
+            "label = Fr'''count:\n{value:#x} {f'{[... omitted ...]}'}'''",
+        ),
+        add("help.py", "'''example\ntext'''\ncount = [... omitted ...]"),
+        add(
+            "count.js",
+            "const count = total.default / [... omitted ...] / scale;",
+        ),
+        add(
+            "pattern.js",
+            r"if (ready()) /a\/[//]/.test(input); const count = [... omitted ...];",
+        ),
         replace(
             "build/Makefile",
             &digest,
