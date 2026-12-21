@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -412,6 +413,9 @@ pub(crate) struct PreparedCommand {
     metadata: fs::Metadata,
     root: PathBuf,
     policy: ExecutionPolicy,
+    // The worker creates the directory after approval. Share its exact path
+    // with task history without adding host paths to model-visible results.
+    pub(crate) scratch: Arc<OnceLock<PathBuf>>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -457,6 +461,7 @@ impl PreparedCommand {
             metadata,
             root: root.to_owned(),
             policy,
+            scratch: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -1405,6 +1410,7 @@ fn capture(
                 .args(&wrapped[1..]);
         }
         sandbox_environment(&mut command, &scratch)?;
+        let _ = prepared.scratch.set(scratch);
         #[cfg(target_os = "macos")]
         if let Some(proxy) = &prepared.proxy {
             proxy.configure(&mut command);

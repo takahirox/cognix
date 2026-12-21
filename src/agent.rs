@@ -287,11 +287,7 @@ impl<P: Provider> Agent<P> {
             if stopped {
                 return Ok("Stopped on denial as requested.".into());
             }
-            progress.observe(
-                &self.runtime.events,
-                batch_start,
-                self.runtime.approval_mode,
-            )?;
+            progress.observe(&self.runtime, batch_start)?;
         }
     }
     pub fn cancellation(&self) -> Cancellation {
