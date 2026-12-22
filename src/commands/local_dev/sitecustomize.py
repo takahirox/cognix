@@ -13,15 +13,16 @@ _gethostbyname = socket.gethostbyname
 _directory = os.path.dirname(__file__)
 _bound = weakref.WeakKeyDictionary()
 _loopbacks = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
+_TCP_CONNECTION_INFO = getattr(socket, "TCP_CONNECTION_INFO", 0x106)
+_TCPS_LISTEN = b"\x01"
 
 
 class _Binding:
-    """All dup() copies share one host handoff and one listen state."""
+    """All dup() copies share one pending host handoff."""
 
     def __init__(self, channel):
         self.channel = channel
         self.sockets = weakref.WeakSet()
-        self.listening = False
         self.lock = threading.Lock()
 
     def attach(self, sock):
@@ -43,7 +44,6 @@ class _Binding:
                 reply = channel.recv(1)
                 if reply:
                     raise OSError(reply[0], os.strerror(reply[0]))
-                self.listening = listen
 
 
 def _loopback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
@@ -100,11 +100,24 @@ def _loopback_dup(sock):
     return duplicate
 
 
+def _is_loopback_listener(sock):
+    # fromfd() and socket(fileno=...) can wrap a listener without sharing
+    # its Python binding. Darwin exposes tcpi_state in the first byte of
+    # TCP_CONNECTION_INFO and does not support getsockopt(SO_ACCEPTCONN).
+    if sock.family not in _loopbacks or sock.type != socket.SOCK_STREAM:
+        return False
+    try:
+        return (sock.getsockname()[0] == _loopbacks[sock.family]
+                and sock.getsockopt(socket.IPPROTO_TCP, _TCP_CONNECTION_INFO, 1) == _TCPS_LISTEN)
+    except OSError:
+        return False
+
+
 def _loopback_listen(sock, backlog=socket.SOMAXCONN):
     binding = _bound.get(sock)
     if binding is not None:
         binding.finish(listen=True)
-    if binding is None or not binding.listening or sock.fileno() == -1:
+    if not _is_loopback_listener(sock):
         return _listen(sock, backlog)
 
 
