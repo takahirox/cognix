@@ -249,6 +249,8 @@ import dns from 'node:dns';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 const port = Number(process.argv[1]);
+assert.deepEqual(await dns.promises.lookup('localhost', {all: true}),
+                 [{address: '::1', family: 6}, {address: '127.0.0.1', family: 4}]);
 const servers = ['127.0.0.1', 'localhost'].map(host =>
     http.createServer((req, res) => res.end(req.socket.remoteAddress)).listen(port, host));
 await Promise.all(servers.map(server => once(server, 'listening')));
@@ -288,17 +290,21 @@ for (const server of servers) server.close();
             "-e",
             r#"
 import http from 'node:http';
+import dns from 'node:dns';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {createConnection} from 'node:net';
 const [fixed, implicit, tcp, excluded] = process.argv.slice(1).map(Number);
-for (const host of ['127.0.0.1', '::1']) {
+await assert.rejects(dns.promises.lookup('localhost.invalid'), {code: 'ENOTFOUND'});
+for (const [family, expected] of [[4, '127.0.0.1'], [6, '::1']]) {
+    const {address: host, family: resolved} = await dns.promises.lookup('localhost', {family});
+    assert.equal(resolved, family);
+    assert.equal(host, expected);
     const server = http.createServer(({socket}, res) => {
         res.end(JSON.stringify([socket.remoteAddress, socket.remotePort]));
     }).listen(0, host);
     await once(server, 'listening');
     const options = {host, port: server.address().port, agent: false};
-    const family = host === '::1' ? 6 : 4;
     const client = createConnection({host: 'localhost', family, port: options.port, localPort: tcp});
     await once(client, 'connect');
     assert.equal(client.localAddress, host);
@@ -350,16 +356,25 @@ for (const host of ['127.0.0.1', '::1']) {
 from app import HTTPServer, Handler
 from http.client import HTTPConnection
 from threading import Thread
+import socket
+try:
+    socket.gethostbyname('localhost.invalid')
+except socket.gaierror:
+    pass
+else:
+    raise AssertionError('unexpected non-localhost resolution')
+ip = socket.gethostbyname('localhost')
+assert ip == '127.0.0.1' == socket.gethostbyname(b'localhost')
 with HTTPServer(('localhost', 0), Handler) as first:
     port = 0
     for _ in range(3):
-        with HTTPServer(('127.0.0.1', port), Handler) as second:
+        with HTTPServer((ip, port), Handler) as second:
             port = second.server_port
             assert port and port != first.server_port
             for server in (first, second):
                 worker = Thread(target=server.handle_request, daemon=True)
                 worker.start()
-                host = 'localhost' if server is first else '127.0.0.1'
+                host = 'localhost' if server is first else ip
                 client = HTTPConnection(host, server.server_port, timeout=2,
                                         source_address=('127.0.0.1', 0))
                 client.request('GET', '/ready')

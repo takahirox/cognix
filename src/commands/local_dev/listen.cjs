@@ -7,6 +7,7 @@ const { getSystemErrorName } = require('node:util');
 const { TCP, constants } = process.binding('tcp_wrap');
 const listen = Server.prototype.listen;
 const lookup = dns.lookup;
+const lookupPromise = dns.promises.lookup;
 
 // Use the same order for localhost listeners and clients. Both values of
 // the legacy verbatim option put IPv4 first for our local address list.
@@ -15,16 +16,30 @@ function localhostFamily(options) {
     return (options?.order ?? dns.getDefaultResultOrder()) === 'ipv6first' ? 6 : 4;
 }
 
-dns.lookup = function (host, options, callback) {
-    if (host !== 'localhost') return lookup.apply(this, arguments);
+// Let Node handle numeric addresses unless the caller needs both families.
+function localhostTarget(options) {
     const family = typeof options === 'number' ? options : options?.family;
     const preferred = family || localhostFamily(options);
     if (!family && options?.all) {
         const addresses = [{address: '127.0.0.1', family: 4}, {address: '::1', family: 6}];
         if (preferred === 6) addresses.reverse();
-        return process.nextTick(callback, null, addresses);
+        return addresses;
     }
-    return lookup(preferred === 6 || preferred === 'IPv6' ? '::1' : '127.0.0.1', options, callback);
+    return preferred === 6 || preferred === 'IPv6' ? '::1' : '127.0.0.1';
+}
+
+dns.lookup = function (host, options, callback) {
+    if (host !== 'localhost') return lookup.apply(this, arguments);
+    const target = localhostTarget(options);
+    if (Array.isArray(target)) return process.nextTick(callback, null, target);
+    return lookup(target, options, callback);
+};
+
+dns.promises.lookup = function (host, options) {
+    if (host !== 'localhost') return lookupPromise.apply(this, arguments);
+    const target = localhostTarget(options);
+    if (Array.isArray(target)) return Promise.resolve(target);
+    return lookupPromise(target, options);
 };
 
 // Node fills in a wildcard for a missing localAddress after resolving the
