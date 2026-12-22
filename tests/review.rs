@@ -303,6 +303,18 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("label.py", "label = f\"count: {42}\"\n"),
         ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
         (
+            "import.js",
+            "import 'node:fs'\n/[/*]/.test(name)\nconst count = 42;\n",
+        ),
+        (
+            "named.ts",
+            "import {name} from './names'\n/[/*]/.test(name)\nconst count = 42;\n",
+        ),
+        (
+            "interface.ts",
+            "interface Item { name: string }\n/[/*]/.test(name)\nconst count = 42;\n",
+        ),
+        (
             "spread.js",
             "const parts = [.../[/*]/.exec(input)];\nconst count = 42;\n",
         ),
@@ -333,6 +345,11 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("title.css", "h1 { color: #fff; width: 42px; }\n"),
         ("count.sh", "echo \"$((1 + (42)))\"\n"),
         ("array.sh", "echo \"${items[42]}\"\n"),
+        ("offset.bash", "echo \"${v:42:1}\"\n"),
+        ("length.bash", "echo \"${items[0]:1:42}\"\n"),
+        ("after.sh", "cat <<'EOF'\nexample\nEOF\necho 42\n"),
+        ("before.sh", "cat <<'EOF' && echo 42\nexample\nEOF\n"),
+        ("continued.sh", "cat <<'EOF' && \\\necho 42\nexample\nEOF\n"),
         ("command.sh", "echo \"$(expr 42 + 1)\"\n"),
         ("backticks.sh", "echo \"`expr 42 + 1`\"\n"),
         ("counts.cpp", "int counts[] = {1'000, 42, 2'000};\n"),
@@ -374,6 +391,11 @@ async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
         ("array.sh", "echo \"${items[0]} example: old\"\n"),
         ("key.sh", "echo \"${items['old']}\"\n"),
         ("escaped.sh", "echo \"\\${items[old]}\"\n"),
+        ("default.bash", "echo \"${v:-old}\"\n"),
+        ("offset.bash", "echo \"${v:2:1} old\"\n"),
+        ("example.md", "Don't paste 'old' into source.\n"),
+        ("example.sh", "cat <<'EOF' # literal example\nold\nEOF\n"),
+        ("tabs.bash", "cat <<-\"HELP\"\n\told\n\tHELP\n"),
         ("help.toml", "help = \"\"\"Example:\nold\n\"\"\"\n"),
         ("literal.toml", "help = '''Example:\nold\npath\\'''\n"),
         (

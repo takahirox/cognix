@@ -180,6 +180,48 @@ impl PatchSource {
     }
 }
 
+// A racing editor save may exceed the patch input limit. Pin its inode for
+// restoration without loading its contents or treating it as approved source.
+enum DisplacedFile {
+    Source(PatchSource),
+    Oversized {
+        _file: File,
+        state: patch::Fingerprint,
+    },
+}
+
+impl DisplacedFile {
+    fn open(parent: &File, name: &str) -> Result<Self, PrepareError> {
+        let (file, info) = Runtime::open_regular(parent, name)?;
+        if info.len() > patch::FILE_BYTES as u64 {
+            return Ok(Self::Oversized {
+                _file: file,
+                state: patch::Fingerprint::new(&info),
+            });
+        }
+        Runtime::read_source(file, info).map(Self::Source)
+    }
+
+    fn matches_entry(&self, parent: &File, name: &str, renamed: bool) -> bool {
+        match self {
+            Self::Source(source) if renamed => source.matches_renamed_entry(parent, name),
+            Self::Source(source) => {
+                Runtime::read(parent, name).is_ok_and(|entry| entry.matches(source))
+            }
+            Self::Oversized { state, .. } => {
+                Runtime::open_regular(parent, name).is_ok_and(|(_, info)| {
+                    let current = patch::Fingerprint::new(&info);
+                    if renamed {
+                        current.matches_after_rename(state)
+                    } else {
+                        current == *state
+                    }
+                })
+            }
+        }
+    }
+}
+
 enum PreparedAction {
     Batch(Box<patch::PatchPlan>),
     ReadSource(String),
@@ -608,7 +650,7 @@ impl Runtime {
         }
         Ok(fd)
     }
-    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
+    fn open_regular(parent: &File, name: &str) -> Result<(File, Metadata), PrepareError> {
         let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let info = file.metadata().map_err(err)?;
         if !info.is_file() || info.nlink() != 1 {
@@ -616,6 +658,13 @@ impl Runtime {
                 "Only regular files with one hard link are supported".into(),
             ));
         }
+        Ok((file, info))
+    }
+    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
+        let (file, info) = Self::open_regular(parent, name)?;
+        Self::read_source(file, info)
+    }
+    fn read_source(file: File, info: Metadata) -> Result<PatchSource, PrepareError> {
         if info.len() > patch::FILE_BYTES as u64 {
             return Err("File exceeds 64 KiB".into());
         }
@@ -755,7 +804,7 @@ impl Runtime {
         })?;
         // Pin what the syscall actually displaced. An editor may have saved
         // between the last check and the exchange, even on the same inode.
-        let displaced = Self::read(temporary.parent, staging);
+        let displaced = DisplacedFile::open(temporary.parent, staging);
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange");
@@ -764,12 +813,17 @@ impl Runtime {
             temporary.preserve = true;
             return Ok(PatchPublication::RecoveryRequired);
         };
-        let approved_source = displaced.bytes == before.bytes
-            && patch::Fingerprint::new(&displaced.info)
-                .matches_after_rename(&patch::Fingerprint::new(&before.info))
-            && metadata_matches(&displaced);
+        let approved_source = match &displaced {
+            DisplacedFile::Source(source) => {
+                source.bytes == before.bytes
+                    && patch::Fingerprint::new(&source.info)
+                        .matches_after_rename(&patch::Fingerprint::new(&before.info))
+                    && metadata_matches(source)
+            }
+            DisplacedFile::Oversized { .. } => false,
+        };
         if !staged.matches_renamed_entry(temporary.parent, target_name)
-            || !Self::read(temporary.parent, staging).is_ok_and(|entry| entry.matches(&displaced))
+            || !displaced.matches_entry(temporary.parent, staging, false)
             || !self.patch_parent_unchanged(path, temporary.parent)
         {
             // A further change on either side makes reversal and cleanup unsafe.
@@ -777,16 +831,18 @@ impl Runtime {
             return Ok(PatchPublication::RecoveryRequired);
         }
         if approved_source {
-            // Cleanup now owns the verified original instead of the published file.
-            temporary.file = displaced.file;
-            return Ok(PatchPublication::Applied);
+            if let DisplacedFile::Source(source) = displaced {
+                // Cleanup now owns the verified original instead of the published file.
+                temporary.file = source.file;
+                return Ok(PatchPublication::Applied);
+            }
         }
 
         // Restore the editor's version, then verify both names before allowing
         // cleanup to remove only the rejected patch.
         if temporary.exchange(target).is_ok()
             && staged.matches_renamed_entry(temporary.parent, staging)
-            && displaced.matches_renamed_entry(temporary.parent, target_name)
+            && displaced.matches_entry(temporary.parent, target_name, true)
             && self.patch_parent_unchanged(path, temporary.parent)
         {
             return Err(STALE_PATCH.into());
