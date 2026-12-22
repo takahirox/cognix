@@ -392,8 +392,183 @@ async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_r
     );
 }
 
+fn assert_review_failed(result: &Value, reason: &str) {
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["executed"], false);
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("Automatic approval review failed") && error.contains(reason),
+        "{error}"
+    );
+    let audit = &result["automatic_review"];
+    assert!(audit.get("decision").is_none());
+    assert!(audit["failure"].as_str().unwrap().contains(reason));
+    assert_eq!(audit["action_sha256"].as_str().unwrap().len(), 64);
+}
+
+fn add_file() -> Value {
+    call(
+        "apply_patch",
+        json!({"version":2,"changes":[{"op":"add","path":"new","content":"content"}]}),
+    )
+}
+
 #[tokio::test]
-async fn uncertain_invalid_and_timed_out_verdicts_require_confirmation() {
+async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
+    let root = tempfile::tempdir().unwrap();
+    let first = std::cell::Cell::new(true);
+    let server = Server::new(move |_, _| {
+        if first.replace(false) {
+            Reply {
+                status: 429,
+                body: "Too many requests".into(),
+                delay: Duration::ZERO,
+            }
+        } else {
+            response(ALLOW)
+        }
+    });
+    let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+    setup_review(&mut agent, &server, Duration::from_secs(3));
+    let report = agent.run("Create new").await;
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(
+        report["events"][0]["result"]["automatic_review"]["decision"],
+        "allow"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path().join("new")).unwrap(),
+        "content"
+    );
+}
+
+#[tokio::test]
+async fn reviewer_recovers_from_a_dropped_response_and_http_408() {
+    use std::{io::Write, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        common::read_request(&mut stream).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            .unwrap();
+        drop(stream);
+        let timeout = std::cell::Cell::new(true);
+        Server::listen(listener, move |_, _| {
+            if timeout.replace(false) {
+                Reply {
+                    status: 408,
+                    body: String::new(),
+                    delay: Duration::ZERO,
+                }
+            } else {
+                response(ALLOW)
+            }
+        })
+    });
+    let reviewer =
+        Reviewer::new(Ollama::new("reviewer:local", &url, Duration::from_secs(3), 8192).unwrap());
+    let verdict = reviewer
+        .review(&json!({}), &Cancellation::default())
+        .await
+        .unwrap();
+    assert_eq!(verdict.decision, cognix::review::Decision::Allow);
+    assert_eq!(worker.join().unwrap().requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reviewer_backoff_uses_one_deadline_across_failures() {
+    let first = std::cell::Cell::new(true);
+    let server = Server::new(move |_, _| {
+        if first.replace(false) {
+            Reply::json(json!({"error":"model overloaded"}))
+        } else {
+            Reply {
+                status: 503,
+                body: String::new(),
+                delay: Duration::ZERO,
+            }
+        }
+    });
+    // Either delay fits by itself, but their sum exceeds the review budget.
+    let reviewer = Reviewer::new(
+        Ollama::new(
+            "reviewer:local",
+            &server.url,
+            Duration::from_millis(280),
+            8192,
+        )
+        .unwrap(),
+    );
+    let error = reviewer
+        .review(&json!({}), &Cancellation::default())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("HTTP 503"), "{error}");
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
+    for error in [
+        json!({"code":"usage_limit_reached","message":"private evidence"}),
+        json!("You have exhausted your quota"),
+        json!({"code":"insufficient_credits"}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, _| Reply {
+            status: 429,
+            ..Reply::json(json!({"error":error}))
+        });
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+        setup_review(&mut agent, &server, Duration::from_secs(3));
+        let report = agent.run("Create new").await;
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(report["status"], "limit_reached");
+        let result = &report["events"][0]["result"];
+        assert_eq!(result["status"], "limit_reached");
+        assert_eq!(result["executed"], false);
+        assert!(result["automatic_review"].get("decision").is_none());
+        assert!(
+            result["automatic_review"]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("usage or spend limit")
+        );
+        assert!(!report.to_string().contains("private evidence"));
+        assert!(!root.path().join("new").exists());
+    }
+}
+
+#[tokio::test]
+async fn terminal_review_errors_are_not_retried_or_recorded_as_refusals() {
+    for (status, code, reason) in [
+        (401, "unauthorized", "authentication"),
+        (400, "invalid_request_error", "request rejected"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, _| {
+            let mut reply =
+                Reply::json(json!({"error":{"code":code,"message":"private evidence"}}));
+            reply.status = status;
+            reply
+        });
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+        setup_review(&mut agent, &server, Duration::from_secs(3));
+        let report = agent.run("Create new").await;
+        let result = &report["events"][0]["result"];
+        assert_review_failed(result, reason);
+        assert!(!report.to_string().contains("private evidence"));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(!root.path().join("new").exists());
+    }
+}
+
+#[tokio::test]
+async fn only_an_explicit_ask_user_verdict_requests_confirmation() {
     for (content, timeout) in [
         (r#"{"decision":"ask_user","reason":"Ambiguous"}"#, false),
         (
@@ -415,33 +590,34 @@ async fn uncertain_invalid_and_timed_out_verdicts_require_confirmation() {
             }
             reply
         });
-        let mut agent = task(
-            root.path(),
-            vec![propose(vec![call(
-                "apply_patch",
-                json!({"version":2,"changes":[{"op":"add","path":"new","content":"content"}]}),
-            )])],
-        );
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
         setup_review(
             &mut agent,
             &server,
             Duration::from_millis(if timeout { 40 } else { 1500 }),
         );
-        let manual_allow = content.contains("Duplicate");
+        let ask = content.contains("ask_user");
         agent.runtime.approve = Box::new(move |kind, preview| {
+            assert!(ask);
             assert_eq!(kind, "patch");
             assert!(preview.contains("+content"));
             assert!(preview.contains("Automatic review needs confirmation"));
-            manual_allow
+            true
         });
         let report = agent.run("Create new with content").await;
         let result = &report["events"][0]["result"];
-        assert_eq!(
-            result["automatic_review"]["decision"], "ask_user",
-            "{result}"
-        );
-        assert_eq!(result["executed"], manual_allow, "{result}");
-        assert_eq!(root.path().join("new").exists(), manual_allow);
+        if ask {
+            assert_eq!(result["automatic_review"]["decision"], "ask_user");
+        } else {
+            let reason = if timeout {
+                "timed out"
+            } else {
+                "Invalid structured reviewer verdict"
+            };
+            assert_review_failed(result, reason);
+        }
+        assert_eq!(result["executed"], ask, "{result}");
+        assert_eq!(root.path().join("new").exists(), ask);
     }
 }
 
@@ -453,22 +629,13 @@ async fn unsuccessful_completion_cannot_authorize_a_valid_allow() {
             Reply::json(json!({"done":true,"done_reason":reason,
                 "message":{"role":"assistant","content":ALLOW}}))
         });
-        let mut agent = task(
-            root.path(),
-            vec![propose(vec![call(
-                "apply_patch",
-                json!({"version":2,"changes":[{"op":"add","path":"new","content":"content"}]}),
-            )])],
-        );
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
         setup_review(&mut agent, &server, Duration::from_secs(3));
-        agent.runtime.approve = Box::new(|_, preview| {
-            assert!(preview.contains("Invalid structured reviewer verdict"));
-            false
-        });
         let report = agent.run("Create a file").await;
-        let result = &report["events"][0]["result"];
-        assert_eq!(result["automatic_review"]["decision"], "ask_user");
-        assert_eq!(result["executed"], false);
+        assert_review_failed(
+            &report["events"][0]["result"],
+            "Invalid structured reviewer verdict",
+        );
         assert!(!root.path().join("new").exists());
     }
 }
@@ -1016,6 +1183,44 @@ async fn running_build_can_request_a_scoped_get_in_manual_and_auto_modes() {
         assert!(unrelated.requests.lock().unwrap().is_empty());
     }
     assert_eq!(allowed.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_broker_review_leaves_the_same_get_available_within_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = Server::new(|_, _| Reply::json(json!("ok")));
+    let first = std::cell::Cell::new(true);
+    let reviewer = Server::new(move |_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let scope =
+            &evidence["prepared_action"]["effective_policy"]["additional_network_permission"];
+        if scope["url"].is_string() && first.replace(false) {
+            return Reply {
+                status: 401,
+                body: String::new(),
+                delay: Duration::ZERO,
+            };
+        }
+        response(ALLOW)
+    });
+    let script = r#"
+        get() { /usr/bin/curl -s -o /dev/null -w '%{http_code}' --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/; }
+        get "$1"
+        get "$1"
+    "#;
+    let args =
+        json!({"argv":["sh","-c",script,"get",format!("{}/file",destination.url)],"http_get":true});
+    let mut agent = task(root.path(), vec![propose(vec![call("run_command", args)])]);
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Fetch the file. Stop on denial.").await;
+    let result = &report["checks"][0]["result"];
+    assert_eq!(result["output"], "503200", "{result}");
+    assert_review_failed(&result["network_requests"][0], "HTTP 401");
+    assert_eq!(result["network_requests"][1]["status"], "completed");
+    assert_eq!(destination.requests.lock().unwrap().len(), 1);
+    assert!(cognix::terminal::render(&report).contains("Automatic approval review failed"));
 }
 
 #[cfg(target_os = "macos")]

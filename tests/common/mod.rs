@@ -104,7 +104,7 @@ impl Drop for Server {
         self.worker.take().unwrap().join().unwrap();
     }
 }
-fn read_request(stream: &mut TcpStream) -> Option<(String, Value)> {
+pub fn read_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let end;

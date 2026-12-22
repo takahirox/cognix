@@ -187,7 +187,7 @@ impl KnownAddresses {
     }
 }
 
-pub(crate) type Decision = Result<(), &'static str>;
+pub(crate) type Decision = Result<(), Failure>;
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Transport {
@@ -213,6 +213,11 @@ const PRIVATE: &str =
     "Only public destinations are supported. Use a host local-development rule for loopback.";
 pub(crate) const BLOCKED: &str =
     "Destination explicitly denied or conflicts with a prior refusal (tunnels hide URL paths)";
+pub(crate) const REFUSED: Failure = (StatusCode::FORBIDDEN, BLOCKED);
+pub(crate) const REVIEW_FAILED: Failure = (
+    StatusCode::SERVICE_UNAVAILABLE,
+    "Automatic approval review failed",
+);
 const UPSTREAM: Failure = (StatusCode::BAD_GATEWAY, "Upstream connection failed");
 const EXCHANGE: Failure = (StatusCode::BAD_GATEWAY, "Upstream HTTP exchange failed");
 const STOPPED: Failure = (StatusCode::SERVICE_UNAVAILABLE, "Command stopped");
@@ -236,6 +241,10 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), Failure> {
 impl Policy {
     fn report(&self, dest: Option<&Destination>, transport: Transport, error: Failure) {
         let mut connections = self.connections.lock().unwrap();
+        if error == REVIEW_FAILED {
+            // The runtime already recorded the cause for this pending group.
+            return;
+        }
         if error == STOPPED {
             connections.stopped(dest, transport, error.1);
         } else {
@@ -287,7 +296,7 @@ impl Policy {
             {
                 let mut connections = self.connections.lock().unwrap();
                 if let Some(decision) = connections.known(dest, transport) {
-                    return decision.map_err(|reason| (StatusCode::FORBIDDEN, reason));
+                    return decision;
                 }
                 if let Some(reply) = connections.pending.get(dest) {
                     // Another request may have queued the review while we waited.
@@ -305,17 +314,13 @@ impl Policy {
             // review so cancellation cannot strand waiters without an event.
             permit = Some(self.events.reserve().await.map_err(|_| UPSTREAM)?);
         };
-        answer
-            .recv()
-            .await
-            .map_err(|_| {
-                if self.lifetime.is_canceled() {
-                    STOPPED
-                } else {
-                    UPSTREAM
-                }
-            })?
-            .map_err(|reason| (StatusCode::FORBIDDEN, reason))
+        answer.recv().await.map_err(|_| {
+            if self.lifetime.is_canceled() {
+                STOPPED
+            } else {
+                UPSTREAM
+            }
+        })?
     }
 
     async fn resolve(&self, dest: &Destination) -> Result<Vec<SocketAddr>, Failure> {

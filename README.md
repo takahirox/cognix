@@ -158,8 +158,8 @@ for the accounting method and safeguards.
 To enable automatic review, add these settings. `review_model` is optional.
 When omitted it inherits the effective working model, including a `--model`
 override. Auto mode checks a distinct reviewer separately for local completion
-support and asks separately if its tag is missing. If the reviewer remains
-unavailable, actions requiring approval ask for manual confirmation. Manual
+support and asks separately if its tag is missing. If setup leaves the reviewer
+unavailable at startup, actions requiring approval ask for manual confirmation. Manual
 and full-access modes skip reviewer setup.
 
 ```toml
@@ -251,7 +251,7 @@ and cannot contain empty components, `.`, `..`, Git metadata or symlinks.
 The preview lists every path with bounded diffs. Use `--full-patch-plan` to
 inspect all source and result text before confirmation. Every patch requires
 approval. Full access still requires manual confirmation. Auto mode uses
-the configured reviewer and its normal manual fallback.
+the [configured reviewer](#approval-and-permissions).
 
 A batch can contain up to eight additions, edits, deletions and unchanged
 moves. Cognix can add missing parents for additions and moves. The agent
@@ -277,14 +277,23 @@ fresh patch for the remaining work. There is no automatic rollback.
   excerpts of untrusted conversation and tool output. An allow applies only
   to that action within its enforced scope. Cognix records a refusal and
   its reason, blocks straightforward retries and can continue independent work
-  in the same task. Uncertain, invalid, unavailable, oversized, or timed-out
-  reviews ask for manual confirmation. The model can misjudge intent or risk.
+  in the same task. An explicit `ask_user` verdict requests manual confirmation.
+  The model can misjudge intent or risk.
   [Reviewer evaluation](docs/validation.md#issue-30-approval-and-sandbox-validation)
 - **Full access.** `--approval-mode full-access` or the corresponding saved
   setting explicitly selects this mode and prints a startup warning. Commands
   run with your environment and ordinary OS access to files and network.
   The patch tool retains its project-relative contract. Full access is never
   selected by a reviewer or a fallback.
+
+If an automatic review encounters a temporary error such as HTTP 429,
+Cognix retries within the review timeout. Explicit usage or spend exhaustion
+stops the task immediately with `limit_reached` and preserves completed edits.
+Authentication errors and invalid requests skip retries. If review fails,
+including for an invalid verdict or oversized evidence, Cognix blocks the
+pending operation and reports **Automatic approval review failed** with the
+reason. You can request review again once the problem clears. A failed review
+leaves no refusal on record and does not trigger `Stop on denial.`
 
 Manual mode exempts only fixed no-argument system `ls` and `pwd` without
 extra permissions. In auto mode, [ordinary commands](docs/implementation.md#routine-commands-in-auto-mode)
@@ -357,7 +366,7 @@ update check in each fresh home directory. It leaves user and project
 still use the normal network approval process.
 
 Manual mode asks about new destinations as the command runs. Auto mode
-sends them to the configured reviewer, with the usual confirmation fallback.
+sends them to the configured reviewer.
 Check the command and public host and port carefully. **A grant permits
 arbitrary TCP traffic, including multiple requests and uploads through
 CONNECT.** Any code running in the command can send data it can read.
@@ -377,7 +386,8 @@ until Cognix exits.
 A session grant survives history compaction. Origin denials and prior
 refusals take priority. A refused GET blocks tunnels to that host and port
 because they could repeat the hidden path. A refused TCP destination stays
-blocked for the session. Other destinations can still be approved.
+blocked for the session. If the review failed, the next request for that
+destination gets a fresh review, even in the same command or a later task.
 An exact GET approval never grants a tunnel.
 
 For a TCP client that ignores proxy settings, request one fixed relay.

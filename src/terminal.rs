@@ -186,7 +186,10 @@ pub fn render(report: &Value) -> String {
                 if let Some(code) = request["http_status"].as_u64() {
                     out.push_str(&format!(" (HTTP {code})"));
                 }
-                if let Some(error) = request["error"].as_str().filter(|_| url.is_null()) {
+                if let Some(error) = request["error"]
+                    .as_str()
+                    .filter(|_| url.is_null() || request["automatic_review"]["failure"].is_string())
+                {
                     out.push_str(&format!(": {error}"));
                 }
                 out.push('\n');

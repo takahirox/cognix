@@ -2306,8 +2306,9 @@ async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recover
     for limit in [
         Reply {
             status: 429,
-            body: "Too many requests PRIVATE_INPUT".into(),
-            delay: std::time::Duration::ZERO,
+            ..Reply::json(
+                json!({"error":{"code":"spend_limit_exceeded","message":"PRIVATE_INPUT"}}),
+            )
         },
         Reply::json(json!({"error":"usage limit PRIVATE_INPUT"})),
     ] {
@@ -2344,7 +2345,15 @@ async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recover
             "saved"
         );
         assert_eq!(report["events"].as_array().unwrap().len(), 3);
-        assert_eq!(report["events"][1]["result"]["status"], "limit_reached");
+        let limited = &report["events"][1]["result"];
+        assert_eq!(limited["status"], "limit_reached");
+        assert!(limited["automatic_review"].get("decision").is_none());
+        assert!(
+            limited["automatic_review"]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("usage or spend limit")
+        );
         assert_eq!(report["events"][2]["result"]["status"], "not_run");
         for index in [1, 2] {
             assert_eq!(report["events"][index]["result"]["executed"], false);
