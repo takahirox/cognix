@@ -106,36 +106,75 @@ fn failed_request(result: &Value) -> Option<&Value> {
 enum OutputPart<'a> {
     Text(&'a str),
     Assigned(&'a str),
-    TapDuration,
+    TestDuration,
 }
 
-// Node's TAP reporter puts elapsed time first in each diagnostic block and
-// in a summary comment. The same field inside an assertion is evidence.
-fn tap_parts(output: &str) -> Vec<OutputPart<'_>> {
+// Return the numeric field and its end offset, keeping the test name,
+// units, skip reasons and assertion text in the comparison.
+fn spec_duration<'a>(text: &'a str, previous: &str) -> Option<(&'a str, usize)> {
+    if previous.starts_with("ℹ todo ") {
+        if let Some(value) = text.strip_prefix("ℹ duration_ms ") {
+            return Some((value, text.len()));
+        }
+    }
+    let (symbol, _) = text.trim_start().split_once(' ')?;
+    if !matches!(symbol, "✔" | "✖" | "﹣" | "⚠") {
+        return None;
+    }
+    // The spec reporter repeats the same timed title in the failure recap.
+    let timed = text
+        .split_once("ms) # ")
+        .map(|(title, _)| title)
+        .or_else(|| text.strip_suffix("ms)"))?;
+    Some((timed.rsplit_once(" (")?.1, timed.len()))
+}
+
+fn unittest_duration<'a>(text: &'a str, previous: &str) -> Option<(&'a str, usize)> {
+    // unittest prints its elapsed time directly below a 70-dash separator.
+    if previous.len() != 70 || !previous.bytes().all(|b| b == b'-') {
+        return None;
+    }
+    let timed = text.strip_suffix('s')?;
+    let (count, rest) = timed.strip_prefix("Ran ")?.split_once(' ')?;
+    let prefix = if count.parse::<usize>().ok()? == 1 {
+        "test in "
+    } else {
+        "tests in "
+    };
+    Some((rest.strip_prefix(prefix)?, timed.len()))
+}
+
+fn test_parts(output: &str, tap: bool, spec: bool) -> Vec<OutputPart<'_>> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut offset = 0;
     let mut previous = "";
     for line in output.split_inclusive('\n') {
         let text = line.trim_end_matches(['\r', '\n']);
-        // Node also prefixes test logs with "# ". Only the summary follows
-        // the test counts or ends the TAP stream.
-        let duration = text
-            .strip_prefix("# duration_ms ")
-            .filter(|_| previous.starts_with("# todo ") || offset + line.len() == output.len())
-            .or_else(|| {
-                let indent = previous.strip_suffix("---")?;
-                if indent.is_empty() || !indent.trim().is_empty() {
-                    return None;
-                }
-                text.strip_prefix(indent)?.strip_prefix("duration_ms: ")
-            });
-        if let Some(value) =
-            duration.filter(|s| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
+        let duration = if tap {
+            // Node also prefixes test logs with "# ". Only the summary follows
+            // the test counts or ends the TAP stream.
+            text.strip_prefix("# duration_ms ")
+                .filter(|_| previous.starts_with("# todo ") || offset + line.len() == output.len())
+                .or_else(|| {
+                    let indent = previous.strip_suffix("---")?;
+                    if indent.is_empty() || !indent.trim().is_empty() {
+                        return None;
+                    }
+                    text.strip_prefix(indent)?.strip_prefix("duration_ms: ")
+                })
+                .map(|value| (value, text.len()))
+        } else if spec {
+            spec_duration(text, previous)
+        } else {
+            unittest_duration(text, previous)
+        };
+        if let Some((value, end)) =
+            duration.filter(|(s, _)| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
         {
-            let end = offset + text.len();
+            let end = offset + end;
             parts.push(OutputPart::Text(&output[start..end - value.len()]));
-            parts.push(OutputPart::TapDuration);
+            parts.push(OutputPart::TestDuration);
             start = end;
         }
         offset += line.len();
@@ -178,12 +217,9 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let tap = output
         .lines()
         .any(|line| matches!(line, "TAP version 13" | "TAP version 14"));
+    let spec = output.contains("ℹ duration_ms ");
     let parts = |text| {
-        let mut parts = if tap {
-            tap_parts(text)
-        } else {
-            vec![OutputPart::Text(text)]
-        };
+        let mut parts = test_parts(text, tap, spec);
         if let Some(env) = sandbox {
             for (name, value) in &env.endpoints {
                 mark_token(&mut parts, name, value);
@@ -228,7 +264,14 @@ fn fixed_get_parts(result: &Value) -> Option<impl PartialEq + '_> {
 
 // Network requests and search attempts carry review audits and capture PIDs.
 // Compare the ordered execution records without altering the ledger.
-fn same_records(previous: &Value, current: &Value) -> bool {
+fn same_records(previous: &Value, current: &Value, key: &str) -> bool {
+    fn records<'a>(result: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
+        result[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(move |record| key != "network_requests" || record["status"] != "stopped")
+    }
     fn fields(record: &Value) -> impl Iterator<Item = (&String, &Value)> {
         record
             .as_object()
@@ -236,12 +279,9 @@ fn same_records(previous: &Value, current: &Value) -> bool {
             .iter()
             .filter(|(key, _)| !matches!(key.as_str(), "automatic_review" | "pid"))
     }
-    match (previous.as_array(), current.as_array()) {
-        (Some(a), Some(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| fields(x).eq(fields(y)))
-        }
-        _ => previous == current,
-    }
+    let mut remaining = records(current, key);
+    records(previous, key).all(|x| remaining.next().is_some_and(|y| fields(x).eq(fields(y))))
+        && remaining.next().is_none()
 }
 
 fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
@@ -275,8 +315,8 @@ fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
     ]
     .iter()
     .all(|&key| previous[key] == current[key])
-        && same_records(&previous["attempts"], &current["attempts"])
-        && same_records(&previous["network_requests"], &current["network_requests"])
+        && same_records(previous, current, "attempts")
+        && same_records(previous, current, "network_requests")
 }
 
 fn blocker(kind: &str, event: &Value) -> Error {
@@ -372,15 +412,109 @@ mod tests {
     }
 
     #[test]
-    fn tap_retries_ignore_test_and_total_timings_but_keep_assertion_details() {
+    fn varying_stream_cleanup_does_not_reset_a_stable_command_failure() {
+        for (upstream, last) in [(false, 3), (true, 4)] {
+            let mut runtime = runtime();
+            let mut progress = Progress::default();
+            for i in 0..=last {
+                let mut requests = Vec::new();
+                if i % 2 == 0 {
+                    requests.push(json!({"status":"stopped","scope":{"host":"other.example"}}));
+                }
+                if upstream {
+                    let code = if i == 0 { 502 } else { 503 };
+                    requests.push(json!({"status":"failed","http_status":code}));
+                }
+                let mut result = json!({"status":"failed","exit_code":1});
+                if !requests.is_empty() {
+                    result["network_requests"] = json!(requests);
+                }
+                runtime.events.push(json!({
+                    "tool":"run_command","arguments":{"argv":["npm","test"]},"result":result
+                }));
+                let outcome = progress.observe(&runtime, i);
+                assert_eq!(runtime.events[i]["result"], result);
+                if i == last {
+                    let error = outcome.unwrap_err().to_string();
+                    assert_eq!(error.contains("HTTP 503"), upstream, "{error}");
+                } else {
+                    outcome.unwrap();
+                }
+            }
+        }
+    }
+
+    fn check_test_retries(argv: Value, report: impl Fn(usize, usize, usize) -> String) {
         let mut runtime = runtime();
         let mut progress = Progress::default();
         for (i, (log, actual)) in [(1, 1), (2, 1), (2, 2), (2, 2), (2, 2), (2, 2)]
             .into_iter()
             .enumerate()
         {
-            let output = format!(
-                "TAP version 13
+            let output = report(i, log, actual);
+            runtime.events.push(json!({
+                "tool":"run_command","arguments":{"argv":argv},
+                "result":{"status":"failed","pid":100+i,"exit_code":1,"output":output}
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i > 0 {
+                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 3, "{argv} at {i}");
+            }
+            if i == 5 {
+                assert!(matches!(outcome, Err(Error::Limit(_))), "{argv}");
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"]["output"], output);
+        }
+    }
+
+    #[test]
+    fn spec_retries_ignore_timings_in_titles_summary_and_failure_recap() {
+        check_test_retries(json!(["node", "--test"]), |i, log, actual| {
+            format!(
+                "log ({log}ms)
+  ✔ passes (0.{i}ms)
+  ﹣ skipped (0.{i}ms) # SKIP
+✖ fails (1.{i}ms)
+ℹ todo 0
+ℹ duration_ms {i}.75
+
+✖ failing tests:
+
+test at fail.test.js:2:1
+✖ fails (1.{i}ms)
+  AssertionError: expected ({actual}ms)
+"
+            )
+        });
+    }
+
+    #[test]
+    fn unittest_retries_ignore_only_the_summary_duration() {
+        for count in ["1 test", "2 tests"] {
+            check_test_retries(json!(["python3", "-m", "unittest"]), |i, log, actual| {
+                format!(
+                    "Ran 1 test in {log}.000s
+AssertionError: {actual}.000s != 1.000s
+
+----------------------------------------------------------------------
+Ran {count} in 0.00{i}s
+
+FAILED (failures=1)
+"
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn tap_retries_ignore_test_and_total_timings_but_keep_assertion_details() {
+        check_test_retries(
+            json!(["node", "--test", "--test-reporter=tap", "fail.test.js"]),
+            |i, log, actual| {
+                format!(
+                    "TAP version 13
 # duration_ms {log}
 # Subtest: check
 not ok 1 - check
@@ -394,20 +528,9 @@ not ok 1 - check
 # todo 0
 # duration_ms {i}.75
 "
-            );
-            runtime.events.push(json!({
-                "tool":"run_command",
-                "arguments":{"argv":["node","--test","--test-reporter=tap","fail.test.js"]},
-                "result":{"status":"failed","pid":100+i,"exit_code":1,"output":output}
-            }));
-            let outcome = progress.observe(&runtime, i);
-            if i == 5 {
-                assert!(matches!(outcome, Err(Error::Limit(_))));
-            } else {
-                outcome.unwrap();
-            }
-            assert_eq!(runtime.events[i]["result"]["output"], output);
-        }
+                )
+            },
+        );
     }
 
     #[test]
