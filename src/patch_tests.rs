@@ -507,6 +507,21 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
         ),
     ]));
     intent(json!([
+        add("bullet.md", &format!("+ ~~~text\n  {marker}\n  ~~~\n")),
+        add(
+            "item.md",
+            &format!("* Example:\n\n  ```\n  {marker}\n  ```\n")
+        ),
+        add(
+            "callback.js",
+            "const test = () => { function ready() {} /[... omitted ...]/.test(path); };",
+        ),
+        add(
+            "match.ts",
+            "const test = () => /[... omitted ...]/.test(path);"
+        ),
+    ]));
+    intent(json!([
         add(
             "notes.txt",
             "url = https://example.com // avoid [... omitted ...]"
@@ -531,6 +546,26 @@ $(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]
         ),
     ]));
     for change in [
+        add(
+            "files.yml",
+            &format!("include: src/*.ts\ncount: {marker}\nexclude: dist/*/index.ts"),
+        ),
+        replace(
+            "build",
+            &digest,
+            &format!("ls src/*.ts\necho {marker}\nls dist/*/index.ts\n"),
+        ),
+        add(
+            "callback.js",
+            "test('path', () => { function ready() {} /[/*]/.test(path); const n = [... omitted ...]; });",
+        ),
+        replace(
+            "callback.ts",
+            &digest,
+            "test('path', () => { function ready() {} /[/*]/.test(path); const n = [... omitted ...]; });",
+        ),
+        add("unclosed.md", &format!("- ~~~text\n  {marker}\n")),
+        add("dedent.md", &format!("* ```text\n{marker}\n  ```\n")),
         add(
             "ratio.js",
             &format!("export default {{}} / {marker} / scale;"),
