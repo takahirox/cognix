@@ -520,6 +520,18 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "match.ts",
             "const test = () => /[... omitted ...]/.test(path);"
         ),
+        add(
+            "nested.js",
+            "const run = function named() { function ready() {} /[... omitted ...]/.test(name); };"
+        ),
+        add(
+            "flow.yaml",
+            r#"labels: ["[... omitted ...]", 'It''s [... omitted ...]']"#
+        ),
+        add(
+            "queued.sh",
+            "cat <<-ONE <<'TWO'\n\tIt's ready\n\tONE\n[... omitted ...]\nTWO\n"
+        ),
     ]));
     intent(json!([
         add(
@@ -546,6 +558,22 @@ $(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]
         ),
     ]));
     for change in [
+        replace(
+            "alias.ts",
+            &digest,
+            "const n = 1\nexport type Id = string\n/[/*]/.test(name)\nconst id = [... omitted ...];",
+        ),
+        add(
+            "ratio.ts",
+            "type Names = Array<string>\nconst ratio = total\n / [... omitted ...] / scale;",
+        ),
+        add("plain.yml", "- Don't put [... omitted ...] in 'plain text'"),
+        add("escaped.sh", r"echo ok\;# [... omitted ...]"),
+        add("shift.sh", "count=$((1 << 2+[... omitted ...]))"),
+        add(
+            "expand.sh",
+            "cat <<EOF\nIt's $((1 + [... omitted ...]))\nEOF\n",
+        ),
         add(
             "files.yml",
             &format!("include: src/*.ts\ncount: {marker}\nexclude: dist/*/index.ts"),

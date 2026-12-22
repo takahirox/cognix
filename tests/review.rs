@@ -299,6 +299,19 @@ async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value,
 async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
     for (path, original) in [
         (
+            "nested.js",
+            "const run = function () { function ready() {} /[/*]/.test(name); const n = 42; };",
+        ),
+        (
+            "alias.ts",
+            "type Item = { name: string }\n/[/*]/.test(name)\nconst count = 42;\n",
+        ),
+        (
+            "heredoc.sh",
+            "cat <<EOF\nIt's ready\nEOF\ncount=$((1 + 42))\necho 'done'\n",
+        ),
+        ("message.yaml", "message: It's 42 o'clock\n"),
+        (
             "callback.js",
             "test('path', () => { function ready() {} /[/*]/.test(path); const n = 42; });",
         ),
@@ -411,6 +424,8 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 #[tokio::test]
 async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
+        ("comment.sh", "echo ok;# Never paste old here\n"),
+        ("quoted.yml", "message: 'It''s old o''clock'\n"),
         (
             "bullet.md",
             "- ```text\n  Never paste this marker:\n  old\n  ``` ",
