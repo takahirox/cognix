@@ -303,6 +303,14 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("label.py", "label = f\"count: {42}\"\n"),
         ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
         (
+            "spread.js",
+            "const parts = [.../[/*]/.exec(input)];\nconst count = 42;\n",
+        ),
+        (
+            "matches.ts",
+            "for (const m of /[/*]/.exec(input) || []) { log(m); }\nconst count = 42;\n",
+        ),
+        (
             "ready.js",
             "function ready() {}\n/[/*]/.test(name);\nconst count = 42;\n",
         ),
@@ -316,6 +324,8 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ),
         ("title.css", "h1 { color: #fff; width: 42px; }\n"),
         ("count.sh", "echo \"$((1 + (42)))\"\n"),
+        ("command.sh", "echo \"$(expr 42 + 1)\"\n"),
+        ("backticks.sh", "echo \"`expr 42 + 1`\"\n"),
         ("counts.cpp", "int counts[] = {1'000, 42, 2'000};\n"),
         (
             "block.js",
@@ -352,6 +362,8 @@ async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
         ("help.css", "h1::after { color: #fff; content: 'old'; }\n"),
         ("help.sh", "echo \"$((1 + 2)) example: old\"\n"),
         ("literal.sh", "echo '$((old))'\n"),
+        ("command.sh", "echo \"$(printf '%s' 'old')\"\n"),
+        ("backticks.sh", "echo \"`date` example: old\"\n"),
         ("count.cpp", "#define COUNT 42 // avoid old\n"),
         (
             "example.go",
