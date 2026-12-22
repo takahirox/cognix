@@ -72,13 +72,19 @@ markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
 common delimiters. Python floor division, globs in Makefiles, shell scripts
 and ignore files, and slashes inside JavaScript and TypeScript regex literals
-do not start comments. The scanner checks expressions in Python f-strings,
+do not start comments. C++ digit separators do not open character literals.
+The scanner checks expressions in Python f-strings,
 JavaScript and TypeScript template literals and JSX, including after a closing
 tag. Rust labels and lifetimes leave code visible to the scanner. Examples
-can appear in triple-quoted Python strings, multiline Rust strings, nested
-Rust comments and closed Markdown fences. For other file types the check
-recognizes quotes and backticks paired on one line and common comment
+can appear in triple-quoted Python strings, Go raw strings, multiline Rust
+strings, nested Rust comments and closed Markdown fences. For other file
+types the check recognizes quotes and backticks paired on one line and comment
 delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`.
+
+Older transcripts joined the first and last 192 characters of command output
+with an omission marker. The planner rejects new copies of that excerpt,
+even inside a literal or comment, when it can reconstruct the excerpt from
+the current source or recorded output.
 
 An update may leave a pre-existing marker unchanged alongside other text or
 match it with `old_text` to repair the file. It cannot leave just the marker.
@@ -213,6 +219,12 @@ and compares remaining absences against the approved plan. Its checks cover
 - Cancellation and unchanged exact consent. A refreshed or edited plan needs new
   approval. Record every visible substep in the existing ledger before any next
   fallible step; preserve partial results, user edits and owned-artifact identity.
+
+If an editor saves between the last source check and an atomic exchange,
+Cognix swaps the saved file back into place when it can verify both entries.
+A successful restoration reports stale state with no committed replacement.
+If verification fails, inspect the reported recovery entry and the target
+before retrying.
 
 A failure can leave sequential earlier effects. There is no batch atomicity,
 automatic rollback, Git reset, durable crash recovery or permission expansion.

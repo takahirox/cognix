@@ -732,7 +732,7 @@ impl Runtime {
         }
         // An editor may have saved during staging inspection. Reopen the target
         // by name before the final staging identity and cancellation checks.
-        let at_exchange = check_target()?;
+        check_target()?;
         if patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?) != staged_fingerprint
             || !temporary.owns_name()
         {
@@ -753,44 +753,41 @@ impl Runtime {
                 err(error)
             }
         })?;
+        // Pin what the syscall actually displaced. An editor may have saved
+        // between the last check and the exchange, even on the same inode.
+        let displaced = Self::read(temporary.parent, staging);
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange");
         }
-        let staged_unchanged = |temporary: &StagedFile<'_>| {
-            temporary.file.metadata().is_ok_and(|info| {
-                patch::Fingerprint::new(&info).matches_after_rename(&staged_fingerprint)
-            })
+        let Ok(displaced) = displaced else {
+            temporary.preserve = true;
+            return Ok(PatchPublication::RecoveryRequired);
         };
-        let displaced = Self::read(temporary.parent, staging).ok().filter(|source| {
-            source.bytes == before.bytes
-                && patch::Fingerprint::new(&source.info)
-                    .matches_after_rename(&patch::Fingerprint::new(&before.info))
-                && metadata_matches(source)
-                && temporary.file_at(target)
-                && staged_unchanged(temporary)
-        });
-        if !self.patch_parent_unchanged(path, temporary.parent) {
-            // Neither cleanup nor a reverse exchange is safe in a detached directory.
+        let approved_source = displaced.bytes == before.bytes
+            && patch::Fingerprint::new(&displaced.info)
+                .matches_after_rename(&patch::Fingerprint::new(&before.info))
+            && metadata_matches(&displaced);
+        if !staged.matches_renamed_entry(temporary.parent, target_name)
+            || !Self::read(temporary.parent, staging).is_ok_and(|entry| entry.matches(&displaced))
+            || !self.patch_parent_unchanged(path, temporary.parent)
+        {
+            // A further change on either side makes reversal and cleanup unsafe.
             temporary.preserve = true;
             return Ok(PatchPublication::RecoveryRequired);
         }
-        if let Some(displaced) = displaced {
-            // The pre-exchange read keeps the original inode open, so it cannot be recycled.
+        if approved_source {
             // Cleanup now owns the verified original instead of the published file.
             temporary.file = displaced.file;
             return Ok(PatchPublication::Applied);
         }
 
-        // Verify both sides before and after attempting the reverse exchange.
-        if at_exchange.matches_renamed_entry(temporary.parent, staging)
-            && temporary.file_at(target)
-            && staged_unchanged(temporary)
+        // Restore the editor's version, then verify both names before allowing
+        // cleanup to remove only the rejected patch.
+        if temporary.exchange(target).is_ok()
+            && staged.matches_renamed_entry(temporary.parent, staging)
+            && displaced.matches_renamed_entry(temporary.parent, target_name)
             && self.patch_parent_unchanged(path, temporary.parent)
-            && temporary.exchange(target).is_ok()
-            && temporary.owns_name()
-            && staged_unchanged(temporary)
-            && at_exchange.matches_renamed_entry(temporary.parent, target_name)
         {
             return Err(STALE_PATCH.into());
         }

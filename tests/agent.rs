@@ -1737,7 +1737,9 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     let result: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
     assert_eq!(result["status"], "passed");
     assert_eq!(result["compacted"], true);
-    assert!(result["output"].as_str().unwrap().len() < 500);
+    assert!(result.get("output").is_none());
+    assert_eq!(result["output_excerpt"]["head"], "x".repeat(192));
+    assert_eq!(result["output_excerpt"]["tail"], "x".repeat(192));
 }
 
 #[cfg(target_os = "macos")]
@@ -1777,8 +1779,15 @@ async fn oversized_command_output_is_shortened_only_in_the_model_request() {
     assert_eq!(result["status"], "passed");
     assert_eq!(result["exit_code"], 0);
     assert_eq!(result["compacted"], true);
-    let excerpt = result["output"].as_str().unwrap();
-    assert!(excerpt.len() < 1500 && excerpt.ends_with("// 最後\n"));
+    assert!(result.get("output").is_none());
+    let excerpt = &result["output_excerpt"];
+    assert_eq!(
+        excerpt["head"],
+        source.chars().take(192).collect::<String>()
+    );
+    let tail = excerpt["tail"].as_str().unwrap();
+    assert_eq!(tail.chars().count(), 192);
+    assert!(source.ends_with(tail));
     assert_eq!(requests[2]["body"]["messages"][3], view[3]);
 }
 
