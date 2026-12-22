@@ -410,7 +410,7 @@ impl FileOperand {
 // for output comparison without adding them to model-visible results.
 pub(crate) struct SandboxEnvironment {
     pub scratch: PathBuf,
-    pub endpoints: Vec<(String, String)>,
+    pub assignments: Vec<(String, String)>,
 }
 
 pub(crate) struct PreparedCommand {
@@ -1431,14 +1431,15 @@ fn capture(
         if let Some(paths) = &paths {
             paths.configure(&mut command);
         }
-        // Record only the endpoints actually assigned to this command. All
-        // proxy aliases carry the same URL, so one of them suffices.
-        let endpoints = command
+        // PYTHONPATH holds the local-dev helper directory shared with Node.
+        // All proxy aliases carry the same URL, so one of them suffices.
+        let assignments = command
             .get_envs()
             .filter_map(|(key, value)| {
                 let name = key.to_str()?;
                 match name {
                     "HTTPS_PROXY"
+                    | "PYTHONPATH"
                     | "COGNIX_HTTP_SOCKET"
                     | "COGNIX_TCP_PORT"
                     | "COGNIX_LOOPBACK_LISTEN"
@@ -1449,9 +1450,10 @@ fn capture(
                 }
             })
             .collect();
-        let _ = prepared
-            .sandbox
-            .set(SandboxEnvironment { scratch, endpoints });
+        let _ = prepared.sandbox.set(SandboxEnvironment {
+            scratch,
+            assignments,
+        });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }

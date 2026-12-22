@@ -405,6 +405,46 @@ async fn repeated_failures_ignore_only_the_assigned_proxy_and_tcp_relay_port() {
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
+async fn local_dev_retries_ignore_only_the_assigned_helper_directory() {
+    let argv = json!([
+        "/opt/homebrew/bin/python3",
+        "-c",
+        r#"import socket
+print(open("file").read(), flush=True)
+socket.socket().bind(("0.0.0.0", 0))"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    agent.runtime.local_dev = Some(
+        json!({"argv":argv,"port":common::local_dev_port(),"mode":"test"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let path = t.path().join("file");
+    fs::write(&path, "/private/tmp/cognix-bind-first/sitecustomize.py").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "/private/tmp/cognix-bind-second/sitecustomize.py").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    let mut previous = None;
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        let (_, trace) = output.split_once("Traceback").unwrap();
+        assert!(trace.contains("/private/tmp/cognix-bind-") && trace.contains("/sitecustomize.py"));
+        assert_ne!(previous, Some(trace));
+        previous = Some(trace);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
 async fn repeated_failures_ignore_assigned_loopback_sockets() {
     let argv = json!([
         "/bin/sh",

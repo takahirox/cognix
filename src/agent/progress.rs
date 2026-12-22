@@ -166,6 +166,20 @@ fn panic_thread_id(text: &str) -> Option<(&str, usize)> {
     Some((id, prefix.len()))
 }
 
+fn probe_endpoint(result: &Value) -> Option<hyper::Uri> {
+    if let Some(url) = result["http_endpoint"].as_str() {
+        return url.parse().ok();
+    }
+    // Fixed serve commands can record the probe solely in the host rule.
+    let rule = &result["local_dev"]["rule"];
+    if rule["mode"] != "serve" {
+        return None;
+    }
+    let port = rule["port"].as_u64()?;
+    let path = rule["path"].as_str()?;
+    format!("http://127.0.0.1:{port}{path}").parse().ok()
+}
+
 // Python's default HTTP server logs the probe with a wall-clock timestamp.
 // Keep the client, request, response status and any other logs in comparison.
 fn probe_timestamp<'a>(text: &'a str, endpoint: &hyper::Uri) -> Option<(&'a str, usize)> {
@@ -234,7 +248,9 @@ fn report_parts<'a>(
 // Match only standalone tokens and keep their roles distinct. For example,
 // switching from the connect socket to the listen socket changes the outcome.
 fn mark_token<'a>(parts: &mut Vec<OutputPart<'a>>, name: &'a str, token: &str) {
-    let in_word = |c: char| c.is_alphanumeric() || c == '_';
+    let in_word = |c: char| {
+        c.is_alphanumeric() || c == '_' || (name == "PYTHONPATH" && matches!(c, '-' | '.'))
+    };
     for part in std::mem::take(parts) {
         let OutputPart::Text(output) = part else {
             parts.push(part);
@@ -259,12 +275,12 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let result = &event["result"];
     let output = result["output"].as_str()?;
     let pid = result["pid"].as_u64()?.to_string();
-    // Session listeners can bind port zero. The host records the selected
-    // endpoint after launch, independently of the command's environment.
-    let listener = result["http_endpoint"]
-        .as_str()
+    let listener = probe_endpoint(result);
+    // Only session probes can use a different assigned port on each retry.
+    let assigned_port = listener
+        .as_ref()
         .filter(|_| event["arguments"]["local_http"].is_object())
-        .and_then(|url| url.parse::<hyper::Uri>().ok());
+        .and_then(hyper::Uri::port);
     let sandbox = runtime
         .task_command(index)
         .and_then(|command| command.sandbox.get());
@@ -275,11 +291,11 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let parts = |text| {
         let mut parts = report_parts(text, tap, spec, listener.as_ref());
         if let Some(env) = sandbox {
-            for (name, value) in &env.endpoints {
+            for (name, value) in &env.assignments {
                 mark_token(&mut parts, name, value);
             }
         }
-        if let Some(port) = listener.as_ref().and_then(hyper::Uri::port) {
+        if let Some(port) = &assigned_port {
             mark_token(&mut parts, "local_http", port.as_str());
         }
         mark_token(&mut parts, "pid", &pid);
@@ -549,6 +565,41 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 "
             )
         });
+    }
+
+    #[test]
+    fn fixed_http_retries_ignore_only_the_configured_probe_timestamp() {
+        for resolved in [false, true] {
+            let mut runtime = runtime();
+            let mut progress = Progress::default();
+            for i in 0..5 {
+                let other = usize::from(i > 0);
+                let mut result = json!({
+                    "status":"failed", "executed":true, "pid":100+i,
+                    "http_status":200, "body_matched":false,
+                    "output":format!(
+                        "127.0.0.1 - - [22/Dec/2026 01:22:0{other}] \"GET /ready?v=2 HTTP/1.1\" 200 -\n\
+                         127.0.0.1 - - [22/Dec/2026 01:22:1{i}] \"GET /ready?v=1 HTTP/1.1\" 200 -\n"
+                    )
+                });
+                if resolved {
+                    result["http_endpoint"] = json!("http://127.0.0.1:8080/ready?v=1");
+                } else {
+                    result["local_dev"] =
+                        json!({"rule":{"mode":"serve","port":8080,"path":"/ready?v=1"}});
+                }
+                runtime.events.push(json!({
+                    "tool":"run_command", "arguments":{"argv":["python3","app.py"]}, "result":result
+                }));
+                let outcome = progress.observe(&runtime, i);
+                if i == 4 {
+                    assert!(matches!(outcome, Err(Error::Limit(_))));
+                } else {
+                    outcome.unwrap();
+                }
+                assert_eq!(runtime.events[i]["result"], result);
+            }
+        }
     }
 
     #[test]
