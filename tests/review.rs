@@ -423,12 +423,12 @@ fn create_two_files() -> Value {
     ])
 }
 
-fn reviewer_429_then_allow(body: String) -> Server {
+fn reviewer_error_then_allow(status: u16, body: String) -> Server {
     let first = std::cell::Cell::new(true);
     Server::new(move |_, _| {
         if first.replace(false) {
             Reply {
-                status: 429,
+                status,
                 body: body.clone(),
                 delay: Duration::ZERO,
             }
@@ -441,7 +441,10 @@ fn reviewer_429_then_allow(body: String) -> Server {
 #[tokio::test]
 async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
     let root = tempfile::tempdir().unwrap();
-    let server = reviewer_429_then_allow("Too many requests".into());
+    let server = reviewer_error_then_allow(
+        429,
+        "Too many requests. Rate limit exceeded. Check your usage limit settings.".into(),
+    );
     let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
     setup_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new").await;
@@ -528,8 +531,12 @@ async fn reviewer_backoff_uses_one_deadline_across_failures() {
 #[tokio::test]
 async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
     let root = tempfile::tempdir().unwrap();
-    let error = json!({"code":"rate_limit_exceeded","usage_limit_reached":false});
-    let server = reviewer_429_then_allow(json!({"error":error}).to_string());
+    let error = json!({
+        "code":"rate_limit_exceeded",
+        "usage_limit_reached":false,
+        "message":"Your usage limit has not been reached"
+    });
+    let server = reviewer_error_then_allow(429, json!({"error":error}).to_string());
     let mut agent = task(root.path(), vec![create_two_files()]);
     setup_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new and next").await;
@@ -542,20 +549,41 @@ async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
 
 #[tokio::test]
 async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
-    for body in [
-        json!({"error":{"code":"usage_limit_reached","message":"private evidence"}}).to_string(),
-        json!({"error":"You have exhausted your quota"}).to_string(),
-        json!({"error":{"code":"insufficient_credits"}}).to_string(),
-        json!({"error":{"message":"You have exhausted your credits"}}).to_string(),
-        "You have exceeded your monthly usage quota.".into(),
-        json!({"usage_limit_reached":true}).to_string(),
+    let quota = json!({"error":{
+        "code":"usage_quota_reached",
+        "message":"You have reached your monthly usage quota."
+    }});
+    let usage = json!({"error":{"code":"usage_limit_reached","message":"private evidence"}});
+    for (status, body) in [
+        (
+            200,
+            json!({"error":"rate limited","usage_limit_reached":true}).to_string(),
+        ),
+        (429, quota.to_string()),
+        (429, json!({"code":"usage_quota_reached"}).to_string()),
+        (429, "You have reached your monthly usage quota.".into()),
+        (429, usage.to_string()),
+        (
+            429,
+            json!({"error":"You have exhausted your quota"}).to_string(),
+        ),
+        (
+            429,
+            json!({"error":{"code":"insufficient_credits"}}).to_string(),
+        ),
+        (
+            429,
+            json!({"error":{"message":"You have exhausted your credits"}}).to_string(),
+        ),
+        (429, "You have exceeded your monthly usage quota.".into()),
+        (429, json!({"usage_limit_reached":true}).to_string()),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let server = reviewer_429_then_allow(body);
+        let server = reviewer_error_then_allow(status, body.clone());
         let mut agent = task(root.path(), vec![create_two_files()]);
         setup_review(&mut agent, &server, Duration::from_secs(3));
         let report = agent.run("Create new and next").await;
-        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 1, "{status} {body}");
         assert_eq!(report["status"], "limit_reached");
         let result = &report["events"][0]["result"];
         assert_eq!(result["status"], "limit_reached");

@@ -51,6 +51,56 @@ fn collect_error_details(value: &Value, detail: &mut String) {
     }
 }
 
+// Check each diagnostic independently so a message cannot negate a separate
+// exhaustion code or flag. In prose, require an affirmative exhaustion phrase.
+fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
+    let limits = [
+        "usage limit",
+        "spend limit",
+        "spending limit",
+        "billing hard limit",
+    ];
+    if limits.contains(&diagnostic.trim()) {
+        return true;
+    }
+    let exhausted = |word: &str| matches!(word, "reached" | "exceeded" | "exhausted");
+    let mut clauses = diagnostic
+        .split(['.', ',', ';', ':', '!'])
+        .flat_map(|part| part.split(" and "))
+        .flat_map(|part| part.split(" but "));
+    clauses.any(|part| {
+        if part
+            .split_whitespace()
+            .any(|word| matches!(word, "not" | "no" | "never" | "if") || word.ends_with("n't"))
+        {
+            return false;
+        }
+        if (short_error && part.starts_with("usage limit "))
+            || part.contains("insufficient quota")
+            || part.contains("insufficient credits")
+            || part.contains("usage exhausted")
+        {
+            return true;
+        }
+        // Match "quota reached" and "reached your monthly usage quota",
+        // keeping the verb tied to the allowance rather than a nearby rate limit.
+        limits.into_iter().chain(["quota", "credits"]).any(|noun| {
+            part.match_indices(noun).any(|(index, _)| {
+                let before = part[..index].split_whitespace().rev().find(|word| {
+                    !matches!(
+                        *word,
+                        "your" | "the" | "current" | "daily" | "monthly" | "usage"
+                    )
+                });
+                let after = part[index + noun.len()..]
+                    .split_whitespace()
+                    .find(|word| !matches!(*word, "has" | "have" | "been" | "is" | "are"));
+                before.is_some_and(exhausted) || after.is_some_and(exhausted)
+            })
+        })
+    })
+}
+
 // Error bodies may echo private evidence. Classify them locally and expose
 // only the status and a fixed diagnostic. Hard limits can also arrive as 429.
 fn http_failure(status: StatusCode, body: &Value) -> (bool, Error) {
@@ -58,24 +108,13 @@ fn http_failure(status: StatusCode, body: &Value) -> (bool, Error) {
     collect_error_details(body, &mut detail);
     let detail = detail.to_ascii_lowercase().replace(['_', '-'], " ");
     let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
-    if has(&[
-        "usage limit",
-        "usage exhausted",
-        "spend limit",
-        "spending limit",
-        "insufficient quota",
-        "quota exceeded",
-        "quota exhausted",
-        "exhausted your quota",
-        "exhausted your credits",
-        "insufficient credits",
-        "exceeded your quota",
-        "exceeded your current quota",
-        "exceeded your usage quota",
-        "exceeded your monthly usage quota",
-        "billing hard limit",
-        "credits exhausted",
-    ]) {
+    // Ollama also returns a short "usage limit" error with optional details.
+    let short_error =
+        status.is_success() && body["error"].is_string() && detail.lines().count() == 1;
+    if detail
+        .lines()
+        .any(|line| allowance_exhausted(line, short_error))
+    {
         return (
             false,
             Error::Limit(format!(
@@ -205,10 +244,10 @@ impl Reviewer {
                 Ok((status, raw)) => {
                     let value: Value = serde_json::from_slice(&raw)
                         .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
-                    let Some(error) = value.get("error") else {
+                    if value.get("error").is_none() {
                         return Ok(value);
-                    };
-                    http_failure(status, error)
+                    }
+                    http_failure(status, &value)
                 }
             };
             let Some(delay) = delays
