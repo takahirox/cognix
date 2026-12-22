@@ -115,11 +115,9 @@ impl Session {
         // open a wildcard port. Only the host creates listeners.
         let mut rules = format!(
             r#"
-            (allow file-read* (subpath {}))
             (allow network-outbound (remote unix-socket (path {})))
             (deny network-inbound network-bind)
             (deny syscall-unix (syscall-number SYS_bind SYS_listen) (with errno EPERM))"#,
-            serde_json::json!(dir),
             serde_json::json!(dir.join("claim")),
         );
         if self.rule.is_session() {

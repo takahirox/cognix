@@ -76,9 +76,12 @@ fn real_sandbox_isolation_and_environment() {
     let exec = |code: &str| execute(t.path(), code, &cancel, Duration::from_secs(5), 16384);
     assert_eq!(exec("print('yes')")["output"], "yes\n");
     assert_eq!(exec("raise SystemExit(3)")["exit_code"], 3);
+    let read = exec(&format!(
+        "print(open({}).read(), open('link').read())",
+        json!(secret)
+    ));
+    assert_eq!(read["output"], "private private\n", "{read}");
     for code in [
-        format!("open({}).read()", json!(secret)),
-        "open('link').read()".into(),
         "open('created','w').write('bad')".into(),
         format!("open({},'w').write('bad')", json!(secret)),
         "import socket; socket.create_connection(('127.0.0.1',11434),timeout=1)".into(),
@@ -221,8 +224,10 @@ pid = os.posix_spawn(sys.executable, [sys.executable, '-c', sys.argv[1]], os.env
 _, status = os.waitpid(pid, 0)
 assert os.waitstatus_to_exitcode(status) == 1
 "#;
+    let read = runtime.execute("run_command", json!({"argv":["cat",secret,"outside-link"]}));
+    assert_eq!(read["status"], "passed", "{read}");
+    assert_eq!(read["output"], "privateprivate");
     for code in [
-        format!("open({}).read()", json!(secret)),
         format!("open({},'w').write('bad')", json!(secret)),
         format!("open({},'w').write('bad')", json!(nonexistent)),
         format!("import os; os.link({}, 'outside-hardlink')", json!(secret)),
@@ -269,6 +274,19 @@ fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
     let mut runtime = Runtime::new(root, Box::new(|_, _| true), Cancellation::default()).unwrap();
     runtime.timeout = Duration::from_secs(timeout_secs);
     runtime.execute("run_command", json!({"argv": argv}))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_creates_python_venv_with_pip() {
+    let project = tempfile::tempdir_in("/private/tmp").unwrap();
+    let result = workspace_command(
+        project.path(),
+        json!(["python3", "-m", "venv", ".venv"]),
+        30,
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    assert!(project.path().join(".venv/bin/pip").is_file());
 }
 
 #[cfg(target_os = "macos")]
