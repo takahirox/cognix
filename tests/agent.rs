@@ -1097,6 +1097,32 @@ async fn recovery_blocks_a_deletion_that_still_matches_after_a_fresh_read() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_repeated_deletions_with_fresh_anchors() {
+    let current = "init();\naudit();\nrun();";
+    check_checkpoint_replays(
+        true,
+        "init();\naudit();\naudit();\nrun();",
+        ("audit();\nrun();", "run();"),
+        &[(current, "init();\nrun();")],
+        ("run();", "finish();"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_blocks_another_list_item_deletion_bundled_with_an_addition() {
+    let current = "flags = [read, default]";
+    check_checkpoint_replays(
+        true,
+        "flags = [read, read, default]",
+        ("read, default", "default"),
+        &[(current, "flags = [default, write]")],
+        (current, "flags = [read, default, write]"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn recovery_blocks_a_repeated_deletion_bundled_with_an_addition() {
     let anchor = "audit();\nrun();";
     let extended = "run();\nfinish();";
@@ -1130,6 +1156,14 @@ async fn recovery_distinguishes_a_replayed_replacement_from_a_new_setting() {
     )
     .await;
     check_checkpoint_replays(
+        false,
+        "enabled=false",
+        ("false", "true"),
+        &[("enabled=false", "extra=1\nenabled=true\nvalue=2")],
+        ("enabled=false", "extra=true\nenabled=false\nvalue=2"),
+    )
+    .await;
+    check_checkpoint_replays(
         true,
         "enabled=false\n",
         ("false", "true"),
@@ -1137,6 +1171,34 @@ async fn recovery_distinguishes_a_replayed_replacement_from_a_new_setting() {
         ("enabled=true", "enabled=true\nvisible=true\nvalue=2"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn recovery_allows_independent_statements_with_the_same_keyword() {
+    for (original, completed, repeated, remaining) in [
+        (
+            "run();",
+            "await run();",
+            "await await run();",
+            "await check();\nawait run();",
+        ),
+        (
+            "fn run() {}",
+            "pub fn run() {}",
+            "pub pub fn run() {}",
+            "pub fn check() {}\npub fn run() {}",
+        ),
+    ] {
+        let bundled = remaining.replace(completed, repeated);
+        check_checkpoint_replays(
+            true,
+            original,
+            (original, completed),
+            &[(completed, repeated), (completed, &bundled)],
+            (completed, remaining),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

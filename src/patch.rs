@@ -560,20 +560,25 @@ impl Replacement {
             old = &old[ch.len_utf8()..];
             new = rest;
         }
-        // Equivalent insertions can put shared indentation or a newline
-        // on either side of the anchor. Use the leftmost equivalent offset.
-        let text = if range.is_empty() && !new.is_empty() {
+        // Repeated text can put shared bytes on either side of the anchor.
+        // Align insertions and deletions to the left even when a diff
+        // matched an earlier copy outside this range.
+        let text = if old.is_empty() != new.is_empty() {
+            let unit = if new.is_empty() { old } else { new };
             let shift: usize = original[..range.start]
                 .chars()
                 .rev()
-                .zip(new.chars().rev().cycle())
+                .zip(unit.chars().rev().cycle())
                 .take_while(|(a, b)| a == b)
                 .map(|(c, _)| c.len_utf8())
                 .sum();
-            let start = range.start - shift;
-            range = start..start;
-            let (head, tail) = new.split_at(new.len() - shift % new.len());
-            [tail, head].concat()
+            range = range.start - shift..range.end - shift;
+            if new.is_empty() {
+                String::new()
+            } else {
+                let (head, tail) = new.split_at(new.len() - shift % new.len());
+                [tail, head].concat()
+            }
         } else {
             new.to_owned()
         };
@@ -590,17 +595,26 @@ impl Replacement {
         if whole.range.is_empty() || whole.text.is_empty() {
             return vec![whole];
         }
-        // Statements and list items can be adjacent without whitespace.
+        // Keep keys and list items available as anchors even when a value
+        // changes or a new item changes the punctuation beside an old one.
         fn tokens(text: &str) -> Vec<&str> {
             use similar::DiffableStr;
             text.tokenize_words()
                 .into_iter()
-                .flat_map(|word| word.split_inclusive([';', ',']))
+                .flat_map(|word| word.split_inclusive([';', '=', '[', ']', ',']))
+                .flat_map(|part| {
+                    let (word, separator) = part.split_at(part.trim_end_matches([',', ']']).len());
+                    [word, separator]
+                })
+                .filter(|part| !part.is_empty())
                 .collect()
         }
         let old = tokens(original);
         let new = tokens(target);
-        let diff = similar::TextDiff::from_slices(&old, &new);
+        // Prefer an unchanged item over repeated separators and whitespace.
+        let diff = similar::TextDiff::configure()
+            .algorithm(similar::Algorithm::Patience)
+            .diff_slices(&old, &new);
         let mut offset = 0;
         let mut changes = Vec::new();
         for op in diff.ops() {
@@ -644,6 +658,19 @@ impl Replacement {
             };
             return (change.text.len() - rest.len()) / self.text.len();
         }
+        // A prefix such as "await " modifies the word immediately after
+        // the insertion. An earlier statement can have its own prefix.
+        let word = self.text.trim();
+        if change.range == self.range
+            && at < original.len()
+            && word != self.text
+            && word.chars().all(|c| c.is_alphanumeric() || c == '_')
+        {
+            let start = change.text.trim_end_matches(&self.text).len();
+            return Self::occurrences(&self.text, &change.text)
+                .filter(|&offset| offset >= start)
+                .count();
+        }
         if change.range.start <= at {
             return Self::occurrences(&self.text, &change.text).count();
         }
@@ -681,17 +708,25 @@ impl Replacement {
             .count()
     }
 
-    fn repeated_in(&self, original: &str, existing: &[Self], proposed: &[Self]) -> bool {
-        let at_location = |change: &&Self| change.range == self.range;
-        let current = existing.iter().find(at_location);
-        if self.text.is_empty() {
-            return current.is_none() && proposed.contains(self);
+    fn deletion_count(&self, original: &str, change: &Self) -> usize {
+        // Removing another identical copy with a fresh anchor extends
+        // the deletion relative to the original file.
+        if !change.text.is_empty() || change.range.start != self.range.start {
+            return 0;
         }
+        let unit = &original[self.range.clone()];
+        let removed = &original[change.range.clone()];
+        (removed.len() - removed.trim_start_matches(unit).len()) / unit.len()
+    }
+
+    fn repeated_in(&self, original: &str, existing: &[Self], proposed: &[Self]) -> bool {
         let count = |changes: &[Self]| {
             changes
                 .iter()
                 .map(|change| {
-                    if self.range.is_empty() {
+                    if self.text.is_empty() {
+                        self.deletion_count(original, change)
+                    } else if self.range.is_empty() {
                         self.insertion_count(original, change)
                     } else {
                         self.replacement_count(original, change)
@@ -702,6 +737,11 @@ impl Replacement {
         if count(proposed) > count(existing) {
             return true;
         }
+        if self.text.is_empty() {
+            return false;
+        }
+        let at_location = |change: &&Self| change.range == self.range;
+        let current = existing.iter().find(at_location);
         let before = current.map_or("", |old| old.text.as_str());
         // Exact additions also cover edits within an identifier (a -> ab -> abb).
         proposed
@@ -771,8 +811,7 @@ impl UpdateEffect {
                 start = start.saturating_sub(1);
                 offset = self.original.len();
             }
-            // Align equivalent deletions with the leftmost recorded copy.
-            let removed = Replacement::between(&self.original, 0..offset, &self.original[..start]);
+            let removed = Replacement::between(&self.original, start..offset, "");
             if self.replacements.contains(&removed) {
                 return true;
             }
