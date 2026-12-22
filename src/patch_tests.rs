@@ -491,6 +491,25 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "const view = <><b>Test</b>{/[... omitted ...]/.source}<br /></>; // [... omitted ...]"
         ),
     ]));
+    intent(json!([
+        add(
+            "spread.js",
+            "const parts = [.../[... omitted ...]/.source];"
+        ),
+        add(
+            "matches.js",
+            "async function scan() { for await (const of of /[... omitted ...]/.source) log(of); }"
+        ),
+        add(
+            "commands.sh",
+            r#"echo 'Example:
+$(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]'`"#
+        ),
+        add(
+            "quoted.bash",
+            r#"echo "$(echo $'don\'t paste [... omitted ...]')""#
+        ),
+    ]));
     for change in [
         add("src/count.py", &format!("count = total // {marker}")),
         add(
@@ -503,6 +522,9 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "const count = total.default / [... omitted ...] / scale;",
         ),
         add("ratio.js", "const ratio = {} / [... omitted ...] / scale;"),
+        add("ratio.js", "const ratio = of / [... omitted ...] / scale;"),
+        add("command.sh", "echo `expr [... omitted ...] + 1`"),
+        add("escaped.sh", r#"echo "$(echo \) [... omitted ...])""#),
         add(
             "ratio.js",
             "const ratio = function ready() {} / [... omitted ...] / scale;",

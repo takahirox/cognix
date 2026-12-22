@@ -45,7 +45,7 @@ impl Syntax {
     // Keep byte offsets so the caller can check provenance across edits.
     pub(super) fn marker_ranges(self, text: &str) -> impl Iterator<Item = Range<usize>> {
         let mut rest = text;
-        let mut interpolations = Vec::<(Literal, usize)>::new();
+        let mut interpolations = Vec::<(Literal, Nesting)>::new();
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
         let slash_line_comments = matches!(
@@ -92,7 +92,16 @@ impl Syntax {
                         continue;
                     }
                 }
-                if let Some((_, depth)) = interpolations.last_mut() {
+                // Shell backticks enclose commands even outside double quotes.
+                // Only a substitution opened in a literal needs to resume it.
+                if self == Self::Shell && ch == '`' {
+                    if matches!(interpolations.last(), Some((_, Nesting::Backtick))) {
+                        let (literal, _) = interpolations.pop().unwrap();
+                        rest = literal.scan(rest, &mut interpolations);
+                    }
+                    continue;
+                }
+                if let Some((_, Nesting::Paired(depth))) = interpolations.last_mut() {
                     let (open, close) = if self == Self::Shell {
                         ('(', ')')
                     } else {
@@ -145,6 +154,13 @@ impl Syntax {
                             rest = tail;
                         }
                     }
+                    // Plain shell single quotes are literal across lines.
+                    // Bash $'...' still needs escape handling.
+                    '\'' if self == Self::Shell && !text[..start].ends_with('$') => {
+                        if let Some((_, tail)) = rest.split_once('\'') {
+                            rest = tail;
+                        }
+                    }
                     'r' if self == Self::Rust => rest = after_raw_string(rest).unwrap_or(rest),
                     // A label or lifetime has no closing quote. Only a single
                     // character or an escape can start a Rust character literal.
@@ -155,7 +171,11 @@ impl Syntax {
                             rest = tail;
                         }
                     }
-                    '\\' if rest.starts_with(['\\', '"', '\'', '`']) => rest = &rest[1..],
+                    '\\' if rest.starts_with(['\\', '"', '\'', '`'])
+                        || (self == Self::Shell && rest.starts_with(['(', ')'])) =>
+                    {
+                        rest = &rest[1..];
+                    }
                     '"' | '\'' | '`' => {
                         let literal = Literal::open(self, &text[..start], token);
                         let body = &token[literal.delimiter.len()..];
@@ -204,6 +224,7 @@ enum JsPosition {
     AfterValue,
     AfterDot,
     AfterControl,
+    AfterFor,
     AfterExport,
     AfterAsync,
     DeclarationHeader,
@@ -290,6 +311,7 @@ impl JsContext {
         }
         if js_word(ch) {
             let tail = token.trim_start_matches(js_word);
+            let in_for_header = matches!(self.resume.last(), Some(AfterFor));
             self.position = match &token[..token.len() - tail.len()] {
                 _ if matches!(self.position, AfterDot) => AfterValue,
                 // A declaration resumes at a statement after its body, while
@@ -302,7 +324,13 @@ impl JsContext {
                 {
                     DeclarationHeader
                 }
-                "if" | "while" | "for" | "with" | "catch" | "switch" => AfterControl,
+                "for" => AfterFor,
+                "await" if matches!(self.position, AfterFor) => AfterFor,
+                "const" | "let" | "var" if in_for_header => ExpectOperand,
+                // Only a for-of separator expects an iterable. An identifier
+                // named `of` can instead be followed by division.
+                "of" if in_for_header && matches!(self.position, AfterValue) => ExpectOperand,
+                "if" | "while" | "with" | "catch" | "switch" => AfterControl,
                 "else" | "do" | "try" | "finally" => Statement,
                 "return" | "throw" | "case" | "typeof" | "void" | "delete" | "yield" | "await"
                 | "in" | "instanceof" | "default" => ExpectOperand,
@@ -324,7 +352,7 @@ impl JsContext {
             '(' => {
                 self.resume.push(match self.position {
                     AfterControl => Statement,
-                    DeclarationHeader => DeclarationHeader,
+                    AfterFor | DeclarationHeader => self.position,
                     _ => AfterValue,
                 });
                 ExpectOperand
@@ -337,8 +365,15 @@ impl JsContext {
                 self.resume.push(AfterValue);
                 ExpectOperand
             }
-            ')' | '}' => self.resume.pop().unwrap_or(AfterValue),
+            ')' | '}' => match self.resume.pop() {
+                Some(AfterFor) => Statement,
+                position => position.unwrap_or(AfterValue),
+            },
             ';' => Statement,
+            '.' if token.starts_with("...") => {
+                self.position = ExpectOperand;
+                return Some(&token[3..]);
+            }
             '.' => AfterDot,
             _ if "[=,:?&|+-*/%^~<>".contains(ch) => ExpectOperand,
             _ => AfterValue,
@@ -408,10 +443,15 @@ fn after_raw_string(after_r: &str) -> Option<&str> {
         .map(|(_, tail)| tail)
 }
 
+enum Nesting {
+    Paired(usize),
+    Backtick,
+}
+
 struct Literal<'a> {
     delimiter: &'a str,
     multiline: bool,
-    expansion: Option<&'static str>,
+    expansion: Option<char>,
     formatted: bool,
 }
 
@@ -420,8 +460,9 @@ impl<'a> Literal<'a> {
         let python = syntax == Syntax::Python && !token.starts_with('`');
         let triple = python && (token.starts_with("\"\"\"") || token.starts_with("'''"));
         let expansion = match syntax {
-            Syntax::JavaScript { .. } if token.starts_with('`') => Some("{"),
-            Syntax::Shell if token.starts_with('"') => Some("(("),
+            Syntax::JavaScript { .. } if token.starts_with('`') => Some('{'),
+            // The paired delimiter scanner handles both $(...) and $((...)).
+            Syntax::Shell if token.starts_with('"') => Some('('),
             _ => None,
         };
         let formatted = python && {
@@ -445,7 +486,7 @@ impl<'a> Literal<'a> {
 
     // Return the opening delimiter to the code scanner. Each nested expression
     // keeps its own nesting depth and literal to resume without recursion.
-    fn scan(self, text: &'a str, stack: &mut Vec<(Self, usize)>) -> &'a str {
+    fn scan(self, text: &'a str, stack: &mut Vec<(Self, Nesting)>) -> &'a str {
         let mut chars = text.char_indices();
         while let Some((offset, ch)) = chars.next() {
             let token = &text[offset..];
@@ -458,14 +499,18 @@ impl<'a> Literal<'a> {
                     .expansion
                     .is_some_and(|s| chars.as_str().starts_with(s)) =>
                 {
-                    stack.push((self, 0));
+                    stack.push((self, Nesting::Paired(0)));
+                    return chars.as_str();
+                }
+                '`' if self.expansion == Some('(') => {
+                    stack.push((self, Nesting::Backtick));
                     return chars.as_str();
                 }
                 '{' if self.formatted => {
                     if chars.as_str().starts_with('{') {
                         chars.next();
                     } else {
-                        stack.push((self, 0));
+                        stack.push((self, Nesting::Paired(0)));
                         return token;
                     }
                 }
