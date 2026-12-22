@@ -182,7 +182,13 @@ impl<P: Provider> Agent<P> {
             steps += 1;
             let response = self
                 .provider
-                .chat_step(&self.context.messages, &tools, budget, &self.runtime.cancel)
+                .chat_step(
+                    &self.context.messages,
+                    &tools,
+                    budget,
+                    &self.call_ids,
+                    &self.runtime.cancel,
+                )
                 .await;
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
