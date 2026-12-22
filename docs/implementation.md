@@ -484,7 +484,12 @@ The [progress check](../src/agent/progress.rs) tracks failures per task across
 model responses, including after history compaction. Four equivalent failures
 without progress return `limit_reached` with the blocking action and its result.
 One response counts at most once per action. Comparison uses the tool and
-arguments, treating omitted `http_get` as false. It ignores call IDs, process IDs
+arguments, treating omitted `http_get` as false. For prepared commands it uses
+the resolved invocation path and executable identity. Fixed GETs use the
+normalized request URL and retain any download destination. The ledger keeps
+the original arguments. A failed search attempt counts even when the fallback
+succeeds. New or changed nonempty results count as progress.
+Comparison ignores call IDs, process IDs
 and model narration. A command's own process ID also counts as incidental when
 it appears as a standalone number in output. The ledger retains the original
 output. Changed failure evidence such as a different exit code,

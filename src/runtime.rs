@@ -101,6 +101,7 @@ struct TaskHistory {
 
 pub(crate) struct TaskCommand {
     identity: commands::ReplayIdentity,
+    pub invocation: Value,
     pub proxy_enabled: bool,
     pub sandbox: Arc<OnceLock<commands::SandboxEnvironment>>,
 }
@@ -964,6 +965,7 @@ impl Runtime {
                     self.events.len(),
                     TaskCommand {
                         identity,
+                        invocation: prepared.invocation_identity(),
                         proxy_enabled: prepared.proxy_conflict().is_none(),
                         sandbox: prepared.sandbox.clone(),
                     },
