@@ -534,7 +534,8 @@ async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
     let error = json!({
         "code":"rate_limit_exceeded",
         "usage_limit_reached":false,
-        "message":"Your usage limit has not been reached"
+        "message":"Your usage limit has not been reached. You haven't hit your weekly usage limit. \
+                   If you have no credits remaining, check billing."
     });
     let server = reviewer_error_then_allow(429, json!({"error":error}).to_string());
     let mut agent = task(root.path(), vec![create_two_files()]);
@@ -555,6 +556,16 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
     }});
     let usage = json!({"error":{"code":"usage_limit_reached","message":"private evidence"}});
     for (status, body) in [
+        (200, json!({"usage_limit_reached":true}).to_string()),
+        (
+            200,
+            json!({
+                "usage_limit_reached":true,
+                "done":true,
+                "message":{"role":"assistant","content":ALLOW}
+            })
+            .to_string(),
+        ),
         (
             200,
             json!({"error":"rate limited","usage_limit_reached":true}).to_string(),
@@ -562,6 +573,9 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
         (429, quota.to_string()),
         (429, json!({"code":"usage_quota_reached"}).to_string()),
         (429, "You have reached your monthly usage quota.".into()),
+        (429, "You have reached your weekly usage limit.".into()),
+        (429, "You have hit your usage limit.".into()),
+        (429, "You have no credits remaining.".into()),
         (429, usage.to_string()),
         (
             429,
