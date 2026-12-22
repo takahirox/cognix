@@ -1,3 +1,5 @@
+mod progress;
+
 use crate::{
     Cancellation, Error,
     context::Context,
@@ -15,7 +17,7 @@ pub struct Agent<P: Provider> {
     pub provider: P,
     pub runtime: Runtime,
     pub messages: Vec<Value>,
-    pub max_steps: usize,
+    pub max_steps: Option<usize>,
     pub context_budget: usize,
     pub total_steps: usize,
     pub activity: Box<dyn FnMut(&str)>,
@@ -47,7 +49,13 @@ impl<P: Provider> Agent<P> {
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
         }
-        if let Some(policy) = &runtime.local_dev {
+        if runtime
+            .local_dev
+            .as_ref()
+            .is_some_and(crate::commands::LocalDevPolicy::is_session)
+        {
+            system.push_str(r#" Local development is enabled for reviewed commands. Run unchanged tests with argv alone. For a foreground server add "local_http":{"path":"/","expect":"expected text"} to verify the first loopback listener and stop the job. Report http_endpoint and the check result. Use explicit loopback and fixed or OS-assigned ports. Existing local services are reachable. Omit http_get."#);
+        } else if let Some(policy) = &runtime.local_dev {
             system.push_str(&format!(" The host offers direct local TCP for this exact command after review: {}. Use run_command with unchanged argv alone. The proxy still requests public destinations on demand. Omit http_get. Serve mode checks the page and stops the server automatically. Test mode lets the command run its own TCP test.", json!(policy)));
         }
         if runtime.search_unavailability().is_none() {
@@ -67,7 +75,7 @@ impl<P: Provider> Agent<P> {
             provider,
             runtime,
             messages,
-            max_steps: 16,
+            max_steps: None,
             context_budget,
             total_steps: 0,
             activity: Box::new(|_| {}),
@@ -97,13 +105,28 @@ impl<P: Provider> Agent<P> {
         });
         self.runtime.begin_task(stop_on_denial);
         self.messages.push(json!({"role":"user","content":task}));
+        let first_message = self.messages.len();
+        let first_event = self.runtime.events.len();
         let result = self.loop_task(stop_on_denial).await;
         self.context.set_recovery(&self.messages, 0);
         self.runtime.end_task();
         match result {
             Ok(reply) => self.report("final_answer", None, &reply),
             Err(Error::Canceled) => self.report("canceled", Some(Error::Canceled.to_string()), ""),
-            Err(Error::Limit(e)) => self.report("limit_reached", Some(e), ""),
+            Err(Error::Limit(e)) => {
+                let mut report = self.report("limit_reached", Some(e), "");
+                report["outstanding"] =
+                    json!(progress::outstanding(&self.runtime.events[first_event..]));
+                // Later status updates can omit unfinished items from earlier plans.
+                let notes: Vec<_> = self.messages[first_message..]
+                    .iter()
+                    .filter(|m| m["role"] == "assistant")
+                    .filter_map(|m| m["content"].as_str().filter(|s| !s.trim().is_empty()))
+                    .collect();
+                report["last_plan"] = json!(notes.last());
+                report["unverified_notes"] = json!(notes);
+                report
+            }
             Err(Error::Length(e)) => self.report("provider_length", Some(e), ""),
             Err(Error::Context(e)) => self.report("context_limit", Some(e), ""),
             Err(Error::Provider(e)) => self.report("error", Some(e), ""),
@@ -116,7 +139,7 @@ impl<P: Provider> Agent<P> {
 
     async fn loop_task(&mut self, stop_on_denial: bool) -> Result<String, Error> {
         const MAX_RETRIES: usize = 2;
-        let mut blocked_batches = 0;
+        let mut progress = progress::Progress::default();
         let task_start = self.runtime.events.len();
         let tools = schema::session_tools(self.runtime.search_providers());
         let capacity = self
@@ -131,9 +154,15 @@ impl<P: Provider> Agent<P> {
         );
         let mut retries = 0;
         let mut stops = 0;
-        for step in 0..self.max_steps {
+        let mut steps = 0;
+        loop {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
+            }
+            if self.max_steps == Some(steps) {
+                return Err(Error::Limit(format!(
+                    "Maximum model steps reached ({steps})"
+                )));
             }
             let compacted = self.context.prepare(&self.messages, stops.min(2))?;
             if compacted {
@@ -152,6 +181,7 @@ impl<P: Provider> Agent<P> {
                 return Err(Error::Canceled);
             }
             self.total_steps += 1;
+            steps += 1;
             let response = self
                 .provider
                 .chat_step(&self.context.messages, &tools, budget, &self.runtime.cancel)
@@ -164,7 +194,7 @@ impl<P: Provider> Agent<P> {
             match response {
                 Err(Error::Context(reason)) => {
                     let detail = format!("{reason}. {counts}");
-                    if step + 1 == self.max_steps {
+                    if self.max_steps == Some(steps) {
                         return Err(Error::Limit(format!(
                             "{detail}. Maximum model steps reached"
                         )));
@@ -185,7 +215,7 @@ impl<P: Provider> Agent<P> {
                         // Only the retained calls enter history. The measured
                         // generation also includes the discarded suffix.
                         if let Some(reply) = self
-                            .process_message(message, None, stop_on_denial, &mut blocked_batches)
+                            .process_message(message, None, stop_on_denial, &mut progress)
                             .await?
                         {
                             return Ok(reply);
@@ -201,14 +231,14 @@ impl<P: Provider> Agent<P> {
                     let detail = format!(
                         "{reason}. {counts}. Length stops: {stops}. Completed changes: {completed}"
                     );
+                    if self.max_steps == Some(steps) {
+                        return Err(Error::Limit(format!(
+                            "{detail}. Maximum model steps reached"
+                        )));
+                    }
                     if retries == MAX_RETRIES {
                         return Err(Error::Length(format!(
                             "{detail}. Stopped after {retries} retries. Try smaller actions or adjust --num-predict and --num-ctx."
-                        )));
-                    }
-                    if step + 1 == self.max_steps {
-                        return Err(Error::Limit(format!(
-                            "{detail}. Maximum model steps reached"
                         )));
                     }
                     retries += 1;
@@ -222,12 +252,7 @@ impl<P: Provider> Agent<P> {
                     }
                     retries = 0;
                     if let Some(reply) = self
-                        .process_message(
-                            message,
-                            usage.generated,
-                            stop_on_denial,
-                            &mut blocked_batches,
-                        )
+                        .process_message(message, usage.generated, stop_on_denial, &mut progress)
                         .await?
                     {
                         return Ok(reply);
@@ -236,7 +261,6 @@ impl<P: Provider> Agent<P> {
                 Err(error) => return Err(error),
             }
         }
-        Err(Error::Limit("Maximum model steps reached".into()))
     }
 
     async fn process_message(
@@ -244,9 +268,8 @@ impl<P: Provider> Agent<P> {
         message: Value,
         generated: Option<usize>,
         stop_on_denial: bool,
-        blocked_batches: &mut usize,
+        progress: &mut progress::Progress,
     ) -> Result<Option<String>, Error> {
-        const MAX_BLOCKED_BATCHES: usize = 3;
         let mut stopped = false;
         let mut message = normalize(message)?;
         let mut batch = HashSet::new();
@@ -283,8 +306,7 @@ impl<P: Provider> Agent<P> {
         if calls.is_empty() {
             return Ok(Some(message["content"].as_str().unwrap().into()));
         }
-        let mut blocked = false;
-        let mut progressed = false;
+        let batch_start = self.runtime.events.len();
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap();
             let arguments = call["function"]["arguments"].clone();
@@ -311,8 +333,6 @@ impl<P: Provider> Agent<P> {
             if result["status"] == "canceled" && !stopped {
                 self.runtime.cancel.cancel();
             }
-            blocked |= refused;
-            progressed |= !refused && result["executed"] == true;
         }
         if self.runtime.cancel.is_canceled() {
             return Err(Error::Canceled);
@@ -323,14 +343,7 @@ impl<P: Provider> Agent<P> {
         if stopped {
             return Ok(Some("Stopped on denial as requested.".into()));
         }
-        if self.runtime.approval_mode == ApprovalMode::Auto && blocked && !progressed {
-            *blocked_batches += 1;
-            if *blocked_batches >= MAX_BLOCKED_BATCHES {
-                return Err(Error::Limit("Repeated refusals without progress. Check the denied actions and their reasons before continuing.".into()));
-            }
-        } else {
-            *blocked_batches = 0;
-        }
+        progress.observe(&self.runtime, batch_start)?;
         Ok(None)
     }
     pub fn cancellation(&self) -> Cancellation {

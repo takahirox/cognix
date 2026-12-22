@@ -81,6 +81,59 @@ fn final_answer() -> Reply {
 }
 
 #[test]
+fn task_and_interactive_steps_are_uncapped_unless_configured() {
+    let project = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join(".cognix")).unwrap();
+    for i in 0..41 {
+        fs::write(project.path().join(format!("file{i}")), i.to_string()).unwrap();
+    }
+    for (interactive, config, flags, expected_requests) in [
+        (true, "", &[][..], 42),
+        (false, "", &[], 42),
+        (false, "max_steps = 1", &[], 1),
+        (true, "max_steps = 1", &["--max-steps", "2"], 2),
+    ] {
+        fs::write(project.path().join(".cognix/config.toml"), config).unwrap();
+        let server = Server::new(|path, request| {
+            let Some(messages) = request["messages"].as_array().filter(|m| m.len() > 1) else {
+                return ready(path, request);
+            };
+            let index = messages.iter().filter(|m| m["role"] == "tool").count();
+            if index == 41 {
+                final_answer()
+            } else {
+                tool("read_patch_source", json!({"path":format!("file{index}")}))
+            }
+        });
+        let mut cli = command(project.path(), &server.url);
+        cli.args(flags);
+        let out = if interactive {
+            run(&mut cli, "inspect\n/exit\n")
+        } else {
+            run(cli.args(["--task", "inspect"]), "")
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.success(), config.is_empty(), "{stdout}");
+        let requests = server.requests.lock().unwrap();
+        let count = requests
+            .iter()
+            .filter(|r| {
+                r["body"]["messages"]
+                    .as_array()
+                    .is_some_and(|m| m.len() > 1)
+            })
+            .count();
+        assert_eq!(count, expected_requests, "{stdout}");
+        if config.is_empty() {
+            assert!(stdout.contains("Session: final_answer"), "{stdout}");
+        } else {
+            assert!(stdout.contains("Maximum model steps reached"), "{stdout}");
+            assert!(stdout.contains("Outstanding:"), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn search_keys_and_overrides_control_cli_search_availability() {
     let project = tempfile::tempdir().unwrap();
     let ollama = Server::new(|path, request| {
@@ -1282,6 +1335,7 @@ fn terminal_explains_verified_server_shutdown_with_nonzero_exit() {
         "result": {
             "status": "passed", "executed": true, "exit_code": -15,
             "local_dev": {"rule": {"mode": "serve"}},
+            "http_endpoint": "http://127.0.0.1:43132/ready",
             "http_status": 200, "body_matched": true, "server_stopped": true
         }
     });
@@ -1289,6 +1343,7 @@ fn terminal_explains_verified_server_shutdown_with_nonzero_exit() {
         "status": "final_answer", "modified_files": [], "checks": [event], "events": [event]
     }));
     assert!(rendered.contains("\"passed\"; executed=true; exit=-15"));
+    assert!(rendered.contains("HTTP endpoint: http://127.0.0.1:43132/ready"));
     assert!(rendered.contains("Expected body text matched: true"));
     assert!(rendered.contains("Server job stopped: true"));
     assert!(rendered.contains("  HTTP 200\n"));
@@ -1452,6 +1507,20 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
             _ => final_answer(),
         }
     });
+    let out = run(
+        command(project.path(), &server.url).args(["--allow-local-dev", "--task", "test"]),
+        "y\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let (preview, report) = stdout.split_once("Approve this action?").unwrap();
+    assert!(preview.contains("Local development enabled for this session"));
+    for part in [preview, report] {
+        assert!(
+            part.contains("existing local services") && part.contains("excluded_ports"),
+            "{stdout}"
+        );
+    }
     let ollama = reqwest::Url::parse(&server.url).unwrap().port().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()

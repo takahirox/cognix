@@ -179,7 +179,7 @@ async fn duplicate_across_turns_fails_before_execution() {
 #[tokio::test]
 async fn step_context_and_provider_stops() {
     let (_t, mut a) = setup(vec![calls(vec![create("another", "updated")])]);
-    a.max_steps = 1;
+    a.max_steps = Some(1);
     assert_eq!(a.run("try").await["status"], "limit_reached");
     let (_t, mut a) = setup(vec![]);
     a.context_budget = 1;
@@ -194,6 +194,578 @@ async fn step_context_and_provider_stops() {
         assert_eq!(a.run("try").await["status"], status);
     }
 }
+
+#[tokio::test]
+async fn repeated_failures_ignore_call_ids_and_redundant_reads_but_reset_after_progress() {
+    let mut script = vec![
+        calls(vec![read_source("file"), read_source("missing")]),
+        calls(vec![read_source("missing")]),
+        calls(vec![create("saved", "work")]),
+    ];
+    for i in 0..4 {
+        let mut attempt = read_source("missing");
+        attempt["id"] = json!(format!("retry-{i}"));
+        // Repeating the call within a batch does not spend another retry.
+        script.push(calls(vec![
+            read_source("file"),
+            attempt,
+            read_source("missing"),
+        ]));
+    }
+    let (t, mut agent) = setup(script);
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 7);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("without progress")
+            && error.contains("read_patch_source")
+            && error.contains("missing"),
+        "{error}"
+    );
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "work");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("after the last patch")
+    );
+}
+
+#[tokio::test]
+async fn changing_command_diagnostics_allow_retry_until_the_failure_stalls() {
+    let check = |explicit| {
+        let mut args = json!({"argv":["/bin/sh","-c","/bin/cat file; exit 1"]});
+        if explicit {
+            args["http_get"] = json!(false);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (t, mut agent) = setup((0..6).map(|i| check(i % 2 == 1)).collect());
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let path = t.path().join("file");
+    fs::write(&path, "failure on line 12").unwrap();
+    let mut completed = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            completed += 1;
+            if completed == 2 {
+                fs::write(&path, "failure on line 13").unwrap();
+            }
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["steps"], 6, "{report}");
+    assert_eq!(report["status"], "limit_reached");
+    assert!(report["error"].as_str().unwrap().contains("run_command"));
+    assert_eq!(report["checks"][5]["result"]["exit_code"], 1);
+    assert_eq!(
+        report["checks"][5]["result"]["output"],
+        "failure on line 13"
+    );
+}
+
+#[tokio::test]
+async fn changing_process_ids_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c","echo \"[pid $$] FAIL test_a\"; exit 1"]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    for event in report["checks"].as_array().unwrap() {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert_eq!(
+            result["output"],
+            format!("[pid {}] FAIL test_a\n", result["pid"])
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn sandbox_scratch_and_broker_paths_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"echo "$COGNIX_HTTP_SOCKET"; /bin/cat "$HOME/missing""#],
+            "http_get":true}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let mut previous = None;
+    for event in report["checks"].as_array().unwrap() {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        let (socket, diagnostic) = output.split_once('\n').unwrap();
+        assert!(socket.contains("/cognix-http-") && socket.ends_with("/get"));
+        assert!(diagnostic.contains("/cognix-check-") && diagnostic.contains("/missing"));
+        if let Some((last_socket, last_diagnostic)) = previous {
+            assert_ne!(socket, last_socket);
+            assert_ne!(diagnostic, last_diagnostic);
+        }
+        previous = Some((socket, diagnostic));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_resolved_command_and_keep_the_original_argv() {
+    let programs = ["cat", "/bin/cat", "/bin/./cat", "/bin/cat"];
+    let script = programs
+        .iter()
+        .map(|program| {
+            calls(vec![call(
+                "run_command",
+                json!({"argv":[program,"missing"]}),
+            )])
+        })
+        .collect();
+    let (_t, agent) = setup(script);
+    for (check, program) in stalled_checks(agent, 4).await.iter().zip(programs) {
+        assert_eq!(check["arguments"]["argv"], json!([program, "missing"]));
+        assert_eq!(check["result"]["exit_code"], 1);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_fixed_get_url_and_keep_distinct_queries() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let urls = (0..5)
+        .map(|i| {
+            format!(
+                "{}/{}docs?v={}",
+                server.url,
+                "./".repeat(i),
+                usize::from(i > 0)
+            )
+        })
+        .collect::<Vec<_>>();
+    let script = urls
+        .iter()
+        .map(|url| calls(vec![call("run_command", json!({"argv":["curl",url]}))]))
+        .collect();
+    let (_t, agent) = setup(script);
+    for (i, check) in stalled_checks(agent, 5).await.iter().enumerate() {
+        assert_eq!(check["arguments"]["argv"][1], urls[i]);
+        assert_eq!(check["result"]["exit_code"], 22);
+        assert_eq!(
+            check["result"]["source_url"],
+            format!("{}/docs?v={}", server.url, usize::from(i > 0))
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failed_broker_gets_stop_even_when_curl_exits_zero() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let script = r#"exec /usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/"#;
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",script,"get",server.url],"http_get":true}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("fetch").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("run_command") && error.contains("HTTP 503"),
+        "{error}"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["status"], "passed");
+        assert_eq!(result["exit_code"], 0);
+        let request = &result["network_requests"][0];
+        assert_eq!(request["status"], "failed");
+        assert_eq!(request["http_status"], 503);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_only_the_assigned_proxy_and_tcp_relay_port() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"echo "$HTTPS_PROXY"; echo "$COGNIX_TCP_PORT"; /bin/cat file missing"#],
+            "tcp_relay":"relay.test:443"}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let path = t.path().join("file");
+    fs::write(&path, "http://127.0.0.1:8080\n").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "http://127.0.0.1:8081\n").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    for (i, check) in report["checks"].as_array().unwrap().iter().enumerate() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let proxy = lines
+            .next()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap();
+        assert!(proxy.parse::<u16>().is_ok());
+        let relay = lines.next().unwrap();
+        assert!(relay.parse::<u16>().is_ok());
+        assert_ne!(proxy, relay);
+        assert_eq!(
+            lines.next(),
+            Some(if i == 0 {
+                "http://127.0.0.1:8080"
+            } else {
+                "http://127.0.0.1:8081"
+            })
+        );
+        assert!(lines.next().unwrap().contains("missing"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn local_dev_retries_ignore_only_the_assigned_helper_directory() {
+    let argv = json!([
+        "/opt/homebrew/bin/python3",
+        "-c",
+        r#"import socket
+print(open("file").read(), flush=True)
+socket.socket().bind(("0.0.0.0", 0))"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    agent.runtime.local_dev = Some(
+        json!({"argv":argv,"port":common::local_dev_port(),"mode":"test"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let path = t.path().join("file");
+    fs::write(&path, "/private/tmp/cognix-bind-first/sitecustomize.py").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "/private/tmp/cognix-bind-second/sitecustomize.py").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    let mut previous = None;
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        let (_, trace) = output.split_once("Traceback").unwrap();
+        assert!(trace.contains("/private/tmp/cognix-bind-") && trace.contains("/sitecustomize.py"));
+        assert_ne!(previous, Some(trace));
+        previous = Some(trace);
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn stalled_checks(mut agent: Agent<Script>, steps: usize) -> Vec<Value> {
+    agent.max_steps = Some(steps);
+    let mut report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress"),
+        "{report}"
+    );
+    assert_eq!(report["steps"], steps);
+    let checks = report["checks"].as_array_mut().unwrap();
+    assert_eq!(checks.len(), steps);
+    std::mem::take(checks)
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_ignore_assigned_listeners_without_a_probe() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",r#"
+import socket
+with socket.create_server(('127.0.0.1', 0)) as server:
+    print(server.getsockname())
+    raise SystemExit(1)
+"#]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.local_dev = Some("session".parse().unwrap());
+    for event in stalled_checks(agent, 4).await {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("('127.0.0.1', ")
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_distinguish_configured_ports_and_unrelated_clients() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({
+            "argv":["/opt/homebrew/bin/python3","app.py"],
+            "local_http":{"path":"/ready","expect":"ok"}
+        }),
+    )]);
+    let app = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+port, other = map(int, open('file').read().split())
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        print(self.client_address, ('127.0.0.1', other), flush=True)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'mismatch')
+with HTTPServer(('127.0.0.1', port), Handler) as server:
+    with socket.create_server(('127.0.0.1', 0)) as second:
+        if port == 0:
+            print(server.server_port, flush=True)
+        print(second.getsockname()[1], flush=True)
+        server.serve_forever()
+"#;
+    // Change only the unrelated client log or only the configured port
+    // (which the server deliberately does not print).
+    for (first, next) in [
+        ((0, 8080), (0, 8081)),
+        (
+            (common::local_dev_port(), 8080),
+            (common::local_dev_port(), 8080),
+        ),
+    ] {
+        let (t, mut agent) = setup(vec![check.clone(); 5]);
+        fs::write(t.path().join("app.py"), app).unwrap();
+        let path = t.path().join("file");
+        let configure = move |(port, other)| fs::write(&path, format!("{port} {other}")).unwrap();
+        configure(first);
+        agent.activity = Box::new(move |s| {
+            if s.starts_with("Result:") {
+                configure(next);
+            }
+        });
+        agent.runtime.local_dev = Some("session".parse().unwrap());
+        for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+            let result = &event["result"];
+            let (mut port, other) = if i == 0 { first } else { next };
+            let mut lines = result["output"].as_str().unwrap().lines();
+            if port == 0 {
+                port = lines.next().unwrap().parse().unwrap();
+            }
+            assert_eq!(
+                result["http_endpoint"],
+                format!("http://127.0.0.1:{port}/ready")
+            );
+            assert_eq!(result["body_matched"], false);
+            assert!(lines.next().unwrap().parse::<u16>().is_ok());
+            let clients = lines.next().unwrap();
+            assert!(clients.starts_with("('127.0.0.1', "));
+            assert!(clients.ends_with(&format!("('127.0.0.1', {other})")));
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn npm_retries_ignore_generated_debug_log_names() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["npm","run","build"]}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let manifest = t.path().join("package.json");
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&manifest, "{}").unwrap();
+        }
+    });
+    for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+        let output = event["result"]["output"].as_str().unwrap();
+        let diagnostic = if i == 0 {
+            "ENOENT"
+        } else {
+            "Missing script: \"build\""
+        };
+        assert!(output.contains(diagnostic), "{output}");
+        assert!(output.contains("/.npm/_logs/") && output.contains("-debug-0.log"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_assigned_loopback_sockets() {
+    let argv = json!([
+        "/bin/sh",
+        "-c",
+        r#"echo "$COGNIX_LOOPBACK_CONNECT"; echo "$COGNIX_LOOPBACK_LISTEN"; exit 1"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    agent.runtime.loopback = Some(
+        json!({"argv":argv,"address":"127.0.0.1","port":port,"operation":"both"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let directory = lines.next().unwrap().strip_suffix("/connect").unwrap();
+        assert!(directory.starts_with("/private/tmp/cognix-tcp-"));
+        assert_eq!(lines.next().unwrap(), format!("{directory}/listen"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn omitted_and_explicit_command_scope_share_retries_but_session_is_distinct() {
+    let check = |scope: Option<&str>| {
+        let mut args = json!({"argv":["/bin/cat","missing"]});
+        if let Some(scope) = scope {
+            args["network_scope"] = json!(scope);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (_t, mut agent) = setup(vec![
+        check(None),
+        check(Some("command")),
+        check(Some("session")),
+        check(None),
+        check(Some("command")),
+    ]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|event| event["result"]["exit_code"] == 1));
+    assert!(checks[0]["arguments"].get("network_scope").is_none());
+    assert_eq!(checks[4]["arguments"]["network_scope"], "command");
+}
+
+#[tokio::test]
+async fn budget_report_keeps_earlier_pending_work_across_status_updates() {
+    let mut first = calls(vec![read_source("file")]);
+    first["content"] = json!("Pending: run integration tests and update README.");
+    let mut last = calls(vec![read_source("file")]);
+    last["content"] = json!("Checking formatting now.");
+    let (_t, mut agent) = setup(vec![first, last]);
+    agent.max_steps = Some(2);
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 2);
+    assert_eq!(report["last_plan"], "Checking formatting now.");
+    let rendered = cognix::terminal::render(&report);
+    let notes = rendered.split_once("(unverified)").unwrap().1;
+    let notes = notes.split_once("Recorded execution evidence").unwrap().0;
+    assert!(notes.contains("Pending: run integration tests and update README."));
+    assert!(notes.contains("Checking formatting now."));
+}
+
+#[tokio::test]
+async fn last_budgeted_request_keeps_verification_and_unfinished_plan_without_extra_inference() {
+    let mut script = vec![answer("ready")];
+    script.push(calls(vec![create("saved", "verified")]));
+    script.extend((0..38).map(|_| calls(vec![read_source("saved")])));
+    let mut last = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","saved"]}),
+    )]);
+    last["content"] = json!("Pending: run integration tests");
+    script.push(last);
+    let (_t, mut agent) = setup(script);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(40);
+    assert_eq!(agent.run("start").await["status"], "final_answer");
+    let report = agent.run("edit and verify").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 41); // Session total, budget resets per task.
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "verified");
+    assert_eq!(report["model_reply"], "");
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
+    let rendered = cognix::terminal::render(&report);
+    assert!(rendered.contains("Pending: run integration tests"));
+    assert!(rendered.contains("Outstanding:") && rendered.contains("exit=0"));
+}
+
+#[tokio::test]
+async fn cancellation_wins_on_the_last_attempt_before_a_stall() {
+    let (_t, mut agent) = setup(vec![calls(vec![read_source("missing")]); 4]);
+    let cancel = agent.cancellation();
+    let mut results = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            results += 1;
+            if results == 4 {
+                cancel.cancel();
+            }
+        }
+    });
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "canceled");
+    assert_eq!(report["events"].as_array().unwrap().len(), 4);
+}
+
 struct CancelProvider;
 impl Provider for CancelProvider {
     async fn chat(&mut self, _: &[Value], _: &Value, c: &Cancellation) -> Result<Value, Error> {
@@ -1122,6 +1694,45 @@ async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_denied_replacement_during_formatting() {
+    check_checkpoint_replays(
+        false,
+        "enabled=false\n",
+        ("false", "true"),
+        &[
+            ("enabled=false", "enabled = true"),
+            ("enabled=false", "enabled = true\nvisible = true"),
+        ],
+        ("enabled=false", "enabled = auto\nvisible = true"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_repeated_suffix_during_a_receiver_change() {
+    check_checkpoint_replays(
+        true,
+        "foo.bar()",
+        ("foo.bar()", "foo.barAsync()"),
+        &[("foo.barAsync()", "baz.barAsyncAsync(args)")],
+        ("foo.barAsync()", "baz.barAsync(args)"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_allows_a_qualified_call_beside_a_standalone_call() {
+    check_checkpoint_replays(
+        true,
+        "run();\n",
+        ("run();", "log();\nrun();"),
+        &[("run();", "log();\nrun();")],
+        ("run();", "metrics.log();\nrun();"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2345,6 +2956,40 @@ async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() 
 }
 
 #[tokio::test]
+async fn last_length_retry_at_step_limit_preserves_pending_work_and_check_results() {
+    let mut first = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","file"]}),
+    )]);
+    first["content"] = json!("Pending: run integration tests");
+    let (_t, mut agent) = setup(vec![first]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(4);
+    agent
+        .provider
+        .0
+        .extend((0..3).map(|_| Err(Error::Length("Provider length".into()))));
+
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("Provider length") && error.contains("Maximum model steps reached"));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "content");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("command results")
+    );
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
+}
+
+#[tokio::test]
 async fn length_retries_respect_cancellation_step_and_retry_limits() {
     for (steps, cancel, status, attempts) in [
         (16, false, "provider_length", 3),
@@ -2352,7 +2997,7 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
         (16, true, "canceled", 1),
     ] {
         let (_t, mut agent) = setup(vec![]);
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         agent
             .provider
             .0
@@ -2469,7 +3114,7 @@ async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
         agent
             .messages
             .push(json!({"role":"assistant","content":"Plan","thinking":"long thought"}));
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         let token = agent.cancellation();
         agent.activity = Box::new(move |s| {
             if cancel && s.contains("History compacted") {

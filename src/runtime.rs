@@ -19,6 +19,7 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -92,11 +93,18 @@ struct TaskHistory {
     protect_denied_updates: bool,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
-    commands: HashMap<usize, commands::ReplayIdentity>,
+    commands: HashMap<usize, TaskCommand>,
     batches: HashMap<usize, Vec<patch::Effect>>,
     committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
+}
+
+pub(crate) struct TaskCommand {
+    identity: commands::ReplayIdentity,
+    pub invocation: Value,
+    pub proxy_enabled: bool,
+    pub sandbox: Arc<OnceLock<commands::SandboxEnvironment>>,
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -884,18 +892,28 @@ impl Runtime {
         if args["http_get"] == true {
             prepared.enable_broker()?;
         }
+        // Fixed GETs and the private broker retain their own network boundary.
+        let local_dev = local_dev.filter(|rule| {
+            !rule.is_session() || (prepared.fetch.is_none() && args["http_get"] != true)
+        });
         if let Some(rule) = local_dev {
-            rule.check(
-                &self.denied_network_origins,
-                self.ollama_port,
-                self.denied_requests.values().copied(),
-            )
-            .map_err(PrepareError::Refused)?;
+            let rule = rule
+                .prepare(
+                    args.get("local_http"),
+                    &self.denied_network_origins,
+                    self.ollama_port,
+                    self.denied_requests.values().copied(),
+                )
+                .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
                 self.check_network_request(&probe)
                     .map_err(PrepareError::Refused)?;
             }
-            prepared.enable_local_dev(rule, self.timeout)?;
+            prepared.enable_local_dev(&rule, self.timeout)?;
+        } else if args.get("local_http").is_some() {
+            return Err(PrepareError::Refused(
+                "local_http requires a workspace command with --allow-local-dev and no brokered GET".into(),
+            ));
         }
         if let Some(grant) = grant {
             grant
@@ -944,7 +962,15 @@ impl Runtime {
                 return Err(PrepareError::Refused(reason.into()));
             }
             if let Some(task) = &mut self.task_history {
-                task.commands.insert(self.events.len(), identity);
+                task.commands.insert(
+                    self.events.len(),
+                    TaskCommand {
+                        identity,
+                        invocation: prepared.invocation_identity(),
+                        proxy_enabled: prepared.proxy_conflict().is_none(),
+                        sandbox: prepared.sandbox.clone(),
+                    },
+                );
             }
         }
         let mut plan = prepared.plan();
@@ -1520,6 +1546,10 @@ impl Runtime {
         self.task_history = None;
     }
 
+    pub(crate) fn task_command(&self, index: usize) -> Option<&TaskCommand> {
+        self.task_history.as_ref()?.commands.get(&index)
+    }
+
     // The agent rejects duplicate call IDs before dispatch. For fresh commands
     // only refusals carry over, regardless of exit status or context compaction.
     fn replay_blocker(
@@ -1579,7 +1609,7 @@ impl Runtime {
                 Some((command, identity)) => command.matches_replay(
                     identity,
                     previous,
-                    task.commands.get(&index),
+                    task.commands.get(&index).map(|command| &command.identity),
                     |left, right| self.same_project_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args),
