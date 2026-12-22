@@ -48,8 +48,9 @@ hi
 Earlier runs of `python3 -m venv .venv` failed during `ensurepip` both
 inside and outside Documents. Apple Python 3.9.6 and Homebrew Python 3.15.3
 both reported `[Errno 1] Operation not permitted: '/etc/apache2/mime.types'`
-when bootstrapping pip separately. [Issue #96](https://github.com/takahirox/cognix/issues/96)
-tracks that read restriction. Issue #94 leaves the Seatbelt profile unchanged.
+when bootstrapping pip separately. Issue #94 left the Seatbelt profile
+unchanged. The [Issue #96 tests](#filesystem-reads-in-both-command-profiles-issue-96)
+below cover pip with the updated read policy.
 
 ## Session local development (Issue #82)
 
@@ -89,6 +90,33 @@ The locked all-target suite passed 308 tests. The separate local Ollama
 reviewer evaluation remained ignored. See the
 [usage examples](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
 The optional public API trial was not run. No post-merge checks are required.
+
+## Filesystem reads in both command profiles (Issue #96)
+
+Retested with PR #95's workspace process handling from `b4cc676` on Apple
+Silicon macOS 27.2.1 with Rust 1.94.0 (source tree `f8c9c8653392`, test
+tree `958c4001910d`). These results supersede the command read restrictions
+recorded for Issue #66 below.
+
+- The [command tests](../tests/commands.rs) read a disposable file outside
+  the project directly and through a symlink in both profiles. Workspace
+  commands still failed to write outside the project or to `.git`.
+  In a fresh project under `/private/tmp`, `python3 -m venv .venv` created
+  `.venv/bin/pip`. Both `node -p process.version` and `npm --version`
+  returned version strings without overrides or network grants.
+- The [CLI tests](../tests/cli.rs) used a disposable host home and a
+  symlinked config with a synthetic search key. Both profiles could read
+  a neighboring file but denied reads of the target, the config path and
+  a project symlink. Creating a hard link in scratch also failed.
+- The [profile tests](../src/commands/runtime_read_tests.rs) confirmed
+  that an existing hard link outside the project prevents launch and
+  that an executable in an untrusted directory remains ineligible.
+
+The workspace tests also passed direct launch, process-group cleanup and
+proxy and relay ownership checks. On the first `cargo test --locked --all-targets`
+run, `early_probe_does_not_stop_listener` failed. It passed in isolation
+and on the full rerun (406 passed, 2 ignored). The ignored tests require
+a local Ollama model and terminal access to Documents, respectively.
 
 ## Homebrew runtime reads (Issue #66)
 

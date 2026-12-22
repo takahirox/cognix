@@ -109,14 +109,13 @@ A root change also prevents command execution.
 In manual and auto modes, bare names resolve in the fixed order `/usr/bin`,
 `/bin`, `/opt/homebrew/bin`. Absolute invocations must resolve to installed
 executables under a trusted runtime directory. Cognix selects executable
-roots and Seatbelt read permissions independently. Both currently include
+roots independently of Seatbelt read permissions. The trusted roots are
 `/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`,
 `/Library/Frameworks`, `/Library/Developer/CommandLineTools`,
 `/Applications/Xcode.app/Contents/Developer`, and `Cellar`, `opt`, `lib` and
 `bin` under `/opt/homebrew`, when present. Workspace-write sets `DEVELOPER_DIR`
 to the standalone Apple Command Line Tools when they are installed.
-Developer-tool shims can depend on Xcode services or frameworks outside
-the readable paths.
+Developer-tool shims can depend on Xcode services that the sandbox blocks.
 
 The optional `--allow-command` policy checks the full submitted argv before
 review. The runtime binds approval to the exact prepared action and effective
@@ -126,31 +125,24 @@ skips `.git`, avoids symlink traversal and shares the command deadline.
 Inspection errors or more than 100,000 entries stop launch. Simultaneous hostile
 changes from another same-user process remain outside this boundary.
 
-Seatbelt denies external file data, network connections and Mach service
-lookups by default. Commands read the project and installed runtimes, with
-private scratch for HOME and temporary files. Commands receive a rebuilt
-environment and inherit no Cognix application descriptors. Both profiles
-protect Git metadata and outside files. `workspace-write` additionally permits
-live workspace writes and subprocesses under the same Seatbelt policy.
-Both profiles permit literal reads of the public CA bundles at
-`/private/etc/ssl/cert.pem` (root-owned) and
-`/opt/homebrew/etc/ca-certificates/cert.pem`. Cognix skips aliases, special
-files and files with multiple links. LibreSSL sees its optional
-`/private/etc/ssl/openssl.cnf` as absent.
-Two additional runtime reads apply only to `workspace-write` commands and
-their children. Neither expands writable paths or trusted executable roots.
+Both command profiles allow filesystem reads wherever macOS permits them,
+including outside the project. Tools can load system data, libraries,
+OpenSSL settings and CA bundles without per-file rules. Commands receive a
+rebuilt environment with private HOME and temporary storage and inherit no
+Cognix application descriptors. They can still read other user files by path.
+Seatbelt protects `.git` and denies network connections and Mach service
+lookups by default. Both profiles allow private scratch writes.
+`workspace-write` additionally permits live workspace writes and subprocesses
+under the same Seatbelt policy.
 
-- System Ruby loads build and test gems from `/Library/Ruby/Gems/2.6.0`.
-- Homebrew Node.js initializes OpenSSL before running JavaScript, including
-  npm. Cognix grants a literal read for each installed
-  `/opt/homebrew/etc/openssl/openssl.cnf` or
-  `/opt/homebrew/etc/openssl@<version>/openssl.cnf`. Versions use digits
-  with optional dot-separated numeric components. Cognix skips symlinked
-  directories, symlinked files and files with multiple hard links. The rule
-  leaves neighboring keys, credentials and other configuration files outside
-  the read scope. Ordinary commands need no OpenSSL override or network grant.
-
-The saved search key check covers all these readable runtime paths.
+Before each sandbox launch, Cognix resolves the host's `~/.cognix/config.toml`.
+A single Seatbelt rule denies reads of the resolved file, including through
+symlinks. Hard links have distinct paths, so a config with multiple links
+blocks launch even when all links are outside the project. A missing config
+needs no rule. Other inspection errors stop launch. Cognix also rejects
+saved search keys inside the project at startup to protect them from patch
+previews. This protection is specific to Cognix settings. Commands can read
+other credentials and expose them in their output.
 
 Processes in one `workspace-write` command can signal each other without a
 network grant. Seatbelt blocks signals to host processes and other command
