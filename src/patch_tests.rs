@@ -422,6 +422,21 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
 }
 
 #[test]
+fn long_paths_leave_room_for_marker_recovery_guidance() {
+    let directory = format!("{}/", "あ".repeat(60));
+    let path = format!("{}file.ts", directory.repeat(18));
+    let args = json!({"version":2,"changes":[add(&path, "[... omitted ...]")]});
+    let failure = PatchIntent::parse(args.to_string().as_bytes()).unwrap_err();
+    assert_eq!(failure.location, path);
+    let report = failure.report();
+    let message = report["error"].as_str().unwrap();
+    assert!(message.chars().count() <= 1000);
+    assert!(message.starts_with("\"あ"));
+    assert!(message.contains("Internal omission marker"));
+    assert!(message.contains("read_patch_source"));
+}
+
+#[test]
 fn marker_checks_resume_after_literals_and_comments() {
     let marker = "[... omitted ...]";
     let examples = format!(
@@ -523,6 +538,20 @@ $(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]
         ),
         add("ratio.js", "const ratio = {} / [... omitted ...] / scale;"),
         add("ratio.js", "const ratio = of / [... omitted ...] / scale;"),
+        add(
+            "ratio.js",
+            "const ratio = total\n / [... omitted ...] / scale;",
+        ),
+        add("array.bash", r#"echo "${#items[1 + [... omitted ...]]}""#),
+        add(
+            "help.toml",
+            "help = '''Example:\ntext\n'''\ncount = [... omitted ...]",
+        ),
+        add(
+            "example.cpp",
+            "auto s = u8R\"(example\ntext)\"; auto n = [... omitted ...];",
+        ),
+        add("quote.md", "> ~~~\n> example\n[... omitted ...]\n> ~~~\n"),
         add("command.sh", "echo `expr [... omitted ...] + 1`"),
         add("escaped.sh", r#"echo "$(echo \) [... omitted ...])""#),
         add(
