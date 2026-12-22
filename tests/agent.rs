@@ -1020,11 +1020,37 @@ async fn check_checkpoint_replays(
     retries: &[(&str, &str)],
     remaining: (&str, &str),
 ) {
+    check_checkpoint_replays_after(approved, original, checkpoint, None, retries, remaining).await;
+}
+
+async fn check_checkpoint_replays_after(
+    approved: bool,
+    original: &str,
+    checkpoint: (&str, &str),
+    intervening: Option<(&str, &str)>,
+    retries: &[(&str, &str)],
+    remaining: (&str, &str),
+) {
     let (root, a) = setup(vec![]);
     let path = root.path().join("app");
     fs::write(&path, original).unwrap();
     let expected = original.replacen(checkpoint.0, checkpoint.1, 1);
-    let current = if approved { &expected } else { original };
+    let checkpoint_source = if approved { &expected } else { original };
+    let mut responses = VecDeque::from([
+        json!({"done":true,"message":calls(vec![read_source("app")])}),
+        json!({"done":true,"done_reason":"length","message":calls(vec![
+            update("app", original, checkpoint.0, checkpoint.1), create("tail", "discard")
+        ])}),
+        json!({"done":true,"message":calls(vec![read_source("app")])}),
+    ]);
+    let changed = intervening.map(|(old, new)| {
+        responses.extend([
+            json!({"done":true,"message":calls(vec![update("app", checkpoint_source, old, new)])}),
+            json!({"done":true,"message":calls(vec![read_source("app")])}),
+        ]);
+        checkpoint_source.replacen(old, new, 1)
+    });
+    let current = changed.as_deref().unwrap_or(checkpoint_source);
     let replays = retries
         .iter()
         .map(|(old, new)| {
@@ -1037,13 +1063,6 @@ async fn check_checkpoint_replays(
         })
         .collect();
     let (old, new) = remaining;
-    let mut responses = VecDeque::from([
-        json!({"done":true,"message":calls(vec![read_source("app")])}),
-        json!({"done":true,"done_reason":"length","message":calls(vec![
-            update("app", original, checkpoint.0, checkpoint.1), create("tail", "discard")
-        ])}),
-        json!({"done":true,"message":calls(vec![read_source("app")])}),
-    ]);
     if !retries.is_empty() {
         responses.push_back(json!({"done":true,"message":calls(replays)}));
     }
@@ -1056,7 +1075,9 @@ async fn check_checkpoint_replays(
         common::Reply::json(responses.borrow_mut().pop_front().unwrap())
     });
     let mut agent = Agent::new(ollama(&server), a.runtime);
-    let mut decisions = [approved, true].into_iter();
+    let mut decisions = [approved, true]
+        .into_iter()
+        .chain(intervening.map(|_| true));
     agent.runtime.approve = Box::new(move |_, preview| {
         assert!(!preview.contains("sibling"), "replay reached approval");
         decisions.next().expect("unexpected reapproval")
@@ -1068,12 +1089,18 @@ async fn check_checkpoint_replays(
         events[1]["result"]["status"],
         if approved { "ok" } else { "denied" }
     );
+    let first_retry = if intervening.is_some() {
+        assert_eq!(events[3]["result"]["status"], "ok");
+        5
+    } else {
+        3
+    };
     assert_eq!(
-        events[2]["result"]["sha256"],
+        events[first_retry - 1]["result"]["sha256"],
         cognix::runtime::hash(current.as_bytes())
     );
-    let last = 3 + retries.len();
-    for index in 3..last {
+    let last = first_retry + retries.len();
+    for index in first_retry..last {
         assert_eq!(events[index]["result"]["status"], "not_run");
         assert_eq!(events[index]["result"]["executed"], false);
         assert_eq!(events[index]["result"]["policy_refusal"], true);
@@ -1081,6 +1108,43 @@ async fn check_checkpoint_replays(
     assert!(!root.path().join("sibling").exists());
     assert_eq!(events[last]["result"]["status"], "ok");
     assert_eq!(fs::read_to_string(path).unwrap(), current.replace(old, new));
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
+    for approved in [true, false] {
+        check_checkpoint_replays(
+            approved,
+            "#!/bin/sh\nrun\n",
+            ("run", "setup\nrun"),
+            &[("run", "setup\nbuild\nrun")],
+            ("run", "build\nrun"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_tracks_a_modifier_after_renaming_its_statement() {
+    for (approved, indent) in [(true, ""), (false, ""), (true, "  ")] {
+        let modifier = if approved { "await " } else { "" };
+        let current = format!("{indent}{modifier}start();");
+        let remaining = format!("{indent}await check();\n{current}");
+        let bundled = remaining.replace("start", "await start");
+        check_checkpoint_replays_after(
+            approved,
+            &format!("{indent}run();"),
+            ("run();", "await run();"),
+            Some(("run", "start")),
+            &[
+                ("start", "await start"),
+                ("start", "await restart"),
+                (&current, &bundled),
+            ],
+            (&current, &remaining),
+        )
+        .await;
+    }
 }
 
 #[tokio::test]

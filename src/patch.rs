@@ -666,7 +666,17 @@ impl Replacement {
         }
     }
 
-    fn insertion_count(&self, original: &str, change: &Self) -> usize {
+    // A modifier such as "await " belongs to the following word.
+    // A standalone line such as "setup\n" is itself a complete edit.
+    fn is_modifier(&self) -> bool {
+        let word = self.text.trim();
+        !word.is_empty()
+            && word != self.text
+            && !self.text.contains(['\r', '\n'])
+            && word.chars().all(Self::identifier_char)
+    }
+
+    fn insertion_count(&self, original: &str, existing: &[Self], change: &Self) -> usize {
         // Bundling another statement can change how much of the original
         // suffix was trimmed. Intersect the equivalent insertion positions
         // and prefer a boundary outside an identifier at either end.
@@ -679,14 +689,26 @@ impl Replacement {
                 return 0;
             };
             let at = start + shared.trim_end_matches(Self::identifier_char).len();
-            return self
-                .insertion_at(at)
-                .aligned_insertion_count(original, &change.insertion_at(at));
+            return self.insertion_at(at).aligned_insertion_count(
+                original,
+                existing,
+                &change.insertion_at(at),
+            );
         }
-        self.aligned_insertion_count(original, change)
+        // Left alignment can move a modifier's trailing space into the
+        // indentation. A rename starts at the identifier itself.
+        if !change.range.is_empty() && self.range.start < change.range.start {
+            let gap = &original[self.range.start..change.range.start];
+            if self.text.starts_with(gap) && gap.trim().is_empty() && self.is_modifier() {
+                return self
+                    .insertion_at(change.range.start)
+                    .aligned_insertion_count(original, existing, change);
+            }
+        }
+        self.aligned_insertion_count(original, existing, change)
     }
 
-    fn aligned_insertion_count(&self, original: &str, change: &Self) -> usize {
+    fn aligned_insertion_count(&self, original: &str, existing: &[Self], change: &Self) -> usize {
         let at = self.range.start;
         if change.range.end < at {
             return 0;
@@ -703,18 +725,27 @@ impl Replacement {
             };
             return (change.text.len() - rest.len()) / self.text.len();
         }
-        // A prefix such as "await " modifies the word immediately after
-        // the insertion. An earlier statement can have its own prefix.
-        let word = self.text.trim();
-        if change.range == self.range
-            && at < original.len()
-            && word != self.text
-            && word.chars().all(Self::identifier_char)
-        {
-            let start = change.text.trim_end_matches(&self.text).len();
-            return Self::occurrences(&self.text, &change.text)
-                .filter(|&offset| offset >= start)
-                .count();
+        if change.range.start == at && at < original.len() && self.is_modifier() {
+            // A rename folds the modifier and its anchor into one
+            // replacement. Match the current anchor so a new statement
+            // before it can use the same modifier independently.
+            let prefix = if change.range.is_empty() {
+                Some(change.text.as_str())
+            } else {
+                existing
+                    .iter()
+                    .find(|old| old.range == change.range)
+                    .map(|old| old.text.trim_start_matches(&self.text))
+                    .filter(|anchor| !anchor.is_empty())
+                    .and_then(|anchor| change.text.strip_suffix(anchor))
+                    .filter(|prefix| !prefix.ends_with(Self::identifier_char))
+            };
+            if let Some(prefix) = prefix {
+                let start = prefix.trim_end_matches(&self.text).len();
+                return Self::occurrences(&self.text, prefix)
+                    .filter(|&offset| offset >= start)
+                    .count();
+            }
         }
         if change.range.start <= at {
             return Self::occurrences(&self.text, &change.text).count();
@@ -777,7 +808,7 @@ impl Replacement {
                     if self.text.is_empty() {
                         self.deletion_count(original, change)
                     } else if self.range.is_empty() {
-                        self.insertion_count(original, change)
+                        self.insertion_count(original, existing, change)
                     } else {
                         self.replacement_count(original, change)
                     }
