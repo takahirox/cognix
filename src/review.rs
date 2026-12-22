@@ -63,19 +63,23 @@ fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
     if limits.contains(&diagnostic.trim()) {
         return true;
     }
-    let exhausted = |word: &str| matches!(word, "reached" | "exceeded" | "exhausted");
+    let exhausted = |word: &str| matches!(word, "reached" | "hit" | "exceeded" | "exhausted");
     let mut clauses = diagnostic
         .split(['.', ',', ';', ':', '!'])
         .flat_map(|part| part.split(" and "))
         .flat_map(|part| part.split(" but "));
     clauses.any(|part| {
-        if part
-            .split_whitespace()
-            .any(|word| matches!(word, "not" | "no" | "never" | "if") || word.ends_with("n't"))
-        {
-            return false;
+        let mut words = part.split_whitespace();
+        let mut no_credits = false;
+        while let Some(word) = words.next() {
+            if word == "no" && words.clone().take(2).eq(["credits", "remaining"]) {
+                no_credits = true;
+            } else if matches!(word, "not" | "no" | "never" | "if") || word.ends_with("n't") {
+                return false;
+            }
         }
-        if (short_error && part.starts_with("usage limit "))
+        if no_credits
+            || (short_error && part.starts_with("usage limit "))
             || part.contains("insufficient quota")
             || part.contains("insufficient credits")
             || part.contains("usage exhausted")
@@ -89,7 +93,7 @@ fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
                 let before = part[..index].split_whitespace().rev().find(|word| {
                     !matches!(
                         *word,
-                        "your" | "the" | "current" | "daily" | "monthly" | "usage"
+                        "your" | "the" | "current" | "daily" | "weekly" | "monthly" | "usage"
                     )
                 });
                 let after = part[index + noun.len()..]
@@ -101,13 +105,11 @@ fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
     })
 }
 
-// Error bodies may echo private evidence. Classify them locally and expose
-// only the status and a fixed diagnostic. Hard limits can also arrive as 429.
-fn http_failure(status: StatusCode, body: &Value) -> (bool, Error) {
+// An explicit limit overrides even a successful response with a verdict.
+fn checked_diagnostics(status: StatusCode, body: &Value) -> Result<String, Error> {
     let mut detail = String::new();
     collect_error_details(body, &mut detail);
     let detail = detail.to_ascii_lowercase().replace(['_', '-'], " ");
-    let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
     // Ollama also returns a short "usage limit" error with optional details.
     let short_error =
         status.is_success() && body["error"].is_string() && detail.lines().count() == 1;
@@ -115,13 +117,16 @@ fn http_failure(status: StatusCode, body: &Value) -> (bool, Error) {
         .lines()
         .any(|line| allowance_exhausted(line, short_error))
     {
-        return (
-            false,
-            Error::Limit(format!(
-                "Ollama HTTP {status}: usage or spend limit exhausted. Check the reviewer allowance"
-            )),
-        );
+        return Err(Error::Limit(format!(
+            "Ollama HTTP {status}: usage or spend limit exhausted. Check the reviewer allowance"
+        )));
     }
+    Ok(detail)
+}
+
+// Diagnostics may echo private evidence. Expose only the status and a fixed reason.
+fn http_failure(status: StatusCode, detail: &str) -> (bool, Error) {
+    let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
     let (retry, reason) = if matches!(status.as_u16(), 401 | 403)
         || has(&["authentication", "unauthorized", "invalid api key"])
     {
@@ -227,7 +232,7 @@ impl Reviewer {
             };
             let (retry, error) = match response {
                 Err(RequestError::Read(status, _)) if !status.is_success() => {
-                    http_failure(status, &Value::Null)
+                    http_failure(status, "")
                 }
                 Err(RequestError::Network(e)) if e.is_builder() => {
                     return Err(RequestError::Network(e).into());
@@ -235,19 +240,21 @@ impl Reviewer {
                 Err(RequestError::Oversized) => return Err(RequestError::Oversized.into()),
                 // A disconnect can interrupt either send or the bounded body read.
                 Err(error) => (true, error.into()),
-                Ok((status, raw)) if !status.is_success() => {
-                    let body = serde_json::from_slice(&raw).unwrap_or_else(|_| {
-                        Value::String(String::from_utf8_lossy(&raw).into_owned())
-                    });
-                    http_failure(status, &body)
-                }
                 Ok((status, raw)) => {
-                    let value: Value = serde_json::from_slice(&raw)
-                        .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
-                    if value.get("error").is_none() {
+                    let value = match serde_json::from_slice(&raw) {
+                        Ok(value) => value,
+                        Err(_) if !status.is_success() => {
+                            Value::String(String::from_utf8_lossy(&raw).into_owned())
+                        }
+                        Err(_) => {
+                            return Err(Error::Provider("Ollama returned invalid JSON".into()));
+                        }
+                    };
+                    let detail = checked_diagnostics(status, &value)?;
+                    if status.is_success() && value.get("error").is_none() {
                         return Ok(value);
                     }
-                    http_failure(status, &value)
+                    http_failure(status, &detail)
                 }
             };
             let Some(delay) = delays
