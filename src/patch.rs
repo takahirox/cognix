@@ -1059,10 +1059,14 @@ impl Runtime {
             let operation = plan_operation(change, before)?;
             if let Some(text) = operation.after.as_deref() {
                 let source = operation.before.as_ref().map_or("", |s| s.content.as_str());
-                let outputs = self
-                    .events
-                    .iter()
-                    .filter_map(|e| e["result"]["output"].as_str());
+                let outputs = self.events.iter().filter_map(|event| {
+                    let field = if event["tool"] == "read_patch_source" {
+                        "content"
+                    } else {
+                        "output"
+                    };
+                    event["result"][field].as_str()
+                });
                 if crate::context::copies_output_excerpt(text, source, outputs) {
                     return Err(omission_error(change.path()));
                 }

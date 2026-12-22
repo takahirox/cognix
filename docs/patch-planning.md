@@ -72,10 +72,12 @@ markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
 common delimiters. Python floor division, globs in Makefiles, shell scripts
 and ignore files, and slashes inside JavaScript and TypeScript regex literals
-do not start comments. C++ digit separators do not open character literals.
-The scanner checks expressions in Python f-strings,
-JavaScript and TypeScript template literals and JSX, including after a closing
-tag. Rust labels and lifetimes leave code visible to the scanner. Examples
+do not start comments. CSS color values such as `#fff` also leave the rest
+of the line visible. C++ digit separators do not open character literals.
+The scanner checks shell arithmetic expansions inside double quotes and
+expressions in Python f-strings, JavaScript and TypeScript template literals
+and JSX, including after a closing tag. Rust labels and lifetimes leave code
+visible to the scanner. Examples
 can appear in triple-quoted Python strings, Go raw strings, multiline Rust
 strings, nested Rust comments and closed Markdown fences. For other file
 types the check recognizes quotes and backticks paired on one line and comment
@@ -84,7 +86,8 @@ delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`.
 Older transcripts joined the first and last 192 characters of command output
 with an omission marker. The planner rejects new copies of that excerpt,
 even inside a literal or comment, when it can reconstruct the excerpt from
-the current source or recorded output.
+the current source, a recorded `read_patch_source` result for any file or
+recorded command output.
 
 An update may leave a pre-existing marker unchanged alongside other text or
 match it with `old_text` to repair the file. It cannot leave just the marker.

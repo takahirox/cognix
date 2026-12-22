@@ -473,6 +473,16 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
         ),
         add("block.js", "if (ok) {} /[... omitted ...]/.test(name);"),
         add(
+            "ready.ts",
+            "async function ready(): Promise<void> {}\n/[... omitted ...]/.test(name);"
+        ),
+        add(
+            "class.js",
+            "export default class Example extends mixin(Base) {}\n/[... omitted ...]/.test(name);"
+        ),
+        add("example.css", "/* Example: [... omitted ...] */"),
+        add("example.sh", r#"echo "\$(([... omitted ...]))""#),
+        add(
             "generic.tsx",
             "const id = <T,>(x: T) => x; // [... omitted ...]"
         ),
@@ -496,6 +506,10 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
         add(
             "ratio.js",
             "const ratio = function ready() {} / [... omitted ...] / scale;",
+        ),
+        add(
+            "ratio.js",
+            "const ratio = class Ready {} / [... omitted ...] / scale;",
         ),
         add(
             "ready.ts",
