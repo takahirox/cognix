@@ -9,6 +9,7 @@ _bind = socket.socket.bind
 _dup = socket.socket.dup
 _listen = socket.socket.listen
 _getaddrinfo = socket.getaddrinfo
+_gethostbyname = socket.gethostbyname
 _directory = os.path.dirname(__file__)
 _bound = weakref.WeakKeyDictionary()
 _loopbacks = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
@@ -54,6 +55,12 @@ def _loopback_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
                     for result in _getaddrinfo(ip, port, af, type, proto, flags)]
         host = _loopbacks.get(family, host)
     return _getaddrinfo(host, port, family, type, proto, flags)
+
+
+def _loopback_gethostbyname(host, /):
+    if host in ("localhost", b"localhost"):
+        return _loopbacks[socket.AF_INET]
+    return _gethostbyname(host)
 
 
 def _loopback_bind(sock, address):
@@ -119,6 +126,7 @@ def _release_binding(method, *, connecting=False):
 
 
 socket.getaddrinfo = _loopback_getaddrinfo
+socket.gethostbyname = _loopback_gethostbyname
 socket.socket.bind = _loopback_bind
 socket.socket.dup = _loopback_dup
 socket.socket.listen = _loopback_listen
