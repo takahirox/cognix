@@ -834,7 +834,9 @@ impl Replacement {
         if count(proposed) > count(existing) {
             return true;
         }
-        if self.text.is_empty() {
+        // The modifier count already checks the following statement. An
+        // exact addition earlier in the same insertion can modify a new one.
+        if self.text.is_empty() || (self.range.is_empty() && self.is_modifier()) {
             return false;
         }
         let at_location = |change: &&Self| change.range == self.range;
@@ -882,15 +884,41 @@ impl UpdateEffect {
         {
             return false;
         }
-        let significant = |c: &char| !c.is_whitespace();
         self.replacements.iter().any(|prior| {
             prior.text == retry.text
                 && self.original[prior.range.clone()] == source[retry.range.clone()]
-                && self.original[..prior.range.start]
-                    .chars()
-                    .filter(significant)
-                    .eq(source[..retry.range.start].chars().filter(significant))
+                && self.same_prefix(prior.range.start, source, retry.range.start)
         })
+    }
+
+    fn same_prefix(&self, at: usize, source: &str, current: usize) -> bool {
+        let before = &self.original[..at];
+        let now = &source[..current];
+        let significant = |c: &char| !c.is_whitespace();
+        if before
+            .chars()
+            .filter(significant)
+            .eq(now.chars().filter(significant))
+        {
+            return true;
+        }
+        // A header or changed receiver can move a fresh anchor. Require a
+        // unique adjacent name and the same punctuation up to the edit.
+        fn context(prefix: &str) -> (&str, &str) {
+            let head = prefix.trim_end_matches(|c| !Replacement::identifier_char(c));
+            let name = &head[head.trim_end_matches(Replacement::identifier_char).len()..];
+            (name, &prefix[head.len()..])
+        }
+        let (name, gap) = context(before);
+        let (current_name, current_gap) = context(now);
+        !name.is_empty()
+            && name == current_name
+            && gap
+                .chars()
+                .filter(significant)
+                .eq(current_gap.chars().filter(significant))
+            && self.original.matches(name).count() == 1
+            && source.matches(name).count() == 1
     }
 
     // Resolve each retry on the original bytes. Among repeated lines a
@@ -958,12 +986,20 @@ impl Effect {
         // Resolve fresh anchors against the bytes bound to the requested
         // hash. Stale retries must still be recognized without a fresh read.
         let source = current.unwrap_or(&prior.original);
+        let same_result = |after: &str| self.after_sha256.as_ref() == Some(&hash(after.as_bytes()));
+        // An original anchor can still resolve after unrelated edits have
+        // changed both sides of it. Check the original result as well.
+        if source != prior.original
+            && edited(&prior.original, edits, &self.path).is_ok_and(|after| same_result(&after))
+        {
+            return true;
+        }
         if protect_edits && prior.repeats_deletion(edits) {
             return true;
         }
         let existing = Replacement::changes(&prior.original, source);
         let matches = |after: String| {
-            if self.after_sha256.as_ref() == Some(&hash(after.as_bytes())) {
+            if same_result(&after) {
                 return true;
             }
             if !protect_edits {
