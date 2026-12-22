@@ -51,6 +51,25 @@ reviewer evaluation remained ignored. See the
 [usage examples](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
 The optional public API trial was not run. No post-merge checks are required.
 
+## Filesystem reads in both command profiles (Issue #96)
+
+Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0. These results
+supersede the command read restrictions recorded for Issue #66 below.
+
+- The [command tests](../tests/commands.rs) read a disposable file outside
+  the project directly and through a symlink in both profiles. Workspace
+  commands still failed to write outside the project or to `.git`.
+  In a fresh project under `/private/tmp`, `python3 -m venv .venv` created
+  `.venv/bin/pip`. Both `node -p process.version` and `npm --version`
+  returned version strings without overrides or network grants.
+- The [CLI tests](../tests/cli.rs) used a disposable host home and a
+  symlinked config with a synthetic search key. Both profiles could read
+  a neighboring file but denied reads of the target, the config path and
+  a project symlink. Creating a hard link in scratch also failed.
+- The [profile tests](../src/commands/runtime_read_tests.rs) confirmed
+  that an existing hard link outside the project prevents launch and
+  that an executable in an untrusted directory remains ineligible.
+
 ## Homebrew runtime reads (Issue #66)
 
 Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0, source tree

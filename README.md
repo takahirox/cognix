@@ -340,26 +340,28 @@ batches without progress end an auto task. Include the sentence
 cancels the session. A later success does not clear a failure or refusal
 from the report or the `--task` exit code.
 
+**Both `workspace-write` and `read-only` commands can read files outside the
+project**, including files in your home directory that macOS lets them read.
+Seatbelt blocks reads of `~/.cognix/config.toml` and protects `.git`. Other
+credentials and private files can appear in command output sent to the model.
+A private command `HOME` changes where tools look for settings but does not
+prevent access by path. Both profiles block direct network access by default.
+
 In the default `workspace-write` profile, commands and their children can
-write directly to the live project and private scratch space. The sandbox
-blocks external file data apart from installed runtimes, protects `.git`, and
-blocks direct network access by default. Workspace-write supports Homebrew
-Node.js, npm and Cargo, Apple Make and system Ruby. To let Node and npm
-start, workspace commands can read the installed `openssl.cnf` in
-`/opt/homebrew/etc/openssl` and its versioned counterparts such as
-`/opt/homebrew/etc/openssl@4`. This permission excludes neighboring files
-and grants no writes or executable trust there.
+write directly to the live project and private scratch space. This supports
+Python virtual environments with pip, Homebrew Node.js, npm and Cargo,
+Apple Make and system Ruby.
 
 Cognix uses a temporary macOS launchd job for workspace commands and
 tracks the job's resource coalition so process group and session changes stay
 within cleanup scope. Apple developer tool shims use the standalone Command
 Line Tools when installed. Workspace commands stop before launch if the macOS
 job or identity-based process signaling is unavailable.
-`read-only` excludes these Homebrew configuration reads, permits command
-writes only to scratch and prevents child processes. Approved `apply_patch`
+`read-only` permits command writes only to scratch and prevents child
+processes. Approved `apply_patch`
 calls can write in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
-for the readable runtime paths and process limits.
+for trusted executable paths and process limits.
 
 For dependency-backed offline Cargo builds, declare a project-local source
 such as a vendored directory in `.cargo/config.toml` and run
@@ -680,8 +682,10 @@ and manage spending in your dashboard. Cognix does not enforce a quota.
 
 Add one or both top-level settings to `~/.cognix/config.toml` and restrict
 the file to your account. With a saved key, Cognix refuses to start if the
-config file is inside the project or on a sandbox-readable runtime path.
-Use a narrower `--root` or remove the saved key and use the environment override.
+config file resolves inside the project. Use a narrower `--root` or remove
+the saved key and use the environment override. Sandboxed commands cannot
+read the config even through symlinks. If the file has multiple hard links,
+Cognix refuses to launch sandboxed commands. Use a single ordinary file.
 
 ```toml
 exa_api_key = "replace-with-your-exa-key"

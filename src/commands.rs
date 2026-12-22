@@ -69,106 +69,8 @@ const TRUSTED_EXECUTABLE_DIRS: &[&str] = &[
     "/opt/homebrew/lib",
     "/opt/homebrew/bin",
 ];
-pub const RUNTIME_DIRS: &[&str] = &[
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/System",
-    "/Library/Apple",
-    "/Library/Frameworks",
-    COMMAND_LINE_TOOLS,
-    "/Applications/Xcode.app/Contents/Developer",
-    "/opt/homebrew/Cellar",
-    "/opt/homebrew/opt",
-    "/opt/homebrew/lib",
-    "/opt/homebrew/bin",
-];
 const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
-// macOS system Ruby loads Rake, Minitest and other runtime gems from here.
-const SYSTEM_RUBY_GEMS: &str = "/Library/Ruby/Gems/2.6.0";
-const HOMEBREW_ETC: &str = "/opt/homebrew/etc";
-
-struct RuntimeReads {
-    directories: Vec<PathBuf>,
-    files: Vec<PathBuf>,
-}
-
-impl RuntimeReads {
-    fn new(mode: SandboxMode, homebrew_etc: &Path) -> Self {
-        let workspace = mode == SandboxMode::WorkspaceWrite;
-        let directories = RUNTIME_DIRS
-            .iter()
-            .copied()
-            .chain(workspace.then_some(SYSTEM_RUBY_GEMS))
-            .filter_map(|dir| fs::canonicalize(dir).ok())
-            .collect();
-        let mut files = if workspace {
-            openssl_configs(homebrew_etc)
-        } else {
-            Vec::new()
-        };
-        // TLS clients load the Apple or Homebrew public trust bundle.
-        // Grant only these literal files, never a directory or an alias.
-        for (ca, system) in [
-            (PathBuf::from("/private/etc/ssl/cert.pem"), true),
-            (homebrew_etc.join("ca-certificates/cert.pem"), false),
-        ] {
-            if ca.canonicalize().as_ref().ok() == Some(&ca)
-                && ca
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && (!system || m.uid() == 0) && m.nlink() == 1)
-            {
-                files.push(ca);
-            }
-        }
-        Self { directories, files }
-    }
-
-    fn contains(&self, file: &Path) -> bool {
-        self.directories.iter().any(|dir| file.starts_with(dir))
-            || self.files.iter().any(|path| path == file)
-    }
-}
-
-// Check saved credentials against the widest sandbox read policy.
-pub(crate) fn runtime_can_read(file: &Path) -> bool {
-    RuntimeReads::new(SandboxMode::WorkspaceWrite, Path::new(HOMEBREW_ETC)).contains(file)
-}
-
-// Homebrew Node loads this file before running JavaScript. Grant only an
-// installed regular file, never a directory or an alias to unrelated data.
-fn openssl_configs(etc: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if etc.canonicalize().ok().as_deref() != Some(etc) {
-        return files;
-    }
-    let Ok(entries) = fs::read_dir(etc) else {
-        return files;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let versioned = name.strip_prefix("openssl@").is_some_and(|version| {
-            version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        });
-        if !(name == "openssl" || versioned) || !entry.file_type().is_ok_and(|ty| ty.is_dir()) {
-            continue;
-        }
-        let file = entry.path().join("openssl.cnf");
-        // Keep the literal and the canonical path checked for saved keys identical.
-        if file
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.nlink() == 1)
-            && file.canonicalize().as_ref().ok() == Some(&file)
-        {
-            files.push(file);
-        }
-    }
-    files
-}
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
     let v: Value =
@@ -846,30 +748,41 @@ fn quote(path: &Path) -> String {
     serde_json::to_string(path.to_str().expect("validated sandbox path")).unwrap()
 }
 
+// Seatbelt checks resolved paths, so one literal covers the config and
+// symlinks to it. A hard link has a separate path that this rule cannot
+// cover. Check the target again for every launch, even outside the project.
+fn config_read_denial(path: &Path) -> Result<String, String> {
+    let inspect_error = |e| format!("Cannot check Cognix configuration before command launch: {e}");
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(inspect_error(e)),
+    };
+    let metadata = target.symlink_metadata().map_err(inspect_error)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(
+            "Cognix configuration must be a regular file with one hard link; command not run"
+                .into(),
+        );
+    }
+    target.to_str().ok_or("Sandbox paths must be UTF-8")?;
+    Ok(format!("(deny file-read* (literal {}))", quote(&target)))
+}
+
 fn sandbox_profile(
     root: &Path,
     scratch: &Path,
     mode: SandboxMode,
-    homebrew_etc: &Path,
+    config: Option<&Path>,
     extensions: &str,
 ) -> Result<String, String> {
     for path in [root, scratch] {
         path.to_str().ok_or("Sandbox paths must be UTF-8")?;
     }
-    let runtime = RuntimeReads::new(mode, homebrew_etc);
-    let reads = [root, scratch]
-        .into_iter()
-        .chain(runtime.directories.iter().map(PathBuf::as_path))
-        .filter(|p| p.to_str().is_some())
-        .map(|p| format!("(subpath {})", quote(p)))
-        .chain(
-            runtime
-                .files
-                .iter()
-                .map(|p| format!("(literal {})", quote(p))),
-        )
-        .collect::<Vec<_>>()
-        .join(" ");
+    let config = config
+        .map(config_read_denial)
+        .transpose()?
+        .unwrap_or_default();
     let workspace = match mode {
         SandboxMode::ReadOnly => String::new(),
         SandboxMode::WorkspaceWrite => format!(
@@ -880,11 +793,14 @@ fn sandbox_profile(
             quote(root)
         ),
     };
+    // Keep the explicit metadata grant so directory listings can stat .git
+    // even though the file-read* denial below protects its contents.
     Ok(format!(
         r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata)
-           (allow file-read* {reads} (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random") (subpath "/private/var/db/dyld"))
+           (allow file-read*)
            (allow file-write* (subpath {}) (literal "/dev/null")) {workspace}
            {extensions}
+           {config}
            (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
         quote(scratch)
     ))
@@ -908,16 +824,12 @@ fn wrap_sandbox(
     });
     let relay = loopback.map(loopback::Paths::profile).unwrap_or_default();
     let restrictions = restrictions.unwrap_or_default();
-    // LibreSSL treats an inaccessible optional config as fatal. Make it appear
-    // absent for both profiles, including sandboxed TLS clients.
-    let tls_config =
-        r#"(deny file-read-data (literal "/private/etc/ssl/openssl.cnf") (with errno ENOENT))"#;
     let profile = sandbox_profile(
         root,
         scratch,
         mode,
-        Path::new(HOMEBREW_ETC),
-        &format!("{broker} {relay} {restrictions} {tls_config}"),
+        crate::cli::config_path().as_deref(),
+        &format!("{broker} {relay} {restrictions}"),
     )?;
     let mut out = vec!["/usr/bin/sandbox-exec".into(), "-p".into(), profile];
     out.extend_from_slice(argv);

@@ -1,7 +1,6 @@
 //! Cognix arguments and persisted settings.
 use crate::{
     action::{ApprovalMode, SandboxMode},
-    commands::runtime_can_read,
     network::deny_origin,
     provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
     runtime::DownloadLimits,
@@ -57,12 +56,17 @@ struct Config {
     output_limit: Option<usize>,
 }
 
+pub(crate) fn config_path() -> Option<PathBuf> {
+    std::env::home_dir()
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".cognix/config.toml"))
+}
+
 impl Config {
     fn load(root: &std::path::Path) -> Result<Self, clap::Error> {
-        let Some(home) = std::env::home_dir().filter(|home| home.is_absolute()) else {
+        let Some(path) = config_path() else {
             return Ok(Self::default());
         };
-        let path = home.join(".cognix/config.toml");
         let error = |detail: &str| {
             clap::Error::raw(
                 ErrorKind::ValueValidation,
@@ -131,9 +135,9 @@ impl Config {
             // Project reads (including patch previews) must never expose the settings file.
             let file = path.canonicalize().map_err(|e| error(&e.to_string()))?;
             let root = root.canonicalize().map_err(|e| error(&e.to_string()))?;
-            if file.starts_with(root) || runtime_can_read(&file) {
+            if file.starts_with(root) {
                 return Err(error(
-                    "Store search API keys outside the project and sandbox-readable runtime paths. Select a narrower --root or remove saved keys and use environment overrides",
+                    "Store search API keys outside the project. Select a narrower --root or remove saved keys and use environment overrides",
                 ));
             }
         }
