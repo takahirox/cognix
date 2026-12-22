@@ -106,7 +106,7 @@ fn failed_request(result: &Value) -> Option<&Value> {
 enum OutputPart<'a> {
     Text(&'a str),
     Assigned(&'a str),
-    TestDuration,
+    ReportMetadata,
 }
 
 // Return the numeric field and its end offset, keeping the test name,
@@ -144,7 +144,52 @@ fn unittest_duration<'a>(text: &'a str, previous: &str) -> Option<(&'a str, usiz
     Some((rest.strip_prefix(prefix)?, timed.len()))
 }
 
-fn test_parts(output: &str, tap: bool, spec: bool) -> Vec<OutputPart<'_>> {
+fn rust_test_duration(text: &str) -> Option<(&str, usize)> {
+    let timed = text.strip_suffix('s')?;
+    let value = if let Some(profile) = timed.strip_prefix("    Finished `") {
+        let (_, targets) = profile.split_once("` profile [")?;
+        targets.rsplit_once("] target(s) in ")?.1
+    } else {
+        timed
+            .strip_prefix("test result: ")?
+            .rsplit_once(" filtered out; finished in ")?
+            .1
+    };
+    Some((value, timed.len()))
+}
+
+fn panic_thread_id(text: &str) -> Option<(&str, usize)> {
+    // Keep the thread name, source location and panic message verbatim.
+    let (prefix, _) = text.split_once(") panicked at ")?;
+    let (_, id) = prefix.strip_prefix("thread '")?.rsplit_once("' (")?;
+    id.parse::<u64>().ok()?;
+    Some((id, prefix.len()))
+}
+
+// Python's default HTTP server logs the probe with a wall-clock timestamp.
+// Keep the client, request, response status and any other logs in comparison.
+fn probe_timestamp<'a>(text: &'a str, endpoint: &hyper::Uri) -> Option<(&'a str, usize)> {
+    let (prefix, request) = text.split_once("] \"GET ")?;
+    let host = endpoint.host()?.trim_matches(['[', ']']);
+    let stamp = prefix.strip_prefix(host)?.strip_prefix(" - - [")?;
+    request
+        .strip_prefix(endpoint.path_and_query()?.as_str())?
+        .strip_prefix(" HTTP/1.1\" ")?;
+    let pattern = b"dd/aaa/dddd dd:dd:dd";
+    let matches = stamp.bytes().zip(pattern).all(|(c, &field)| match field {
+        b'd' => c.is_ascii_digit(),
+        b'a' => c.is_ascii_alphabetic(),
+        _ => c == field,
+    });
+    (stamp.len() == pattern.len() && matches).then_some((stamp, prefix.len()))
+}
+
+fn report_parts<'a>(
+    output: &'a str,
+    tap: bool,
+    spec: bool,
+    listener: Option<&hyper::Uri>,
+) -> Vec<OutputPart<'a>> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut offset = 0;
@@ -167,14 +212,16 @@ fn test_parts(output: &str, tap: bool, spec: bool) -> Vec<OutputPart<'_>> {
         } else if spec {
             spec_duration(text, previous)
         } else {
-            unittest_duration(text, previous)
+            unittest_duration(text, previous).or_else(|| rust_test_duration(text))
         };
-        if let Some((value, end)) =
-            duration.filter(|(s, _)| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
-        {
+        let field = duration
+            .filter(|(s, _)| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
+            .or_else(|| panic_thread_id(text))
+            .or_else(|| probe_timestamp(text, listener?));
+        if let Some((value, end)) = field {
             let end = offset + end;
             parts.push(OutputPart::Text(&output[start..end - value.len()]));
-            parts.push(OutputPart::TestDuration);
+            parts.push(OutputPart::ReportMetadata);
             start = end;
         }
         offset += line.len();
@@ -208,9 +255,16 @@ fn mark_token<'a>(parts: &mut Vec<OutputPart<'a>>, name: &'a str, token: &str) {
 }
 
 fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
-    let result = &runtime.events[index]["result"];
+    let event = &runtime.events[index];
+    let result = &event["result"];
     let output = result["output"].as_str()?;
     let pid = result["pid"].as_u64()?.to_string();
+    // Session listeners can bind port zero. The host records the selected
+    // endpoint after launch, independently of the command's environment.
+    let listener = result["http_endpoint"]
+        .as_str()
+        .filter(|_| event["arguments"]["local_http"].is_object())
+        .and_then(|url| url.parse::<hyper::Uri>().ok());
     let sandbox = runtime
         .task_command(index)
         .and_then(|command| command.sandbox.get());
@@ -219,11 +273,14 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
         .any(|line| matches!(line, "TAP version 13" | "TAP version 14"));
     let spec = output.contains("ℹ duration_ms ");
     let parts = |text| {
-        let mut parts = test_parts(text, tap, spec);
+        let mut parts = report_parts(text, tap, spec, listener.as_ref());
         if let Some(env) = sandbox {
             for (name, value) in &env.endpoints {
                 mark_token(&mut parts, name, value);
             }
+        }
+        if let Some(port) = listener.as_ref().and_then(hyper::Uri::port) {
+            mark_token(&mut parts, "local_http", port.as_str());
         }
         mark_token(&mut parts, "pid", &pid);
         parts
@@ -466,6 +523,64 @@ mod tests {
                 outcome.unwrap();
             }
             assert_eq!(runtime.events[i]["result"]["output"], output);
+        }
+    }
+
+    #[test]
+    fn rust_test_retries_keep_diagnostics_and_assertions_across_threads_and_timings() {
+        check_test_retries(json!(["cargo", "test", "--offline"]), |i, log, actual| {
+            format!(
+                "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.0{i}s
+     Running unittests src/lib.rs (target/debug/deps/example-123)
+
+running 1 test
+test check ... FAILED
+
+failures:
+
+---- check stdout ----
+operation finished in {log}.00s
+thread 'check' (12345{i}) panicked at src/lib.rs:1:22:
+assertion `left == right` failed
+  left: {actual}
+ right: 3
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.{i}0s
+"
+            )
+        });
+    }
+
+    #[test]
+    fn session_http_retries_ignore_the_listener_port_but_keep_other_diagnostics() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for i in 0..6 {
+            let port = 50000 + i;
+            let other = if i == 0 { 8080 } else { 8081 };
+            let diagnostic = if i < 2 { 1 } else { 2 };
+            let result = json!({
+                "status":"failed", "executed":true, "pid":100+i, "server_stopped":true,
+                "http_endpoint":format!("http://127.0.0.1:{port}/ready"),
+                "http_status":200, "body_matched":false,
+                "error":"Expected HTTP 200 and configured body text, got HTTP 200, body matched: false",
+                "output":format!("{port}
+upstream 127.0.0.1:{other}
+127.0.0.1 - - [22/Dec/2026 01:22:0{diagnostic}] \"GET /other HTTP/1.1\" 500 -
+127.0.0.1 - - [22/Dec/2026 01:22:1{i}] \"GET /ready HTTP/1.1\" 200 -
+")
+            });
+            runtime.events.push(json!({
+                "tool":"run_command", "arguments":{"argv":["python3","app.py"],
+                    "local_http":{"path":"/ready","expect":"ok"}}, "result":result
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i == 5 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"], result);
         }
     }
 

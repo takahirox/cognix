@@ -1957,6 +1957,40 @@ async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() 
 }
 
 #[tokio::test]
+async fn last_length_retry_at_step_limit_preserves_pending_work_and_check_results() {
+    let mut first = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","file"]}),
+    )]);
+    first["content"] = json!("Pending: run integration tests");
+    let (_t, mut agent) = setup(vec![first]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(4);
+    agent
+        .provider
+        .0
+        .extend((0..3).map(|_| Err(Error::Length("Provider length".into()))));
+
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("Provider length") && error.contains("Maximum model steps reached"));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "content");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("command results")
+    );
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
+}
+
+#[tokio::test]
 async fn length_retries_respect_cancellation_step_and_retry_limits() {
     for (steps, cancel, status, attempts) in [
         (16, false, "provider_length", 3),

@@ -200,14 +200,14 @@ impl<P: Provider> Agent<P> {
                 }
                 Err(Error::Length(reason)) => {
                     let detail = format!("{reason}. {counts}");
-                    if retries == MAX_RETRIES {
-                        return Err(Error::Length(format!(
-                            "{detail}. Stopped after {retries} retries. Try smaller actions or adjust --num-predict and --num-ctx."
-                        )));
-                    }
                     if self.max_steps == Some(steps) {
                         return Err(Error::Limit(format!(
                             "{detail}. Maximum model steps reached"
+                        )));
+                    }
+                    if retries == MAX_RETRIES {
+                        return Err(Error::Length(format!(
+                            "{detail}. Stopped after {retries} retries. Try smaller actions or adjust --num-predict and --num-ctx."
                         )));
                     }
                     retries += 1;
