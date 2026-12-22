@@ -508,6 +508,11 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
     ]));
     intent(json!([
         add(
+            "notes.txt",
+            "url = https://example.com // avoid [... omitted ...]"
+        ),
+        add("span.md", "Example: ``a `[... omitted ...]` value``"),
+        add(
             "spread.js",
             "const parts = [.../[... omitted ...]/.source];"
         ),
@@ -526,6 +531,26 @@ $(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]
         ),
     ]));
     for change in [
+        add(
+            "ratio.js",
+            &format!("export default {{}} / {marker} / scale;"),
+        ),
+        add(
+            "types.ts",
+            &format!(
+                "export {{}}\nexport type {{Item}} from './items'\n/[/*]/.test(name);\n{marker}"
+            ),
+        ),
+        add("span.md", &format!("``example`` {marker}")),
+        add("span.md", &format!("``example {marker}`")),
+        add(
+            "list.md",
+            &format!("10. Example:\n\n    ~~~\n    text\n    ~~~\n{marker}"),
+        ),
+        add(
+            "list.md",
+            &format!("10. Example:\n\n    ~~~\n{marker}\n    ~~~\n"),
+        ),
         add("src/count.py", &format!("count = total // {marker}")),
         add(
             "label.py",

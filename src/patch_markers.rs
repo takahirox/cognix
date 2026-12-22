@@ -51,6 +51,7 @@ impl Syntax {
         let mut heredocs = Vec::<QuotedHeredoc>::new();
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
+        let mut list_indent = 0;
         let slash_line_comments = matches!(
             self,
             Self::JavaScript { .. } | Self::Rust | Self::Cxx | Self::Go | Self::Common
@@ -74,8 +75,10 @@ impl Syntax {
                 }
                 if scan_fences && (start == 0 || text[..start].ends_with('\n')) {
                     let (depth, line) = blockquote_prefix(token);
+                    let line = list_content(line, &mut list_indent);
                     if let Some((delimiter, width, body)) = opening_fence(line) {
-                        if let Some(tail) = after_fence(delimiter, width, depth, body) {
+                        if let Some(tail) = after_fence(delimiter, width, depth, list_indent, body)
+                        {
                             rest = tail;
                             continue;
                         }
@@ -152,6 +155,13 @@ impl Syntax {
                     }
                 }
                 match ch {
+                    // Keep scanning unquoted URLs in configuration values.
+                    ':' if self == Self::Common
+                        && rest.starts_with("//")
+                        && text[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) =>
+                    {
+                        rest = &rest[2..];
+                    }
                     '[' => {
                         if let Some(marker) = crate::context::OMISSION_MARKERS
                             .iter()
@@ -210,6 +220,7 @@ impl Syntax {
                     {
                         rest = &rest[1..];
                     }
+                    '`' if self == Self::Markdown => rest = after_code_span(token),
                     '"' | '\'' | '`' => {
                         let literal = Literal::open(self, &text[..start], token);
                         let body = &token[literal.delimiter.len()..];
@@ -268,8 +279,9 @@ enum JsPosition {
     AfterControl,
     AfterFor,
     AfterExport,
+    AfterDefault,
     AfterAsync,
-    ImportClause,
+    ModuleClause,
     DeclarationHeader,
     JsxTag,
     JsxText,
@@ -333,7 +345,7 @@ impl JsContext {
             && ch == '<'
             && matches!(
                 self.position,
-                Statement | ExpectOperand | AfterExport | JsxText | JsxTag
+                Statement | ExpectOperand | AfterDefault | JsxText | JsxTag
             )
             && Self::opens_jsx(&token[1..])
         {
@@ -347,13 +359,13 @@ impl JsContext {
         if matches!(self.position, JsxTag | JsxText) {
             return self.consume_jsx(ch, token);
         }
-        // A static import ends at its module string. Dynamic import() and
-        // import.meta are expressions and can be followed by division.
-        if matches!(self.position, ImportClause) && !matches!(ch, '(' | '.' | ';' | '=') {
+        // Static imports and re-exports end at their module string. Dynamic
+        // import() and import.meta are expressions and can precede division.
+        if matches!(self.position, ModuleClause) && !matches!(ch, '(' | '.' | ';' | '=') {
             match ch {
                 '"' | '\'' => self.position = Statement,
                 '{' => {
-                    self.resume.push(ImportClause);
+                    self.resume.push(ModuleClause);
                     self.position = ExpectOperand;
                 }
                 _ => {}
@@ -370,10 +382,10 @@ impl JsContext {
         if js_word(ch) {
             let tail = token.trim_start_matches(js_word);
             let word = &token[..token.len() - tail.len()];
-            // A declaration keyword cannot continue a value across a line
-            // break. A slash on its own can still be division.
+            // A declaration keyword on a new line ends a value or a named
+            // export without a from clause. A slash can still be division.
             if line_break
-                && matches!(self.position, AfterValue)
+                && matches!(self.position, AfterValue | AfterExport)
                 && matches!(
                     word,
                     "function" | "class" | "async" | "export" | "import" | "interface"
@@ -382,20 +394,19 @@ impl JsContext {
                 self.position = Statement;
             }
             let in_for_header = matches!(self.resume.last(), Some(AfterFor));
+            let declaration = matches!(self.position, Statement | AfterExport | AfterDefault);
             self.position = match word {
                 _ if matches!(self.position, AfterDot) => AfterValue,
                 // A declaration resumes at a statement after its body, while
                 // a function expression can be followed by division.
                 "export" if matches!(self.position, Statement) => AfterExport,
-                "import" if matches!(self.position, Statement) => ImportClause,
-                "interface" if matches!(self.position, Statement | AfterExport) => {
-                    DeclarationHeader
-                }
-                "default" if matches!(self.position, AfterExport) => AfterExport,
-                "async" if matches!(self.position, Statement | AfterExport) => AfterAsync,
-                "class" | "function"
-                    if matches!(self.position, Statement | AfterExport | AfterAsync) =>
-                {
+                "import" if matches!(self.position, Statement) => ModuleClause,
+                "from" if matches!(self.position, AfterExport) => ModuleClause,
+                "type" if matches!(self.position, AfterExport) => AfterExport,
+                "interface" if declaration => DeclarationHeader,
+                "default" if matches!(self.position, AfterExport) => AfterDefault,
+                "async" if declaration => AfterAsync,
+                "class" | "function" if declaration || matches!(self.position, AfterAsync) => {
                     DeclarationHeader
                 }
                 "for" => AfterFor,
@@ -413,7 +424,11 @@ impl JsContext {
             return Some(tail);
         }
         self.position = match ch {
-            '/' if matches!(self.position, Statement | ExpectOperand | AfterExport) => {
+            '/' if matches!(
+                self.position,
+                Statement | ExpectOperand | AfterExport | AfterDefault
+            ) =>
+            {
                 if let Some(tail) = after_regex(&token[1..]) {
                     self.position = AfterValue;
                     return Some(tail);
@@ -429,6 +444,12 @@ impl JsContext {
                     AfterFor | DeclarationHeader => self.position,
                     _ => AfterValue,
                 });
+                ExpectOperand
+            }
+            '*' if matches!(self.position, AfterExport) => ModuleClause,
+            '{' if matches!(self.position, AfterExport) => {
+                // A named export can stand alone or continue with `from`.
+                self.resume.push(AfterExport);
                 ExpectOperand
             }
             '{' if matches!(self.position, Statement | AfterControl | DeclarationHeader) => {
@@ -706,6 +727,25 @@ impl<'a> Literal<'a> {
     }
 }
 
+// A Markdown code span closes with a run of exactly the opening width.
+// On a mismatch consume only the opener so exposed markers remain visible.
+fn after_code_span(token: &str) -> &str {
+    let body = token.trim_start_matches('`');
+    let width = token.len() - body.len();
+    let mut rest = body;
+    while let Some(offset) = rest.find(['`', '\r', '\n']) {
+        let run = &rest[offset..];
+        if !run.starts_with('`') {
+            break;
+        }
+        rest = run.trim_start_matches('`');
+        if run.len() - rest.len() == width {
+            return rest;
+        }
+    }
+    body
+}
+
 fn blockquote_prefix(mut line: &str) -> (usize, &str) {
     let mut depth = 0;
     loop {
@@ -718,6 +758,31 @@ fn blockquote_prefix(mut line: &str) -> (usize, &str) {
             .strip_prefix([' ', '\t'])
             .unwrap_or(&trimmed[1..]);
     }
+}
+
+// Fence indentation is relative to the list item's content column. Blank
+// lines preserve that column, while a dedent ends the item.
+fn list_content<'a>(line: &'a str, indent: &mut usize) -> &'a str {
+    let trimmed = line.trim_start_matches(' ');
+    let spaces = line.len() - trimmed.len();
+    if trimmed.starts_with(['\r', '\n']) {
+        return line;
+    }
+    if spaces <= 3 {
+        let suffix = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+        if (1..=9).contains(&(trimmed.len() - suffix.len())) && suffix.starts_with(['.', ')']) {
+            let rest = &suffix[1..];
+            let content = rest.trim_start_matches(' ');
+            if (1..=4).contains(&(rest.len() - content.len())) {
+                *indent = line.len() - content.len();
+                return content;
+            }
+        }
+    }
+    if spaces < *indent {
+        *indent = 0;
+    }
+    &line[*indent..]
 }
 
 fn opening_fence(text: &str) -> Option<(char, usize, &str)> {
@@ -735,7 +800,13 @@ fn opening_fence(text: &str) -> Option<(char, usize, &str)> {
     Some((delimiter, width, body))
 }
 
-fn after_fence(delimiter: char, width: usize, depth: usize, mut body: &str) -> Option<&str> {
+fn after_fence(
+    delimiter: char,
+    width: usize,
+    depth: usize,
+    indent: usize,
+    mut body: &str,
+) -> Option<&str> {
     while !body.is_empty() {
         let (line, tail) = body.split_once('\n').unwrap_or((body, ""));
         let (level, line) = blockquote_prefix(line);
@@ -743,9 +814,13 @@ fn after_fence(delimiter: char, width: usize, depth: usize, mut body: &str) -> O
             return None;
         }
         let close = line.trim_start_matches(' ');
+        let spaces = line.len() - close.len();
+        if spaces < indent && !close.trim().is_empty() {
+            return None;
+        }
         let suffix = close.trim_start_matches(delimiter);
         if level == depth
-            && line.len() - close.len() <= 3
+            && spaces <= indent + 3
             && close.len() - suffix.len() >= width
             && suffix.trim().is_empty()
         {

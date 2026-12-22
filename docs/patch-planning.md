@@ -72,14 +72,17 @@ markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
 common delimiters. Python floor division, globs in Makefiles, shell scripts
 and ignore files, and slashes inside JavaScript and TypeScript regex literals
-do not start comments. CSS color values such as `#fff` also leave the rest
-of the line visible. C++ digit separators do not open character literals.
+do not start comments. This includes regexes after a re-export without a
+trailing semicolon. The scanner also checks unquoted URLs in YAML and
+`.env` values after the `://` delimiter. CSS color values such as `#fff` leave
+the rest of the line visible. C++ digit separators do not open character literals.
 The scanner checks shell arithmetic expansions inside double quotes and
 expressions in Python f-strings, JavaScript and TypeScript template literals
 and JSX, including after a closing tag. Rust labels and lifetimes leave code
-visible to the scanner. Examples
-can appear in triple-quoted Python strings, Go raw strings, multiline Rust
-strings, nested Rust comments and closed Markdown fences. For other file
+visible to the scanner. Examples can appear in triple-quoted Python strings,
+Go raw strings, multiline Rust strings and nested Rust comments. Markdown
+examples can use matching runs of backticks on one line or closed code
+fences, including fences indented within numbered lists. For other file
 types the check recognizes quotes and backticks paired on one line and comment
 delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`.
 

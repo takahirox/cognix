@@ -311,6 +311,16 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
             "import {name} from './names'\n/[/*]/.test(name)\nconst count = 42;\n",
         ),
         (
+            "reexport.js",
+            "export {name} from './names'\n/[/*]/.test(name);\n42\n",
+        ),
+        (
+            "reexport.ts",
+            "export * as names from './names'\n/[/*]/.test(name);\nconst count = 42;\n",
+        ),
+        ("config.yaml", "url: https://example.com/42\n"),
+        (".env", "URL=https://example.com/42\n"),
+        (
             "interface.ts",
             "interface Item { name: string }\n/[/*]/.test(name)\nconst count = 42;\n",
         ),
@@ -394,6 +404,11 @@ async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
         ("default.bash", "echo \"${v:-old}\"\n"),
         ("offset.bash", "echo \"${v:2:1} old\"\n"),
         ("example.md", "Don't paste 'old' into source.\n"),
+        (
+            "list.md",
+            "1.  Example:\r\n\r\n    ```text\r\n    old\r\n    ```\r\n",
+        ),
+        ("span.md", "Avoid ``old``.\n"),
         ("example.sh", "cat <<'EOF' # literal example\nold\nEOF\n"),
         ("tabs.bash", "cat <<-\"HELP\"\n\told\n\tHELP\n"),
         ("help.toml", "help = \"\"\"Example:\nold\n\"\"\"\n"),
