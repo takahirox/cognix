@@ -463,15 +463,23 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
             "example.py",
             "help = rf'''{{[... omitted ...]}}\n{value} example: [... omitted ...]'''",
         ),
+        add("build.sh", &format!("ls src/*.rs # avoid {marker}\n")),
+        add("count.c", "#define COUNT /* avoid [... omitted ...] */ 42"),
+    ]));
+    intent(json!([
         add(
             "example.js",
             r"const example = /[... omitted ...]/; /* [... omitted ...] */"
         ),
+        add("block.js", "if (ok) {} /[... omitted ...]/.test(name);"),
+        add(
+            "generic.tsx",
+            "const id = <T,>(x: T) => x; // [... omitted ...]"
+        ),
         add(
             "example.tsx",
-            "const view = <><b>Test</b>{/[... omitted ...]/.source}</>;"
+            "const view = <><b>Test</b>{/[... omitted ...]/.source}<br /></>; // [... omitted ...]"
         ),
-        add("build.sh", &format!("ls src/*.rs # avoid {marker}\n")),
     ]));
     for change in [
         add("src/count.py", &format!("count = total // {marker}")),
@@ -483,6 +491,11 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
         add(
             "count.js",
             "const count = total.default / [... omitted ...] / scale;",
+        ),
+        add("ratio.js", "const ratio = {} / [... omitted ...] / scale;"),
+        add(
+            "label.tsx",
+            "const view = <p>https://example.com <Label n={{value: [... omitted ...]}} /></p>;",
         ),
         add(
             "pattern.js",
