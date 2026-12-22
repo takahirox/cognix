@@ -17,10 +17,7 @@ use std::{
     },
     path::Path,
     process::Command,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     task::Poll,
     thread,
     time::{Duration, Instant},
@@ -48,7 +45,9 @@ pub(in crate::commands) struct Session {
     rule: LocalDevPolicy,
     coalition: Option<u64>,
     cancel: Cancellation,
-    request_started: Arc<AtomicBool>,
+    // Retain both the requested address (possibly port zero) and actual port.
+    listeners: Vec<(SocketAddr, u16)>,
+    probe_client: Arc<OnceLock<u16>>,
     probe: Option<Probe>,
 }
 
@@ -104,7 +103,8 @@ impl Session {
             rule: rule.clone(),
             coalition: None,
             cancel: cancel.child(),
-            request_started: Arc::default(),
+            listeners: Vec::new(),
+            probe_client: Arc::default(),
             probe: None,
         })
     }
@@ -161,7 +161,21 @@ impl Session {
     }
 
     pub(in crate::commands) fn request_started(&self) -> bool {
-        self.request_started.load(Ordering::Acquire)
+        self.probe_client.get().is_some()
+    }
+
+    pub(in crate::commands) fn record_ports(&self, env: &mut crate::commands::SandboxEnvironment) {
+        for (index, &(requested, actual)) in self.listeners.iter().enumerate() {
+            env.listener_requests.push(requested);
+            if requested.port() == 0 {
+                env.assignments
+                    .push((format!("listener-{index}"), actual.to_string()));
+            }
+        }
+        if let Some(port) = self.probe_client.get() {
+            env.assignments
+                .push(("probe-client".into(), port.to_string()));
+        }
     }
 
     pub(in crate::commands) fn http_endpoint(&self) -> Option<String> {
@@ -201,6 +215,9 @@ impl Session {
             match handoff.advance(&self.rule) {
                 Ok(Poll::Ready(Some(address))) => {
                     self.endpoint.get_or_insert(address);
+                    let [_, hi, lo] = handoff.request;
+                    let requested = SocketAddr::new(address.ip(), u16::from_be_bytes([hi, lo]));
+                    self.listeners.push((requested, address.port()));
                 }
                 Ok(Poll::Ready(None)) => {}
                 Ok(Poll::Pending) => {
@@ -244,7 +261,7 @@ impl Session {
         } else if let (Mode::Serve(check), Some(address)) = (&self.rule.mode, self.endpoint) {
             let check = check.clone();
             let cancel = self.cancel.clone();
-            let request_started = self.request_started.clone();
+            let probe_client = self.probe_client.clone();
             self.probe = Some(
                 thread::Builder::new()
                     .spawn(move || {
@@ -255,7 +272,7 @@ impl Session {
                         runtime.block_on(async {
                             tokio::select! {
                                 _ = cancel.wait() => Err("HTTP check canceled".into()),
-                                result = verify(coalition, address, check, &request_started) =>
+                                result = verify(coalition, address, check, &probe_client) =>
                                     result.map_err(|e| format!("Server HTTP check failed: {e}")),
                             }
                         })
@@ -359,7 +376,7 @@ async fn verify(
     coalition: u64,
     address: SocketAddr,
     HttpCheck { path, expect }: HttpCheck,
-    request_started: &AtomicBool,
+    probe_client: &OnceLock<u16>,
 ) -> Result<Response, Box<dyn std::error::Error + Send + Sync>> {
     let stream = loop {
         match TcpStream::connect(address).await {
@@ -390,7 +407,7 @@ async fn verify(
         .body(Empty::<Bytes>::new())?;
     // A one-shot server can exit before we even read the response headers.
     // Mark only the GET on the verified stream, never a readiness attempt.
-    request_started.store(true, Ordering::Release);
+    let _ = probe_client.set(client);
     let response = sender.send_request(request).await?;
     let status = response.status().as_u16();
     let body = Limited::new(response.into_body(), MAX_BROKER_BODY)

@@ -52,8 +52,9 @@ commands. A failure to launch a sandboxed command never triggers an
 unsandboxed retry. See the
 [command profiles](implementation.md#verification-policy-and-isolation).
 
-[agent.rs](../src/agent.rs) executes calls sequentially in response order, with
-16 model iterations by default and at most eight calls per response. Malformed
+[agent.rs](../src/agent.rs) executes at most eight calls per response in order.
+The [loop safeguards](implementation.md#limits-cancellation-and-reporting)
+stop repeated failures without progress and enforce an optional step cap. Malformed
 envelopes/duplicate call IDs stop a batch before effects; ordinary argument/tool
 errors return to the model. Closed arguments are bounded to 1 MiB; all history
 and schemas count against the context budget without silent truncation. Every

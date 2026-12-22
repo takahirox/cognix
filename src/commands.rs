@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -406,6 +407,14 @@ impl FileOperand {
     }
 }
 
+// The worker assigns these values after approval. Keep them in task history
+// for output comparison without adding them to model-visible results.
+pub(crate) struct SandboxEnvironment {
+    pub scratch: PathBuf,
+    pub assignments: Vec<(String, String)>,
+    pub listener_requests: Vec<std::net::SocketAddr>,
+}
+
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     invocation: PathBuf,
@@ -413,6 +422,7 @@ pub(crate) struct PreparedCommand {
     metadata: fs::Metadata,
     root: PathBuf,
     policy: ExecutionPolicy,
+    pub(crate) sandbox: Arc<OnceLock<SandboxEnvironment>>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -458,6 +468,7 @@ impl PreparedCommand {
             metadata,
             root: root.to_owned(),
             policy,
+            sandbox: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -649,6 +660,13 @@ impl PreparedCommand {
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
         }
+    }
+
+    // Capture the path passed to Command and the file it resolved to. A
+    // multi-call executable can behave differently under another name.
+    pub(crate) fn invocation_identity(&self) -> Value {
+        let path: PathBuf = self.invocation.components().collect();
+        json!([path, self.metadata.dev(), self.metadata.ino()])
     }
 
     // The normalized key can trigger review or block a replay. It never
@@ -1343,6 +1361,7 @@ fn capture(
     #[cfg(not(target_os = "macos"))]
     let direct: Option<String> = None;
     let mut temporary = None;
+    let mut sandbox = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
     let mut command = Command::new(&prepared.invocation);
@@ -1426,6 +1445,30 @@ fn capture(
         if let Some(paths) = &paths {
             paths.configure(&mut command);
         }
+        // PYTHONPATH holds the local-dev helper directory shared with Node.
+        // All proxy aliases carry the same URL, so one of them suffices.
+        let assignments = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                let name = key.to_str()?;
+                match name {
+                    "HTTPS_PROXY"
+                    | "PYTHONPATH"
+                    | "COGNIX_HTTP_SOCKET"
+                    | "COGNIX_TCP_PORT"
+                    | "COGNIX_LOOPBACK_LISTEN"
+                    | "COGNIX_LOOPBACK_CONNECT" => {
+                        Some((name.to_owned(), value?.to_str()?.to_owned()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        sandbox = Some(SandboxEnvironment {
+            scratch,
+            assignments,
+            listener_requests: Vec::new(),
+        });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
@@ -1679,6 +1722,9 @@ fn capture(
         RunningCommand::Workspace(job) => {
             if let Some(session) = &mut local_dev {
                 session.stop_probe();
+                if let Some(env) = &mut sandbox {
+                    session.record_ports(env);
+                }
                 if session.serving() && verification.is_none() && io_error.is_none() {
                     io_error = Some(
                         if state.is_some() {
@@ -1697,6 +1743,9 @@ fn capture(
             (job.exit_status(), cleanup)
         }
     };
+    if let Some(env) = sandbox {
+        let _ = prepared.sandbox.set(env);
+    }
     // With the workspace coalition stopped, only buffered bytes remain. Drain
     // them without waiting for EOF, and still apply the combined output cap.
     #[cfg(target_os = "macos")]

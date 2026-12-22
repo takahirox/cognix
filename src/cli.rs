@@ -170,7 +170,7 @@ impl Config {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Cognix: bounded local edit-and-verify agent. Ctrl-C cancels; /exit quits."
+    about = "Cognix: local edit-and-verify agent. Ctrl-C cancels; /exit quits."
 )]
 pub struct Args {
     #[arg(long, default_value = ".")]
@@ -216,8 +216,10 @@ pub struct Args {
     /// Allow reviewed workspace commands this session to listen on loopback and access existing local services via raw TCP. Public destinations still need approval. Optional JSON restricts access to one command and port.
     #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
-    #[arg(long, default_value = "16", value_parser = |s: &str| parse_number(s).and_then(positive))]
-    pub max_steps: usize,
+    /// Cap working model requests per task (positive integer). No cap by default.
+    /// Repeated failures without progress stop the task even without a cap.
+    #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
     /// Working model response tokens reserved within --num-ctx.
@@ -277,9 +279,7 @@ impl Args {
         if use_config("ollama_url") {
             args.ollama_url = config.ollama_url.unwrap_or(args.ollama_url);
         }
-        if use_config("max_steps") {
-            args.max_steps = config.max_steps.unwrap_or(args.max_steps);
-        }
+        args.max_steps = args.max_steps.or(config.max_steps);
         if use_config("num_ctx") {
             args.num_ctx = config.num_ctx.unwrap_or(args.num_ctx);
         }
