@@ -72,12 +72,17 @@ markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
 common delimiters. Python floor division, globs in Makefiles, shell scripts,
 YAML and ignore files, and slashes inside JavaScript and TypeScript regex
-literals do not start comments. This includes regexes after a re-export
-without a trailing semicolon or a function declaration inside an arrow
-function body. The scanner also checks unquoted URLs in YAML and
-`.env` values after the `://` delimiter. CSS color values such as `#fff` leave
+literals do not start comments. This includes regexes after a re-export or
+TypeScript type alias without a trailing semicolon and after a declaration
+inside a function expression or arrow function. The scanner also checks
+unquoted URLs in YAML and `.env` values after the `://` delimiter. In YAML,
+apostrophes in plain text such as `It's ready` leave the text visible.
+CSS color values such as `#fff` leave
 the rest of the line visible. C++ digit separators do not open character literals.
-The scanner checks shell arithmetic expansions inside double quotes and
+The scanner recognizes shell comments immediately after separators such as
+`;`. A quoted heredoc delimiter allows literal examples. With an unquoted
+delimiter, markers remain visible and quotes in the body cannot hide later
+commands. The scanner checks shell arithmetic expansions inside double quotes and
 expressions in Python f-strings, JavaScript and TypeScript template literals
 and JSX, including after a closing tag. Rust labels and lifetimes leave code
 visible to the scanner. Examples can appear in triple-quoted Python strings,

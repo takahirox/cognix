@@ -1,11 +1,12 @@
 //! Identify exposed omission markers in the assembled file. Delimiters that
 //! double as operators or globs must only hide text in the right context.
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Syntax {
     HashComments,
     Globs,
+    Yaml,
     Shell,
     Css,
     Python,
@@ -27,9 +28,8 @@ impl Syntax {
         match name.rsplit_once('.').map(|(_, ext)| ext) {
             Some("mk" | "mak") => Self::HashComments,
             Some("sh" | "bash" | "zsh" | "ksh") => Self::Shell,
-            Some(
-                "fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore" | "yaml" | "yml",
-            ) => Self::Globs,
+            Some("fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore") => Self::Globs,
+            Some("yaml" | "yml") => Self::Yaml,
             Some("css") => Self::Css,
             Some("py" | "pyi" | "pyw") => Self::Python,
             Some("toml") => Self::Toml,
@@ -50,7 +50,8 @@ impl Syntax {
     pub(super) fn marker_ranges(self, text: &str) -> impl Iterator<Item = Range<usize>> {
         let mut rest = text;
         let mut interpolations = Vec::<(Literal, Nesting)>::new();
-        let mut heredocs = Vec::<QuotedHeredoc>::new();
+        let mut heredocs = VecDeque::<Heredoc>::new();
+        let mut unquoted_body_end = 0;
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
         let mut list_indent = 0;
@@ -64,14 +65,23 @@ impl Syntax {
                 let start = text.len() - rest.len();
                 let token = rest;
                 rest = &rest[ch.len_utf8()..];
+                // Quotes and comment signs in an unquoted heredoc are data.
+                // Keep unquoted markers visible, including in expansions.
+                if start < unquoted_body_end && ch != '[' {
+                    continue;
+                }
                 // Redirections take effect after the command line. Keep
                 // scanning arguments and other commands on that line.
                 if ch == '\n' && !heredocs.is_empty() {
-                    for doc in heredocs.drain(..) {
-                        let Some(tail) = doc.after_body(rest) else {
-                            break;
-                        };
-                        rest = tail;
+                    let doc = heredocs.pop_front().unwrap();
+                    if let Some(tail) = doc.after_body(rest) {
+                        if doc.quoted {
+                            rest = tail;
+                        } else {
+                            unquoted_body_end = text.len() - tail.len();
+                        }
+                    } else {
+                        heredocs.clear();
                     }
                     continue;
                 }
@@ -230,14 +240,30 @@ impl Syntax {
                         rest = &rest[1..];
                     }
                     '`' if self == Self::Markdown => rest = after_code_span(token),
+                    // A YAML quote only opens a string at the start of a scalar.
+                    '"' | '\'' | '`'
+                        if self == Self::Yaml
+                            && (ch == '`' || !yaml_scalar_start(&text[..start])) => {}
+                    '\'' if self == Self::Yaml => {
+                        // YAML doubles apostrophes inside single-quoted scalars.
+                        let mut body = rest;
+                        while let Some((_, tail)) = body.split_once('\'') {
+                            if let Some(more) = tail.strip_prefix('\'') {
+                                body = more;
+                            } else {
+                                rest = tail;
+                                break;
+                            }
+                        }
+                    }
                     '"' | '\'' | '`' => {
                         let literal = Literal::open(self, &text[..start], token);
                         let body = &token[literal.delimiter.len()..];
                         rest = literal.scan(body, &mut interpolations);
                     }
                     '<' if self == Self::Shell && !text[..start].ends_with(['<', '\\']) => {
-                        if let Some((doc, tail)) = QuotedHeredoc::open(token) {
-                            heredocs.push(doc);
+                        if let Some((doc, tail)) = Heredoc::open(token) {
+                            heredocs.push_back(doc);
                             rest = tail;
                         }
                     }
@@ -250,8 +276,11 @@ impl Syntax {
                         rest = after_line(rest)
                     }
                     '#' if matches!(self, Self::HashComments | Self::Python | Self::Toml)
-                        || (matches!(self, Self::Common | Self::Globs | Self::Shell)
-                            && (start == 0 || text[..start].ends_with(char::is_whitespace))) =>
+                        || (matches!(
+                            self,
+                            Self::Common | Self::Globs | Self::Yaml | Self::Shell
+                        ) && (start == 0 || text[..start].ends_with(char::is_whitespace)))
+                        || (self == Self::Shell && shell_separator(&text[..start])) =>
                     {
                         // Leave the newline for any pending heredocs.
                         rest = rest.trim_start_matches(|c| !matches!(c, '\r' | '\n'));
@@ -262,6 +291,16 @@ impl Syntax {
             None
         })
     }
+}
+
+fn yaml_scalar_start(before: &str) -> bool {
+    let prefix = before.trim_end_matches([' ', '\t']);
+    prefix.is_empty()
+        || prefix.ends_with(['\r', '\n', '[', '{', ',', ':'])
+        || (prefix.len() < before.len()
+            && prefix
+                .strip_suffix(['-', '?'])
+                .is_some_and(|s| s.is_empty() || s.ends_with(char::is_whitespace)))
 }
 
 fn cxx_word(ch: char) -> bool {
@@ -276,6 +315,7 @@ struct JsContext {
     position: JsPosition,
     resume: Vec<JsPosition>,
     line_break: bool,
+    type_alias_depth: Option<usize>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -293,6 +333,7 @@ enum JsPosition {
     AfterAsync,
     ModuleClause,
     DeclarationHeader,
+    FunctionExpressionHeader,
     JsxTag,
     JsxText,
 }
@@ -351,14 +392,27 @@ impl JsContext {
             return None;
         }
         let line_break = std::mem::take(&mut self.line_break);
-        // A braced arrow body starts with a statement, but the arrow
-        // function itself is an expression. Comments and spaces may intervene.
-        if matches!(self.position, AfterArrow) {
-            if ch == '{' {
-                self.resume.push(AfterValue);
+        // Unlike an expression, a type alias cannot continue with division.
+        // Only end the alias at its own depth, outside object members.
+        if self.type_alias_depth == Some(self.resume.len()) {
+            if matches!(ch, ';' | '}') {
+                self.type_alias_depth = None;
+            } else if line_break
+                && matches!(self.position, AfterValue)
+                && !matches!(ch, '|' | '&' | '=')
+            {
+                self.type_alias_depth = None;
                 self.position = Statement;
-                return None;
             }
+        }
+        // A braced function body starts with a statement, but a function
+        // expression can be followed by division.
+        if ch == '{' && matches!(self.position, AfterArrow | FunctionExpressionHeader) {
+            self.resume.push(AfterValue);
+            self.position = Statement;
+            return None;
+        }
+        if matches!(self.position, AfterArrow) {
             self.position = ExpectOperand;
         }
         if jsx
@@ -395,7 +449,8 @@ impl JsContext {
         // Class headers and TypeScript return types precede a statement
         // block. Keep that context through names, type arguments and calls
         // such as `extends mixin(Base)`, without skipping quotes or markers.
-        if matches!(self.position, DeclarationHeader) && !matches!(ch, '{' | '}' | ';' | '(' | ')')
+        if matches!(self.position, DeclarationHeader | FunctionExpressionHeader)
+            && !matches!(ch, '{' | '}' | ';' | '(' | ')')
         {
             return None;
         }
@@ -408,7 +463,7 @@ impl JsContext {
                 && matches!(self.position, AfterValue | AfterExport)
                 && matches!(
                     word,
-                    "function" | "class" | "async" | "export" | "import" | "interface"
+                    "function" | "class" | "async" | "export" | "import" | "interface" | "type"
                 )
             {
                 self.position = Statement;
@@ -422,6 +477,10 @@ impl JsContext {
                 "export" if matches!(self.position, Statement) => AfterExport,
                 "import" if matches!(self.position, Statement) => ModuleClause,
                 "from" if matches!(self.position, AfterExport) => ModuleClause,
+                "type" if declaration && starts_type_alias(tail) => {
+                    self.type_alias_depth = Some(self.resume.len());
+                    AfterValue
+                }
                 "type" if matches!(self.position, AfterExport) => AfterExport,
                 "interface" if declaration => DeclarationHeader,
                 "default" if matches!(self.position, AfterExport) => AfterDefault,
@@ -429,6 +488,7 @@ impl JsContext {
                 "class" | "function" if declaration || matches!(self.position, AfterAsync) => {
                     DeclarationHeader
                 }
+                "function" if !tail.trim_start().starts_with(':') => FunctionExpressionHeader,
                 "for" => AfterFor,
                 "await" if matches!(self.position, AfterFor) => AfterFor,
                 "const" | "let" | "var" if in_for_header => ExpectOperand,
@@ -465,7 +525,7 @@ impl JsContext {
             '(' => {
                 self.resume.push(match self.position {
                     AfterControl => Statement,
-                    AfterFor | DeclarationHeader => self.position,
+                    AfterFor | DeclarationHeader | FunctionExpressionHeader => self.position,
                     _ => AfterValue,
                 });
                 ExpectOperand
@@ -489,6 +549,7 @@ impl JsContext {
                 position => position.unwrap_or(AfterValue),
             },
             ';' => Statement,
+            '>' if self.type_alias_depth == Some(self.resume.len()) => AfterValue,
             '.' if token.starts_with("...") => {
                 self.position = ExpectOperand;
                 return Some(&token[3..]);
@@ -499,6 +560,12 @@ impl JsContext {
         };
         None
     }
+}
+
+fn starts_type_alias(tail: &str) -> bool {
+    let name = tail.trim_start_matches([' ', '\t']);
+    let rest = name.trim_start_matches(js_word);
+    name.len() != rest.len() && rest.trim_start().starts_with(['=', '<'])
 }
 
 fn js_word(ch: char) -> bool {
@@ -586,12 +653,20 @@ enum Nesting {
     Backtick,
 }
 
-struct QuotedHeredoc<'a> {
-    delimiter: &'a str,
-    strip_tabs: bool,
+fn shell_separator(before: &str) -> bool {
+    let Some(prefix) = before.strip_suffix([';', '&', '|', '(']) else {
+        return false;
+    };
+    prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
 }
 
-impl<'a> QuotedHeredoc<'a> {
+struct Heredoc<'a> {
+    delimiter: &'a str,
+    strip_tabs: bool,
+    quoted: bool,
+}
+
+impl<'a> Heredoc<'a> {
     fn open(token: &'a str) -> Option<(Self, &'a str)> {
         let rest = token.strip_prefix("<<")?;
         let strip_tabs = rest.starts_with('-');
@@ -604,23 +679,31 @@ impl<'a> QuotedHeredoc<'a> {
         let (delimiter, tail) = match quote {
             '\'' | '"' => word[1..].split_once(quote)?,
             '\\' => word[1..].split_at(word[1..].find(boundary)?),
+            _ if !boundary(quote) && quote != '#' => word.split_at(word.find(boundary)?),
             _ => return None,
         };
         if delimiter.contains(['\r', '\n']) || !tail.starts_with(boundary) {
+            return None;
+        }
+        // A left shift can also introduce a word here. Never consume
+        // the beginning of a marker as part of an unquoted delimiter.
+        let quoted = matches!(quote, '\'' | '"' | '\\');
+        if !quoted && delimiter.contains('[') {
             return None;
         }
         Some((
             Self {
                 delimiter,
                 strip_tabs,
+                quoted,
             },
             tail,
         ))
     }
 
-    fn after_body(self, mut body: &str) -> Option<&str> {
+    fn after_body(&self, mut body: &'a str) -> Option<&'a str> {
         while !body.is_empty() {
-            let (line, tail) = body.split_once('\n').unwrap_or((body, ""));
+            let (line, tail) = body.split_at(body.find('\n').unwrap_or(body.len()));
             let line = line.strip_suffix('\r').unwrap_or(line);
             let line = if self.strip_tabs {
                 line.trim_start_matches('\t')
@@ -630,7 +713,8 @@ impl<'a> QuotedHeredoc<'a> {
             if line == self.delimiter {
                 return Some(tail);
             }
-            body = tail;
+            // Leave the closing newline to start the next queued heredoc.
+            body = tail.strip_prefix('\n').unwrap_or(tail);
         }
         None
     }
