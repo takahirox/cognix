@@ -283,10 +283,11 @@ fn validate_publication(
     unchanged: &[(Range<usize>, usize)],
     path: &str,
 ) -> Result<()> {
-    let syntax = markers::Syntax::for_path(path);
-    let original: HashSet<_> = syntax.marker_ranges(before).collect();
+    // An update can change the interpreter as well as the body.
+    let markers = |source| markers::Syntax::for_source(path, source).marker_ranges(source);
+    let original: HashSet<_> = markers(before).collect();
     let trimmed = text.trim();
-    for marker in syntax.marker_ranges(text) {
+    for marker in markers(text) {
         // An existing marker may survive unrelated edits only if its bytes came
         // from a single unchanged span and it was already exposed there.
         let retained = unchanged.iter().any(|(output, source)| {

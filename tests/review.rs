@@ -298,6 +298,23 @@ async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value,
 #[tokio::test]
 async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
     for (path, original) in [
+        ("count", "#!/usr/bin/env python3\ncount = total // 42\n"),
+        ("sum", "#!/bin/sh\necho \"$((1 + 42))\"\n"),
+        (
+            "method.js",
+            "class Check { run() { function ready() {} /[/*]/.test(name); const n = 42; } }",
+        ),
+        (
+            "enum.ts",
+            "enum State { Ready }\n/[/*]/.test(name);\nconst n = 42;\n",
+        ),
+        (
+            "export.ts",
+            "export const enum State { Ready }\n/[/*]/.test(name);\nconst n = 42;\n",
+        ),
+        ("expression.jsx", "const view = <code>{42}</code>;\n"),
+        ("prop.tsx", "const view = <code title={42}>help</code>;\n"),
+        ("sibling.jsx", "const view = <p><code>ok</code>42</p>;\n"),
         (
             "nested.js",
             "const run = function () { function ready() {} /[/*]/.test(name); const n = 42; };",
@@ -424,6 +441,10 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 #[tokio::test]
 async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
+        (
+            "example.jsx",
+            "const view = <p>Never paste <code>old</code> into a project file.</p>;\n",
+        ),
         ("comment.sh", "echo ok;# Never paste old here\n"),
         ("quoted.yml", "message: 'It''s old o''clock'\n"),
         (
