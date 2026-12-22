@@ -94,7 +94,18 @@ fn real_sandbox_isolation_and_environment() {
     assert_eq!(fs::read_to_string(secret).unwrap(), "private");
     assert!(!t.path().join("created").exists());
     let result = exec(
-        "import os,tempfile;assert set(os.environ)<=set('PATH HOME TMPDIR TMP TEMP LANG PYTHONDONTWRITEBYTECODE PYTHONNOUSERSITE GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT LC_CTYPE'.split());f=tempfile.TemporaryFile();f.write(b'ok');print('scratch')",
+        r#"
+import os, tempfile
+assert os.environ['npm_config_update_notifier'] == 'false'
+assert set(os.environ) <= set('''
+    PATH HOME TMPDIR TMP TEMP LANG PYTHONDONTWRITEBYTECODE PYTHONNOUSERSITE
+    GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL GIT_TERMINAL_PROMPT LC_CTYPE
+    npm_config_update_notifier
+'''.split())
+with tempfile.TemporaryFile() as f:
+    f.write(b'ok')
+print('scratch')
+"#,
     );
     assert_eq!(result["status"], "passed", "{result}");
 }
@@ -265,10 +276,14 @@ fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
 fn workspace_runs_homebrew_node_and_offline_npm_scripts() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
-    fs::write(root.join(".npmrc"), "update-notifier=false\n").unwrap();
     fs::write(
         root.join("hello.js"),
-        "if (process.env.OPENSSL_CONF !== undefined) process.exit(1); console.log('hello from Node');",
+        r#"
+const assert = require('node:assert/strict');
+assert.equal(process.env.OPENSSL_CONF, undefined);
+assert.equal(process.env.npm_config_update_notifier, 'false');
+console.log('hello from Node');
+"#,
     )
     .unwrap();
     fs::write(
@@ -288,12 +303,14 @@ fn workspace_runs_homebrew_node_and_offline_npm_scripts() {
         let result = workspace_command(root, argv.clone(), 10);
         assert_eq!(result["status"], "passed", "{argv} {result}");
         assert_eq!(result["exit_code"], 0, "{argv} {result}");
+        assert!(result.get("network_requests").is_none(), "{result}");
         let output = result["output"].as_str().unwrap().trim();
         assert!(
             regex::Regex::new(expected).unwrap().is_match(output),
             "{argv} {result}"
         );
     }
+    assert!(!root.join(".npmrc").exists());
 }
 
 #[cfg(target_os = "macos")]

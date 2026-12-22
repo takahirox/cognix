@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,7 @@ pub(crate) mod proxy;
 mod runtime_read_tests;
 #[cfg(target_os = "macos")]
 mod workspace;
+pub(crate) use local_dev::HttpCheck;
 pub use local_dev::LocalDevPolicy;
 pub use loopback::LoopbackPolicy;
 
@@ -405,6 +407,14 @@ impl FileOperand {
     }
 }
 
+// The worker assigns these values after approval. Keep them in task history
+// for output comparison without adding them to model-visible results.
+pub(crate) struct SandboxEnvironment {
+    pub scratch: PathBuf,
+    pub assignments: Vec<(String, String)>,
+    pub listener_requests: Vec<std::net::SocketAddr>,
+}
+
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     invocation: PathBuf,
@@ -412,6 +422,7 @@ pub(crate) struct PreparedCommand {
     metadata: fs::Metadata,
     root: PathBuf,
     policy: ExecutionPolicy,
+    pub(crate) sandbox: Arc<OnceLock<SandboxEnvironment>>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -457,6 +468,7 @@ impl PreparedCommand {
             metadata,
             root: root.to_owned(),
             policy,
+            sandbox: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -491,8 +503,10 @@ impl PreparedCommand {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn local_dev_port(&self) -> Option<u16> {
-        self.local_dev.as_ref().map(|(rule, _)| rule.port.get())
+    pub(crate) fn reserved_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.local_dev
+            .iter()
+            .flat_map(|(rule, _)| rule.port().into_iter().chain(rule.excluded.iter().copied()))
     }
 
     pub(crate) fn enable_broker(&mut self) -> Result<(), PrepareError> {
@@ -525,7 +539,7 @@ impl PreparedCommand {
             || self.loopback.is_some()
         {
             return Err(PrepareError::Refused(
-                "Use the exact --allow-local-dev workspace-write command without a fixed GET or --allow-loopback.".into(),
+                "Use --allow-local-dev with an eligible workspace-write command without a fixed GET or --allow-loopback.".into(),
             ));
         }
         self.local_dev = Some((Box::new(rule.clone()), timeout));
@@ -646,6 +660,13 @@ impl PreparedCommand {
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
         }
+    }
+
+    // Capture the path passed to Command and the file it resolved to. A
+    // multi-call executable can behave differently under another name.
+    pub(crate) fn invocation_identity(&self) -> Value {
+        let path: PathBuf = self.invocation.components().collect();
+        json!([path, self.metadata.dev(), self.metadata.ino()])
     }
 
     // The normalized key can trigger review or block a replay. It never
@@ -1282,6 +1303,8 @@ fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), Stri
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"),
+        // Each fresh HOME would otherwise prompt npm to check for updates.
+        ("npm_config_update_notifier", "false"),
     ]);
     Ok(())
 }
@@ -1338,6 +1361,7 @@ fn capture(
     #[cfg(not(target_os = "macos"))]
     let direct: Option<String> = None;
     let mut temporary = None;
+    let mut sandbox = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
     let mut command = Command::new(&prepared.invocation);
@@ -1415,12 +1439,36 @@ fn capture(
         #[cfg(target_os = "macos")]
         if let Some(session) = &local_dev {
             session.configure(&mut command);
-            // Preserve the exact local-dev command's existing startup environment.
+            // Keep Homebrew Node independent of host OpenSSL configuration.
             command.env("OPENSSL_CONF", "/dev/null");
         }
         if let Some(paths) = &paths {
             paths.configure(&mut command);
         }
+        // PYTHONPATH holds the local-dev helper directory shared with Node.
+        // All proxy aliases carry the same URL, so one of them suffices.
+        let assignments = command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                let name = key.to_str()?;
+                match name {
+                    "HTTPS_PROXY"
+                    | "PYTHONPATH"
+                    | "COGNIX_HTTP_SOCKET"
+                    | "COGNIX_TCP_PORT"
+                    | "COGNIX_LOOPBACK_LISTEN"
+                    | "COGNIX_LOOPBACK_CONNECT" => {
+                        Some((name.to_owned(), value?.to_str()?.to_owned()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        sandbox = Some(SandboxEnvironment {
+            scratch,
+            assignments,
+            listener_requests: Vec::new(),
+        });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
@@ -1674,6 +1722,9 @@ fn capture(
         RunningCommand::Workspace(job) => {
             if let Some(session) = &mut local_dev {
                 session.stop_probe();
+                if let Some(env) = &mut sandbox {
+                    session.record_ports(env);
+                }
                 if session.serving() && verification.is_none() && io_error.is_none() {
                     io_error = Some(
                         if state.is_some() {
@@ -1692,6 +1743,9 @@ fn capture(
             (job.exit_status(), cleanup)
         }
     };
+    if let Some(env) = sandbox {
+        let _ = prepared.sandbox.set(env);
+    }
     // With the workspace coalition stopped, only buffered bytes remain. Drain
     // them without waiting for EOF, and still apply the combined output cap.
     #[cfg(target_os = "macos")]
@@ -1739,7 +1793,10 @@ fn capture(
     let code = exit.map(|e| e.code().unwrap_or_else(|| -e.signal().unwrap_or(1)));
     let mut result = json!({"status":state.unwrap_or(if io_error.is_some(){"failed"}else if exit.is_some_and(|e|e.success()){"passed"}else{"failed"}),"executed":true,"pid":pid,"exit_code":code,"limit":if state==Some("limit_reached"){Some("time or output")}else{None}});
     #[cfg(target_os = "macos")]
-    if local_dev.as_ref().is_some_and(local_dev::Session::serving) {
+    if let Some(session) = local_dev.as_ref().filter(|s| s.serving()) {
+        if let Some(endpoint) = session.http_endpoint() {
+            result["http_endpoint"] = json!(endpoint);
+        }
         result["server_stopped"] = json!(state != Some("cleanup_failed"));
     }
     #[cfg(target_os = "macos")]

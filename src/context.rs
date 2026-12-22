@@ -9,8 +9,9 @@ fn fingerprint(message: &Value) -> u64 {
     hasher.finish()
 }
 
-const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, replay completed side effects or retry a denial. You may request fresh checks.";
-const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
+const RECOVERY: &str = "\nA response was cut off. For the rest of this task, use tool results to identify only unfinished work. Return one smaller complete action or a short answer. Never continue partial arguments, replay committed changes or retry a denial.";
+const REPEATED: &str =
+    " Use the smallest verifiable step, such as one short edit, or report what remains blocked.";
 
 // Estimate serialized JSON including arguments and escaping. Allow extra framing for
 // the model template. This is deliberately independent of the reviewer's byte cap.
@@ -52,8 +53,8 @@ pub(crate) struct Context {
     compacted_since_measurement: bool,
     used: usize,
     next: usize,
-    retries: usize,
-    retry_cost: usize,
+    recovery: usize,
+    recovery_cost: usize,
 }
 
 impl Context {
@@ -100,14 +101,18 @@ impl Context {
         self.reserve = reserve;
     }
 
-    pub fn budget(&self) -> String {
+    pub fn allowance(&self, target: usize) -> usize {
+        target.min(self.capacity.saturating_sub(self.used))
+    }
+
+    pub fn budget(&self, allowance: usize) -> String {
         format!(
             "estimated prompt usage {} tokens, {} reserved for output, {} remaining of {}",
             self.used,
-            self.reserve,
+            allowance,
             self.capacity
                 .saturating_sub(self.used)
-                .saturating_sub(self.reserve),
+                .saturating_sub(allowance),
             self.capacity
         )
     }
@@ -130,11 +135,11 @@ impl Context {
     pub fn observe(&mut self, usage: Usage) -> String {
         if let Some(prompt) = usage.prompt {
             let added = &mut self.costs[self.measured_len..];
-            let retry_only =
-                self.retries > 0 && added.is_empty() && !self.compacted_since_measurement;
-            if prompt > self.used && retry_only {
+            let recovery_only =
+                self.recovery > 0 && added.is_empty() && !self.compacted_since_measurement;
+            if prompt > self.used && recovery_only {
                 // Removing the instruction must restore the measured prefix.
-                self.retry_cost += prompt - self.used;
+                self.recovery_cost += prompt - self.used;
             } else if prompt > self.used {
                 // Ollama measures the whole prompt. Apportion extra growth
                 // by the new messages' costs, leaving the prefix untouched.
@@ -147,9 +152,13 @@ impl Context {
                     extra -= share;
                 }
             } else {
-                // The temporary retry instruction is the newest addition.
+                // Reduce estimated growth before crediting the recovery instruction.
                 let mut excess = self.used - prompt;
-                for cost in std::iter::once(&mut self.retry_cost).chain(added.iter_mut().rev()) {
+                for cost in added
+                    .iter_mut()
+                    .rev()
+                    .chain(std::iter::once(&mut self.recovery_cost))
+                {
                     let reduction = excess.min(*cost);
                     *cost -= reduction;
                     excess -= reduction;
@@ -186,30 +195,30 @@ impl Context {
         self.used <= self.capacity && self.reserve <= self.capacity - self.used
     }
 
-    pub fn set_retries(&mut self, history: &[Value], retries: usize) {
-        if retries != self.retries {
-            self.retries = retries;
+    pub fn set_recovery(&mut self, history: &[Value], recovery: usize) {
+        if recovery != self.recovery {
+            self.recovery = recovery;
             let previous = message_tokens(&self.messages[0]);
             self.messages[0] = history[0].clone();
-            if retries > 0 {
+            if recovery > 0 {
                 let system = history[0]["content"].as_str().unwrap();
-                let extra = if retries > 1 { LAST_RETRY } else { "" };
+                let extra = if recovery > 1 { REPEATED } else { "" };
                 self.messages[0]["content"] = json!(format!("{system}{RECOVERY}{extra}"));
                 let added = message_tokens(&self.messages[0]) - previous;
-                self.retry_cost += added;
+                self.recovery_cost += added;
                 self.used = self.used.saturating_add(added);
             } else {
-                self.used = self.used.saturating_sub(self.retry_cost);
-                self.retry_cost = 0;
+                self.used = self.used.saturating_sub(self.recovery_cost);
+                self.recovery_cost = 0;
             }
         }
     }
 
-    pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
+    pub fn prepare(&mut self, history: &[Value], recovery: usize) -> Result<bool, Error> {
         for message in &history[self.originals.len()..] {
             self.append(message, None);
         }
-        self.set_retries(history, retries);
+        self.set_recovery(history, recovery);
         if self.fits() && !self.copied_notice {
             return Ok(false);
         }
@@ -218,7 +227,7 @@ impl Context {
         }
         Err(Error::Context(format!(
             "Local context limit after compaction: {}. Reduce --num-predict or increase --num-ctx within model capacity. Execution evidence preserved.",
-            self.budget()
+            self.budget(self.reserve)
         )))
     }
 

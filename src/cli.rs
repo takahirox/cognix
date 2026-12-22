@@ -3,7 +3,7 @@ use crate::{
     action::{ApprovalMode, SandboxMode},
     commands::runtime_can_read,
     network::deny_origin,
-    provider::{DEFAULT_NUM_PREDICT, DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
+    provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
     runtime::DownloadLimits,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind, parser::ValueSource};
@@ -170,7 +170,7 @@ impl Config {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Cognix: bounded local edit-and-verify agent. Ctrl-C cancels; /exit quits."
+    about = "Cognix: local edit-and-verify agent. Ctrl-C cancels; /exit quits."
 )]
 pub struct Args {
     #[arg(long, default_value = ".")]
@@ -213,16 +213,18 @@ pub struct Args {
     /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
     #[arg(long, value_name = "JSON")]
     pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
-    /// Review direct local TCP for one workspace argv and port. Serve checks HTTP and stops. Test adds local client access on that port. Both permit separately approved public destinations.
-    #[arg(long, value_name = "JSON", conflicts_with = "allow_loopback")]
+    /// Allow reviewed workspace commands this session to listen on loopback and access existing local services via raw TCP. Public destinations still need approval. Optional JSON restricts access to one command and port.
+    #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
-    #[arg(long, default_value = "16", value_parser = |s: &str| parse_number(s).and_then(positive))]
-    pub max_steps: usize,
+    /// Cap working model requests per task (positive integer). No cap by default.
+    /// Repeated failures without progress stop the task even without a cap.
+    #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
-    /// Working model response tokens reserved within --num-ctx.
-    #[arg(long, default_value_t = DEFAULT_NUM_PREDICT, value_parser = |s: &str| parse_number(s).and_then(positive))]
-    pub num_predict: usize,
+    /// Maximum working response tokens (default: half of --num-ctx).
+    #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub num_predict: Option<usize>,
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
     #[arg(long, default_value = "30", value_parser = |s: &str| parse_number(s).and_then(seconds))]
@@ -277,16 +279,12 @@ impl Args {
         if use_config("ollama_url") {
             args.ollama_url = config.ollama_url.unwrap_or(args.ollama_url);
         }
-        if use_config("max_steps") {
-            args.max_steps = config.max_steps.unwrap_or(args.max_steps);
-        }
+        args.max_steps = args.max_steps.or(config.max_steps);
         if use_config("num_ctx") {
             args.num_ctx = config.num_ctx.unwrap_or(args.num_ctx);
         }
-        if use_config("num_predict") {
-            args.num_predict = config.num_predict.unwrap_or(args.num_predict);
-        }
-        if args.num_predict >= args.num_ctx {
+        args.num_predict = args.num_predict.or(config.num_predict);
+        if args.num_predict.is_some_and(|n| n >= args.num_ctx) {
             return Err(clap::Error::raw(
                 ErrorKind::ValueValidation,
                 "num_predict (--num-predict) must be smaller than num_ctx (--num-ctx)",

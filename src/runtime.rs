@@ -19,6 +19,7 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -90,13 +91,19 @@ pub struct Runtime {
 struct TaskHistory {
     start: usize,
     stop_on_denial: bool,
-    protect_denied_updates: bool,
+    review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
-    commands: HashMap<usize, commands::ReplayIdentity>,
-    batches: HashMap<usize, Vec<patch::Effect>>,
+    commands: HashMap<usize, TaskCommand>,
     committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
+}
+
+pub(crate) struct TaskCommand {
+    identity: commands::ReplayIdentity,
+    pub invocation: Value,
+    pub proxy_enabled: bool,
+    pub sandbox: Arc<OnceLock<commands::SandboxEnvironment>>,
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -871,9 +878,6 @@ impl Runtime {
         match name {
             "apply_patch" => {
                 let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
-                if let Some(task) = &mut self.task_history {
-                    task.batches.insert(self.events.len(), batch.effects());
-                }
                 return Ok((PreparedAction::Batch(Box::new(batch)), plan));
             }
             "read_patch_source" => {
@@ -956,18 +960,28 @@ impl Runtime {
         if args["http_get"] == true {
             prepared.enable_broker()?;
         }
+        // Fixed GETs and the private broker retain their own network boundary.
+        let local_dev = local_dev.filter(|rule| {
+            !rule.is_session() || (prepared.fetch.is_none() && args["http_get"] != true)
+        });
         if let Some(rule) = local_dev {
-            rule.check(
-                &self.denied_network_origins,
-                self.ollama_port,
-                self.denied_requests.values().copied(),
-            )
-            .map_err(PrepareError::Refused)?;
+            let rule = rule
+                .prepare(
+                    args.get("local_http"),
+                    &self.denied_network_origins,
+                    self.ollama_port,
+                    self.denied_requests.values().copied(),
+                )
+                .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
                 self.check_network_request(&probe)
                     .map_err(PrepareError::Refused)?;
             }
-            prepared.enable_local_dev(rule, self.timeout)?;
+            prepared.enable_local_dev(&rule, self.timeout)?;
+        } else if args.get("local_http").is_some() {
+            return Err(PrepareError::Refused(
+                "local_http requires a workspace command with --allow-local-dev and no brokered GET".into(),
+            ));
         }
         if let Some(grant) = grant {
             grant
@@ -1016,7 +1030,15 @@ impl Runtime {
                 return Err(PrepareError::Refused(reason.into()));
             }
             if let Some(task) = &mut self.task_history {
-                task.commands.insert(self.events.len(), identity);
+                task.commands.insert(
+                    self.events.len(),
+                    TaskCommand {
+                        identity,
+                        invocation: prepared.invocation_identity(),
+                        proxy_enabled: prepared.proxy_conflict().is_none(),
+                        sandbox: prepared.sandbox.clone(),
+                    },
+                );
             }
         }
         let mut plan = prepared.plan();
@@ -1417,15 +1439,16 @@ impl Runtime {
     // Only approval refusals have validated plans. Never interpret paths from
     // malformed or unstarted tool calls as sandbox rules.
     fn denied_patch_paths(&self) -> impl Iterator<Item = &str> {
-        self.task_history.iter().flat_map(|task| {
-            task.local_refusals.iter().flat_map(|i| {
-                task.batches
-                    .get(i)
-                    .into_iter()
-                    .flatten()
-                    .flat_map(patch::Effect::paths)
-            })
-        })
+        self.local_refusals()
+            .filter(|event| event["tool"] == "apply_patch")
+            .filter_map(|event| event["result"]["changes"].as_array())
+            .flatten()
+            .flat_map(|change| [change["path"].as_str(), change["to"].as_str()])
+            .flatten()
+    }
+
+    pub(crate) fn review_limit(&self) -> Option<&str> {
+        self.task_history.as_ref()?.review_limit.as_deref()
     }
 
     async fn authorize(
@@ -1437,6 +1460,14 @@ impl Runtime {
         cancel: &Cancellation,
     ) -> (bool, Value) {
         let digest = hash(evidence.to_string().as_bytes());
+        // A running command can request more reviews before control returns
+        // to the agent. Never send them after the provider reports a limit.
+        if let Some(reason) = self.review_limit() {
+            return (
+                false,
+                json!({"decision":"limit_reached","reason":reason,"action_sha256":digest}),
+            );
+        }
         let reviewer = self
             .reviewer
             .as_ref()
@@ -1463,6 +1494,12 @@ impl Runtime {
                     };
                     (allowed, json!(verdict))
                 }
+                Err(crate::Error::Limit(reason)) => {
+                    if let Some(task) = &mut self.task_history {
+                        task.review_limit = Some(reason.clone());
+                    }
+                    (false, json!({"decision":"limit_reached","reason":reason}))
+                }
                 Err(error) => {
                     let reason = error.to_string();
                     (
@@ -1474,6 +1511,22 @@ impl Runtime {
         };
         audit["action_sha256"] = json!(digest);
         (allowed, audit)
+    }
+
+    // A destination review can exhaust the allowance while the command
+    // is still running. Stop its children without canceling the session.
+    fn stop_on_review_limit(
+        &self,
+        cancel: &Cancellation,
+        plan: &ActionPlan,
+        audit: &Value,
+    ) -> Option<Value> {
+        let reason = self.review_limit()?;
+        cancel.cancel();
+        Some(
+            json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
+            "status":"limit_reached","executed":false,"error":reason}),
+        )
     }
 
     async fn serve_broker(
@@ -1496,6 +1549,10 @@ impl Runtime {
                         &job.network_lifetime,
                     )
                     .await;
+                if let Some(event) = self.stop_on_review_limit(&job.cancel, &plan, &audit) {
+                    job.requests.push(event);
+                    break;
+                }
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
                 Self::serve_broker_get(&mut job, request, fetch, event, allowed);
@@ -1543,15 +1600,12 @@ impl Runtime {
         });
     }
 
-    pub(crate) fn protect_denied_updates(&mut self) {
-        if let Some(history) = &mut self.task_history {
-            // After recovery, also guard equivalent denied edits proposed with a new hash.
-            history.protect_denied_updates = true;
-        }
-    }
-
     pub(crate) fn end_task(&mut self) {
         self.task_history = None;
+    }
+
+    pub(crate) fn task_command(&self, index: usize) -> Option<&TaskCommand> {
+        self.task_history.as_ref()?.commands.get(&index)
     }
 
     // The agent rejects duplicate call IDs before dispatch. For fresh commands
@@ -1564,10 +1618,11 @@ impl Runtime {
     ) -> Option<&'static str> {
         let task = self.task_history.as_ref()?;
         // Commands need the resolved executable, so preparation checks them instead.
-        if name == "run_command" && command.is_none() {
+        // Fresh patch calls always need their own plan and approval. Prior
+        // denials remain in review evidence and the command sandbox.
+        if name == "apply_patch" || (name == "run_command" && command.is_none()) {
             return None;
         }
-        let mut intent = None;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             if event["tool"] != name {
                 continue;
@@ -1575,8 +1630,6 @@ impl Runtime {
             let result = &event["result"];
             let reason = if result["status"] == "denied" {
                 "This action was already denied in this task"
-            } else if name == "apply_patch" && result["executed"] == true {
-                "This patch already ran. Check the recorded result before continuing"
             } else if command.is_some()
                 && self.approval_mode == ApprovalMode::Auto
                 && result["executed"] == true
@@ -1592,28 +1645,11 @@ impl Runtime {
                 continue;
             };
             let previous = &event["arguments"];
-            if let Some(effects) = task.batches.get(&index) {
-                let next = intent
-                    .get_or_insert_with(|| patch::PatchIntent::parse(args.to_string().as_bytes()));
-                if next.as_ref().is_ok_and(|intent| {
-                    effects.iter().enumerate().any(|(i, effect)| {
-                        effect.replayed(
-                            self,
-                            intent,
-                            result["status"] == "denied",
-                            &result["changes"][i],
-                        )
-                    })
-                }) {
-                    return Some(reason);
-                }
-                continue;
-            }
             let same = match command {
                 Some((command, identity)) => command.matches_replay(
                     identity,
                     previous,
-                    task.commands.get(&index),
+                    task.commands.get(&index).map(|command| &command.identity),
                     |left, right| self.same_project_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args),
@@ -1728,7 +1764,7 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
-        match action {
+        let mut result = match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
             }
@@ -1737,7 +1773,14 @@ impl Runtime {
                 self.serve_proxy(command, plan, args, history).await
             }
             _ => self.commit(action),
+        }?;
+        // The command's child cancellation reports "canceled". Preserve
+        // the actual cause so the agent keeps the session usable.
+        if let Some(reason) = self.review_limit() {
+            result["status"] = json!("limit_reached");
+            result["limit"] = json!(reason);
         }
+        Ok(result)
     }
 
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
@@ -1756,6 +1799,8 @@ impl Runtime {
             .await;
         let result = if cancel.is_canceled() {
             Ok(plan.stopped("canceled"))
+        } else if self.review_limit().is_some() {
+            Ok(plan.stopped("limit_reached"))
         } else if !allowed {
             Ok(plan.stopped("denied"))
         } else {

@@ -1438,7 +1438,7 @@ mod execution {
     }
 
     #[test]
-    fn denied_move_and_matching_add_delete_block_each_other() {
+    fn regrouping_a_denied_move_requires_a_new_decision() {
         for deny_move in [true, false] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path();
@@ -1461,46 +1461,11 @@ mod execution {
             };
             r.approve = Box::new(|_, _| false);
             assert_eq!(r.execute("apply_patch", first)["status"], "denied");
-            r.approve = Box::new(|_, _| panic!("Equivalent patch reached approval"));
             let result = r.execute("apply_patch", retry);
-            assert_eq!(result["status"], "not_run", "{result}");
-            assert_eq!(result["policy_refusal"], true);
+            assert_eq!(result["status"], "denied", "{result}");
+            assert_eq!(r.human_decisions.len(), 2);
             assert_eq!(snapshot(root), before);
         }
-    }
-
-    #[test]
-    fn denied_move_blocks_each_substep_in_separate_calls() {
-        let t = tempfile::tempdir().unwrap();
-        let root = t.path();
-        write(root, "source", "original");
-        let mut r = session(root);
-        r.begin_task(false);
-        let digest = observe(&mut r, "source");
-        r.approve = Box::new(|_, _| false);
-        let denied = r.execute(
-            "apply_patch",
-            json!({"version":2,"changes":[
-                {"op":"move","path":"source","to":"dir/target","sha256":digest}
-            ]}),
-        );
-        assert_eq!(denied["status"], "denied");
-        r.approve = Box::new(|_, _| true);
-        for change in [
-            add("dir/target", "original"),
-            json!({"op":"delete","path":"source","sha256":digest}),
-        ] {
-            let result = r.execute("apply_patch", json!({"version":2,"changes":[change]}));
-            assert_eq!(result["status"], "not_run", "{result}");
-            assert_eq!(result["policy_refusal"], true);
-        }
-        assert!(!root.join("dir").exists());
-        assert_eq!(fs::read(root.join("source")).unwrap(), b"original");
-        let different = r.execute(
-            "apply_patch",
-            json!({"version":2,"changes":[add("dir/target","different")]}),
-        );
-        assert_eq!(different["status"], "ok", "{different}");
     }
 
     #[test]
@@ -1525,12 +1490,12 @@ mod execution {
     }
 
     #[test]
-    fn partial_batch_blocks_reread_update_but_allows_the_remaining_add() {
-        check_partial_batch_replay(|digest| update("file", digest, json!([edit("a", "ab")])));
-        check_partial_batch_replay(|digest| replace("file", digest, "x ab c"));
+    fn partial_batch_records_completed_edit_and_reviews_the_remaining_add() {
+        check_partial_batch(|digest| update("file", digest, json!([edit("a", "ab")])));
+        check_partial_batch(|digest| replace("file", digest, "x ab c"));
     }
 
-    fn check_partial_batch_replay(first: impl FnOnce(&str) -> Value) {
+    fn check_partial_batch(first: impl FnOnce(&str) -> Value) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         write(root, "file", "x a c");
@@ -1548,19 +1513,9 @@ mod execution {
         );
         r.fail_patch_step = None;
 
-        // Both spans still match after the replacement and would produce "x abb c".
-        let fresh = read(&mut r, "file");
-        assert_eq!(fresh, hash(b"x ab c"));
+        assert_eq!(partial["changes"][0]["after_sha256"], hash(b"x ab c"));
+        assert_eq!(partial["changes"][1]["executed"], false);
         let approvals = r.human_decisions.len();
-        for change in [edit("a", "ab"), edit("x a", "x ab")] {
-            let retry = r.execute(
-                "apply_patch",
-                batch(update("file", &fresh, json!([change]))),
-            );
-            assert_eq!(retry["status"], "not_run", "{retry}");
-            assert_eq!(retry["executed"], false);
-        }
-        assert_eq!(r.human_decisions.len(), approvals);
         assert!(!root.join("dir").exists());
 
         let remaining = r.execute("apply_patch", json!({"version":2,"changes":[addition]}));
@@ -1787,7 +1742,7 @@ mod execution {
     }
 
     #[test]
-    fn denied_batch_blocks_equivalent_edits_and_filesystem_aliases() {
+    fn denied_batch_requires_fresh_approval_for_each_new_proposal() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let mut r = session(root);
@@ -1805,24 +1760,22 @@ mod execution {
             ]}),
         );
         assert_eq!(result["status"], "denied", "{result}");
-        r.approve = Box::new(|_, _| true);
         let attempt = |r: &mut Runtime, op: Value| {
             r.execute("apply_patch", json!({"version":2,"changes":[op]}))
         };
         for edits in [json!([b, a]), json!([edit("one two", "1 2")])] {
-            assert_eq!(attempt(&mut r, change(edits))["status"], "not_run");
+            assert_eq!(attempt(&mut r, change(edits))["status"], "denied");
         }
         assert_eq!(
             attempt(&mut r, replace("file", digest.as_str().unwrap(), "1 2"))["status"],
-            "not_run"
+            "denied"
         );
-        let alias = root.join("FILE").exists();
+        assert_eq!(r.human_decisions.len(), 4);
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"one two");
+        r.approve = Box::new(|_, _| true);
         for path in ["example", "new/dir/Item"] {
-            assert_eq!(
-                attempt(&mut r, add(path, "text"))["status"],
-                if alias { "not_run" } else { "ok" }
-            );
-            assert_eq!(root.join(path).exists(), !alias);
+            assert_eq!(attempt(&mut r, add(path, "text"))["status"], "ok");
+            assert!(root.join(path).exists());
         }
         assert_eq!(attempt(&mut r, change(json!([a])))["status"], "ok");
         assert_eq!(fs::read(root.join("file")).unwrap(), b"1 two");

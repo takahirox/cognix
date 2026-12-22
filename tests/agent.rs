@@ -179,7 +179,7 @@ async fn duplicate_across_turns_fails_before_execution() {
 #[tokio::test]
 async fn step_context_and_provider_stops() {
     let (_t, mut a) = setup(vec![calls(vec![create("another", "updated")])]);
-    a.max_steps = 1;
+    a.max_steps = Some(1);
     assert_eq!(a.run("try").await["status"], "limit_reached");
     let (_t, mut a) = setup(vec![]);
     a.context_budget = 1;
@@ -194,6 +194,578 @@ async fn step_context_and_provider_stops() {
         assert_eq!(a.run("try").await["status"], status);
     }
 }
+
+#[tokio::test]
+async fn repeated_failures_ignore_call_ids_and_redundant_reads_but_reset_after_progress() {
+    let mut script = vec![
+        calls(vec![read_source("file"), read_source("missing")]),
+        calls(vec![read_source("missing")]),
+        calls(vec![create("saved", "work")]),
+    ];
+    for i in 0..4 {
+        let mut attempt = read_source("missing");
+        attempt["id"] = json!(format!("retry-{i}"));
+        // Repeating the call within a batch does not spend another retry.
+        script.push(calls(vec![
+            read_source("file"),
+            attempt,
+            read_source("missing"),
+        ]));
+    }
+    let (t, mut agent) = setup(script);
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 7);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("without progress")
+            && error.contains("read_patch_source")
+            && error.contains("missing"),
+        "{error}"
+    );
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "work");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("after the last patch")
+    );
+}
+
+#[tokio::test]
+async fn changing_command_diagnostics_allow_retry_until_the_failure_stalls() {
+    let check = |explicit| {
+        let mut args = json!({"argv":["/bin/sh","-c","/bin/cat file; exit 1"]});
+        if explicit {
+            args["http_get"] = json!(false);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (t, mut agent) = setup((0..6).map(|i| check(i % 2 == 1)).collect());
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let path = t.path().join("file");
+    fs::write(&path, "failure on line 12").unwrap();
+    let mut completed = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            completed += 1;
+            if completed == 2 {
+                fs::write(&path, "failure on line 13").unwrap();
+            }
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["steps"], 6, "{report}");
+    assert_eq!(report["status"], "limit_reached");
+    assert!(report["error"].as_str().unwrap().contains("run_command"));
+    assert_eq!(report["checks"][5]["result"]["exit_code"], 1);
+    assert_eq!(
+        report["checks"][5]["result"]["output"],
+        "failure on line 13"
+    );
+}
+
+#[tokio::test]
+async fn changing_process_ids_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c","echo \"[pid $$] FAIL test_a\"; exit 1"]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    for event in report["checks"].as_array().unwrap() {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert_eq!(
+            result["output"],
+            format!("[pid {}] FAIL test_a\n", result["pid"])
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn sandbox_scratch_and_broker_paths_do_not_hide_repeated_command_failures() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"echo "$COGNIX_HTTP_SOCKET"; /bin/cat "$HOME/missing""#],
+            "http_get":true}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let mut previous = None;
+    for event in report["checks"].as_array().unwrap() {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        let (socket, diagnostic) = output.split_once('\n').unwrap();
+        assert!(socket.contains("/cognix-http-") && socket.ends_with("/get"));
+        assert!(diagnostic.contains("/cognix-check-") && diagnostic.contains("/missing"));
+        if let Some((last_socket, last_diagnostic)) = previous {
+            assert_ne!(socket, last_socket);
+            assert_ne!(diagnostic, last_diagnostic);
+        }
+        previous = Some((socket, diagnostic));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_resolved_command_and_keep_the_original_argv() {
+    let programs = ["cat", "/bin/cat", "/bin/./cat", "/bin/cat"];
+    let script = programs
+        .iter()
+        .map(|program| {
+            calls(vec![call(
+                "run_command",
+                json!({"argv":[program,"missing"]}),
+            )])
+        })
+        .collect();
+    let (_t, agent) = setup(script);
+    for (check, program) in stalled_checks(agent, 4).await.iter().zip(programs) {
+        assert_eq!(check["arguments"]["argv"], json!([program, "missing"]));
+        assert_eq!(check["result"]["exit_code"], 1);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_fixed_get_url_and_keep_distinct_queries() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let urls = (0..5)
+        .map(|i| {
+            format!(
+                "{}/{}docs?v={}",
+                server.url,
+                "./".repeat(i),
+                usize::from(i > 0)
+            )
+        })
+        .collect::<Vec<_>>();
+    let script = urls
+        .iter()
+        .map(|url| calls(vec![call("run_command", json!({"argv":["curl",url]}))]))
+        .collect();
+    let (_t, agent) = setup(script);
+    for (i, check) in stalled_checks(agent, 5).await.iter().enumerate() {
+        assert_eq!(check["arguments"]["argv"][1], urls[i]);
+        assert_eq!(check["result"]["exit_code"], 22);
+        assert_eq!(
+            check["result"]["source_url"],
+            format!("{}/docs?v={}", server.url, usize::from(i > 0))
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failed_broker_gets_stop_even_when_curl_exits_zero() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let script = r#"exec /usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/"#;
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",script,"get",server.url],"http_get":true}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let report = agent.run("fetch").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains("run_command") && error.contains("HTTP 503"),
+        "{error}"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["status"], "passed");
+        assert_eq!(result["exit_code"], 0);
+        let request = &result["network_requests"][0];
+        assert_eq!(request["status"], "failed");
+        assert_eq!(request["http_status"], 503);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_only_the_assigned_proxy_and_tcp_relay_port() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",r#"echo "$HTTPS_PROXY"; echo "$COGNIX_TCP_PORT"; /bin/cat file missing"#],
+            "tcp_relay":"relay.test:443"}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let path = t.path().join("file");
+    fs::write(&path, "http://127.0.0.1:8080\n").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "http://127.0.0.1:8081\n").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    for (i, check) in report["checks"].as_array().unwrap().iter().enumerate() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let proxy = lines
+            .next()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap();
+        assert!(proxy.parse::<u16>().is_ok());
+        let relay = lines.next().unwrap();
+        assert!(relay.parse::<u16>().is_ok());
+        assert_ne!(proxy, relay);
+        assert_eq!(
+            lines.next(),
+            Some(if i == 0 {
+                "http://127.0.0.1:8080"
+            } else {
+                "http://127.0.0.1:8081"
+            })
+        );
+        assert!(lines.next().unwrap().contains("missing"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn local_dev_retries_ignore_only_the_assigned_helper_directory() {
+    let argv = json!([
+        "/opt/homebrew/bin/python3",
+        "-c",
+        r#"import socket
+print(open("file").read(), flush=True)
+socket.socket().bind(("0.0.0.0", 0))"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    agent.runtime.local_dev = Some(
+        json!({"argv":argv,"port":common::local_dev_port(),"mode":"test"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let path = t.path().join("file");
+    fs::write(&path, "/private/tmp/cognix-bind-first/sitecustomize.py").unwrap();
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&path, "/private/tmp/cognix-bind-second/sitecustomize.py").unwrap();
+        }
+    });
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    let mut previous = None;
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let output = result["output"].as_str().unwrap();
+        let (_, trace) = output.split_once("Traceback").unwrap();
+        assert!(trace.contains("/private/tmp/cognix-bind-") && trace.contains("/sitecustomize.py"));
+        assert_ne!(previous, Some(trace));
+        previous = Some(trace);
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn stalled_checks(mut agent: Agent<Script>, steps: usize) -> Vec<Value> {
+    agent.max_steps = Some(steps);
+    let mut report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress"),
+        "{report}"
+    );
+    assert_eq!(report["steps"], steps);
+    let checks = report["checks"].as_array_mut().unwrap();
+    assert_eq!(checks.len(), steps);
+    std::mem::take(checks)
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_ignore_assigned_listeners_without_a_probe() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",r#"
+import socket
+with socket.create_server(('127.0.0.1', 0)) as server:
+    print(server.getsockname())
+    raise SystemExit(1)
+"#]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.local_dev = Some("session".parse().unwrap());
+    for event in stalled_checks(agent, 4).await {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("('127.0.0.1', ")
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_distinguish_configured_ports_and_unrelated_clients() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({
+            "argv":["/opt/homebrew/bin/python3","app.py"],
+            "local_http":{"path":"/ready","expect":"ok"}
+        }),
+    )]);
+    let app = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+port, other = map(int, open('file').read().split())
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        print(self.client_address, ('127.0.0.1', other), flush=True)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'mismatch')
+with HTTPServer(('127.0.0.1', port), Handler) as server:
+    with socket.create_server(('127.0.0.1', 0)) as second:
+        if port == 0:
+            print(server.server_port, flush=True)
+        print(second.getsockname()[1], flush=True)
+        server.serve_forever()
+"#;
+    // Change only the unrelated client log or only the configured port
+    // (which the server deliberately does not print).
+    for (first, next) in [
+        ((0, 8080), (0, 8081)),
+        (
+            (common::local_dev_port(), 8080),
+            (common::local_dev_port(), 8080),
+        ),
+    ] {
+        let (t, mut agent) = setup(vec![check.clone(); 5]);
+        fs::write(t.path().join("app.py"), app).unwrap();
+        let path = t.path().join("file");
+        let configure = move |(port, other)| fs::write(&path, format!("{port} {other}")).unwrap();
+        configure(first);
+        agent.activity = Box::new(move |s| {
+            if s.starts_with("Result:") {
+                configure(next);
+            }
+        });
+        agent.runtime.local_dev = Some("session".parse().unwrap());
+        for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+            let result = &event["result"];
+            let (mut port, other) = if i == 0 { first } else { next };
+            let mut lines = result["output"].as_str().unwrap().lines();
+            if port == 0 {
+                port = lines.next().unwrap().parse().unwrap();
+            }
+            assert_eq!(
+                result["http_endpoint"],
+                format!("http://127.0.0.1:{port}/ready")
+            );
+            assert_eq!(result["body_matched"], false);
+            assert!(lines.next().unwrap().parse::<u16>().is_ok());
+            let clients = lines.next().unwrap();
+            assert!(clients.starts_with("('127.0.0.1', "));
+            assert!(clients.ends_with(&format!("('127.0.0.1', {other})")));
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn npm_retries_ignore_generated_debug_log_names() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["npm","run","build"]}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let manifest = t.path().join("package.json");
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&manifest, "{}").unwrap();
+        }
+    });
+    for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+        let output = event["result"]["output"].as_str().unwrap();
+        let diagnostic = if i == 0 {
+            "ENOENT"
+        } else {
+            "Missing script: \"build\""
+        };
+        assert!(output.contains(diagnostic), "{output}");
+        assert!(output.contains("/.npm/_logs/") && output.contains("-debug-0.log"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn repeated_failures_ignore_assigned_loopback_sockets() {
+    let argv = json!([
+        "/bin/sh",
+        "-c",
+        r#"echo "$COGNIX_LOOPBACK_CONNECT"; echo "$COGNIX_LOOPBACK_LISTEN"; exit 1"#
+    ]);
+    let check = calls(vec![call("run_command", json!({"argv":argv}))]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    agent.runtime.loopback = Some(
+        json!({"argv":argv,"address":"127.0.0.1","port":port,"operation":"both"})
+            .to_string()
+            .parse()
+            .unwrap(),
+    );
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 4);
+    for check in report["checks"].as_array().unwrap() {
+        let result = &check["result"];
+        assert_eq!(result["exit_code"], 1);
+        let mut lines = result["output"].as_str().unwrap().lines();
+        let directory = lines.next().unwrap().strip_suffix("/connect").unwrap();
+        assert!(directory.starts_with("/private/tmp/cognix-tcp-"));
+        assert_eq!(lines.next().unwrap(), format!("{directory}/listen"));
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn omitted_and_explicit_command_scope_share_retries_but_session_is_distinct() {
+    let check = |scope: Option<&str>| {
+        let mut args = json!({"argv":["/bin/cat","missing"]});
+        if let Some(scope) = scope {
+            args["network_scope"] = json!(scope);
+        }
+        calls(vec![call("run_command", args)])
+    };
+    let (_t, mut agent) = setup(vec![
+        check(None),
+        check(Some("command")),
+        check(Some("session")),
+        check(None),
+        check(Some("command")),
+    ]);
+    let report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 5);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress")
+    );
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|event| event["result"]["exit_code"] == 1));
+    assert!(checks[0]["arguments"].get("network_scope").is_none());
+    assert_eq!(checks[4]["arguments"]["network_scope"], "command");
+}
+
+#[tokio::test]
+async fn budget_report_keeps_earlier_pending_work_across_status_updates() {
+    let mut first = calls(vec![read_source("file")]);
+    first["content"] = json!("Pending: run integration tests and update README.");
+    let mut last = calls(vec![read_source("file")]);
+    last["content"] = json!("Checking formatting now.");
+    let (_t, mut agent) = setup(vec![first, last]);
+    agent.max_steps = Some(2);
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 2);
+    assert_eq!(report["last_plan"], "Checking formatting now.");
+    let rendered = cognix::terminal::render(&report);
+    let notes = rendered.split_once("(unverified)").unwrap().1;
+    let notes = notes.split_once("Recorded execution evidence").unwrap().0;
+    assert!(notes.contains("Pending: run integration tests and update README."));
+    assert!(notes.contains("Checking formatting now."));
+}
+
+#[tokio::test]
+async fn last_budgeted_request_keeps_verification_and_unfinished_plan_without_extra_inference() {
+    let mut script = vec![answer("ready")];
+    script.push(calls(vec![create("saved", "verified")]));
+    script.extend((0..38).map(|_| calls(vec![read_source("saved")])));
+    let mut last = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","saved"]}),
+    )]);
+    last["content"] = json!("Pending: run integration tests");
+    script.push(last);
+    let (_t, mut agent) = setup(script);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(40);
+    assert_eq!(agent.run("start").await["status"], "final_answer");
+    let report = agent.run("edit and verify").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["steps"], 41); // Session total, budget resets per task.
+    assert_eq!(report["modified_files"], json!(["saved"]));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "verified");
+    assert_eq!(report["model_reply"], "");
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
+    let rendered = cognix::terminal::render(&report);
+    assert!(rendered.contains("Pending: run integration tests"));
+    assert!(rendered.contains("Outstanding:") && rendered.contains("exit=0"));
+}
+
+#[tokio::test]
+async fn cancellation_wins_on_the_last_attempt_before_a_stall() {
+    let (_t, mut agent) = setup(vec![calls(vec![read_source("missing")]); 4]);
+    let cancel = agent.cancellation();
+    let mut results = 0;
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            results += 1;
+            if results == 4 {
+                cancel.cancel();
+            }
+        }
+    });
+    let report = agent.run("inspect").await;
+    assert_eq!(report["status"], "canceled");
+    assert_eq!(report["events"].as_array().unwrap().len(), 4);
+}
+
 struct CancelProvider;
 impl Provider for CancelProvider {
     async fn chat(&mut self, _: &[Value], _: &Value, c: &Cancellation) -> Result<Value, Error> {
@@ -398,63 +970,193 @@ fn ollama(server: &common::Server) -> cognix::provider::Ollama {
 }
 
 #[tokio::test]
-async fn ollama_discards_entire_cut_off_batch_and_continues_from_completed_write() {
+async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     use common::{Reply, Server};
+    let mut group = create("second", "saved together");
+    group["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"third","content":"complete"}));
+    let interrupted =
+        json!({"done":true,"done_reason":"length","prompt_eval_count":4000,"eval_count":8192});
     let responses = VecDeque::from([
+        interrupted.clone(),
+        interrupted,
         json!({"done":true,"message":calls(vec![create("first", "saved")])}),
-        json!({"done":true,"done_reason":"length","prompt_eval_count":3100,"eval_count":713,
-        "message":calls(vec![
-            create("never", "PRIVATE_PARTIAL"),
-            call("apply_patch",json!("{\"path\":\"unfinished"))
-        ])}),
-        json!({"done":true,"message":calls(vec![create("second", "complete")])}),
+        json!({"done":true,"done_reason":"length","prompt_eval_count":5000,"eval_count":8192,
+        "message":{"role":"assistant","content":"PRIVATE_TEXT","thinking":"PRIVATE_THOUGHT","tool_calls":[
+            group, call("apply_patch",json!("{\"path\":\"PRIVATE_PARTIAL"))
+        ]}}),
+        json!({"done":true,"message":calls(vec![create("fourth", "finished")])}),
         json!({"done":true,"message":answer("finished")}),
+        json!({"done":true,"message":answer("new task")}),
     ]);
     let responses = std::cell::RefCell::new(responses);
     let server = Server::new(move |_, _| Reply::json(responses.borrow_mut().pop_front().unwrap()));
     let (t, a) = setup(vec![]);
-    let mut agent = Agent::new(ollama(&server), a.runtime);
-    let report = agent.run("PRIVATE_TASK").await;
+    let provider = cognix::provider::Ollama::new(
+        "fixture",
+        &server.url,
+        std::time::Duration::from_secs(3),
+        32768,
+    )
+    .unwrap();
+    let mut agent = Agent::new(provider, a.runtime);
+    let mut approvals = ["first", "second", "fourth"].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let expected = approvals.next().expect("repeated approval");
+        assert!(preview.contains(expected));
+        if expected == "second" {
+            assert!(preview.contains("third"));
+        }
+        true
+    });
+    let report = agent
+        .run("PRIVATE_TASK: create first, second, third and fourth")
+        .await;
     assert_eq!(report["status"], "final_answer");
-    assert_eq!(report["steps"], 4);
-    assert_eq!(report["modified_files"], json!(["first", "second"]));
-    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert_eq!(report["steps"], 6);
+    assert_eq!(
+        report["modified_files"],
+        json!(["first", "fourth", "second", "third"])
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        report["events"][1]["arguments"],
+        group["function"]["arguments"]
+    );
     assert_eq!(
         fs::read_to_string(t.path().join("second")).unwrap(),
+        "saved together"
+    );
+    assert_eq!(
+        fs::read_to_string(t.path().join("third")).unwrap(),
         "complete"
     );
-    assert!(!t.path().join("never").exists());
     let diagnostics = report["diagnostics"].to_string();
-    assert!(diagnostics.contains("prompt 3100, generated 713, used 3813, remaining 4379 of 8192"));
-    assert!(!report.to_string().contains("PRIVATE"));
-    let requests = server.requests.lock().unwrap();
-    let messages = &requests[2]["body"]["messages"];
-    assert_eq!(messages.as_array().unwrap().len(), 4);
-    assert!(messages[0]["content"].as_str().unwrap().contains("smaller"));
-    assert_eq!(messages[1]["content"], "PRIVATE_TASK");
-    assert_eq!(
-        messages[2]["tool_calls"][0]["id"],
-        messages[3]["tool_call_id"]
-    );
-    assert!(!messages.to_string().contains("PRIVATE_PARTIAL"));
     assert!(
-        !json!(agent.messages)
-            .to_string()
-            .contains("PRIVATE_PARTIAL")
+        diagnostics.contains("prompt 4000, generated 8192, used 12192, remaining 20576 of 32768")
     );
-    assert_eq!(requests[3]["body"]["messages"][0], agent.messages[0]);
+    assert!(diagnostics.contains("Length stops: 3. Completed changes: 3"));
+    assert!(diagnostics.contains("16384 reserved for output"));
+    assert!(!report.to_string().contains("PRIVATE"));
+    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    let initial = &requests[0]["body"];
+    assert_eq!(initial["options"]["num_predict"], 8192);
+    assert!(
+        initial["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("independently verifiable")
+    );
+    for (i, request) in requests.iter().enumerate().take(6).skip(1) {
+        let system = request["body"]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("only unfinished work"));
+        assert_eq!(system.contains("smallest verifiable"), i >= 2);
+        assert_eq!(request["body"]["options"]["num_predict"], 16384);
+    }
+    let messages = &requests[4]["body"]["messages"];
+    assert_eq!(messages.as_array().unwrap().len(), 6);
+    assert_eq!(
+        messages[4]["tool_calls"][0]["id"],
+        messages[5]["tool_call_id"]
+    );
+    let result: Value = serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["changes"][1]["path"], "third");
+    assert!(!json!(&agent.messages[2..]).to_string().contains("PRIVATE"));
+    assert_eq!(requests[6]["body"]["messages"][0], agent.messages[0]);
+    assert_eq!(requests[6]["body"]["options"]["num_predict"], 8192);
 }
 
 #[tokio::test]
-async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
+async fn checkpoint_surfaces_results_and_requires_fresh_approval_unless_canceled() {
+    for cancel in [false, true] {
+        let mut saved = create("saved", "once");
+        saved["id"] = json!("saved-once");
+        let denied = create("denied", "pending");
+        let tail = create("tail", "unconfirmed");
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"done_reason":"length","prompt_eval_count":3000,
+                "message":calls(vec![saved, denied.clone(), tail])}),
+            json!({"done":true,"message":calls(vec![denied])}),
+            json!({"done":true,"message":answer("finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (t, a) = setup(vec![]);
+        let mut provider = ollama(&server);
+        provider.num_predict = 2500;
+        let mut agent = Agent::new(provider, a.runtime);
+        let mut decisions = [("saved", true), ("denied", false), ("denied", true)].into_iter();
+        agent.runtime.approve = Box::new(move |_, preview| {
+            let (path, allow) = decisions.next().expect("unexpected approval");
+            assert!(preview.contains(path));
+            allow
+        });
+        let token = agent.cancellation();
+        agent.activity = Box::new(move |line| {
+            if cancel && line.contains("retry 1/2") {
+                token.cancel();
+            }
+        });
+        let report = agent.run("Create files").await;
+        assert_eq!(report["events"][0]["result"]["status"], "ok");
+        assert_eq!(report["events"][1]["result"]["status"], "denied");
+        assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "once");
+        assert!(!t.path().join("tail").exists());
+        let requests = server.requests.lock().unwrap();
+        if cancel {
+            assert_eq!(report["status"], "canceled");
+            assert_eq!(requests.len(), 1);
+            assert!(!t.path().join("denied").exists());
+        } else {
+            assert_eq!(report["status"], "final_answer");
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1]["body"]["options"]["num_predict"], 2500);
+            let retry = &requests[1]["body"]["messages"];
+            assert!(
+                retry[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only unfinished work")
+            );
+            assert_eq!(retry[2]["tool_calls"].as_array().unwrap().len(), 2);
+            assert_eq!(retry[3]["tool_call_id"], "saved-once");
+            let saved: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+            let completed = &saved["changes"][0];
+            assert_eq!(completed["status"], "ok");
+            assert_eq!(completed["op"], "add");
+            assert_eq!(completed["path"], "saved");
+            assert_eq!(completed["after_sha256"], cognix::runtime::hash(b"once"));
+            let denied: Value =
+                serde_json::from_str(retry[4]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(retry[4]["tool_call_id"], retry[2]["tool_calls"][1]["id"]);
+            assert_eq!(denied["status"], "denied");
+            assert_eq!(denied["executed"], false);
+            assert_eq!(denied["changes"][0]["path"], "denied");
+            assert!(denied["changes"][0]["after_sha256"].is_null());
+            let next = &requests[2]["body"]["messages"];
+            assert_ne!(next[6]["tool_call_id"], retry[4]["tool_call_id"]);
+            assert_eq!(report["events"].as_array().unwrap().len(), 3);
+            assert_eq!(report["events"][2]["result"]["status"], "ok");
+            assert_eq!(fs::read(t.path().join("denied")).unwrap(), b"pending");
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_preserves_user_turns_completion_records_and_denials() {
     use common::{Reply, Server};
     let code = "const orbit = new THREE.Vector3(1, 2, 3);\n".repeat(600);
     let saved = create("scene.ts", &code);
     let denied = create("denied", "no");
     let responses = VecDeque::from([
         answer("I will preserve the existing assets."),
-        json!({"role":"assistant","content":"Pending: test the build","tool_calls":[saved.clone(),denied.clone()]}),
-        calls(vec![saved, denied, create("test.ts", "// test")]),
+        json!({"role":"assistant","content":"Pending: test the build","tool_calls":[saved,denied]}),
+        calls(vec![create("test.ts", "// test")]),
         answer("finished"),
     ]);
     let responses = std::cell::RefCell::new(responses);
@@ -477,9 +1179,8 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     let events = report["events"].as_array().unwrap();
     assert_eq!(events[0]["arguments"]["changes"][0]["content"], code);
     assert_eq!(events[1]["result"]["status"], "denied");
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(events[3]["result"]["status"], "not_run");
-    assert_eq!(events[4]["result"]["status"], "ok");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["result"]["status"], "ok");
     assert!(!t.path().join("denied").exists());
     assert_eq!(report["modified_files"], json!(["scene.ts", "test.ts"]));
     let requests = server.requests.lock().unwrap();
@@ -829,162 +1530,80 @@ async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() 
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
-// A replay would still match the original span and turn "ab" into "abb".
-fn replace(path: &str) -> Value {
-    update(path, "a", "a", "ab")
+#[tokio::test]
+async fn redelivered_checkpoint_id_stops_the_entire_batch_before_approval() {
+    let mut patch = create("saved", "once");
+    patch["id"] = json!("checkpoint");
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"done_reason":"length",
+            "message":calls(vec![patch.clone(), create("tail", "discard")])}),
+        json!({"done":true,"message":calls(vec![create("other", "skip"), patch])}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let (root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let mut approvals = [true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("duplicate approval"));
+    let report = agent.run("Create the files").await;
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Duplicate tool call ID")
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(root.path().join("saved")).unwrap(), b"once");
+    assert!(!root.path().join("tail").exists());
+    assert!(!root.path().join("other").exists());
 }
 
 #[tokio::test]
-async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
-    let (t, mut agent) = setup(vec![]);
-    fs::write(t.path().join("sample"), "a").unwrap();
-    agent.provider.0.extend([
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("sample"),
-            replace("sample"),
-            replace("sample"),
-        ])),
-        Ok(calls(vec![replace("sample")])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit sample once").await;
-    assert_eq!(report["status"], "final_answer");
-    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
-    let events = &report["events"];
-    assert_eq!(events[1]["result"]["status"], "ok");
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(events[3]["result"]["status"], "not_run");
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn recovery_blocks_equivalent_edits_after_a_fresh_read() {
-    use cognix::runtime::hash;
+async fn recovery_reviews_new_grouped_edits_even_when_the_anchor_still_matches() {
     let (root, mut agent) = setup(vec![]);
-    fs::write(root.path().join("file"), "x a c").unwrap();
-    let read = call("read_patch_source", json!({"path":"file"}));
-    let edit = |before: &str, old: &str, new: &str| update("file", before, old, new);
-    agent.provider.0.extend([
-        Ok(calls(vec![read.clone(), edit("x a c", "a", "ab")])),
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![read])),
-        Ok(calls(vec![
-            edit("x ab c", "a", "ab"),
-            edit("x ab c", "x a", "x ab"),
-            edit("x ab c", "c", "d"),
-        ])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit file").await;
-    let events = &report["events"];
-    assert_eq!(events[2]["result"]["sha256"], hash(b"x ab c"));
-    assert_eq!(events[3]["result"]["status"], "not_run");
-    assert_eq!(events[4]["result"]["status"], "not_run");
-    assert_eq!(events[5]["result"]["status"], "ok");
-    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"x ab d");
-}
-
-#[tokio::test]
-async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
-    let (t, mut agent) = setup(vec![]);
-    let original = "let a = 1;\nlet c = 2;";
-    for path in ["saved", "denied"] {
-        fs::write(t.path().join(path), original).unwrap();
-    }
-    let edit = |path: &str, old: &str, new: &str| update(path, original, old, new);
-    let mut approvals = [true, false, true].into_iter();
-    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
-    agent.provider.0.extend([
-        Ok(calls(vec![
-            read_source("saved"),
-            read_source("denied"),
-            edit("saved", "let a", "let ab"),
-            edit("denied", "let a", "let ab"),
-        ])),
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("saved"),
-            update("saved", "let ab = 1;\nlet c = 2;", "a", "ab"),
-            edit("denied", "a", "ab"),
-            update("saved", "let ab = 1;\nlet c = 2;", "c", "cb"),
-        ])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit both files").await;
-    assert_eq!(report["status"], "final_answer");
-    for (index, status) in ["ok", "ok", "ok", "denied", "ok", "not_run", "not_run", "ok"]
-        .iter()
-        .enumerate()
-    {
-        assert_eq!(report["events"][index]["result"]["status"], *status);
-    }
-    assert_eq!(
-        fs::read_to_string(t.path().join("saved")).unwrap(),
-        "let ab = 1;\nlet cb = 2;"
-    );
-    assert_eq!(
-        fs::read_to_string(t.path().join("denied")).unwrap(),
-        original
-    );
-}
-
-#[tokio::test]
-async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() {
-    let (t, mut agent) = setup(vec![]);
-    fs::create_dir(t.path().join("src")).unwrap();
-    for name in ["sample", "src/blocked"] {
-        fs::write(t.path().join(name), "a").unwrap();
-    }
-    let aliases = t.path().join("Sample").try_exists().unwrap();
-    if !aliases {
-        fs::create_dir(t.path().join("Src")).unwrap();
-        for name in ["Sample", "Src/Blocked"] {
-            fs::write(t.path().join(name), "a").unwrap();
-        }
-    }
-    let mut approvals = [true, false, false].into_iter();
-    agent.runtime.approve = Box::new(move |_, _| {
-        approvals.next().unwrap_or_else(|| {
-            assert!(!aliases, "unexpected reapproval for a case alias");
-            true
-        })
+    let mut group = update("file", "content!", "content", "content!");
+    group["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"sibling","content":"together"}));
+    let mut decisions = [(false, true), (true, false), (true, true)].into_iter();
+    agent.runtime.approve = Box::new(move |kind, preview| {
+        let (grouped, allow) = decisions.next().expect("unexpected approval");
+        assert_eq!(kind, "patch");
+        assert_eq!(preview.contains("sibling"), grouped);
+        allow
     });
     agent.provider.0.extend([
         Ok(calls(vec![
-            read_source("sample"),
-            read_source("src/blocked"),
-            replace("sample"),
-            replace("src/blocked"),
-            create("missing", "new"),
+            read_source("file"),
+            update("file", "content", "content", "content!"),
         ])),
         Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("Sample"),
-            read_source("Src/Blocked"),
-            replace("Sample"),
-            replace("Src/Blocked"),
-            create("Missing", "new"),
-        ])),
+        Ok(calls(vec![read_source("file"), group.clone()])),
+        Ok(calls(vec![group])),
         Ok(answer("done")),
     ]);
-    let report = agent.run("Edit the project").await;
-    assert_eq!(report["status"], "final_answer");
+    let report = agent.run("Edit both files").await;
+    assert_eq!(report["status"], "final_answer", "{report}");
     let events = &report["events"];
-    for (index, status) in ["ok", "denied", "denied"].iter().enumerate() {
-        assert_eq!(events[index + 2]["result"]["status"], *status);
-        assert_eq!(
-            events[index + 7]["result"]["status"],
-            if aliases { "not_run" } else { "ok" }
-        );
-    }
-    assert_eq!(events[7]["arguments"]["changes"][0]["path"], "Sample");
-    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
     assert_eq!(
-        fs::read_to_string(t.path().join("src/blocked")).unwrap(),
-        "a"
+        events[1]["result"]["changes"][0]["after_sha256"],
+        cognix::runtime::hash(b"content!")
     );
-    assert!(!t.path().join("missing").exists());
+    let denied = &events[3]["result"];
+    assert_eq!(denied["status"], "denied");
+    assert!(
+        denied["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["executed"] == false)
+    );
+    assert_eq!(events[4]["result"]["status"], "ok");
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content!!");
+    assert_eq!(fs::read(root.path().join("sibling")).unwrap(), b"together");
 }
 
 #[cfg(target_os = "macos")]
@@ -1615,19 +2234,13 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 }
 
 #[tokio::test]
-async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
-    // The instruction alone adds either 45 or 105 tokens. Once removed,
-    // only the shorter reply fits alongside the 5960-token prefix, even after
-    // accounting for the call bytes removed during compaction.
-    for (retry_prompt, generated, expected, requests) in [
-        (6005, 350, "context_limit", 2),
-        (6065, 350, "context_limit", 2),
-        (6065, 65, "final_answer", 3),
-    ] {
+async fn recovery_instruction_is_charged_until_the_next_task() {
+    // The instruction alone adds either 45 or 105 measured tokens.
+    for retry_prompt in [5905, 5965] {
         let responses = std::cell::RefCell::new(VecDeque::from([
-            json!({"done":true,"done_reason":"length","prompt_eval_count":5960}),
-            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
-                "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+            json!({"done":true,"done_reason":"length","prompt_eval_count":5860}),
+            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":65,
+                "message":answer("finished")}),
             json!({"done":true,"message":answer("finished")}),
         ]));
         let server = common::Server::new(move |_, _| {
@@ -1635,10 +2248,22 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
         });
         let (_t, a) = setup(vec![]);
         let mut agent = Agent::new(ollama(&server), a.runtime);
-        let report = agent.run("Create saved").await;
-        assert_eq!(report["modified_files"], json!(["saved"]));
-        assert_eq!(report["status"], expected, "{}", report["diagnostics"]);
-        assert_eq!(server.requests.lock().unwrap().len(), requests);
+        assert_eq!(agent.run("Start").await["status"], "final_answer");
+        let report = agent.run("Continue").await;
+        assert_eq!(report["status"], "final_answer");
+        let added = agent.messages[3].to_string().len().div_ceil(3) + 8;
+        assert!(
+            report["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("usage {} tokens", 5860 + 65 + 8 + added))
+        );
+        let requests = server.requests.lock().unwrap();
+        let retry = &requests[1]["body"];
+        let extra = retry["messages"][0].to_string().len().div_ceil(3)
+            - agent.messages[0].to_string().len().div_ceil(3);
+        assert_eq!(retry["options"]["num_predict"], 8192 - 5860 - extra);
+        assert_eq!(requests[2]["body"]["messages"][0], agent.messages[0]);
     }
 }
 
@@ -1646,7 +2271,7 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
 async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "done":true,"done_reason":"length","prompt_eval_count":5100,"eval_count":12
+            "done":true,"done_reason":"length","prompt_eval_count":6100,"eval_count":12
         }))
     });
     let (_t, a) = setup(vec![]);
@@ -1659,11 +2284,45 @@ async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() 
     let error = report["error"].as_str().unwrap();
     assert!(
         error.contains("Local context limit")
-            && error.contains("3072 reserved")
+            && error.contains("2048 reserved")
             && error.contains("0 remaining")
     );
     assert!(!report.to_string().contains("PRIVATE_TASK"));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn last_length_retry_at_step_limit_preserves_pending_work_and_check_results() {
+    let mut first = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/cat","file"]}),
+    )]);
+    first["content"] = json!("Pending: run integration tests");
+    let (_t, mut agent) = setup(vec![first]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.max_steps = Some(4);
+    agent
+        .provider
+        .0
+        .extend((0..3).map(|_| Err(Error::Length("Provider length".into()))));
+
+    let report = agent.run("verify").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 4);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("Provider length") && error.contains("Maximum model steps reached"));
+    assert_eq!(report["checks"][0]["result"]["status"], "passed");
+    assert_eq!(report["checks"][0]["result"]["output"], "content");
+    assert!(
+        report["outstanding"]
+            .as_str()
+            .unwrap()
+            .contains("command results")
+    );
+    assert_eq!(
+        report["unverified_notes"],
+        json!(["Pending: run integration tests"])
+    );
 }
 
 #[tokio::test]
@@ -1674,7 +2333,7 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
         (16, true, "canceled", 1),
     ] {
         let (_t, mut agent) = setup(vec![]);
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         agent
             .provider
             .0
@@ -1694,10 +2353,66 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
 }
 
 #[tokio::test]
+async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recovery() {
+    use cognix::{review::Reviewer, runtime::ApprovalMode};
+    use common::{Reply, Server};
+    for limit in [
+        Reply {
+            status: 429,
+            body: "Too many requests PRIVATE_INPUT".into(),
+            delay: std::time::Duration::ZERO,
+        },
+        Reply::json(json!({"error":"usage limit PRIVATE_INPUT"})),
+    ] {
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            Reply::json(
+                json!({"done":true,"done_reason":"length","message":calls(vec![
+                    create("first", "saved"), create("second", "blocked"),
+                    create("third", "pending"), create("tail", "discard")
+                ])}),
+            ),
+            Reply::json(
+                json!({"done":true,"message":answer(r#"{"decision":"allow","reason":"In scope"}"#)}),
+            ),
+            limit,
+        ]));
+        let server = Server::new(move |_, _| {
+            responses.borrow_mut().pop_front().unwrap_or_else(|| {
+                Reply::json(json!({"done":true,"message":answer("unexpected request")}))
+            })
+        });
+        let (root, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        agent.runtime.approval_mode = ApprovalMode::Auto;
+        agent.runtime.reviewer = Some(Reviewer::new(ollama(&server)));
+        agent.runtime.approve = Box::new(|_, _| panic!("unexpected manual approval after limit"));
+        let report = agent.run("Create the files").await;
+        assert_eq!(report["status"], "limit_reached");
+        assert!(!report.to_string().contains("PRIVATE_INPUT"));
+        assert_eq!(server.requests.lock().unwrap().len(), 3);
+        assert_eq!(report["steps"], 1);
+        assert_eq!(report["modified_files"], json!(["first"]));
+        assert_eq!(
+            fs::read_to_string(root.path().join("first")).unwrap(),
+            "saved"
+        );
+        assert_eq!(report["events"].as_array().unwrap().len(), 3);
+        assert_eq!(report["events"][1]["result"]["status"], "limit_reached");
+        assert_eq!(report["events"][2]["result"]["status"], "not_run");
+        for index in [1, 2] {
+            assert_eq!(report["events"][index]["result"]["executed"], false);
+        }
+        for path in ["second", "third", "tail"] {
+            assert!(!root.path().join(path).exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no")])
+            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no"),create("tail","no")])
         }))
     });
     let (_t, a) = setup(vec![]);
@@ -1735,7 +2450,7 @@ async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
         agent
             .messages
             .push(json!({"role":"assistant","content":"Plan","thinking":"long thought"}));
-        agent.max_steps = steps;
+        agent.max_steps = Some(steps);
         let token = agent.cancellation();
         agent.activity = Box::new(move |s| {
             if cancel && s.contains("History compacted") {
@@ -1853,7 +2568,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
     proposal["thinking"] = json!("large history".repeat(2000));
     agent.context_budget = 8192;
     agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
-    let mut decisions = [false, true].into_iter();
+    let mut decisions = [false, false, true].into_iter();
     agent.runtime.approve = Box::new(move |kind, _| {
         assert_eq!(kind, "patch");
         decisions.next().unwrap()
@@ -1878,7 +2593,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
             .to_string()
             .contains("History compacted")
     );
-    for (i, status) in ["denied", "not_run", "failed", "ok"].iter().enumerate() {
+    for (i, status) in ["denied", "denied", "failed", "ok"].iter().enumerate() {
         assert_eq!(report["events"][i]["result"]["status"], *status);
     }
     let writer = &report["events"][2]["result"];
@@ -1901,13 +2616,13 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
             vec![calls(vec![denied]); 3]
         };
         let (root, mut agent) = setup(script);
-        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
-        let mut approvals = 0;
-        agent.runtime.approve = Box::new(move |_, _| {
-            approvals += 1;
-            assert_eq!(approvals, 1);
-            false
+        let reviewer = common::Server::new(|_, _| {
+            common::Reply::json(json!({"done":true,
+                "message":answer(r#"{"decision":"deny","reason":"Outside scope"}"#)}))
         });
+        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+        agent.runtime.reviewer = Some(cognix::review::Reviewer::new(ollama(&reviewer)));
+        agent.runtime.approve = Box::new(|_, _| panic!("unexpected fallback"));
         let report = agent
             .run(if explicit {
                 "Create files. Stop on denial."
@@ -1915,6 +2630,16 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
                 "Create files."
             })
             .await;
+        let reviews = reviewer.requests.lock().unwrap();
+        assert_eq!(reviews.len(), if explicit { 1 } else { 3 });
+        for (i, review) in reviews.iter().enumerate() {
+            let evidence: Value =
+                serde_json::from_str(review["body"]["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            let prior = evidence["denied_actions_untrusted_arguments"].as_array();
+            assert_eq!(prior.map_or(0, Vec::len), i);
+            assert_eq!(report["events"][i]["result"]["status"], "denied");
+        }
         if explicit {
             assert_eq!(report["steps"], 1);
             assert_eq!(report["events"][1]["result"]["status"], "not_run");

@@ -1,7 +1,7 @@
 mod common;
 use cognix::{
     Cancellation, Error,
-    provider::{Ollama, Provider},
+    provider::{Generation, Ollama, Provider},
 };
 use common::{Reply, Server, ready};
 use serde_json::json;
@@ -38,7 +38,7 @@ async fn readiness_and_native_roundtrip() {
     let body = &requests.last().unwrap()["body"];
     assert_eq!(body["model"], "deepseek-local:test");
     assert_eq!(body["options"]["num_ctx"], 16384);
-    assert_eq!(body["options"]["num_predict"], 2048);
+    assert_eq!(body["options"]["num_predict"], 4096);
     assert_eq!(body["truncate"], false);
     assert_eq!(body["shift"], false);
     assert_eq!(body["stream"], false);
@@ -62,6 +62,52 @@ async fn readiness_and_native_roundtrip() {
         json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},"provider":{"type":"string","enum":["exa","brave","both"]}},
                "required":["query"],"additionalProperties":false})
     );
+}
+
+#[tokio::test]
+async fn length_requires_a_validated_patch_and_a_separate_call_boundary() {
+    let patch = json!({"id":"unit","function":{"name":"apply_patch","arguments":{
+        "version":2,"changes":[{"op":"add","path":"sample","content":"saved"}]
+    }}});
+    let mut broken = patch.clone();
+    broken["id"] = json!("tail");
+    broken["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"missing-content"}));
+    let command = json!({"function":{"name":"run_command","arguments":{"argv":["ls"]}}});
+    for (calls, keep) in [
+        (json!([patch]), false),
+        (json!([broken, patch]), false),
+        (json!([patch, patch]), false),
+        (json!([command, broken]), false),
+        (json!([patch, broken]), true),
+    ] {
+        let server = Server::new(move |_, _| {
+            Reply::json(json!({
+                "done":true,"done_reason":"length","message":{
+                    "role":"assistant","content":"discard","thinking":"discard","tool_calls":calls
+                }
+            }))
+        });
+        let mut client = provider(&server.url);
+        let Generation::Length { checkpoint, .. } = client
+            .chat_step(
+                &[],
+                &cognix::schema::tools(),
+                4096,
+                &Cancellation::default(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected a length stop");
+        };
+        assert_eq!(
+            checkpoint,
+            keep.then(|| json!({"role":"assistant","content":"","tool_calls":[patch]}))
+        );
+    }
 }
 
 #[test]

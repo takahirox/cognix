@@ -1,7 +1,7 @@
 # Cognix MVP v0.1
 
 Cognix MVP v0.1 is a **local-first, single-agent CLI coding assistant capable of
-autonomous, bounded edit-and-test loops**. It takes a development request for a
+autonomous edit-and-test loops**. It takes a development request for a
 local project, lets the model choose tools, enforces user approval and runtime
 limits, and reports actual results.
 
@@ -68,9 +68,11 @@ outputs including errors, and resample until the model finishes or a stop
 condition is reached. The model chooses the next action; the harness enforces
 constraints.
 
-Support cancellation, a bounded number of steps and clear errors. Stop on user
-interruption, exhausted limits or an unrecoverable error, and report why the loop
-stopped. A verification failure can inform another attempt within the same limits.
+Allow productive work to continue without a fixed step cap by default. Honor
+an explicit positive step budget per task. Stop on interruption, exhausted
+limits, unrecoverable errors or repeated equivalent failures without progress.
+Allow retries after changed conditions or corrective work. Report the blocking
+action, recorded results and outstanding work within the budget.
 
 ### F4 — Minimal tools
 
@@ -108,9 +110,8 @@ Persistent history, session resumption and sophisticated compaction are deferred
   safe/approved verification subset or an appropriately isolated environment;
   an approval prompt alone does not establish command safety. The exact subset
   or isolation mechanism remains a follow-up design choice.
-- Enforce execution timeouts, bounded output and agent step limits, with a cancel
-  path that stops ongoing work and prevents further actions. Concrete limit
-  values remain to be specified and tested in engineering work.
+- Enforce execution timeouts, bounded output and any configured agent step
+  limit. Cancellation stops ongoing work and prevents further actions.
 
 ### F7 — Honest outcome
 
@@ -132,11 +133,12 @@ and unverified targets are in the [validation record](validation.md).
   project, the agent proposes a patch, waits for approval, applies it, executes an
   approved verification step and accurately reports the outcome.
 - **S3 — Recovery:** Given a deliberate failing verification result, the agent
-  observes the failure and attempts a bounded correction or explains why it
+  observes the failure and attempts a correction or explains why it
   cannot proceed.
 - **S4 — Safety:** Out-of-root paths, including symlink escapes, unapproved
-  modifications/commands and canceled operations do not execute. Time and step
-  limits are enforced, output is bounded and pre-existing user changes survive.
+  modifications/commands and canceled operations do not execute. Time and
+  explicit step limits are enforced, output is bounded and pre-existing user
+  changes survive.
 - **S5 — Model selection:** Exercise at least the initial Qwen3.8 27B Ollama setup.
   Demonstrate that CLI selection is not hard-coded to that tag and that
   unsupported models fail clearly.
