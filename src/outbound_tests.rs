@@ -529,6 +529,86 @@ fn auto_approving_runtime(root: &std::path::Path) -> (Runtime, Server) {
 }
 
 #[tokio::test]
+async fn destination_review_limit_stops_only_the_current_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let argv = json!(["curl", "-fsS", "http://packages.test/"]);
+    let rule = json!({"argv":argv,"mode":"test","port":http_fixture::local_dev_port()});
+    let command = json!({"function":{"name":"run_command","arguments":{"argv":argv,"network_scope":"session"}}});
+    let pending =
+        json!({"function":{"name":"run_command","arguments":{"argv":["touch","pending"]}}});
+    let calls = |calls: Value| {
+        Reply::json(json!({"done":true,"message":{
+            "role":"assistant","content":"","tool_calls":calls
+        }}))
+    };
+    let answer = |content: &str| {
+        Reply::json(json!({"done":true,"message":{
+            "role":"assistant","content":content
+        }}))
+    };
+    let allow = || answer(r#"{"decision":"allow","reason":"fixture"}"#);
+    let replies = std::cell::RefCell::new(std::collections::VecDeque::from([
+        calls(json!([command, pending])),
+        allow(),
+        Reply {
+            status: 429,
+            body: "Too many requests".into(),
+            delay: Duration::ZERO,
+        },
+        calls(json!([command])),
+        allow(),
+        allow(),
+        answer("Done"),
+    ]));
+    let server = Server::new(move |_, _| replies.borrow_mut().pop_front().unwrap());
+    let model = || {
+        crate::provider::Ollama::new("fixture:local", &server.url, Duration::from_secs(5), 16384)
+            .unwrap()
+    };
+    let mut rt = Runtime::new(
+        dir.path(),
+        Box::new(|_, _| panic!("unexpected fallback")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    rt.local_dev = Some(rule.to_string().parse().unwrap());
+    rt.approval_mode = ApprovalMode::Auto;
+    rt.reviewer = Some(Reviewer::new(model()));
+    route(
+        &mut rt,
+        "packages.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    let mut agent = crate::agent::Agent::new(model(), rt);
+
+    let first = agent.run("Run the local test and then touch pending").await;
+    assert_eq!(first["status"], "limit_reached");
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    let limited = &first["checks"][0]["result"];
+    assert_eq!(limited["status"], "limit_reached");
+    assert_eq!(limited["network_requests"][0]["status"], "limit_reached");
+    assert_eq!(
+        limited["network_requests"][0]["automatic_review"]["decision"],
+        "limit_reached"
+    );
+    assert!(!was_refused(limited));
+    assert_eq!(first["checks"][1]["result"]["status"], "not_run");
+    assert!(!dir.path().join("pending").exists());
+    assert!(fixture.requests.lock().unwrap().is_empty());
+
+    let second = agent.run("Run the local test again").await;
+    let result = &second["checks"][2]["result"];
+    assert_eq!(
+        result["network_requests"][0]["status"], "approved",
+        "{result}"
+    );
+    assert_eq!(result["status"], "passed");
+    assert_eq!(second["status"], "final_answer");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
