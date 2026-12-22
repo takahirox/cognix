@@ -11,7 +11,7 @@ See the [CLI example](../README.md#try-multi-file-patches) for a two-file additi
 
 `PatchIntent::parse(&[u8]) -> Result<PatchIntent, PatchError>` is pure. It bounds
 raw arguments before decoding UTF-8/JSON and produces private, typed intent.
-Only version 2 and the four closed operation shapes in the
+Only version 2 and the five closed operation shapes in the
 [contract](tool-architecture.md#format-choice) are accepted. A move has exactly
 `op`, `path`, `to` and `sha256`, preserves the source bytes/hash and requires an
 absent destination. `edits` is rejected on a move even when empty; only updates
@@ -61,7 +61,22 @@ NUL. Every nonempty old span must match exactly once, including overlapping
 occurrences. Matched intervals cannot overlap, and replacements use original
 bytes simultaneously, in source order. Neither newline normalization nor fuzzy
 matching occurs. Individual and combined no-ops are refused. Empty files can be
-added/deleted or moved unchanged; an update still needs an existing unique anchor.
+added, deleted, replaced or moved unchanged. An update still needs an existing
+unique anchor. A `replace` change takes exactly `op`, `path`, `sha256` and
+`content`. It can fill or empty a file and rejects byte-identical results.
+
+Each session generates a unique omission notice. Compacted history and
+truncated previews label it separately from source text. The planner checks
+the complete proposed bytes of every file for that exact notice, including
+text assembled across update spans. A match in a comment, string or any
+other location blocks the whole batch before review. The executor repeats
+the check after approval and before creating directories or writing files.
+The check uses no language rules. Legacy marker examples and notices from
+other sessions remain valid text.
+
+On rejection, re-read the file with `read_patch_source` and resend the full
+content using `replace` with the current SHA-256. If the file is missing,
+recover the original text before proposing an `add`.
 
 ## Filesystem inspection and assumptions
 
@@ -141,12 +156,13 @@ including the digest itself. Array order follows the request and parent first us
 existing-parent maps have sorted keys. Refreshing a plan can change its digest even
 if the textual diff is unchanged, because expected metadata is part of consent.
 
-`preview()` first lists **all** operations, source/destination paths, byte counts
+The preview lists **all** operations, source/destination paths, byte counts
 and planned directory creations, with source metadata summaries and
 operation-specific execution constraints. An unchanged move shows both paths,
 its unchanged-content SHA-256 and byte count, and has no content diff. Only then
 does the preview spend the shared 8,192 escaped-character content budget on unified
-add/update/delete diffs. Truncation is explicit and never removes summary paths.
+add/update/replace/delete diffs. A truncated preview starts with a labeled
+session notice and retains all summary paths.
 Path spelling is quoted;
 controls, bidi and invisible characters are escaped, with real newlines retained
 only as diff line separators. Summary size is bounded by the path/change/directory
@@ -176,7 +192,7 @@ and compares remaining absences against the approved plan. Its checks cover
   (including exact names/value hashes and inspection availability).
 - Metadata support **before any target write**: independently establish safe
   inspection and handling for source attributes and destination/parent inheritance.
-  Preserve attributes safely for update/move or refuse execution with an explicit
+  Preserve attributes safely for update/replace/move or refuse execution with an explicit
   unsupported result. A preview carrying attributes or an unavailable observation
   is never permission to discard them or to bypass metadata safety. Delete must
   establish safe unlink semantics and revalidate its metadata constraints too.
@@ -184,12 +200,19 @@ and compares remaining absences against the approved plan. Its checks cover
   namespace conflicts/creation feasibility. An externally created parent is stale.
 - Exclusive creation of plan-owned directories, mode 0700 subject to umask, in
   ancestor-first first-use order. Retain actual identities for later operations.
-- Exclusive no-clobber destination publication, source-preserving staging, update
-  replacement and move publication-then-source-unlink substeps. Recheck before
-  each substep, including the source before a move unlink.
+- Exclusive no-clobber destination publication, source-preserving staging, atomic
+  exchange for updates and replacements, and move publication followed by
+  source unlink. Recheck before each substep, including the source before a
+  move unlink.
 - Cancellation and unchanged exact consent. A refreshed or edited plan needs new
   approval. Record every visible substep in the existing ledger before any next
   fallible step; preserve partial results, user edits and owned-artifact identity.
+
+If an editor saves between the last source check and an atomic exchange,
+Cognix swaps the saved file back into place when it can verify both entries.
+A successful restoration reports stale state with no committed replacement.
+If verification fails, inspect the reported recovery entry and the target
+before retrying.
 
 A failure can leave sequential earlier effects. There is no batch atomicity,
 automatic rollback, Git reset, durable crash recovery or permission expansion.

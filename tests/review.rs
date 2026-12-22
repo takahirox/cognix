@@ -54,6 +54,267 @@ fn response(content: &str) -> Reply {
 }
 const ALLOW: &str = r#"{"decision":"allow","reason":"In scope"}"#;
 
+#[tokio::test]
+async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement() {
+    use cognix::runtime::hash;
+    let root = tempfile::tempdir().unwrap();
+    let path = "api.test.ts";
+    let original = "// earlier source\n".repeat(40);
+    let sha = hash(original.as_bytes());
+    let final_text = "test('api', check);\r\n";
+    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
+    let initial = original.clone();
+    let digest = sha.clone();
+    let replace = move |content: &str| {
+        patch(json!({"op":"replace","path":path,"sha256":digest,"content":content}))
+    };
+    let read = call("read_patch_source", json!({"path":path}));
+    let step = std::cell::Cell::new(0);
+    let model = Server::new(move |_, request| {
+        let message = match step.replace(step.get() + 1) {
+            0 => propose(vec![
+                patch(json!({"op":"add","path":path,"content":initial})),
+                read.clone(),
+            ]),
+            1 => {
+                return Reply {
+                    status: 400,
+                    ..Reply::json(json!({"error":"input length exceeds maximum context length"}))
+                };
+            }
+            2 => {
+                let note = history_note(&request["messages"][2]);
+                let notice = note["omission_notice"].as_str().unwrap();
+                propose(vec![replace(&format!("/* {notice} */"))])
+            }
+            3 => propose(vec![read.clone()]),
+            4 => propose(vec![replace(final_text)]),
+            _ => json!({"role":"assistant","content":"Finished"}),
+        };
+        Reply::json(json!({"done":true,"message":message}))
+    });
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let timeout = Duration::from_secs(3);
+    let mut fixture = task(root.path(), vec![]);
+    setup_review(&mut fixture, &reviewer, timeout);
+    let mut agent = Agent::new(
+        Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
+        fixture.runtime,
+    );
+    let report = agent.run("Create and then rewrite api.test.ts").await;
+    assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+    let requests = model.requests.lock().unwrap();
+    let view = &requests[2]["body"]["messages"];
+    let result = |message: &Value| {
+        serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(view.as_array().unwrap().len(), 4);
+    assert_eq!(view[2]["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(view[2]["tool_calls"][0]["id"], view[3]["tool_call_id"]);
+    assert_eq!(
+        view[2]["tool_calls"][0]["function"]["arguments"],
+        json!({"path":path})
+    );
+    assert!(!view.to_string().contains("earlier source"));
+    assert!(!view.to_string().contains("omitted from history"));
+    let note = history_note(&view[2]);
+    let notice = note["omission_notice"].as_str().unwrap();
+    assert!(!notice.is_empty());
+    assert_eq!(result(&view[3])["omission_notice"], notice);
+    let edit = &note["history"][0]["changes"][0];
+    assert_eq!(edit["op"], "add");
+    assert_eq!(edit["after_sha256"], sha);
+    assert_eq!(edit["path"], path);
+    assert_eq!(edit["status"], "ok");
+    assert_eq!(edit["committed_substeps"], json!(["destination_published"]));
+    assert_eq!(result(&view[3])["content_omitted"], true);
+    assert!(result(&view[3]).get("content").is_none());
+    assert_eq!(result(&agent.messages[4])["content"], original);
+
+    let events = &report["events"];
+    assert_eq!(events[0]["arguments"]["changes"][0]["content"], original);
+    let blocked = &events[2]["result"];
+    assert_notice_rejected(blocked);
+    assert_eq!(
+        events[2]["arguments"]["changes"][0]["content"],
+        format!("/* {notice} */")
+    );
+    let recovery = &requests[3]["body"]["messages"];
+    assert!(recovery.to_string().contains("resend the full content"));
+    for message in recovery.as_array().unwrap() {
+        assert!(!message["tool_calls"].to_string().contains(notice));
+    }
+    assert_eq!(events[3]["result"]["content"], original);
+    let reread = requests[4]["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(result(reread)["content"], original);
+    let replaced = &events[4]["result"];
+    assert_eq!(replaced["automatic_review"]["decision"], "allow");
+    let change = &replaced["changes"][0];
+    assert_eq!(change["op"], "replace");
+    assert_eq!(change["committed_substeps"], json!(["replaced"]));
+    assert_eq!(change["before_sha256"], sha);
+    assert_eq!(change["after_sha256"], hash(final_text.as_bytes()));
+    assert_eq!(
+        fs::read(root.path().join(path)).unwrap(),
+        final_text.as_bytes()
+    );
+    let reviews = reviewer.requests.lock().unwrap();
+    assert_eq!(reviews.len(), 2); // Initial add and recovery only.
+    let evidence = result(&reviews[1]["body"]["messages"][1]);
+    let plan = &evidence["prepared_action"]["prepared"];
+    assert_eq!(plan["plan_sha256"], replaced["plan_sha256"]);
+    let operation = &plan["plan"]["operations"][0];
+    assert_eq!(operation["before"]["content"], original);
+    assert_eq!(operation["after"], final_text);
+}
+
+fn history_note(message: &Value) -> Value {
+    serde_json::from_str(message["content"].as_str().unwrap().lines().last().unwrap()).unwrap()
+}
+
+fn assert_notice_rejected(result: &Value) {
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("resend the full content")
+    );
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["reason"], "invalid_arguments");
+    assert_eq!(result["executed"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
+    );
+    assert_eq!(result["changes"][0]["committed_substeps"], json!([]));
+    assert!(result["changes"][0]["after_sha256"].is_null());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
+    for (open, close, op) in [("const page = `", "`;", "replace"), ("/*", "*/", "add")] {
+        let root = tempfile::tempdir().unwrap();
+        let path = "page.ts";
+        let original = format!("{open}\n{}\n{close}\n", "source text ".repeat(65));
+        fs::write(root.path().join(path), &original).unwrap();
+        let sha = cognix::runtime::hash(original.as_bytes());
+        let step = std::cell::Cell::new(0);
+        let model = Server::new(move |_, request| {
+            let message = match step.replace(step.get() + 1) {
+                0 => {
+                    let mut calls = vec![
+                        call("read_patch_source", json!({"path":path})),
+                        call("run_command", json!({"argv":["cat",path]})),
+                    ];
+                    if op == "add" {
+                        calls.push(call(
+                            "apply_patch",
+                            json!({"version":2,"changes":[
+                                {"op":"delete","path":path,"sha256":sha}
+                            ]}),
+                        ));
+                    }
+                    propose(calls)
+                }
+                1 => {
+                    return Reply {
+                        status: 400,
+                        ..Reply::json(
+                            json!({"error":"input length exceeds maximum context length"}),
+                        )
+                    };
+                }
+                2 => {
+                    let result: Value =
+                        serde_json::from_str(request["messages"][4]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(result["compacted"], true);
+                    assert!(result.get("output").is_none());
+                    assert!(!result.to_string().contains("[... omitted ...]"));
+                    let notice = result["omission_notice"].as_str().unwrap();
+                    assert!(!result["output_excerpt"].to_string().contains(notice));
+                    let excerpt = format!("{open}\n{notice}\n{close}\n");
+                    let change = if op == "replace" {
+                        json!({"op":op,"path":path,"sha256":sha,"content":excerpt})
+                    } else {
+                        json!({"op":op,"path":path,"content":excerpt})
+                    };
+                    propose(vec![call(
+                        "apply_patch",
+                        json!({"version":2,"changes":[change]}),
+                    )])
+                }
+                _ => json!({"role":"assistant","content":"Finished"}),
+            };
+            Reply::json(json!({"done":true,"message":message}))
+        });
+        let reviewer = Server::new(|_, _| response(ALLOW));
+        let timeout = Duration::from_secs(3);
+        let mut fixture = task(root.path(), vec![]);
+        setup_review(&mut fixture, &reviewer, timeout);
+        let mut agent = Agent::new(
+            Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
+            fixture.runtime,
+        );
+        let report = agent.run("Rewrite page.ts").await;
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        assert_eq!(report["checks"][0]["result"]["output"], original);
+        let events = report["events"].as_array().unwrap();
+        assert_notice_rejected(&events.last().unwrap()["result"]);
+        let reviews = reviewer.requests.lock().unwrap();
+        if op == "add" {
+            let deleted = &events[2]["result"];
+            assert_eq!(deleted["automatic_review"]["decision"], "allow");
+            assert_eq!(
+                deleted["changes"][0]["committed_substeps"],
+                json!(["source_unlinked"])
+            );
+            assert_eq!(reviews.len(), 1);
+            assert!(!root.path().join(path).exists());
+        } else {
+            assert!(reviews.is_empty());
+            assert_eq!(report["modified_files"], json!([]));
+            assert_eq!(
+                fs::read(root.path().join(path)).unwrap(),
+                original.as_bytes()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reviewed_markdown_can_discuss_legacy_markers_verbatim() {
+    let root = tempfile::tempdir().unwrap();
+    let text = "Do not paste [patch text omitted from history] or [... omitted ...] here.\n";
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![call(
+            "apply_patch",
+            json!({"version":2,"changes":[{"op":"add","path":"guide.md","content":text}]}),
+        )])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Document the legacy markers").await;
+    let result = &report["events"][0]["result"];
+    assert_eq!(result["automatic_review"]["decision"], "allow");
+    assert_eq!(
+        result["changes"][0]["after_sha256"],
+        cognix::runtime::hash(text.as_bytes())
+    );
+    assert_eq!(
+        fs::read(root.path().join("guide.md")).unwrap(),
+        text.as_bytes()
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn search_denials_block_outbound_requests_and_same_url_retries() {

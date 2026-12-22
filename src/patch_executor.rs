@@ -81,14 +81,14 @@ fn supported(metadata: &MetadataObservation) -> bool {
 impl Runtime {
     // Keep the existing protection for published destinations and removed
     // sources, even if another writer undoes a move between calls. Use only
-    // recorded substeps. Updates always go through normal source validation.
+    // recorded substeps. Updates and replacements use normal source validation.
     fn check_committed_steps(&self, intent: &PatchIntent) -> Result<()> {
         let Some(task) = &self.task_history else {
             return Ok(());
         };
         for change in &intent.changes {
             let digest = match change {
-                Change::Update { .. } => continue,
+                Change::Update { .. } | Change::Replace { .. } => continue,
                 Change::Add { content, .. } => hash(content.as_bytes()),
                 Change::Delete { sha256, .. } | Change::Move { sha256, .. } => sha256.clone(),
             };
@@ -175,7 +175,7 @@ impl Runtime {
                 }
             }
         }
-        let mut preview = plan.preview();
+        let mut preview = plan.preview(&self.omission_notice);
         if self.full_patch_plan {
             preview.push_str("\nComplete escaped plan\n");
             preview.push_str(&plan.complete_escaped());
@@ -190,6 +190,9 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn commit_batch(&mut self, plan: &PatchPlan) -> Value {
+        if let Err(error) = self.check_omission_notice(plan) {
+            return error.report();
+        }
         let mut directories = plan.parents.clone();
         directories.insert(String::new(), plan.root.clone());
         let mut batch = Batch {

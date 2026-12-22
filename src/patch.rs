@@ -49,7 +49,14 @@ pub(crate) struct PatchError {
 }
 impl std::fmt::Display for PatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", quoted(&self.location), self.detail)
+        // Reserve space for recovery guidance in the 1000-character report.
+        // Bound the escaped display only, keeping the full path for evidence.
+        let mut location = escape(&self.location);
+        if let Some((cut, _)) = location.char_indices().nth(512) {
+            location.truncate(cut);
+            location.push('…');
+        }
+        write!(f, "\"{location}\": {}", self.detail)
     }
 }
 type Result<T> = std::result::Result<T, PatchError>;
@@ -124,6 +131,11 @@ enum Change {
         #[serde(deserialize_with = "object_list")]
         edits: Vec<Edit>,
     },
+    Replace {
+        path: String,
+        sha256: String,
+        content: String,
+    },
     Delete {
         path: String,
         sha256: String,
@@ -144,7 +156,7 @@ struct Edit {
 // Rejected calls have no parsed Change. Only expose known operation labels.
 pub(crate) fn operation_name(op: &Value) -> Option<&str> {
     op.as_str()
-        .filter(|name| matches!(*name, "add" | "update" | "delete" | "move"))
+        .filter(|name| matches!(*name, "add" | "update" | "replace" | "delete" | "move"))
 }
 
 impl Change {
@@ -152,6 +164,7 @@ impl Change {
         match self {
             Self::Add { path, .. }
             | Self::Update { path, .. }
+            | Self::Replace { path, .. }
             | Self::Delete { path, .. }
             | Self::Move { path, .. } => path,
         }
@@ -167,6 +180,7 @@ impl Change {
         match self {
             Self::Add { .. } => None,
             Self::Update { sha256, .. }
+            | Self::Replace { sha256, .. }
             | Self::Delete { sha256, .. }
             | Self::Move { sha256, .. } => Some(sha256),
         }
@@ -177,10 +191,23 @@ impl Change {
             _ => &[],
         }
     }
+    fn replacement(&self, before: &str) -> Result<String> {
+        match self {
+            Self::Update { path, edits, .. } => edited(before, edits, path),
+            Self::Replace { path, content, .. } => {
+                if content == before {
+                    return Err(error(Reason::Edit, path, "Replacement is a no-op"));
+                }
+                Ok(content.clone())
+            }
+            _ => unreachable!("only updates and replacements overwrite a source"),
+        }
+    }
     fn kind(&self) -> &'static str {
         match self {
             Self::Add { .. } => "add",
             Self::Update { .. } => "update",
+            Self::Replace { .. } => "replace",
             Self::Delete { .. } => "delete",
             Self::Move { .. } => "move",
         }
@@ -237,6 +264,7 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     }
     Ok(())
 }
+
 impl PatchIntent {
     pub(crate) fn parse(arguments: &[u8]) -> Result<Self> {
         if arguments.len() > ARG_BYTES {
@@ -286,7 +314,7 @@ impl PatchIntent {
                     "sha256 must be 64 lowercase hex characters",
                 ));
             }
-            if let Change::Add { content, .. } = change {
+            if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
                 total += content.len();
             }
@@ -513,7 +541,7 @@ impl PatchPlan {
     pub(crate) fn complete_escaped(&self) -> String {
         escape(&self.inspect().to_string())
     }
-    pub(crate) fn preview(&self) -> String {
+    pub(crate) fn preview(&self, notice: &str) -> String {
         let mut out = format!("Patch plan {} (not authorization)\n", self.digest());
         for dir in &self.new_directories {
             out.push_str(&format!(
@@ -585,9 +613,7 @@ impl PatchPlan {
             budget = budget.saturating_sub(count);
         }
         if truncated {
-            out.push_str(
-                "\n[Content preview truncated; inspect complete_escaped() before approval]\n",
-            );
+            out.insert_str(0, &format!("Note: {notice}. Content preview truncated. Inspect the complete plan before approval.\n"));
         }
         out
     }
@@ -812,18 +838,16 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
         Change::Add { content, .. } => Some(content.clone()),
         Change::Delete { .. } => None,
         Change::Move { .. } => Some(before.as_ref().unwrap().content.clone()),
-        Change::Update { .. } => Some(edited(
-            &before.as_ref().unwrap().content,
-            change.edits(),
-            change.path(),
-        )?),
+        Change::Update { .. } | Change::Replace { .. } => {
+            Some(change.replacement(&before.as_ref().unwrap().content)?)
+        }
     };
     let after_bytes = after.as_ref().map_or(0, String::len);
     let mut constraints = vec![match change {
         Change::Add { .. } => {
             "establish destination metadata/inheritance support before writes; create 0600 subject to umask"
         }
-        Change::Update { .. } => {
+        Change::Update { .. } | Change::Replace { .. } => {
             "establish metadata support before writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution"
         }
         Change::Delete { .. } => {
@@ -871,6 +895,24 @@ const PLAN_CONSTRAINTS: &[&str] = &[
 ];
 
 impl Runtime {
+    // Check assembled bytes, including notices split across multiple edits.
+    pub(super) fn check_omission_notice(&self, plan: &PatchPlan) -> Result<()> {
+        for op in &plan.operations {
+            if op
+                .after
+                .as_ref()
+                .is_some_and(|text| text.contains(&self.omission_notice))
+            {
+                return Err(error(
+                    Reason::Text,
+                    &op.path,
+                    "Internal omission notice in proposed content. Re-read the file with read_patch_source and resend the full content. For a missing file, recover the original source first.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Read-only preparation. A returned plan grants no authority.
     pub(crate) fn prepare_patch(&self, intent: &PatchIntent) -> Result<PatchPlan> {
         self.prepare_patch_checked(intent, || {})
@@ -974,7 +1016,7 @@ impl Runtime {
                 "Previously absent parent appeared",
             ));
         }
-        Ok(PatchPlan {
+        let plan = PatchPlan {
             version: 2,
             root: inspection.root,
             parents: inspection.parents,
@@ -982,7 +1024,9 @@ impl Runtime {
             operations,
             total_result_bytes: total,
             constraints: PLAN_CONSTRAINTS.to_vec(),
-        })
+        };
+        self.check_omission_notice(&plan)?;
+        Ok(plan)
     }
 }
 

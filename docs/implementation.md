@@ -62,7 +62,7 @@ Every session advertises the following tools, subject to search availability.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
-| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, deletes or unchanged-content moves for one approval. |
+| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves for one approval. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 ### File edits
@@ -71,10 +71,12 @@ The [patch contract](tool-architecture.md#format-choice) uses the same array
 for a single change and a batch. Additions supply complete content, including
 empty text. Adds and moves create missing parents and refuse to overwrite
 destinations. Each update uses one to sixteen exact, unique, non-overlapping
-spans in the original file. Each source and result must be UTF-8 without NULs
+spans in the original file. A replacement supplies the entire new file in
+`content` and uses the same atomic exchange as a span update.
+Each source and result must be UTF-8 without NULs
 and fit in 64 KiB. The combined result limit is 256 KiB.
 
-Before updating, moving or deleting a file, call `read_patch_source(path)`
+Before updating, replacing, moving or deleting a file, call `read_patch_source(path)`
 and copy its SHA-256 into that change. This bounded no-follow project read is
 exempt from approval, returning UTF-8 content and SHA-256 while retaining
 identity and metadata evidence in memory. Command output cannot establish
@@ -518,21 +520,34 @@ Cognix reduces the token costs assigned to new messages, newest first.
 When growth exceeds the estimate, Cognix divides the extra tokens among
 the new messages in proportion to their assigned costs.
 Compaction keeps the measured cost of the unchanged prompt prefix and the
-charges for later messages. It replaces only the shortened message's assigned
-cost with an estimate for the retained text. It skips changes that would
-increase the assigned cost. Savings are capped at one token
+charges for unchanged later messages. It accounts separately for retained
+assistant text and the new execution record. Optional shortening is skipped
+when it would increase the assigned cost. Savings are capped at one token
 per removed JSON byte so a small deletion cannot erase a large measured cost.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
-When the next request would overflow, Cognix makes one oldest-first pass,
-shortening each message at most once per session until the request fits. It
-preserves user instructions and corrections, assistant plans, tool names, IDs,
-result order, statuses and verification metadata. It can omit thinking, long
-patch text or command arguments, search results and URLs, and keep only the
-first and last 192 characters of long command output. The original transcript
-remains available to approval review and the execution ledger stays intact.
+On compaction, Cognix removes earlier `apply_patch` calls and their paired
+results from the working model's view. It also removes calls with oversized
+command arguments. A labeled note alongside the assistant's original prose
+records each outcome. Edit records include paths, operations, per-change
+status, committed substeps and the resulting SHA-256 when available.
+Remaining calls keep their original arguments, IDs and corresponding results.
+The view preserves user instructions and corrections. A copied session notice
+in a call's arguments triggers compaction before the next model request.
+
+Cognix then shortens other eligible messages oldest first as needed. It can
+omit thinking, search results and URLs. A shortened `read_patch_source` result
+keeps the path and hash and flags `content_omitted`. Read the file again for
+the actual source. For long command output, the `output_excerpt` object keeps
+the first and last 192 characters separately in `head` and `tail`. The
+`omission_notice` field contains a session-specific token outside any source
+or tool argument. The [patch planner and executor](patch-planning.md)
+reject the exact notice anywhere in the proposed file.
+
+The original transcript remains available to approval review and the execution
+ledger stays intact.
 Tool content remains untrusted. Compaction grants no permissions. A local
 `context_limit` stops before another request if the retained history and reserve
 still exceed the window. Reduce the reserve or increase the supported context.

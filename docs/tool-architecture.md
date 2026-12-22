@@ -74,8 +74,8 @@ guesses hunk offsets or applies a fuzzy match.
 Advertise one `apply_patch` definition alongside `read_patch_source`.
 The envelope has exactly `version` (integer 2)
 and `changes` (a nonempty ordered array). Each record has exactly the fields of
-one of these four shapes; `sha256` below denotes the 64 lowercase hex characters
-returned by `read_patch_source`. Copy this value from the observed file.
+one of these five shapes. The `sha256` field below denotes the 64 lowercase
+hex characters returned by `read_patch_source`. Copy this value from the observed file.
 
 ```json
 {
@@ -83,6 +83,7 @@ returned by `read_patch_source`. Copy this value from the observed file.
   "changes": [
     {"op":"add","path":"src/widget/mod.rs","content":"pub fn value() -> u32 { 1 }\n"},
     {"op":"update","path":"src/lib.rs","sha256":"<read_patch_source sha256>","edits":[{"old_text":"mod old;","new_text":"mod widget;"}]},
+    {"op":"replace","path":"tests/widget.rs","sha256":"<read_patch_source sha256>","content":"#[test]\nfn value() { assert_eq!(widget::value(), 1); }\n"},
     {"op":"delete","path":"tests/obsolete.rs","sha256":"<read_patch_source sha256>"},
     {"op":"move","path":"src/old.rs","to":"src/widget/value.rs","sha256":"<read_patch_source sha256>"}
   ]
@@ -91,18 +92,20 @@ returned by `read_patch_source`. Copy this value from the observed file.
 
 The example uses hash placeholders for readability; they fail runtime validation.
 `add` takes complete content, including empty text. `update` requires one or more
-edits. `delete` removes one regular file. `move` has exactly `op`, `path`, `to`
+edits. `replace` supplies complete new content for an observed source in one
+operation. `delete` removes one regular file. `move` has exactly `op`, `path`, `to`
 and `sha256`: it transfers unchanged source bytes to an absent destination.
 An `edits` field on a move is invalid, even when empty. The destination hash
 equals the source hash. Move a module and update references with one move plus
 updates to other files in the same reviewed patch. Editing the moved file needs
 a later patch after reading its destination; move-with-edit is deferred unless
-a concrete need justifies extending the contract. No directory deletion/move,
-overwrite, binary, chmod, ownership change or arbitrary metadata API is included.
+a concrete need justifies extending the contract. Adds and moves cannot overwrite
+destinations. No directory deletion/move, binary, chmod, ownership change or
+arbitrary metadata API is included.
 Empty directories are not a standalone patch operation; commands may eventually
 create them.
 
-Advertise these four closed record shapes and the closed edit shape
+Advertise these five closed record shapes and the closed edit shape
 `{old_text: string, new_text: string}`. The nested schema uses `oneOf` with `op` as the discriminator.
 Rust enforces the same closed shapes even when the provider does not.
 Report unsupported or malformed calls without changing the advertised tools.
@@ -118,8 +121,8 @@ The ordinary startup check exercises general tool calling only.
   contains no NUL and differs from `new_text`. All matches use original bytes;
   matched ranges must not overlap. Apply replacements simultaneously in source
   order, without fuzzy matching, line-number offsets or newline normalization.
-  Insertions use an existing unique anchor; empty files can be added or deleted,
-  but updating an empty file is outside this initial contract.
+  Insertions use an existing unique anchor. Use `replace` to fill an empty file
+  or rewrite any existing file. The new bytes must differ from the source.
 - Paths are UTF-8 project-relative `/`-separated names, at most 4,096 bytes.
   Reject empty paths, absolute paths, empty/`.`/`..` components, NUL, trailing
   slashes and case-insensitive `.git` components. No glob/tilde/env expansion.
@@ -171,9 +174,9 @@ A plan is neither consent nor proof that the executor can publish safely. Before
 any target write, the executor must check the whole plan against its
 operation-specific metadata support, then revalidate relevant metadata with
 identity/hash checks after approval and immediately before each mutation. Changed
-metadata invalidates the plan. Updates/moves must preserve source attributes
-safely; never strip attributes or silently replace the source with a metadata-free
-file. Unsupported metadata at the initial whole-plan gate returns an explicit
+metadata invalidates the plan. Updates, replacements and moves must preserve
+source attributes safely. Never strip attributes or silently replace the source
+with a metadata-free file. Unsupported metadata at the initial whole-plan gate returns an explicit
 unsupported-metadata result with no target writes. A metadata race or newly
 unsupported state after earlier effects stops the batch with accurate partial
 results under the rules below.
@@ -209,8 +212,9 @@ rebase. A mismatch or failure after earlier changes stops remaining operations
 and reports partial success.
 
 Use descriptor-relative, owned same-directory staging files with synced content
-for adds/updates and move destinations. Updates use atomic replacement; adds use
-exclusive no-clobber publication as in current creation. Deletion unlinks only
+for adds, updates, replacements and move destinations. Updates and whole-file
+replacements use atomic exchange. Adds use exclusive no-clobber publication.
+Deletion unlinks only
 the revalidated source entry. A move is explicitly destination publication then
 source unlink, not a filesystem-wide atomic rename: stage the unchanged source
 bytes with safely preserved metadata, publish exclusively, record destination
@@ -220,8 +224,8 @@ a destination racing with approval.
 Readers may observe intermediate batch states; tools remain sequential but
 external readers are not locked out.
 
-Preserve ordinary permission bits on updates/moves and use 0600 subject to umask
-for adds. Apply the execution metadata gate above before creating even a missing
+Preserve ordinary permission bits on updates, replacements and moves. Use 0600
+subject to umask for adds. Apply the metadata gate above before creating even a missing
 parent; approval cannot override unsupported metadata handling. Missing-parent
 creation is also a recorded substep: if subsequent file publication fails, empty
 directories may remain and must be reported. Do not automatically remove them

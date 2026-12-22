@@ -34,6 +34,9 @@ fn read(r: &mut Runtime, path: &str) -> String {
 fn update(path: &str, digest: &str, edits: Value) -> Value {
     json!({"op":"update","path":path,"sha256":digest,"edits":edits})
 }
+fn replace(path: &str, digest: &str, content: &str) -> Value {
+    json!({"op":"replace","path":path,"sha256":digest,"content":content})
+}
 fn edit(old: &str, new: &str) -> Value {
     json!({"old_text":old,"new_text":new})
 }
@@ -141,6 +144,7 @@ fn strict_parser_rejects_malformed_closed_contracts() {
     let valid = [
         add("a", ""),
         update("a", &digest, json!([edit("x", "y")])),
+        replace("a", &digest, ""),
         json!({"op":"delete","path":"a","sha256":digest}),
         json!({"op":"move","path":"a","to":"b","sha256":digest}),
     ];
@@ -360,7 +364,13 @@ fn parser_limits_paths_text_and_edits() {
     assert_eq!(PatchIntent::parse(&raw).unwrap_err().reason, Reason::Limit);
     for n in [4, 5] {
         let changes: Vec<_> = (0..n)
-            .map(|i| add(&format!("a{i}"), &"x".repeat(FILE_BYTES)))
+            .map(|i| {
+                if i == 0 {
+                    replace("existing", &"0".repeat(64), &"x".repeat(FILE_BYTES))
+                } else {
+                    add(&format!("a{i}"), &"x".repeat(FILE_BYTES))
+                }
+            })
             .collect();
         assert_eq!(parse(json!(changes)).is_ok(), n == 4);
     }
@@ -412,6 +422,40 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
 }
 
 #[test]
+fn only_the_current_session_notice_blocks_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let mut current = runtime(root.path());
+    let other = runtime(root.path());
+    assert_ne!(current.omission_notice, other.omission_notice);
+    let path = "example.md";
+    let content = format!(
+        "Avoid [patch text omitted from history] or [... omitted ...].\n{}",
+        other.omission_notice
+    );
+    let request = intent(json!([add(path, &content)]));
+    let plan = current.prepare_patch(&request).unwrap();
+    assert_eq!(plan.operations[0].after.as_deref(), Some(content.as_str()));
+    assert_eq!(
+        other.prepare_patch(&request).unwrap_err().reason,
+        Reason::Text
+    );
+
+    // Even an already prepared plan must pass the executing session's check.
+    let plan = other
+        .prepare_patch(&intent(json!([add(path, &current.omission_notice)])))
+        .unwrap();
+    let result = current.commit_batch(&plan);
+    assert_eq!(result["executed"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
+    );
+    assert!(!root.path().join(path).exists());
+}
+
+#[test]
 fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "update", "mod old;\n");
@@ -435,7 +479,10 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     let second = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), second.inspect());
     assert_eq!(plan.digest(), second.digest());
-    assert_eq!(plan.preview(), second.preview());
+    assert_eq!(
+        plan.preview(&r.omission_notice),
+        second.preview(&r.omission_notice)
+    );
     assert_eq!(snapshot(t.path()), before);
     assert_eq!(r.events, events);
     assert_eq!(r.patch_reads, reads);
@@ -471,7 +518,7 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
         })
     );
     let mut preview = plan
-        .preview()
+        .preview(&r.omission_notice)
         .replace(&plan.digest(), "DIGEST")
         .replace(&m, "MOVE_HASH");
     for op in &plan.operations {
@@ -523,9 +570,10 @@ fn preview_has_all_paths_and_directories_when_content_is_truncated() {
             {"op":"move","path":"old","to":"nested/moved","sha256":h}
         ])))
         .unwrap();
-    let preview = p.preview();
+    let preview = p.preview(&r.omission_notice);
     assert_eq!(snapshot(t.path()), before);
     assert!(preview.contains("truncated"));
+    assert!(preview.starts_with(&format!("Note: {}", r.omission_notice)));
     assert!(preview.contains("move \"old\" -> \"nested/moved\""));
     assert!(preview.contains(&format!("unchanged content: sha256 {h} (10 bytes)")));
     assert!(preview.contains("metadata:"));
@@ -561,7 +609,10 @@ fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
     let plan = r.prepare_patch(&request).unwrap();
     let repeat = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), repeat.inspect());
-    assert_eq!(plan.preview(), repeat.preview());
+    assert_eq!(
+        plan.preview(&r.omission_notice),
+        repeat.preview(&r.omission_notice)
+    );
     assert_eq!(
         plan.inspect()["new_directories"],
         json!([
@@ -934,7 +985,10 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
         plan.inspect()["operations"][0]["before"]["metadata"]["special_mode_bits"],
         0o4000
     );
-    assert!(plan.preview().contains("safely preserve source mode"));
+    assert!(
+        plan.preview(&r.omission_notice)
+            .contains("safely preserve source mode")
+    );
     assert_eq!(snapshot(t.path()), before);
     for (path, bytes) in [
         ("binary", vec![0xff]),
@@ -1103,7 +1157,7 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
             _ => unreachable!(),
         }
         assert!(
-            plan.preview()
+            plan.preview(&r.omission_notice)
                 .contains("establish metadata support before unlink")
         );
         assert_eq!(snapshot(t.path()), before);
@@ -1242,7 +1296,10 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
         &"metadata inspection incomplete; execution blocked until safety is established"
     ));
     plan.operations.push(operation);
-    assert!(plan.preview().contains("xattrs inspection unavailable"));
+    assert!(
+        plan.preview(&r.omission_notice)
+            .contains("xattrs inspection unavailable")
+    );
     assert!(plan.complete_escaped().contains("unavailable"));
 }
 
@@ -1264,6 +1321,71 @@ mod execution {
             hash(result["content"].as_str().unwrap().as_bytes())
         );
         result["sha256"].clone()
+    }
+
+    #[test]
+    fn assembled_notice_blocks_the_entire_batch_before_approval() {
+        let t = tempfile::tempdir().unwrap();
+        let mut r = runtime(t.path());
+        let path = t.path().join("file.ts");
+        let notice = r.omission_notice.clone();
+        let (head, tail) = notice.split_at(12);
+        let original = format!("// {head}gap{tail}\n");
+        fs::write(&path, &original).unwrap();
+        let digest = read(&mut r, "file.ts");
+        for op in [
+            add("new", &notice),
+            replace("file.ts", &digest, &format!("/* {notice} */")),
+            update("file.ts", &digest, json!([edit("gap", "")])),
+        ] {
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[add("first","ok"),op]}),
+            );
+            assert_eq!(result["executed"], false);
+            let error = result["error"].as_str().unwrap();
+            assert!(
+                error.contains("read_patch_source") && error.contains("resend the full content")
+            );
+            assert_eq!(result["changes"][0]["status"], "not_run");
+            assert!(r.modified.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn replace_needs_a_current_read_and_previews_the_entire_edit() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("file");
+        fs::write(&path, "").unwrap();
+        let mut r = runtime(t.path());
+        r.begin_task(false);
+        let args = |text| json!({"version":2,"changes":[replace("file",&hash(b""),text)]});
+        assert_eq!(
+            r.execute("apply_patch", args("new"))["reason"],
+            "read_required"
+        );
+        let digest = read(&mut r, "file");
+        assert_eq!(
+            r.execute("apply_patch", args(""))["reason"],
+            "invalid_arguments"
+        );
+        r.approve = Box::new(|kind, preview| {
+            assert_eq!(kind, "patch");
+            assert!(preview.contains("replace \"file\" (0 -> 4 bytes)"));
+            assert!(preview.contains("--- file\n+++ file\n"));
+            assert!(preview.contains("+new\n"));
+            true
+        });
+        let result = r.execute("apply_patch", args("new\n"));
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["changes"][0]["before_sha256"], digest);
+        assert_eq!(fs::read(&path).unwrap(), b"new\n");
+        assert_eq!(
+            r.execute("apply_patch", args("other"))["reason"],
+            "read_required"
+        );
     }
 
     #[test]
@@ -1368,21 +1490,22 @@ mod execution {
     }
 
     #[test]
-    fn partial_batch_records_completed_update_and_reviews_the_remaining_add() {
+    fn partial_batch_records_completed_edit_and_reviews_the_remaining_add() {
+        check_partial_batch(|digest| update("file", digest, json!([edit("a", "ab")])));
+        check_partial_batch(|digest| replace("file", digest, "x ab c"));
+    }
+
+    fn check_partial_batch(first: impl FnOnce(&str) -> Value) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         write(root, "file", "x a c");
         let mut r = session(root);
         r.begin_task(false);
         let addition = add("dir/item", "text");
-        let batch = |digest: &Value, change: Value| {
-            json!({"version":2,"changes":[
-                update("file", digest.as_str().unwrap(), json!([change])), addition
-            ]})
-        };
-        let original = observe(&mut r, "file");
+        let batch = |op| json!({"version":2,"changes":[op, addition]});
+        let original = read(&mut r, "file");
         r.fail_patch_step = Some("before_mkdir");
-        let partial = r.execute("apply_patch", batch(&original, edit("a", "ab")));
+        let partial = r.execute("apply_patch", batch(first(&original)));
         assert_eq!(partial["status"], "partial", "{partial}");
         assert_eq!(
             partial["changes"][0]["committed_substeps"],
@@ -1643,7 +1766,11 @@ mod execution {
         for edits in [json!([b, a]), json!([edit("one two", "1 2")])] {
             assert_eq!(attempt(&mut r, change(edits))["status"], "denied");
         }
-        assert_eq!(r.human_decisions.len(), 3);
+        assert_eq!(
+            attempt(&mut r, replace("file", digest.as_str().unwrap(), "1 2"))["status"],
+            "denied"
+        );
+        assert_eq!(r.human_decisions.len(), 4);
         assert_eq!(fs::read(root.join("file")).unwrap(), b"one two");
         r.approve = Box::new(|_, _| true);
         for path in ["example", "new/dir/Item"] {
@@ -1961,9 +2088,67 @@ mod execution {
     }
 
     #[test]
+    fn replace_restores_a_single_editor_save_at_exchange() {
+        for (rename, saved) in [
+            (false, "editor save\r\n".to_owned()),
+            (true, "editor save\r\n".to_owned()),
+            (true, "x".repeat(FILE_BYTES + 1)),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            let source = root.join("source");
+            write(root, "source", "original");
+            let mut r = session(root);
+            let digest = observe(&mut r, "source");
+            let editor = root.join("save");
+            let inode = if rename {
+                fs::write(&editor, &saved).unwrap();
+                editor.metadata().unwrap().ino()
+            } else {
+                source.metadata().unwrap().ino()
+            };
+            let target = source.clone();
+            let contents = saved.clone();
+            r.hook = Some(Box::new(move |step| {
+                if step == "at_exchange" {
+                    if rename {
+                        fs::rename(&editor, &target).unwrap();
+                    } else {
+                        fs::write(&target, &contents).unwrap();
+                    }
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    replace("source", digest.as_str().unwrap(), "stale replacement"),
+                    add("later", "never")
+                ]}),
+            );
+            let restored = fs::read(&source).unwrap();
+            assert_eq!(restored.len(), saved.len(), "{result}");
+            assert_eq!(restored, saved.as_bytes(), "{result}");
+            assert_eq!(source.metadata().unwrap().ino(), inode);
+            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["reason"], "stale_state");
+            assert_eq!(result["executed"], false);
+            let change = &result["changes"][0];
+            assert_eq!(change["committed_substeps"], json!([]));
+            assert!(change["after_sha256"].is_null());
+            assert!(change["recovery_path"].is_null());
+            assert_eq!(result["changes"][1]["status"], "not_run");
+            assert!(r.modified.is_empty());
+            assert_eq!(r.events.last().unwrap()["result"], result);
+        }
+    }
+
+    #[test]
     fn final_source_check_preserves_editor_saves_and_reports_later_races() {
         for (operation, save_at) in [
             ("update", "before_exchange"),
+            ("replace", "before_exchange"),
+            ("replace", "after_exchange_check"),
             ("delete", "before_displace"),
             ("move", "before_displace"),
             ("move", "after_displace_check"),
@@ -1974,6 +2159,7 @@ mod execution {
             write(root, "source", "original");
             let digest = observe(&mut r, "source");
             let op = match operation {
+                "replace" => replace("source", digest.as_str().unwrap(), "new"),
                 "move" => json!({"op":"move","path":"source","to":"dest","sha256":digest}),
                 "delete" => json!({"op":"delete","path":"source","sha256":digest}),
                 _ => update(
@@ -2024,6 +2210,12 @@ mod execution {
             } else {
                 let moving = operation == "move";
                 assert_eq!(result["executed"], moving);
+                if !moving {
+                    assert_eq!(result["status"], "failed");
+                    assert_eq!(change["executed"], false);
+                    assert!(change["after_sha256"].is_null());
+                    assert_eq!(r.events.last().unwrap()["result"], result);
+                }
                 assert_eq!(
                     change["committed_substeps"],
                     if moving {
@@ -2244,8 +2436,12 @@ mod execution {
     }
 
     #[test]
-    fn canceling_before_exchange_leaves_the_update_uncommitted() {
-        for boundary in ["before_exchange", "after_exchange_check"] {
+    fn canceling_before_exchange_leaves_the_edit_uncommitted() {
+        for (operation, boundary) in [
+            ("update", "before_exchange"),
+            ("update", "after_exchange_check"),
+            ("replace", "after_exchange_check"),
+        ] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path();
             write(root, "file", "old");
@@ -2258,12 +2454,18 @@ mod execution {
                     cancel.cancel();
                 }
             }));
+            let op = if operation == "replace" {
+                replace("file", digest.as_str().unwrap(), "new")
+            } else {
+                update(
+                    "file",
+                    digest.as_str().unwrap(),
+                    json!([edit("old", "new")]),
+                )
+            };
             let result = r.execute(
                 "apply_patch",
-                json!({"version":2,"changes":[
-                    update("file",digest.as_str().unwrap(),json!([edit("old","new")])),
-                    add("later","never")
-                ]}),
+                json!({"version":2,"changes":[op,add("later","never")]}),
             );
             assert_eq!(result["status"], "canceled", "{boundary} {result}");
             assert_eq!(result["executed"], false, "{boundary} {result}");

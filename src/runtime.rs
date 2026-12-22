@@ -77,6 +77,7 @@ pub struct Runtime {
     pub allowed_commands: Vec<Vec<String>>,
     pub timeout: Duration,
     pub output_limit: usize,
+    pub(crate) omission_notice: String,
     patch_reads: HashMap<String, patch::ReadEvidence>,
     pub modified: BTreeSet<String>,
     pub events: Vec<Value>,
@@ -184,6 +185,48 @@ impl PatchSource {
                 && patch::Fingerprint::new(&current.info)
                     .matches_after_rename(&patch::Fingerprint::new(&self.info))
         })
+    }
+}
+
+// A racing editor save may exceed the patch input limit. Pin its inode for
+// restoration without loading its contents or treating it as approved source.
+enum DisplacedFile {
+    Source(PatchSource),
+    Oversized {
+        _file: File,
+        state: patch::Fingerprint,
+    },
+}
+
+impl DisplacedFile {
+    fn open(parent: &File, name: &str) -> Result<Self, PrepareError> {
+        let (file, info) = Runtime::open_regular(parent, name)?;
+        if info.len() > patch::FILE_BYTES as u64 {
+            return Ok(Self::Oversized {
+                _file: file,
+                state: patch::Fingerprint::new(&info),
+            });
+        }
+        Runtime::read_source(file, info).map(Self::Source)
+    }
+
+    fn matches_entry(&self, parent: &File, name: &str, renamed: bool) -> bool {
+        match self {
+            Self::Source(source) if renamed => source.matches_renamed_entry(parent, name),
+            Self::Source(source) => {
+                Runtime::read(parent, name).is_ok_and(|entry| entry.matches(source))
+            }
+            Self::Oversized { state, .. } => {
+                Runtime::open_regular(parent, name).is_ok_and(|(_, info)| {
+                    let current = patch::Fingerprint::new(&info);
+                    if renamed {
+                        current.matches_after_rename(state)
+                    } else {
+                        current == *state
+                    }
+                })
+            }
+        }
     }
 }
 
@@ -439,7 +482,15 @@ impl Runtime {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&root)
             .map_err(err)?;
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut nonce))
+            .map_err(err)?;
         Ok(Self {
+            omission_notice: format!(
+                "Cognix omitted content [{:032x}]",
+                u128::from_ne_bytes(nonce)
+            ),
             full_patch_plan: false,
             root,
             root_fd,
@@ -615,7 +666,7 @@ impl Runtime {
         }
         Ok(fd)
     }
-    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
+    fn open_regular(parent: &File, name: &str) -> Result<(File, Metadata), PrepareError> {
         let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
         let info = file.metadata().map_err(err)?;
         if !info.is_file() || info.nlink() != 1 {
@@ -623,6 +674,13 @@ impl Runtime {
                 "Only regular files with one hard link are supported".into(),
             ));
         }
+        Ok((file, info))
+    }
+    fn read(parent: &File, name: &str) -> Result<PatchSource, PrepareError> {
+        let (file, info) = Self::open_regular(parent, name)?;
+        Self::read_source(file, info)
+    }
+    fn read_source(file: File, info: Metadata) -> Result<PatchSource, PrepareError> {
         if info.len() > patch::FILE_BYTES as u64 {
             return Err("File exceeds 64 KiB".into());
         }
@@ -710,17 +768,19 @@ impl Runtime {
         metadata_matches: impl Fn(&PatchSource) -> bool,
     ) -> Result<PatchPublication, String> {
         let staging = temporary.name.to_str().map_err(err)?;
-        // Refuse an observed save before exchanging names. Keep checking the
-        // displaced entry below for races after this final read.
         let target_name = target.to_str().map_err(err)?;
+        let check_target = || {
+            let current = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
+            if !current.matches(before) || !metadata_matches(&current) {
+                return Err(STALE_PATCH);
+            }
+            Ok(current)
+        };
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("before_exchange");
         }
-        let at_exchange = Self::read(temporary.parent, target_name).map_err(|_| STALE_PATCH)?;
-        if !at_exchange.matches(before) || !metadata_matches(&at_exchange) {
-            return Err(STALE_PATCH.into());
-        }
+        check_target()?;
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange_check");
@@ -732,14 +792,23 @@ impl Runtime {
         if !staged.matches(checked)
             || !metadata_matches(&staged)
             || !self.patch_parent_unchanged(path, temporary.parent)
-            || patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?)
-                != staged_fingerprint
+        {
+            return Err(STALE_PATCH.into());
+        }
+        // An editor may have saved during staging inspection. Reopen the target
+        // by name before the final staging identity and cancellation checks.
+        check_target()?;
+        if patch::Fingerprint::new(&temporary.file.metadata().map_err(err)?) != staged_fingerprint
             || !temporary.owns_name()
         {
             return Err(STALE_PATCH.into());
         }
         if self.cancel.is_canceled() {
             return Ok(PatchPublication::Canceled);
+        }
+        #[cfg(test)]
+        if let Some(h) = &mut self.hook {
+            h("at_exchange");
         }
         // Keep the entry found at the target by the syscall until it has been verified.
         temporary.exchange(target).map_err(|error| {
@@ -749,44 +818,48 @@ impl Runtime {
                 err(error)
             }
         })?;
+        // Pin what the syscall actually displaced. An editor may have saved
+        // between the last check and the exchange, even on the same inode.
+        let displaced = DisplacedFile::open(temporary.parent, staging);
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange");
         }
-        let staged_unchanged = |temporary: &StagedFile<'_>| {
-            temporary.file.metadata().is_ok_and(|info| {
-                patch::Fingerprint::new(&info).matches_after_rename(&staged_fingerprint)
-            })
+        let Ok(displaced) = displaced else {
+            temporary.preserve = true;
+            return Ok(PatchPublication::RecoveryRequired);
         };
-        let displaced = Self::read(temporary.parent, staging).ok().filter(|source| {
-            source.bytes == before.bytes
-                && patch::Fingerprint::new(&source.info)
-                    .matches_after_rename(&patch::Fingerprint::new(&before.info))
-                && metadata_matches(source)
-                && temporary.file_at(target)
-                && staged_unchanged(temporary)
-        });
-        if !self.patch_parent_unchanged(path, temporary.parent) {
-            // Neither cleanup nor a reverse exchange is safe in a detached directory.
+        let approved_source = match &displaced {
+            DisplacedFile::Source(source) => {
+                source.bytes == before.bytes
+                    && patch::Fingerprint::new(&source.info)
+                        .matches_after_rename(&patch::Fingerprint::new(&before.info))
+                    && metadata_matches(source)
+            }
+            DisplacedFile::Oversized { .. } => false,
+        };
+        if !staged.matches_renamed_entry(temporary.parent, target_name)
+            || !displaced.matches_entry(temporary.parent, staging, false)
+            || !self.patch_parent_unchanged(path, temporary.parent)
+        {
+            // A further change on either side makes reversal and cleanup unsafe.
             temporary.preserve = true;
             return Ok(PatchPublication::RecoveryRequired);
         }
-        if let Some(displaced) = displaced {
-            // The pre-exchange read keeps the original inode open, so it cannot be recycled.
-            // Cleanup now owns the verified original instead of the published file.
-            temporary.file = displaced.file;
-            return Ok(PatchPublication::Applied);
+        if approved_source {
+            if let DisplacedFile::Source(source) = displaced {
+                // Cleanup now owns the verified original instead of the published file.
+                temporary.file = source.file;
+                return Ok(PatchPublication::Applied);
+            }
         }
 
-        // Verify both sides before and after attempting the reverse exchange.
-        if at_exchange.matches_renamed_entry(temporary.parent, staging)
-            && temporary.file_at(target)
-            && staged_unchanged(temporary)
+        // Restore the editor's version, then verify both names before allowing
+        // cleanup to remove only the rejected patch.
+        if temporary.exchange(target).is_ok()
+            && staged.matches_renamed_entry(temporary.parent, staging)
+            && displaced.matches_entry(temporary.parent, target_name, true)
             && self.patch_parent_unchanged(path, temporary.parent)
-            && temporary.exchange(target).is_ok()
-            && temporary.owns_name()
-            && staged_unchanged(temporary)
-            && at_exchange.matches_renamed_entry(temporary.parent, target_name)
         {
             return Err(STALE_PATCH.into());
         }

@@ -96,6 +96,7 @@ async fn length_requires_a_validated_patch_and_a_separate_call_boundary() {
                 &[],
                 &cognix::schema::tools(),
                 4096,
+                &Default::default(),
                 &Cancellation::default(),
             )
             .await
