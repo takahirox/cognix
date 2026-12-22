@@ -552,6 +552,10 @@ impl Runtime {
                 let (authorization, audit) = self
                     .authorize(&review.plan, evidence, history, None, &job.lifetime)
                     .await;
+                if let Some(event) = self.stop_on_review_limit(&job.cancel, &review.plan, &audit) {
+                    job.connections.lock().unwrap().record(event);
+                    break;
+                }
                 self.decide(&job, review, authorization, Some(audit));
             }
         }

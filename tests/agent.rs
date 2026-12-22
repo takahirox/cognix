@@ -970,63 +970,193 @@ fn ollama(server: &common::Server) -> cognix::provider::Ollama {
 }
 
 #[tokio::test]
-async fn ollama_discards_entire_cut_off_batch_and_continues_from_completed_write() {
+async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     use common::{Reply, Server};
+    let mut group = create("second", "saved together");
+    group["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"third","content":"complete"}));
+    let interrupted =
+        json!({"done":true,"done_reason":"length","prompt_eval_count":4000,"eval_count":8192});
     let responses = VecDeque::from([
+        interrupted.clone(),
+        interrupted,
         json!({"done":true,"message":calls(vec![create("first", "saved")])}),
-        json!({"done":true,"done_reason":"length","prompt_eval_count":3100,"eval_count":713,
-        "message":calls(vec![
-            create("never", "PRIVATE_PARTIAL"),
-            call("apply_patch",json!("{\"path\":\"unfinished"))
-        ])}),
-        json!({"done":true,"message":calls(vec![create("second", "complete")])}),
+        json!({"done":true,"done_reason":"length","prompt_eval_count":5000,"eval_count":8192,
+        "message":{"role":"assistant","content":"PRIVATE_TEXT","thinking":"PRIVATE_THOUGHT","tool_calls":[
+            group, call("apply_patch",json!("{\"path\":\"PRIVATE_PARTIAL"))
+        ]}}),
+        json!({"done":true,"message":calls(vec![create("fourth", "finished")])}),
         json!({"done":true,"message":answer("finished")}),
+        json!({"done":true,"message":answer("new task")}),
     ]);
     let responses = std::cell::RefCell::new(responses);
     let server = Server::new(move |_, _| Reply::json(responses.borrow_mut().pop_front().unwrap()));
     let (t, a) = setup(vec![]);
-    let mut agent = Agent::new(ollama(&server), a.runtime);
-    let report = agent.run("PRIVATE_TASK").await;
+    let provider = cognix::provider::Ollama::new(
+        "fixture",
+        &server.url,
+        std::time::Duration::from_secs(3),
+        32768,
+    )
+    .unwrap();
+    let mut agent = Agent::new(provider, a.runtime);
+    let mut approvals = ["first", "second", "fourth"].into_iter();
+    agent.runtime.approve = Box::new(move |_, preview| {
+        let expected = approvals.next().expect("repeated approval");
+        assert!(preview.contains(expected));
+        if expected == "second" {
+            assert!(preview.contains("third"));
+        }
+        true
+    });
+    let report = agent
+        .run("PRIVATE_TASK: create first, second, third and fourth")
+        .await;
     assert_eq!(report["status"], "final_answer");
-    assert_eq!(report["steps"], 4);
-    assert_eq!(report["modified_files"], json!(["first", "second"]));
-    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert_eq!(report["steps"], 6);
+    assert_eq!(
+        report["modified_files"],
+        json!(["first", "fourth", "second", "third"])
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        report["events"][1]["arguments"],
+        group["function"]["arguments"]
+    );
     assert_eq!(
         fs::read_to_string(t.path().join("second")).unwrap(),
+        "saved together"
+    );
+    assert_eq!(
+        fs::read_to_string(t.path().join("third")).unwrap(),
         "complete"
     );
-    assert!(!t.path().join("never").exists());
     let diagnostics = report["diagnostics"].to_string();
-    assert!(diagnostics.contains("prompt 3100, generated 713, used 3813, remaining 4379 of 8192"));
-    assert!(!report.to_string().contains("PRIVATE"));
-    let requests = server.requests.lock().unwrap();
-    let messages = &requests[2]["body"]["messages"];
-    assert_eq!(messages.as_array().unwrap().len(), 4);
-    assert!(messages[0]["content"].as_str().unwrap().contains("smaller"));
-    assert_eq!(messages[1]["content"], "PRIVATE_TASK");
-    assert_eq!(
-        messages[2]["tool_calls"][0]["id"],
-        messages[3]["tool_call_id"]
-    );
-    assert!(!messages.to_string().contains("PRIVATE_PARTIAL"));
     assert!(
-        !json!(agent.messages)
-            .to_string()
-            .contains("PRIVATE_PARTIAL")
+        diagnostics.contains("prompt 4000, generated 8192, used 12192, remaining 20576 of 32768")
     );
-    assert_eq!(requests[3]["body"]["messages"][0], agent.messages[0]);
+    assert!(diagnostics.contains("Length stops: 3. Completed changes: 3"));
+    assert!(diagnostics.contains("16384 reserved for output"));
+    assert!(!report.to_string().contains("PRIVATE"));
+    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    let initial = &requests[0]["body"];
+    assert_eq!(initial["options"]["num_predict"], 8192);
+    assert!(
+        initial["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("independently verifiable")
+    );
+    for (i, request) in requests.iter().enumerate().take(6).skip(1) {
+        let system = request["body"]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("only unfinished work"));
+        assert_eq!(system.contains("smallest verifiable"), i >= 2);
+        assert_eq!(request["body"]["options"]["num_predict"], 16384);
+    }
+    let messages = &requests[4]["body"]["messages"];
+    assert_eq!(messages.as_array().unwrap().len(), 6);
+    assert_eq!(
+        messages[4]["tool_calls"][0]["id"],
+        messages[5]["tool_call_id"]
+    );
+    let result: Value = serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["changes"][1]["path"], "third");
+    assert!(!json!(&agent.messages[2..]).to_string().contains("PRIVATE"));
+    assert_eq!(requests[6]["body"]["messages"][0], agent.messages[0]);
+    assert_eq!(requests[6]["body"]["options"]["num_predict"], 8192);
 }
 
 #[tokio::test]
-async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
+async fn checkpoint_surfaces_results_and_requires_fresh_approval_unless_canceled() {
+    for cancel in [false, true] {
+        let mut saved = create("saved", "once");
+        saved["id"] = json!("saved-once");
+        let denied = create("denied", "pending");
+        let tail = create("tail", "unconfirmed");
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"done_reason":"length","prompt_eval_count":3000,
+                "message":calls(vec![saved, denied.clone(), tail])}),
+            json!({"done":true,"message":calls(vec![denied])}),
+            json!({"done":true,"message":answer("finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+        });
+        let (t, a) = setup(vec![]);
+        let mut provider = ollama(&server);
+        provider.num_predict = 2500;
+        let mut agent = Agent::new(provider, a.runtime);
+        let mut decisions = [("saved", true), ("denied", false), ("denied", true)].into_iter();
+        agent.runtime.approve = Box::new(move |_, preview| {
+            let (path, allow) = decisions.next().expect("unexpected approval");
+            assert!(preview.contains(path));
+            allow
+        });
+        let token = agent.cancellation();
+        agent.activity = Box::new(move |line| {
+            if cancel && line.contains("retry 1/2") {
+                token.cancel();
+            }
+        });
+        let report = agent.run("Create files").await;
+        assert_eq!(report["events"][0]["result"]["status"], "ok");
+        assert_eq!(report["events"][1]["result"]["status"], "denied");
+        assert_eq!(fs::read_to_string(t.path().join("saved")).unwrap(), "once");
+        assert!(!t.path().join("tail").exists());
+        let requests = server.requests.lock().unwrap();
+        if cancel {
+            assert_eq!(report["status"], "canceled");
+            assert_eq!(requests.len(), 1);
+            assert!(!t.path().join("denied").exists());
+        } else {
+            assert_eq!(report["status"], "final_answer");
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1]["body"]["options"]["num_predict"], 2500);
+            let retry = &requests[1]["body"]["messages"];
+            assert!(
+                retry[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("only unfinished work")
+            );
+            assert_eq!(retry[2]["tool_calls"].as_array().unwrap().len(), 2);
+            assert_eq!(retry[3]["tool_call_id"], "saved-once");
+            let saved: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+            let completed = &saved["changes"][0];
+            assert_eq!(completed["status"], "ok");
+            assert_eq!(completed["op"], "add");
+            assert_eq!(completed["path"], "saved");
+            assert_eq!(completed["after_sha256"], cognix::runtime::hash(b"once"));
+            let denied: Value =
+                serde_json::from_str(retry[4]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(retry[4]["tool_call_id"], retry[2]["tool_calls"][1]["id"]);
+            assert_eq!(denied["status"], "denied");
+            assert_eq!(denied["executed"], false);
+            assert_eq!(denied["changes"][0]["path"], "denied");
+            assert!(denied["changes"][0]["after_sha256"].is_null());
+            let next = &requests[2]["body"]["messages"];
+            assert_ne!(next[6]["tool_call_id"], retry[4]["tool_call_id"]);
+            assert_eq!(report["events"].as_array().unwrap().len(), 3);
+            assert_eq!(report["events"][2]["result"]["status"], "ok");
+            assert_eq!(fs::read(t.path().join("denied")).unwrap(), b"pending");
+        }
+    }
+}
+
+#[tokio::test]
+async fn compaction_preserves_user_turns_completion_records_and_denials() {
     use common::{Reply, Server};
     let code = "const orbit = new THREE.Vector3(1, 2, 3);\n".repeat(600);
     let saved = create("scene.ts", &code);
     let denied = create("denied", "no");
     let responses = VecDeque::from([
         answer("I will preserve the existing assets."),
-        json!({"role":"assistant","content":"Pending: test the build","tool_calls":[saved.clone(),denied.clone()]}),
-        calls(vec![saved, denied, create("test.ts", "// test")]),
+        json!({"role":"assistant","content":"Pending: test the build","tool_calls":[saved,denied]}),
+        calls(vec![create("test.ts", "// test")]),
         answer("finished"),
     ]);
     let responses = std::cell::RefCell::new(responses);
@@ -1049,9 +1179,8 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     let events = report["events"].as_array().unwrap();
     assert_eq!(events[0]["arguments"]["changes"][0]["content"], code);
     assert_eq!(events[1]["result"]["status"], "denied");
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(events[3]["result"]["status"], "not_run");
-    assert_eq!(events[4]["result"]["status"], "ok");
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["result"]["status"], "ok");
     assert!(!t.path().join("denied").exists());
     assert_eq!(report["modified_files"], json!(["scene.ts", "test.ts"]));
     let requests = server.requests.lock().unwrap();
@@ -1070,10 +1199,9 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     for (index, status) in ["ok", "denied"].iter().enumerate() {
         let result = &view[5 + index];
         assert_eq!(view[4]["tool_calls"][index]["id"], result["tool_call_id"]);
-        assert_eq!(
-            serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()["status"],
-            *status
-        );
+        let record: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+        assert_eq!(record["status"], *status);
+        assert_eq!(record, events[index]["result"]);
     }
 }
 
@@ -1349,162 +1477,80 @@ async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() 
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
-// A replay would still match the original span and turn "ab" into "abb".
-fn replace(path: &str) -> Value {
-    update(path, "a", "a", "ab")
+#[tokio::test]
+async fn redelivered_checkpoint_id_stops_the_entire_batch_before_approval() {
+    let mut patch = create("saved", "once");
+    patch["id"] = json!("checkpoint");
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"done_reason":"length",
+            "message":calls(vec![patch.clone(), create("tail", "discard")])}),
+        json!({"done":true,"message":calls(vec![create("other", "skip"), patch])}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
+    let (root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let mut approvals = [true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("duplicate approval"));
+    let report = agent.run("Create the files").await;
+    assert_eq!(report["status"], "error");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Duplicate tool call ID")
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(root.path().join("saved")).unwrap(), b"once");
+    assert!(!root.path().join("tail").exists());
+    assert!(!root.path().join("other").exists());
 }
 
 #[tokio::test]
-async fn recovery_blocks_duplicate_edits_in_the_retry_batch_and_later_steps() {
-    let (t, mut agent) = setup(vec![]);
-    fs::write(t.path().join("sample"), "a").unwrap();
-    agent.provider.0.extend([
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("sample"),
-            replace("sample"),
-            replace("sample"),
-        ])),
-        Ok(calls(vec![replace("sample")])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit sample once").await;
-    assert_eq!(report["status"], "final_answer");
-    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
-    let events = &report["events"];
-    assert_eq!(events[1]["result"]["status"], "ok");
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(events[3]["result"]["status"], "not_run");
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn recovery_blocks_equivalent_edits_after_a_fresh_read() {
-    use cognix::runtime::hash;
+async fn recovery_reviews_new_grouped_edits_even_when_the_anchor_still_matches() {
     let (root, mut agent) = setup(vec![]);
-    fs::write(root.path().join("file"), "x a c").unwrap();
-    let read = call("read_patch_source", json!({"path":"file"}));
-    let edit = |before: &str, old: &str, new: &str| update("file", before, old, new);
-    agent.provider.0.extend([
-        Ok(calls(vec![read.clone(), edit("x a c", "a", "ab")])),
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![read])),
-        Ok(calls(vec![
-            edit("x ab c", "a", "ab"),
-            edit("x ab c", "x a", "x ab"),
-            edit("x ab c", "c", "d"),
-        ])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit file").await;
-    let events = &report["events"];
-    assert_eq!(events[2]["result"]["sha256"], hash(b"x ab c"));
-    assert_eq!(events[3]["result"]["status"], "not_run");
-    assert_eq!(events[4]["result"]["status"], "not_run");
-    assert_eq!(events[5]["result"]["status"], "ok");
-    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"x ab d");
-}
-
-#[tokio::test]
-async fn recovery_recognizes_completed_and_denied_edits_with_different_spans() {
-    let (t, mut agent) = setup(vec![]);
-    let original = "let a = 1;\nlet c = 2;";
-    for path in ["saved", "denied"] {
-        fs::write(t.path().join(path), original).unwrap();
-    }
-    let edit = |path: &str, old: &str, new: &str| update(path, original, old, new);
-    let mut approvals = [true, false, true].into_iter();
-    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected reapproval"));
-    agent.provider.0.extend([
-        Ok(calls(vec![
-            read_source("saved"),
-            read_source("denied"),
-            edit("saved", "let a", "let ab"),
-            edit("denied", "let a", "let ab"),
-        ])),
-        Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("saved"),
-            update("saved", "let ab = 1;\nlet c = 2;", "a", "ab"),
-            edit("denied", "a", "ab"),
-            update("saved", "let ab = 1;\nlet c = 2;", "c", "cb"),
-        ])),
-        Ok(answer("done")),
-    ]);
-    let report = agent.run("Edit both files").await;
-    assert_eq!(report["status"], "final_answer");
-    for (index, status) in ["ok", "ok", "ok", "denied", "ok", "not_run", "not_run", "ok"]
-        .iter()
-        .enumerate()
-    {
-        assert_eq!(report["events"][index]["result"]["status"], *status);
-    }
-    assert_eq!(
-        fs::read_to_string(t.path().join("saved")).unwrap(),
-        "let ab = 1;\nlet cb = 2;"
-    );
-    assert_eq!(
-        fs::read_to_string(t.path().join("denied")).unwrap(),
-        original
-    );
-}
-
-#[tokio::test]
-async fn recovery_uses_filesystem_case_rules_for_completed_and_denied_patches() {
-    let (t, mut agent) = setup(vec![]);
-    fs::create_dir(t.path().join("src")).unwrap();
-    for name in ["sample", "src/blocked"] {
-        fs::write(t.path().join(name), "a").unwrap();
-    }
-    let aliases = t.path().join("Sample").try_exists().unwrap();
-    if !aliases {
-        fs::create_dir(t.path().join("Src")).unwrap();
-        for name in ["Sample", "Src/Blocked"] {
-            fs::write(t.path().join(name), "a").unwrap();
-        }
-    }
-    let mut approvals = [true, false, false].into_iter();
-    agent.runtime.approve = Box::new(move |_, _| {
-        approvals.next().unwrap_or_else(|| {
-            assert!(!aliases, "unexpected reapproval for a case alias");
-            true
-        })
+    let mut group = update("file", "content!", "content", "content!");
+    group["function"]["arguments"]["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"op":"add","path":"sibling","content":"together"}));
+    let mut decisions = [(false, true), (true, false), (true, true)].into_iter();
+    agent.runtime.approve = Box::new(move |kind, preview| {
+        let (grouped, allow) = decisions.next().expect("unexpected approval");
+        assert_eq!(kind, "patch");
+        assert_eq!(preview.contains("sibling"), grouped);
+        allow
     });
     agent.provider.0.extend([
         Ok(calls(vec![
-            read_source("sample"),
-            read_source("src/blocked"),
-            replace("sample"),
-            replace("src/blocked"),
-            create("missing", "new"),
+            read_source("file"),
+            update("file", "content", "content", "content!"),
         ])),
         Err(Error::Length("Provider length".into())),
-        Ok(calls(vec![
-            read_source("Sample"),
-            read_source("Src/Blocked"),
-            replace("Sample"),
-            replace("Src/Blocked"),
-            create("Missing", "new"),
-        ])),
+        Ok(calls(vec![read_source("file"), group.clone()])),
+        Ok(calls(vec![group])),
         Ok(answer("done")),
     ]);
-    let report = agent.run("Edit the project").await;
-    assert_eq!(report["status"], "final_answer");
+    let report = agent.run("Edit both files").await;
+    assert_eq!(report["status"], "final_answer", "{report}");
     let events = &report["events"];
-    for (index, status) in ["ok", "denied", "denied"].iter().enumerate() {
-        assert_eq!(events[index + 2]["result"]["status"], *status);
-        assert_eq!(
-            events[index + 7]["result"]["status"],
-            if aliases { "not_run" } else { "ok" }
-        );
-    }
-    assert_eq!(events[7]["arguments"]["changes"][0]["path"], "Sample");
-    assert_eq!(fs::read_to_string(t.path().join("sample")).unwrap(), "ab");
     assert_eq!(
-        fs::read_to_string(t.path().join("src/blocked")).unwrap(),
-        "a"
+        events[1]["result"]["changes"][0]["after_sha256"],
+        cognix::runtime::hash(b"content!")
     );
-    assert!(!t.path().join("missing").exists());
+    let denied = &events[3]["result"];
+    assert_eq!(denied["status"], "denied");
+    assert!(
+        denied["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["executed"] == false)
+    );
+    assert_eq!(events[4]["result"]["status"], "ok");
+    assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content!!");
+    assert_eq!(fs::read(root.path().join("sibling")).unwrap(), b"together");
 }
 
 #[cfg(target_os = "macos")]
@@ -2135,18 +2181,13 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 }
 
 #[tokio::test]
-async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
-    // The instruction alone adds either 45 or 105 tokens. Once removed,
-    // only the shorter reply and its tool result fit alongside the 5860-token prefix.
-    for (retry_prompt, generated, expected, requests) in [
-        (5905, 95, "context_limit", 2),
-        (5965, 95, "context_limit", 2),
-        (5965, 65, "final_answer", 3),
-    ] {
+async fn recovery_instruction_is_charged_until_the_next_task() {
+    // The instruction alone adds either 45 or 105 measured tokens.
+    for retry_prompt in [5905, 5965] {
         let responses = std::cell::RefCell::new(VecDeque::from([
             json!({"done":true,"done_reason":"length","prompt_eval_count":5860}),
-            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
-                "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
+            json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":65,
+                "message":answer("finished")}),
             json!({"done":true,"message":answer("finished")}),
         ]));
         let server = common::Server::new(move |_, _| {
@@ -2154,10 +2195,22 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
         });
         let (_t, a) = setup(vec![]);
         let mut agent = Agent::new(ollama(&server), a.runtime);
-        let report = agent.run("Create saved").await;
-        assert_eq!(report["modified_files"], json!(["saved"]));
-        assert_eq!(report["status"], expected, "{}", report["diagnostics"]);
-        assert_eq!(server.requests.lock().unwrap().len(), requests);
+        assert_eq!(agent.run("Start").await["status"], "final_answer");
+        let report = agent.run("Continue").await;
+        assert_eq!(report["status"], "final_answer");
+        let added = agent.messages[3].to_string().len().div_ceil(3) + 8;
+        assert!(
+            report["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("usage {} tokens", 5860 + 65 + 8 + added))
+        );
+        let requests = server.requests.lock().unwrap();
+        let retry = &requests[1]["body"];
+        let extra = retry["messages"][0].to_string().len().div_ceil(3)
+            - agent.messages[0].to_string().len().div_ceil(3);
+        assert_eq!(retry["options"]["num_predict"], 8192 - 5860 - extra);
+        assert_eq!(requests[2]["body"]["messages"][0], agent.messages[0]);
     }
 }
 
@@ -2165,7 +2218,7 @@ async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() 
 async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "done":true,"done_reason":"length","prompt_eval_count":5100,"eval_count":12
+            "done":true,"done_reason":"length","prompt_eval_count":6100,"eval_count":12
         }))
     });
     let (_t, a) = setup(vec![]);
@@ -2178,7 +2231,7 @@ async fn measured_prompt_and_output_reserve_can_stop_a_retry_before_transport() 
     let error = report["error"].as_str().unwrap();
     assert!(
         error.contains("Local context limit")
-            && error.contains("3072 reserved")
+            && error.contains("2048 reserved")
             && error.contains("0 remaining")
     );
     assert!(!report.to_string().contains("PRIVATE_TASK"));
@@ -2247,10 +2300,75 @@ async fn length_retries_respect_cancellation_step_and_retry_limits() {
 }
 
 #[tokio::test]
+async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recovery() {
+    use cognix::{review::Reviewer, runtime::ApprovalMode};
+    use common::{Reply, Server};
+    for limit in [
+        Reply {
+            status: 429,
+            ..Reply::json(
+                json!({"error":{"code":"spend_limit_exceeded","message":"PRIVATE_INPUT"}}),
+            )
+        },
+        Reply::json(json!({"error":"usage limit PRIVATE_INPUT"})),
+    ] {
+        let responses = std::cell::RefCell::new(VecDeque::from([
+            Reply::json(
+                json!({"done":true,"done_reason":"length","message":calls(vec![
+                    create("first", "saved"), create("second", "blocked"),
+                    create("third", "pending"), create("tail", "discard")
+                ])}),
+            ),
+            Reply::json(
+                json!({"done":true,"message":answer(r#"{"decision":"allow","reason":"In scope"}"#)}),
+            ),
+            limit,
+        ]));
+        let server = Server::new(move |_, _| {
+            responses.borrow_mut().pop_front().unwrap_or_else(|| {
+                Reply::json(json!({"done":true,"message":answer("unexpected request")}))
+            })
+        });
+        let (root, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        agent.runtime.approval_mode = ApprovalMode::Auto;
+        agent.runtime.reviewer = Some(Reviewer::new(ollama(&server)));
+        agent.runtime.approve = Box::new(|_, _| panic!("unexpected manual approval after limit"));
+        let report = agent.run("Create the files").await;
+        assert_eq!(report["status"], "limit_reached");
+        assert!(!report.to_string().contains("PRIVATE_INPUT"));
+        assert_eq!(server.requests.lock().unwrap().len(), 3);
+        assert_eq!(report["steps"], 1);
+        assert_eq!(report["modified_files"], json!(["first"]));
+        assert_eq!(
+            fs::read_to_string(root.path().join("first")).unwrap(),
+            "saved"
+        );
+        assert_eq!(report["events"].as_array().unwrap().len(), 3);
+        let limited = &report["events"][1]["result"];
+        assert_eq!(limited["status"], "limit_reached");
+        assert!(limited["automatic_review"].get("decision").is_none());
+        assert!(
+            limited["automatic_review"]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("usage or spend limit")
+        );
+        assert_eq!(report["events"][2]["result"]["status"], "not_run");
+        for index in [1, 2] {
+            assert_eq!(report["events"][index]["result"]["executed"], false);
+        }
+        for path in ["second", "third", "tail"] {
+            assert!(!root.path().join(path).exists());
+        }
+    }
+}
+
+#[tokio::test]
 async fn usage_limit_wins_over_length_and_never_echoes_provider_text() {
     let server = common::Server::new(|_, _| {
         common::Reply::json(json!({
-            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no")])
+            "error":"usage limit PRIVATE_INPUT","done":true,"done_reason":"length","message":calls(vec![create("never","no"),create("tail","no")])
         }))
     });
     let (_t, a) = setup(vec![]);
@@ -2397,7 +2515,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
     proposal["thinking"] = json!("large history".repeat(2000));
     agent.context_budget = 8192;
     agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
-    let mut decisions = [false, true].into_iter();
+    let mut decisions = [false, false, true].into_iter();
     agent.runtime.approve = Box::new(move |kind, _| {
         assert_eq!(kind, "patch");
         decisions.next().unwrap()
@@ -2422,7 +2540,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
             .to_string()
             .contains("History compacted")
     );
-    for (i, status) in ["denied", "not_run", "failed", "ok"].iter().enumerate() {
+    for (i, status) in ["denied", "denied", "failed", "ok"].iter().enumerate() {
         assert_eq!(report["events"][i]["result"]["status"], *status);
     }
     let writer = &report["events"][2]["result"];
@@ -2445,13 +2563,13 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
             vec![calls(vec![denied]); 3]
         };
         let (root, mut agent) = setup(script);
-        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
-        let mut approvals = 0;
-        agent.runtime.approve = Box::new(move |_, _| {
-            approvals += 1;
-            assert_eq!(approvals, 1);
-            false
+        let reviewer = common::Server::new(|_, _| {
+            common::Reply::json(json!({"done":true,
+                "message":answer(r#"{"decision":"deny","reason":"Outside scope"}"#)}))
         });
+        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+        agent.runtime.reviewer = Some(cognix::review::Reviewer::new(ollama(&reviewer)));
+        agent.runtime.approve = Box::new(|_, _| panic!("unexpected fallback"));
         let report = agent
             .run(if explicit {
                 "Create files. Stop on denial."
@@ -2459,6 +2577,16 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
                 "Create files."
             })
             .await;
+        let reviews = reviewer.requests.lock().unwrap();
+        assert_eq!(reviews.len(), if explicit { 1 } else { 3 });
+        for (i, review) in reviews.iter().enumerate() {
+            let evidence: Value =
+                serde_json::from_str(review["body"]["messages"][1]["content"].as_str().unwrap())
+                    .unwrap();
+            let prior = evidence["denied_actions_untrusted_arguments"].as_array();
+            assert_eq!(prior.map_or(0, Vec::len), i);
+            assert_eq!(report["events"][i]["result"]["status"], "denied");
+        }
         if explicit {
             assert_eq!(report["steps"], 1);
             assert_eq!(report["events"][1]["result"]["status"], "not_run");

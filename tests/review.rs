@@ -512,10 +512,40 @@ async fn reviewer_backoff_uses_one_deadline_across_failures() {
 }
 
 #[tokio::test]
+async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
+    for error in [
+        json!({"code":"usage_limit_reached","message":"private evidence"}),
+        json!("You have exhausted your quota"),
+        json!({"code":"insufficient_credits"}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = Server::new(move |_, _| Reply {
+            status: 429,
+            ..Reply::json(json!({"error":error}))
+        });
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+        setup_review(&mut agent, &server, Duration::from_secs(3));
+        let report = agent.run("Create new").await;
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert_eq!(report["status"], "limit_reached");
+        let result = &report["events"][0]["result"];
+        assert_eq!(result["status"], "limit_reached");
+        assert_eq!(result["executed"], false);
+        assert!(result["automatic_review"].get("decision").is_none());
+        assert!(
+            result["automatic_review"]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("usage or spend limit")
+        );
+        assert!(!report.to_string().contains("private evidence"));
+        assert!(!root.path().join("new").exists());
+    }
+}
+
+#[tokio::test]
 async fn terminal_review_errors_are_not_retried_or_recorded_as_refusals() {
     for (status, code, reason) in [
-        (429, "usage_limit_reached", "usage or spend limit"),
-        (429, "spend_limit_exceeded", "usage or spend limit"),
         (401, "unauthorized", "authentication"),
         (400, "invalid_request_error", "request rejected"),
     ] {
@@ -531,7 +561,7 @@ async fn terminal_review_errors_are_not_retried_or_recorded_as_refusals() {
         let report = agent.run("Create new").await;
         let result = &report["events"][0]["result"];
         assert_review_failed(result, reason);
-        assert!(!result.to_string().contains("private evidence"));
+        assert!(!report.to_string().contains("private evidence"));
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert!(!root.path().join("new").exists());
     }

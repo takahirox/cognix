@@ -142,7 +142,9 @@ fn configure_session(
     runtime.output_limit = args.output_limit;
     let mut provider = Ollama::new(&args.model, &args.ollama_url, model_timeout, args.num_ctx)
         .map_err(|e| e.to_string())?;
-    provider.num_predict = args.num_predict;
+    if let Some(limit) = args.num_predict {
+        provider.num_predict = limit;
+    }
     runtime.ollama_port = reqwest::Url::parse(provider.endpoint())
         .ok()
         .and_then(|url| url.port_or_known_default())

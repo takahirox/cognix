@@ -954,6 +954,49 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
 }
 
 #[tokio::test]
+async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let first = std::cell::Cell::new(true);
+    let reviewer = Server::new(move |_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let scope =
+            &evidence["prepared_action"]["effective_policy"]["additional_network_permission"];
+        if scope["host"] == "quota.test" && first.replace(false) {
+            Reply {
+                status: 429,
+                ..Reply::json(json!({"error":{"code":"insufficient_credits"}}))
+            }
+        } else {
+            verdict("allow")
+        }
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.local_dev = Some("session".parse().unwrap());
+    route(
+        &mut rt,
+        "quota.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    rt.begin_task(true);
+    let args = json!({"argv":["curl","-fsS","http://quota.test/"],"network_scope":"session"});
+    let result = rt
+        .execute_with_history("run_command", args.clone(), &[])
+        .await;
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "limit_reached");
+    assert!(!was_refused(&result));
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(fixture.requests.lock().unwrap().is_empty());
+
+    rt.begin_task(false);
+    let next = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();

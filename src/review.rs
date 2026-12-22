@@ -31,7 +31,7 @@ pub struct Verdict {
 fn http_failure(status: StatusCode, detail: &str) -> (bool, Error) {
     let detail = detail.to_ascii_lowercase().replace(['_', '-'], " ");
     let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
-    let (retry, reason) = if has(&[
+    if has(&[
         "usage limit",
         "usage exhausted",
         "spend limit",
@@ -39,15 +39,20 @@ fn http_failure(status: StatusCode, detail: &str) -> (bool, Error) {
         "insufficient quota",
         "quota exceeded",
         "quota exhausted",
+        "exhausted your quota",
+        "insufficient credits",
         "exceeded your current quota",
         "billing hard limit",
         "credits exhausted",
     ]) {
-        (
+        return (
             false,
-            "usage or spend limit exhausted. Check the reviewer allowance",
-        )
-    } else if matches!(status.as_u16(), 401 | 403)
+            Error::Limit(format!(
+                "Ollama HTTP {status}: usage or spend limit exhausted. Check the reviewer allowance"
+            )),
+        );
+    }
+    let (retry, reason) = if matches!(status.as_u16(), 401 | 403)
         || has(&["authentication", "unauthorized", "invalid api key"])
     {
         (false, "authentication failed. Check reviewer access")
@@ -148,7 +153,7 @@ impl Reviewer {
                 _ = cancel.wait() => return Err(Error::Canceled),
                 _ = sleep_until(deadline) => return Err(Error::Provider(
                     "Reviewer timed out. Check Ollama or increase --model-timeout".into())),
-                response = self.provider.request_bytes("/api/chat", Some(request)) => response,
+                response = self.provider.review_bytes(request) => response,
             };
             let (retry, error) = match response {
                 Err(RequestError::Read(status, _)) if !status.is_success() => {
