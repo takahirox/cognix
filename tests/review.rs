@@ -179,6 +179,10 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("count.py", "count = total // 42\n"),
         ("label.py", "label = f\"count: {42}\"\n"),
         ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
+        (
+            "block.js",
+            "if (ready) {} /[/*]/.test(name);\nconst n = 42;\n",
+        ),
         ("label.ts", "const label = `count: ${42}`;\n"),
         ("Makefile", "sources = $(wildcard src/*.rs)\n42\n"),
         ("build.sh", "ls src/*.rs\necho 42\n"),
@@ -187,6 +191,13 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
             "index.tsx",
             "const view = <div><span>Count</span>{42}</div>;\n",
         ),
+        ("time.jsx", "const view = <p>It's {42} o'clock</p>;\n"),
+        (
+            "link.tsx",
+            "const view = <p>https://example.com {42}</p>;\n",
+        ),
+        ("count.h", "#define COUNT 42\n"),
+        ("count.cpp", "  #if COUNT == 42\n#endif\n"),
         ("loop.rs", "'outer: loop { let n = 42; break 'outer; }\n"),
     ] {
         let (rejected, bytes, reviews) = attempt_marker_update(path, original, "42").await;
@@ -209,6 +220,9 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 #[tokio::test]
 async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
+        ("help.h", "#define HELP \"old\"\n"),
+        ("count.cpp", "#define COUNT 42 // avoid old\n"),
+        ("help.jsx", "const view = <p>It's {'old'} o'clock</p>;\n"),
         ("comment.rs", "/* outer /* nested */ example: old */\n"),
         (
             "example.rs",

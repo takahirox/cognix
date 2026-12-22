@@ -7,7 +7,8 @@ pub(super) enum Syntax {
     HashComments,
     Globs,
     Python,
-    JavaScript,
+    JavaScript { jsx: bool },
+    Cxx,
     Rust,
     Markdown,
     Common,
@@ -26,7 +27,12 @@ impl Syntax {
                 | "ignore",
             ) => Self::Globs,
             Some("py" | "pyi" | "pyw") => Self::Python,
-            Some("js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") => Self::JavaScript,
+            Some("js" | "jsx" | "mjs" | "cjs" | "tsx") => Self::JavaScript { jsx: true },
+            Some("ts" | "mts" | "cts") => Self::JavaScript { jsx: false },
+            Some(
+                "c" | "h" | "cc" | "hh" | "cpp" | "hpp" | "cxx" | "hxx" | "c++" | "h++" | "ipp"
+                | "inl" | "cppm" | "ixx",
+            ) => Self::Cxx,
             Some("rs") => Self::Rust,
             Some("md" | "markdown") => Self::Markdown,
             _ => Self::Common,
@@ -40,7 +46,10 @@ impl Syntax {
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
         let mut scan_blocks = true;
-        let slash_comments = matches!(self, Self::Rust | Self::JavaScript | Self::Common);
+        let slash_comments = matches!(
+            self,
+            Self::JavaScript { .. } | Self::Rust | Self::Cxx | Self::Common
+        );
         std::iter::from_fn(move || {
             while let Some(ch) = rest.chars().next() {
                 let start = text.len() - rest.len();
@@ -58,7 +67,7 @@ impl Syntax {
                     }
                 }
                 // Comments and whitespace leave the preceding JS token in effect.
-                if slash_comments && ch == '/' {
+                if slash_comments && ch == '/' && !matches!(js.position, JsPosition::JsxText) {
                     if scan_blocks && rest.starts_with('*') {
                         match after_block_comment(&rest[1..], self == Self::Rust) {
                             Some(tail) => rest = tail,
@@ -74,8 +83,8 @@ impl Syntax {
                         continue;
                     }
                 }
-                if self == Self::JavaScript && !ch.is_whitespace() {
-                    if let Some(tail) = js.consume(ch, token) {
+                if let Self::JavaScript { jsx } = self {
+                    if let Some(tail) = js.consume(ch, token, jsx) {
                         rest = tail;
                         continue;
                     }
@@ -150,50 +159,107 @@ impl Syntax {
 }
 
 // A slash can begin a pattern where an operand or statement is expected.
-// Remember control-flow parentheses so `if (ok) /.../` differs from `f() / n`.
+// Remember where to resume after parentheses, braces and JSX elements so
+// statement blocks allow a following regex but object literals allow division.
 #[derive(Default)]
 struct JsContext {
     position: JsPosition,
-    control_parens: Vec<bool>,
+    resume: Vec<JsPosition>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 enum JsPosition {
     #[default]
+    Statement,
     ExpectOperand,
     AfterValue,
     AfterDot,
     AfterControl,
+    JsxTag,
+    JsxText,
 }
 
 impl JsContext {
+    // TSX type parameters such as <T,> and <T extends U> don't start elements.
+    fn opens_jsx(tag: &str) -> bool {
+        let rest = tag.trim_start_matches(js_word);
+        if rest.len() == tag.len() {
+            return tag.starts_with('>');
+        }
+        let rest = rest.trim_start();
+        !rest.starts_with([',', '='])
+            && !rest
+                .strip_prefix("extends")
+                .is_some_and(|s| s.starts_with(char::is_whitespace))
+    }
+
+    // JSX children treat apostrophes and URLs as text. Attributes can be
+    // quoted, and braces in either position switch back to JavaScript.
+    fn consume_jsx<'a>(&mut self, ch: char, token: &'a str) -> Option<&'a str> {
+        use JsPosition::*;
+        let close = match self.position {
+            JsxText => token.strip_prefix("</").and_then(|tag| {
+                tag.trim_start_matches(|c| js_word(c) || matches!(c, '-' | '.' | ':'))
+                    .trim_start()
+                    .strip_prefix('>')
+            }),
+            _ => token.strip_prefix("/>"),
+        };
+        if let Some(tail) = close {
+            self.position = self.resume.pop().unwrap_or(AfterValue);
+            return Some(tail);
+        }
+        match ch {
+            '>' => self.position = JsxText,
+            '{' => {
+                self.resume.push(self.position);
+                self.position = ExpectOperand;
+                // Template interpolations also track this brace.
+                return None;
+            }
+            '[' => return None,
+            '"' | '\'' if matches!(self.position, JsxTag) => return None,
+            _ => {}
+        }
+        Some(&token[ch.len_utf8()..])
+    }
+
     // Consume JS-specific tokens and leave quotes, braces and markers to
     // the shared scanner.
-    fn consume<'a>(&mut self, ch: char, token: &'a str) -> Option<&'a str> {
+    fn consume<'a>(&mut self, ch: char, token: &'a str, jsx: bool) -> Option<&'a str> {
         use JsPosition::*;
-        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
-        // Consume a JSX closing tag (including </>) before its slash
-        // can start a regex spanning the next expression.
-        if let Some(tag) = token.strip_prefix("</") {
-            let end = tag.trim_start_matches(|c| word(c) || matches!(c, '-' | '.' | ':'));
-            if let Some(tail) = end.trim_start().strip_prefix('>') {
-                self.position = AfterValue;
-                return Some(tail);
-            }
+        if ch.is_whitespace() {
+            return None;
         }
-        if word(ch) {
-            let tail = token.trim_start_matches(word);
+        if jsx
+            && ch == '<'
+            && matches!(self.position, Statement | ExpectOperand | JsxText | JsxTag)
+            && Self::opens_jsx(&token[1..])
+        {
+            self.resume.push(match self.position {
+                JsxTag | JsxText => self.position,
+                _ => AfterValue,
+            });
+            self.position = JsxTag;
+            return Some(&token[1..]);
+        }
+        if matches!(self.position, JsxTag | JsxText) {
+            return self.consume_jsx(ch, token);
+        }
+        if js_word(ch) {
+            let tail = token.trim_start_matches(js_word);
             self.position = match &token[..token.len() - tail.len()] {
                 _ if matches!(self.position, AfterDot) => AfterValue,
-                "if" | "while" | "for" | "with" => AfterControl,
+                "if" | "while" | "for" | "with" | "catch" | "switch" => AfterControl,
+                "else" | "do" | "try" | "finally" => Statement,
                 "return" | "throw" | "case" | "typeof" | "void" | "delete" | "yield" | "await"
-                | "in" | "instanceof" | "default" | "else" | "do" => ExpectOperand,
+                | "in" | "instanceof" | "default" => ExpectOperand,
                 _ => AfterValue,
             };
             return Some(tail);
         }
         self.position = match ch {
-            '/' if matches!(self.position, ExpectOperand) => {
+            '/' if matches!(self.position, Statement | ExpectOperand) => {
                 if let Some(tail) = after_regex(&token[1..]) {
                     self.position = AfterValue;
                     return Some(tail);
@@ -204,17 +270,33 @@ impl JsContext {
             '+' | '-' if token[1..].starts_with(ch) => return Some(&token[2..]),
             '!' => return Some(&token[1..]),
             '(' => {
-                self.control_parens
-                    .push(matches!(self.position, AfterControl));
+                self.resume.push(if matches!(self.position, AfterControl) {
+                    Statement
+                } else {
+                    AfterValue
+                });
                 ExpectOperand
             }
-            ')' if self.control_parens.pop().unwrap_or(false) => ExpectOperand,
+            '{' if matches!(self.position, Statement | AfterControl) => {
+                self.resume.push(Statement);
+                Statement
+            }
+            '{' => {
+                self.resume.push(AfterValue);
+                ExpectOperand
+            }
+            ')' | '}' => self.resume.pop().unwrap_or(AfterValue),
+            ';' => Statement,
             '.' => AfterDot,
-            _ if "[{=,:;?&|+-*/%^~<>".contains(ch) => ExpectOperand,
+            _ if "[=,:?&|+-*/%^~<>".contains(ch) => ExpectOperand,
             _ => AfterValue,
         };
         None
     }
+}
+
+fn js_word(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$')
 }
 
 // A slash inside a character class or following a backslash belongs to
@@ -285,7 +367,7 @@ impl<'a> Literal<'a> {
     fn open(syntax: Syntax, before: &str, token: &'a str) -> Self {
         let python = syntax == Syntax::Python && !token.starts_with('`');
         let triple = python && (token.starts_with("\"\"\"") || token.starts_with("'''"));
-        let template = syntax == Syntax::JavaScript && token.starts_with('`');
+        let template = matches!(syntax, Syntax::JavaScript { .. }) && token.starts_with('`');
         let formatted = python && {
             let prefix = before
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
