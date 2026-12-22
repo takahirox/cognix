@@ -124,6 +124,15 @@ fn configure_session(
     runtime.denied_network_origins = args.deny_network.clone();
     runtime.loopback = args.allow_loopback.take();
     runtime.local_dev = args.allow_local_dev.take();
+    if runtime
+        .local_dev
+        .as_ref()
+        .is_some_and(commands::LocalDevPolicy::is_session)
+    {
+        show(
+            "Local development enabled for this session. Reviewed commands can listen on loopback and exchange raw TCP data with existing local services on this Mac. Public destinations still require approval.",
+        );
+    }
     if args.approval_mode == ApprovalMode::FullAccess {
         show(
             "WARNING: Full access is enabled. Commands can read and change files outside the project, use the network and inherit your environment without approval.",
@@ -291,6 +300,34 @@ fn ordinary_sandbox_protects_the_configured_ollama_port() {
         configure_session(&mut args, &Cancellation::default(), Duration::from_secs(1)).unwrap();
     assert!(runtime.loopback.is_none() && runtime.local_dev.is_none());
     assert_eq!(runtime.ollama_port, 18002);
+}
+
+#[test]
+fn single_task_exit_code_keeps_teardown_separate_from_command_and_network_failures() {
+    use serde_json::json;
+
+    let build = json!({"tool":"run_command","result":{"status":"passed","exit_code":0}});
+    assert_eq!(single_task_exit_code(std::slice::from_ref(&build)), 0);
+    let mut event = build.clone();
+    for requests in [
+        json!([{"status":"stopped"}]),
+        json!([{"status":"approved"},{"status":"stopped"}]),
+        json!([{"status":"reused"},{"status":"stopped"}]),
+    ] {
+        event["result"]["network_requests"] = requests;
+        assert_eq!(single_task_exit_code(std::slice::from_ref(&event)), 0);
+    }
+    for status in ["failed", "denied", "not_run"] {
+        event["result"]["network_requests"][0]["status"] = json!(status);
+        assert_eq!(
+            single_task_exit_code(&[event.clone(), build.clone()]),
+            1,
+            "{status}"
+        );
+    }
+    event["result"] =
+        json!({"status":"failed","exit_code":1,"network_requests":[{"status":"stopped"}]});
+    assert_eq!(single_task_exit_code(&[event]), 1);
 }
 
 #[test]

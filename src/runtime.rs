@@ -890,18 +890,28 @@ impl Runtime {
         if args["http_get"] == true {
             prepared.enable_broker()?;
         }
+        // Fixed GETs and the private broker retain their own network boundary.
+        let local_dev = local_dev.filter(|rule| {
+            !rule.is_session() || (prepared.fetch.is_none() && args["http_get"] != true)
+        });
         if let Some(rule) = local_dev {
-            rule.check(
-                &self.denied_network_origins,
-                self.ollama_port,
-                self.denied_requests.values().copied(),
-            )
-            .map_err(PrepareError::Refused)?;
+            let rule = rule
+                .prepare(
+                    args.get("local_http"),
+                    &self.denied_network_origins,
+                    self.ollama_port,
+                    self.denied_requests.values().copied(),
+                )
+                .map_err(PrepareError::Refused)?;
             if let Some(probe) = rule.probe()? {
                 self.check_network_request(&probe)
                     .map_err(PrepareError::Refused)?;
             }
-            prepared.enable_local_dev(rule, self.timeout)?;
+            prepared.enable_local_dev(&rule, self.timeout)?;
+        } else if args.get("local_http").is_some() {
+            return Err(PrepareError::Refused(
+                "local_http requires a workspace command with --allow-local-dev and no brokered GET".into(),
+            ));
         }
         if let Some(grant) = grant {
             grant

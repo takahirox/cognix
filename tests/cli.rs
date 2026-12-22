@@ -1324,6 +1324,7 @@ fn terminal_explains_verified_server_shutdown_with_nonzero_exit() {
         "result": {
             "status": "passed", "executed": true, "exit_code": -15,
             "local_dev": {"rule": {"mode": "serve"}},
+            "http_endpoint": "http://127.0.0.1:43132/ready",
             "http_status": 200, "body_matched": true, "server_stopped": true
         }
     });
@@ -1331,6 +1332,7 @@ fn terminal_explains_verified_server_shutdown_with_nonzero_exit() {
         "status": "final_answer", "modified_files": [], "checks": [event], "events": [event]
     }));
     assert!(rendered.contains("\"passed\"; executed=true; exit=-15"));
+    assert!(rendered.contains("HTTP endpoint: http://127.0.0.1:43132/ready"));
     assert!(rendered.contains("Expected body text matched: true"));
     assert!(rendered.contains("Server job stopped: true"));
     assert!(rendered.contains("  HTTP 200\n"));
@@ -1494,6 +1496,20 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
             _ => final_answer(),
         }
     });
+    let out = run(
+        command(project.path(), &server.url).args(["--allow-local-dev", "--task", "test"]),
+        "y\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let (preview, report) = stdout.split_once("Approve this action?").unwrap();
+    assert!(preview.contains("Local development enabled for this session"));
+    for part in [preview, report] {
+        assert!(
+            part.contains("existing local services") && part.contains("excluded_ports"),
+            "{stdout}"
+        );
+    }
     let ollama = reqwest::Url::parse(&server.url).unwrap().port().unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
