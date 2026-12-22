@@ -1125,6 +1125,44 @@ async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_a_repeated_suffix_after_adding_arguments() {
+    let suffix = ("bar", "barAsync");
+    check_checkpoint_replays_after(
+        true,
+        "foo.bar()",
+        suffix,
+        Some(("()", "(args)")),
+        &[suffix, ("barAsync(args)", "barAsyncAsync(args)")],
+        ("args", "args, options"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_denied_value_change_after_formatting() {
+    let enable = ("false", "true");
+    check_checkpoint_replays_after(
+        false,
+        "enabled=false\n",
+        enable,
+        Some(("=", " = ")),
+        &[enable],
+        ("enabled = false", "enabled = false\nvisible = true"),
+    )
+    .await;
+    // Both settings now have the same value. Only the original one is protected.
+    check_checkpoint_replays_after(
+        false,
+        "enabled=false\n",
+        enable,
+        Some(("enabled=false", "enabled = false\nvisible = false")),
+        &[("enabled = false", "enabled = true")],
+        ("visible = false", "visible = true"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn recovery_blocks_an_insertion_after_renaming_the_preceding_statement() {
     let insertion = ("run();", "audit();\nrun();");
     for approved in [true, false] {

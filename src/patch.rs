@@ -870,6 +870,29 @@ impl UpdateEffect {
             .any(|r| r.text.is_empty() && r.deletion_count(&self.original, removed) > 0)
     }
 
+    // A diff against the original can fold a retry into a neighboring change
+    // (e.g. adding arguments beside an inserted method suffix). Compare the
+    // retry alone, tolerating whitespace changes before the protected span.
+    fn repeats_on_source(&self, source: &str, after: &str) -> bool {
+        let retry = Replacement::between(source, 0..source.len(), after);
+        // Deletions have their own checks. For an insertion, the offset
+        // alone is ambiguous, so require the previous copy at that point.
+        if retry.text.is_empty()
+            || (retry.range.is_empty() && !source[retry.range.start..].starts_with(&retry.text))
+        {
+            return false;
+        }
+        let significant = |c: &char| !c.is_whitespace();
+        self.replacements.iter().any(|prior| {
+            prior.text == retry.text
+                && self.original[prior.range.clone()] == source[retry.range.clone()]
+                && self.original[..prior.range.start]
+                    .chars()
+                    .filter(significant)
+                    .eq(source[..retry.range.start].chars().filter(significant))
+        })
+    }
+
     // Resolve each retry on the original bytes. Among repeated lines a
     // committed deletion can leave the very same anchor available again.
     fn repeats_deletion(&self, edits: &[Edit]) -> bool {
@@ -945,6 +968,9 @@ impl Effect {
             }
             if !protect_edits {
                 return false;
+            }
+            if !existing.is_empty() && prior.repeats_on_source(source, &after) {
+                return true;
             }
             let proposed = Replacement::changes(&prior.original, &after);
             prior
