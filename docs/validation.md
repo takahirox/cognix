@@ -12,6 +12,45 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Workspace commands in Documents (Issue #94)
+
+Tested on Apple Silicon macOS 27.2.1 (26B131) with Terminal.app as the
+responsible application. The [command tests](../tests/commands.rs) use
+the default workspace-write runtime and disposable projects. To repeat the
+protected-folder check from a terminal with access to Documents, run
+
+```sh
+cargo test --locked --test commands workspace_reads_documents_and_creates_virtual_environment -- --ignored --exact --nocapture
+```
+
+The regular and Documents tests use the same `--without-pip` command for
+AC4 and AC5. The Documents probe passed. It verified the pre-existing file,
+working directory, direct parent, process group and the presence of both
+`.venv/pyvenv.cfg` and `.venv/bin/python`. Selected output uses `~` for the
+home directory.
+
+```text
+["ls","-la"] exit 0
+total 8
+drwxr-xr-x@   3 501  20    96 Dec 22 09:46 .
+drwx------@ 149 501  20  4768 Dec 22 09:46 ..
+-rw-r--r--@   1 501  20     3 Dec 22 09:46 a.txt
+
+["pwd"] exit 0
+~/Documents/cognix-probe-w3V6Ip
+
+["cat","a.txt"] exit 0
+hi
+
+["python3","-m","venv","--without-pip",".venv"] exit 0
+```
+
+Earlier runs of `python3 -m venv .venv` failed during `ensurepip` both
+inside and outside Documents. Apple Python 3.9.6 and Homebrew Python 3.15.3
+both reported `[Errno 1] Operation not permitted: '/etc/apache2/mime.types'`
+when bootstrapping pip separately. [Issue #96](https://github.com/takahirox/cognix/issues/96)
+tracks that read restriction. Issue #94 leaves the Seatbelt profile unchanged.
+
 ## Session local development (Issue #82)
 
 Tested source tree `32271f2e0c52` and test tree `e9f42a861813` on Apple

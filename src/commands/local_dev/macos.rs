@@ -1,4 +1,5 @@
 use super::{HttpCheck, LocalDevPolicy, Mode};
+use crate::commands::Group;
 use crate::{Cancellation, commands::workspace, network::MAX_BROKER_BODY};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
@@ -43,7 +44,7 @@ pub(in crate::commands) struct Session {
     pending: Vec<Handoff>,
     endpoint: Option<SocketAddr>,
     rule: LocalDevPolicy,
-    coalition: Option<u64>,
+    group: Option<Group>,
     cancel: Cancellation,
     // Retain both the requested address (possibly port zero) and actual port.
     listeners: Vec<(SocketAddr, u16)>,
@@ -101,7 +102,7 @@ impl Session {
             pending: Vec::new(),
             endpoint,
             rule: rule.clone(),
-            coalition: None,
+            group: None,
             cancel: cancel.child(),
             listeners: Vec::new(),
             probe_client: Arc::default(),
@@ -153,7 +154,7 @@ impl Session {
     }
 
     pub(in crate::commands) fn attach(&mut self, job: &workspace::Job) {
-        self.coalition = Some(job.coalition());
+        self.group = Some(job.group());
     }
 
     pub(in crate::commands) fn serving(&self) -> bool {
@@ -185,12 +186,10 @@ impl Session {
         Some(format!("http://{}{}", self.endpoint?, check.path))
     }
 
-    fn poll_handoffs(&mut self, coalition: u64) -> Result<(), String> {
+    fn poll_handoffs(&mut self, group: Group) -> Result<(), String> {
         match self.listener.accept() {
             Ok((mut channel, _)) => {
-                // SAFETY: only a member of this job may claim a socket.
-                let pid = unsafe { cognix_peer_pid(channel.as_raw_fd()) };
-                if pid > 1 && workspace::process_coalition(pid).ok() == Some(coalition) {
+                if group.owns_peer(&channel) {
                     channel.set_nonblocking(true).map_err(|e| e.to_string())?;
                     if self.pending.len() < 64 {
                         self.pending.push(Handoff {
@@ -242,11 +241,9 @@ impl Session {
         &mut self,
         leader_exited: bool,
     ) -> Result<Option<Response>, String> {
-        let coalition = self
-            .coalition
-            .ok_or("Direct TCP requires a workspace job")?;
+        let group = self.group.ok_or("Direct TCP requires a workspace job")?;
         if !leader_exited {
-            self.poll_handoffs(coalition)?;
+            self.poll_handoffs(group)?;
         }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {
@@ -272,7 +269,7 @@ impl Session {
                         runtime.block_on(async {
                             tokio::select! {
                                 _ = cancel.wait() => Err("HTTP check canceled".into()),
-                                result = verify(coalition, address, check, &probe_client) =>
+                                result = verify(group, address, check, &probe_client) =>
                                     result.map_err(|e| format!("Server HTTP check failed: {e}")),
                             }
                         })
@@ -368,12 +365,11 @@ fn reserve(addr: SocketAddr) -> io::Result<Socket> {
 }
 
 unsafe extern "C" {
-    fn cognix_peer_pid(fd: i32) -> i32;
     fn cognix_send_socket(fd: i32, socket: i32) -> bool;
 }
 
 async fn verify(
-    coalition: u64,
+    group: Group,
     address: SocketAddr,
     HttpCheck { path, expect }: HttpCheck,
     probe_client: &OnceLock<u16>,
@@ -389,7 +385,7 @@ async fn verify(
     };
     let client = stream.local_addr()?.port();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !workspace::owns_connection(coalition, address, client)? {
+    while !workspace::owns_connection(group, address, client)? {
         if Instant::now() >= deadline {
             return Err(
                 "could not verify the server connection belongs to the launched job".into(),
