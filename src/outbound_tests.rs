@@ -502,13 +502,17 @@ server.serve_forever()
     (server, format!("127.0.0.1:{port}"))
 }
 
+fn verdict(decision: &str) -> Reply {
+    Reply::json(json!({"done":true,"message":{"role":"assistant",
+        "content":json!({"decision":decision,"reason":"fixture"}).to_string()}}))
+}
+
 fn auto_approving_runtime(root: &std::path::Path) -> (Runtime, Server) {
+    auto_runtime(root, Server::new(|_, _| verdict("allow")))
+}
+
+fn auto_runtime(root: &std::path::Path, reviewer: Server) -> (Runtime, Server) {
     use crate::provider::Ollama;
-    let reviewer = Server::new(|_, _| {
-        Reply::json(
-            json!({"done":true,"message":{"role":"assistant","content":r#"{"decision":"allow","reason":"fixture"}"#}}),
-        )
-    });
     let mut rt = Runtime::new(
         root,
         Box::new(|_, _| panic!("unexpected fallback")),
@@ -947,6 +951,129 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let next = rt.execute("run_command", args);
     assert_eq!(next["network_requests"][0]["status"], "denied", "{next}");
     assert!(fixture.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let first = std::cell::Cell::new(true);
+    let reviewer = Server::new(move |_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let scope =
+            &evidence["prepared_action"]["effective_policy"]["additional_network_permission"];
+        if scope["host"] == "quota.test" && first.replace(false) {
+            Reply {
+                status: 429,
+                ..Reply::json(json!({"error":"usage limit reached"}))
+            }
+        } else {
+            verdict("allow")
+        }
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.local_dev = Some("session".parse().unwrap());
+    route(
+        &mut rt,
+        "quota.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    rt.begin_task(true);
+    let args = json!({"argv":["curl","-fsS","http://quota.test/"],"network_scope":"session"});
+    let result = rt
+        .execute_with_history("run_command", args.clone(), &[])
+        .await;
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "limit_reached");
+    assert!(!was_refused(&result));
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(fixture.requests.lock().unwrap().is_empty());
+
+    rt.begin_task(false);
+    let next = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let limited = Arc::new(AtomicBool::new(true));
+    let limit = limited.clone();
+    let reviewer = Server::new(move |_, body| {
+        let evidence: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(evidence["recorded_human_decisions"], json!([]));
+        let scope =
+            &evidence["prepared_action"]["effective_policy"]["additional_network_permission"];
+        match scope["host"].as_str() {
+            Some("retry.test") if limit.load(Ordering::SeqCst) => {
+                let mut reply = Reply::json(json!({"error":"rate limited"}));
+                reply.status = 429;
+                reply
+            }
+            Some("deny.test") => verdict("deny"),
+            _ => verdict("allow"),
+        }
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.local_dev = Some("session".parse().unwrap());
+    route(
+        &mut rt,
+        "retry.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    let args = |host| json!({"argv":["curl","-sS","-o","/dev/null","-w","%{http_code}",format!("http://{host}/")],"network_scope":"session"});
+
+    rt.begin_task(true);
+    let failed = rt
+        .execute_with_history("run_command", args("retry.test"), &[])
+        .await;
+    assert_eq!(failed["output"], "503", "{failed}");
+    assert!(!was_refused(&failed));
+    let events = failed["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["status"], "failed");
+    assert_eq!(event["executed"], false);
+    assert!(event["automatic_review"].get("decision").is_none());
+    let message = event["error"].as_str().unwrap();
+    assert!(message.contains("Automatic approval review failed") && message.contains("HTTP 429"));
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4); // Parent and three attempts.
+
+    limited.store(false, Ordering::SeqCst);
+    rt.begin_task(false);
+    let recovered = rt
+        .execute_with_history("run_command", args("retry.test"), &[])
+        .await;
+    assert_eq!(recovered["output"], "200", "{recovered}");
+    assert_eq!(recovered["network_requests"][0]["status"], "approved");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 6);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+
+    let denied = rt
+        .execute_with_history("run_command", args("deny.test"), &[])
+        .await;
+    assert_eq!(
+        denied["network_requests"][0]["status"], "denied",
+        "{denied}"
+    );
+    assert_eq!(
+        denied["network_requests"][0]["automatic_review"]["decision"],
+        "deny"
+    );
+    rt.begin_task(false);
+    let blocked = rt
+        .execute_with_history("run_command", args("deny.test"), &[])
+        .await;
+    assert!(was_refused(&blocked), "{blocked}");
+    assert_eq!(blocked["output"], "403");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 9); // Only the parent was reviewed again.
+    assert_eq!(rt.outbound.lookups.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
