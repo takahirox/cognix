@@ -286,6 +286,59 @@ fn search_keys_are_absent_from_child_environments_and_model_context() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_denies_host_config_and_symlinks_but_reads_neighboring_files() {
+    use std::os::unix::fs::symlink;
+
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".cognix");
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.toml");
+    let target = home.path().join("saved settings");
+    fs::write(&target, "exa_api_key = 'fixture-key'").unwrap();
+    symlink(&target, &config).unwrap();
+    symlink(&config, project.path().join("alias")).unwrap();
+    fs::write(dir.join("neighbor"), "readable").unwrap();
+    let probe = r#"
+import os, sys
+from pathlib import Path
+config = Path(sys.argv[1])
+assert config.with_name('neighbor').read_text() == 'readable'
+for path in [config, Path(sys.argv[2]), Path('alias')]:
+    try:
+        path.read_bytes()
+    except PermissionError:
+        continue
+    raise AssertionError(path)
+try:
+    os.link(sys.argv[2], Path.home() / 'new-alias')
+except PermissionError:
+    pass
+else:
+    raise AssertionError('created hard link to config in scratch')
+"#;
+    for mode in ["workspace-write", "read-only"] {
+        let server = command_task_server(
+            json!([common::FRAMEWORK_PYTHON, "-c", probe, config, target]),
+            false,
+        );
+        let out = run(
+            command(project.path(), &server.url)
+                .env("HOME", home.path())
+                .args(["--sandbox-mode", mode, "--task", "Check config isolation"]),
+            "y\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{mode}: {stdout}");
+        assert!(
+            stdout.contains("\"passed\"; executed=true; exit=0"),
+            "{stdout}"
+        );
+    }
+}
+
 #[test]
 fn full_access_config_reads_hide_saved_and_overriding_search_keys() {
     let project = tempfile::tempdir().unwrap();

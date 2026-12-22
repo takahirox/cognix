@@ -265,14 +265,16 @@ session-wide choice.
 
 | Profile | Command permissions |
 | --- | --- |
-| `read-only` | Runtime and project reads, scratch writes, and no child processes. |
-| `workspace-write` | Project and runtime reads, including macOS system Ruby gems and [Homebrew OpenSSL configuration files](implementation.md#verification-policy-and-isolation), with live project and scratch writes and subprocess cleanup scoped to the command’s process group. |
+| `read-only` | Filesystem reads, scratch writes and no child processes. |
+| `workspace-write` | Filesystem reads, live project and scratch writes, and subprocess cleanup scoped to the command’s process group. |
 | Full access approval mode | Commands use ordinary OS access and the inherited environment without a Cognix sandbox or approval. |
 
 In the sandboxed profiles, the selected command starts from the project root,
 uses a rebuilt environment with private HOME/TMP, receives null stdin, and
-inherits no application descriptors. Seatbelt protects outside file data, Git
-metadata, network and service endpoints. An exact argv entry does not turn
+inherits no application descriptors. Both profiles [permit reads outside the
+project](implementation.md#verification-policy-and-isolation) while protecting
+Cognix configuration and Git metadata. Seatbelt restricts writes, network
+access and service endpoints. An exact argv entry does not turn
 project code or an interpreter into a safe inspection. Manual mode exempts
 fixed no-argument system inspections. In auto mode,
 [ordinary commands](implementation.md#routine-commands-in-auto-mode) run
