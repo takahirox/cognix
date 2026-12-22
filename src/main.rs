@@ -124,6 +124,15 @@ fn configure_session(
     runtime.denied_network_origins = args.deny_network.clone();
     runtime.loopback = args.allow_loopback.take();
     runtime.local_dev = args.allow_local_dev.take();
+    if runtime
+        .local_dev
+        .as_ref()
+        .is_some_and(commands::LocalDevPolicy::is_session)
+    {
+        show(
+            "Local development enabled for this session. Reviewed commands can listen on loopback and exchange raw TCP data with existing local services on this Mac. Public destinations still require approval.",
+        );
+    }
     if args.approval_mode == ApprovalMode::FullAccess {
         show(
             "WARNING: Full access is enabled. Commands can read and change files outside the project, use the network and inherit your environment without approval.",

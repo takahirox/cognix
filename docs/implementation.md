@@ -377,24 +377,24 @@ services cannot use this interface.
 
 ### Direct local TCP
 
-The [local development policy](../src/commands/local_dev.rs) accepts one
-[CLI rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
-Raw TCP cannot enforce HTTP origin or hostname distinctions. Reject any
-`deny_network` origin using the port, including implicit 80 or 443, plus
-11434 and the actual Ollama port. The runtime records the effective port
-with each session refusal. Before review, it rejects test mode on any such
-port because the client could replay the refused request.
-The direct exception uses the ordinary
-workspace launcher, filesystem checks, descriptor isolation and resource
-coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
-can start without reading its host configuration.
+The [local development policy](../src/commands/local_dev.rs) accepts a
+[session grant](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
+or a legacy fixed command rule. Before each review Cognix excludes port
+11434, the configured Ollama port and the effective ports of denied
+origins, including implicit 80 and 443. Session access also excludes the
+ports of refused GETs. Raw TCP cannot distinguish hostnames, schemes or
+paths. Both the host and Seatbelt enforce these exclusions. The proxy
+and relay choose different ports so their rules cannot reopen access.
 
-Both modes retain the [command proxy](#outbound-command-connections) and
-optional fixed public TCP relay. Their ephemeral listeners skip the selected
-local port. The host handles new destination reviews independently of socket
-handoff and HTTP verification. A pending review shares the command deadline.
-Command cleanup cancels pending reviews, closes the proxy and stops the job.
-The local rule and probe results remain separate from `network_requests`.
+Fixed rules retain preflight on both address families. A fixed test rule
+conflicting with a refusal is rejected. A fixed serve rule grants no raw
+client access and checks its exact IPv4 GET before review. Ordinary
+workspace isolation, command approvals and resource coalition cleanup
+apply throughout. A public destination review shares the command deadline
+and can proceed while socket handoffs and HTTP verification continue.
+
+Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
+can start without reading its host configuration.
 
 For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
 the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
@@ -404,46 +404,43 @@ these jobs inherit `npm_config_update_notifier=false` from the rebuilt
 environment to avoid a registry check on local-only launches.
 
 Seatbelt's `localhost` filter also matches wildcard and assigned LAN
-addresses on the tested Mac. An address inventory can become stale while
-a command runs. The [host](../src/commands/local_dev/macos.rs) therefore
-owns every bind. The profile permits inbound TCP on the selected local port
-and explicitly denies both `network-bind` and the `bind` system call.
-Test mode adds `remote tcp "localhost:PORT"` for outbound TCP, including
-other services on this Mac using that port.
+addresses on the tested Mac. An unbound socket can acquire a wildcard
+address through `listen`. The sandbox denies native bind and listen calls
+and inbound network permission. The [host](../src/commands/local_dev/macos.rs)
+alone creates listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
+can connect to services on this Mac on non-excluded TCP ports.
 
-Before launch, Cognix checks the port by binding both wildcard and loopback
-addresses for each IP family. It releases all four sockets before startup
-so an availability check on an unused port gets a connection refusal.
-On macOS a bound wildcard socket can make that check time out.
+A private Unix socket outside the project accepts repeated requests from
+members of the job coalition. Each request carries an IP version and a
+two-byte port. The host reserves the wildcard address without listening,
+reads back the assigned port for port zero, binds loopback on that port
+and releases the reservation. It checks the actual port before sending
+the bound socket via `SCM_RIGHTS`. Up to 64 handoffs can be pending.
+A busy port returns an error to the caller.
 
-Cognix also creates two private Unix sockets outside the project before
-launch. Failure of either step prevents launch. The sandbox can read the
-private directory and connect to those two paths. Each path selects one
-fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer PID
-against the job coalition and repeats both binds for that family to detect
-late conflicts. It holds the wildcard only through the loopback bind and
-passes the loopback descriptor with `SCM_RIGHTS`. No client-supplied address
-reaches the host. The hook acknowledges receipt and waits for EOF
-on the Unix socket. The host drops its TCP descriptor before sending EOF,
-so the application controls listener shutdown. Each address can be claimed
-once per command.
+A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
+the descriptor at bind time. Only `listen()` asks the host to start
+listening. Connecting, closing or detaching releases the host's copy
+without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
+uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain a
+bound socket for a loopback client source or request listening for a
+server. If a Node client sets only a source port, the preload selects
+loopback for the connection's IP family. Both hooks resolve `localhost`
+for clients locally and wait for channel EOF so the host drops its copy
+before connecting or serving.
+The regular libuv listener would call the
+denied `listen` syscall again. The preload passes accepted sockets to
+Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
+26. The host selects the backlog. Custom pre-bind socket options and
+runtimes that bypass the hooks are unsupported.
 
-Cognix sets `PYTHONPATH` for a [Python startup hook](../src/commands/local_dev/sitecustomize.py)
-and `NODE_OPTIONS` for a [Node preload](../src/commands/local_dev/listen.cjs).
-They adapt explicit numeric loopback binds through Python's socket class
-and Node's server listen API. A small [Node-API addon](../src/commands/local_dev/claim.c)
-receives the descriptor. Applications listen, accept and transfer data over
-ordinary TCP. These hooks provide compatibility. Skipping them leaves native
-binds denied. Other runtimes, custom bind implementations, additional socket
-options set before bind and repeated binds within a job are unsupported.
-
-Serve mode checks the canonical GET against the same session refusals and
-origin rules as brokered requests before review. It retries connection
-refusals until the command deadline. Before sending bytes, Cognix waits
-up to two seconds within that deadline for an
-established peer socket in the job's coalition. The [SDK helper](../src/commands/peer.c)
-uses `proc_pidfdinfo` to match both IPv4 addresses and both ports. An
-unrelated listener racing startup cannot supply a successful response.
+With `local_http` the host takes the first successful listener's address
+from the descriptor and reports the URL as `http_endpoint`. Before sending
+bytes, Cognix waits up to two seconds within the command deadline for an
+established peer socket in the job coalition. The [SDK helper](../src/commands/peer.c)
+uses `proc_pidfdinfo` to match both loopback addresses and both ports in
+the selected address family. An unrelated listener cannot provide a
+successful response.
 Hyper sends one GET over that same stream without DNS, proxies or redirects.
 Use an ASCII origin path of at most 2048 bytes and 1–1024 bytes of literal
 expected UTF-8 text. The body limit is 4 MiB. Results include the HTTP
