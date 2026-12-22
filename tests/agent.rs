@@ -1084,6 +1084,51 @@ async fn check_checkpoint_replays(
 }
 
 #[tokio::test]
+async fn recovery_blocks_an_insertion_shifted_by_another_statement() {
+    let anchor = "start();";
+    // "audit();" shares one more trailing character with "start();" than
+    // "log();" does. The bundled insertion can shift in either direction.
+    for (approved, original, first, next) in [
+        (true, anchor, "log();", "audit();"),
+        (false, anchor, "log();", "audit();"),
+        (true, anchor, "audit();", "log();"),
+        (true, anchor, "restart();", "audit();"),
+        (true, "start();\nlong();", "log();", "audit();"),
+    ] {
+        let completed = format!("{anchor}\n{first}");
+        let current = if approved { &completed } else { anchor };
+        let retry = format!("{current}\n{first}\n{next}");
+        let remaining = format!("{current}\n{next}");
+        check_checkpoint_replays(
+            approved,
+            original,
+            (anchor, &completed),
+            &[(current, &retry)],
+            (current, &remaining),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_deletion_bundled_with_an_earlier_removal() {
+    let current = "init();\naudit();\nrun();\n";
+    for (approved, original) in [
+        (true, "init();\naudit();\naudit();\nrun();\n"),
+        (false, current),
+    ] {
+        check_checkpoint_replays(
+            approved,
+            original,
+            ("audit();\nrun();", "run();"),
+            &[(current, "run();\n"), (current, "run();\nfinish();\n")],
+            (current, "audit();\nrun();\n"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn recovery_blocks_a_deletion_that_still_matches_after_a_fresh_read() {
     let deletion = ("audit();\nrun();", "run();");
     check_checkpoint_replays(

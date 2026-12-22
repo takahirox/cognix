@@ -535,7 +535,6 @@ struct UpdateEffect {
 
 // Retain only the changed span of each validated edit. Unchanged anchor
 // text must not count as a repeated insertion in a later replacement.
-#[derive(PartialEq, Eq)]
 struct Replacement {
     range: std::ops::Range<usize>,
     text: String,
@@ -628,10 +627,14 @@ impl Replacement {
         changes
     }
 
+    fn identifier_char(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
     fn occurrences(unit: &str, text: &str) -> impl Iterator<Item = usize> {
         // An embedded edit must be a complete unit. In particular
         // "read, " is not an insertion inside the identifier "thread".
-        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let identifier = Self::identifier_char;
         text.match_indices(unit)
             .filter(move |&(start, matched)| {
                 !(matched.starts_with(identifier) && text[..start].ends_with(identifier)
@@ -641,7 +644,49 @@ impl Replacement {
             .map(|(start, _)| start)
     }
 
+    // An insertion can slide right while its leading bytes match the
+    // original. Moving past a matching prefix rotates it to the end.
+    fn rightmost_insertion(&self, original: &str) -> usize {
+        let shift: usize = original[self.range.start..]
+            .chars()
+            .zip(self.text.chars().cycle())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum();
+        self.range.start + shift
+    }
+
+    fn insertion_at(&self, at: usize) -> Self {
+        let (prefix, rest) = self
+            .text
+            .split_at((at - self.range.start) % self.text.len());
+        Self {
+            range: at..at,
+            text: [rest, prefix].concat(),
+        }
+    }
+
     fn insertion_count(&self, original: &str, change: &Self) -> usize {
+        // Bundling another statement can change how much of the original
+        // suffix was trimmed. Intersect the equivalent insertion positions
+        // and prefer a boundary outside an identifier at either end.
+        if change.range.is_empty() && change.range != self.range {
+            let start = self.range.start.max(change.range.start);
+            let end = self
+                .rightmost_insertion(original)
+                .min(change.rightmost_insertion(original));
+            let Some(shared) = original.get(start..end) else {
+                return 0;
+            };
+            let at = start + shared.trim_end_matches(Self::identifier_char).len();
+            return self
+                .insertion_at(at)
+                .aligned_insertion_count(original, &change.insertion_at(at));
+        }
+        self.aligned_insertion_count(original, change)
+    }
+
+    fn aligned_insertion_count(&self, original: &str, change: &Self) -> usize {
         let at = self.range.start;
         if change.range.end < at {
             return 0;
@@ -664,7 +709,7 @@ impl Replacement {
         if change.range == self.range
             && at < original.len()
             && word != self.text
-            && word.chars().all(|c| c.is_alphanumeric() || c == '_')
+            && word.chars().all(Self::identifier_char)
         {
             let start = change.text.trim_end_matches(&self.text).len();
             return Self::occurrences(&self.text, &change.text)
@@ -711,11 +756,16 @@ impl Replacement {
     fn deletion_count(&self, original: &str, change: &Self) -> usize {
         // Removing another identical copy with a fresh anchor extends
         // the deletion relative to the original file.
-        if !change.text.is_empty() || change.range.start != self.range.start {
+        if !change.text.is_empty()
+            || change.range.start > self.range.start
+            || change.range.end < self.range.end
+        {
             return 0;
         }
         let unit = &original[self.range.clone()];
-        let removed = &original[change.range.clone()];
+        // Earlier, unrelated removals in the same span do not move the
+        // start of the protected run of copies.
+        let removed = &original[self.range.start..change.range.end];
         (removed.len() - removed.trim_start_matches(unit).len()) / unit.len()
     }
 
@@ -767,6 +817,12 @@ impl UpdateEffect {
         }
     }
 
+    fn includes_deletion(&self, removed: &Replacement) -> bool {
+        self.replacements
+            .iter()
+            .any(|r| r.text.is_empty() && r.deletion_count(&self.original, removed) > 0)
+    }
+
     // Resolve each retry on the original bytes. Among repeated lines a
     // committed deletion can leave the very same anchor available again.
     fn repeats_deletion(&self, edits: &[Edit]) -> bool {
@@ -780,7 +836,7 @@ impl UpdateEffect {
                 let original = self.original.as_str();
                 let whole = Replacement::between(original, 0..original.len(), &after);
                 if whole.text.is_empty() {
-                    return self.replacements.contains(&whole);
+                    return self.includes_deletion(&whole);
                 }
                 if whole.range.is_empty() {
                     return false;
@@ -812,7 +868,7 @@ impl UpdateEffect {
                 offset = self.original.len();
             }
             let removed = Replacement::between(&self.original, start..offset, "");
-            if self.replacements.contains(&removed) {
+            if self.includes_deletion(&removed) {
                 return true;
             }
         }
