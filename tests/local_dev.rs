@@ -466,7 +466,7 @@ for family, host in [(socket.AF_INET, b'127.0.0.1'), (socket.AF_INET6, b'::1')]:
             PYTHON,
             "-c",
             r#"
-import asyncio, socket, sys
+import asyncio, os, socket, ssl, sys
 
 async def handle(reader, writer):
     request = await reader.readuntil(b'\r\n\r\n')
@@ -477,19 +477,34 @@ async def handle(reader, writer):
     await writer.wait_closed()
 
 async def main():
-    cases = [
-        ('fromfd', socket.AF_INET, '127.0.0.1', 0),
-        ('fromfd', socket.AF_INET, '127.0.0.1', int(sys.argv[1])),
-        ('detach', socket.AF_INET6, '::1', 0),
-    ]
-    for method, family, host, port in cases:
-        with socket.create_server((host, port), family=family) as original:
+    fixed = int(sys.argv[1])
+    for method, family, host, port, listening in [
+        ('fromfd', socket.AF_INET, '127.0.0.1', 0, True),
+        ('fromfd', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('detach', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('ssl', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('fromfd', socket.AF_INET, '127.0.0.1', fixed, True),
+        ('detach', socket.AF_INET6, '::1', 0, True),
+        ('detach', socket.AF_INET6, '::1', 0, False),
+    ]:
+        if listening:
+            original = socket.create_server((host, port), family=family)
+        else:
+            original = socket.socket(family)
+            original.bind((host, port))
+        with original:
             address = original.getsockname()[:2]
             assert address[0] == host and address[1] and (port == 0 or address[1] == port)
             if method == 'fromfd':
                 listener = socket.fromfd(original.fileno(), original.family, original.type)
-            else:
+            elif method == 'detach':
                 listener = socket.socket(fileno=original.detach())
+            else:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                with context.wrap_socket(original, server_side=True) as wrapped:
+                    wrapped.listen()
+                    # asyncio accepts a plain socket here. Test HTTP without a TLS fixture.
+                    listener = socket.socket(fileno=wrapped.detach())
         async with await asyncio.start_server(handle, sock=listener):
             reader, writer = await asyncio.open_connection(*address)
             writer.write(b'GET /ready HTTP/1.0\r\n\r\n')
@@ -498,6 +513,14 @@ async def main():
             assert response.startswith(b'HTTP/1.0 200 ') and response.endswith(b'\r\n\r\nok')
             writer.close()
             await writer.wait_closed()
+
+    # A detached fd can outlive the last Python wrapper without ever listening.
+    for close in (os.close, socket.close):
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', fixed))
+            close(unused.detach())
+    with socket.socket() as reused:
+        reused.bind(('127.0.0.1', fixed))
 
 asyncio.run(main())
 "#,
@@ -533,6 +556,19 @@ def blocked(op):
     else: raise AssertionError('permission missing')
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as client:
     blocked(client.listen)
+# A copy of an old connection must not start a new server on the same endpoint.
+with socket.create_server(('127.0.0.1', 0)) as server:
+    address = server.getsockname()
+    client = socket.create_connection(address, timeout=1)
+    accepted, _ = server.accept()
+with client, accepted, socket.socket() as pending:
+    pending.bind(address)
+    with socket.fromfd(accepted.fileno(), accepted.family, accepted.type) as copy:
+        blocked(copy.listen)
+    pending.setblocking(False)
+    try: pending.accept()
+    except OSError as e: assert e.errno == errno.EINVAL, e
+    else: raise AssertionError('copy started the pending listener')
 with socket.socket() as s:
     blocked(lambda: s.connect(('localhost', int(sys.argv[2]))))
 for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
