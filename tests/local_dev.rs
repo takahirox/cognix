@@ -459,6 +459,55 @@ for family, host in [(socket.AF_INET, b'127.0.0.1'), (socket.AF_INET6, b'::1')]:
     }
 
     #[test]
+    fn python_asyncio_serves_http_on_copied_and_rewrapped_listeners() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+import asyncio, socket, sys
+
+async def handle(reader, writer):
+    request = await reader.readuntil(b'\r\n\r\n')
+    assert request.startswith(b'GET /ready ')
+    writer.write(b'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    await writer.drain()
+    writer.close()
+    await writer.wait_closed()
+
+async def main():
+    cases = [
+        ('fromfd', socket.AF_INET, '127.0.0.1', 0),
+        ('fromfd', socket.AF_INET, '127.0.0.1', int(sys.argv[1])),
+        ('detach', socket.AF_INET6, '::1', 0),
+    ]
+    for method, family, host, port in cases:
+        with socket.create_server((host, port), family=family) as original:
+            address = original.getsockname()[:2]
+            assert address[0] == host and address[1] and (port == 0 or address[1] == port)
+            if method == 'fromfd':
+                listener = socket.fromfd(original.fileno(), original.family, original.type)
+            else:
+                listener = socket.socket(fileno=original.detach())
+        async with await asyncio.start_server(handle, sock=listener):
+            reader, writer = await asyncio.open_connection(*address)
+            writer.write(b'GET /ready HTTP/1.0\r\n\r\n')
+            await writer.drain()
+            response = await reader.read()
+            assert response.startswith(b'HTTP/1.0 200 ') and response.endswith(b'\r\n\r\nok')
+            writer.close()
+            await writer.wait_closed()
+
+asyncio.run(main())
+"#,
+            port().to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn session_keeps_denials_and_native_listener_isolation() {
         let project = tempfile::tempdir().unwrap();
         let mut rt = session(project.path());
@@ -482,8 +531,8 @@ def blocked(op):
     try: op()
     except PermissionError as e: assert e.errno == errno.EPERM
     else: raise AssertionError('permission missing')
-with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
-    pass
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as client:
+    blocked(client.listen)
 with socket.socket() as s:
     blocked(lambda: s.connect(('localhost', int(sys.argv[2]))))
 for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
