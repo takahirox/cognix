@@ -444,36 +444,82 @@ fn full_access_requires_opt_in_and_uses_the_project_executable() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn workspace_cleanup_stops_detached_writers_after_exit_and_cancellation() {
+fn workspace_reads_project_and_creates_virtual_environment() {
+    let project = tempfile::tempdir().unwrap();
+    check_workspace_project(
+        project.path(),
+        json!(["python3", "-m", "venv", "--without-pip", ".venv"]),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires a TCC-protected Documents directory and terminal access"]
+fn workspace_documents_with_ensurepip() {
+    let documents = Path::new(&std::env::var_os("HOME").unwrap()).join("Documents");
+    let project = tempfile::Builder::new()
+        .prefix("cognix-probe-")
+        .tempdir_in(documents)
+        .unwrap();
+    check_workspace_project(project.path(), json!(["python3", "-m", "venv", ".venv"]));
+}
+
+#[cfg(target_os = "macos")]
+fn check_workspace_project(project: &Path, venv: Value) {
+    let root = project.canonicalize().unwrap();
+    fs::write(root.join("a.txt"), "hi\n").unwrap();
+    let run = |argv: Value| {
+        let result = workspace_command(&root, argv.clone(), 30);
+        println!(
+            "{argv} exit {}\n{}",
+            result["exit_code"],
+            result["output"].as_str().unwrap_or_default()
+        );
+        assert_eq!(result["status"], "passed", "{result}");
+        result["output"].as_str().unwrap().to_owned()
+    };
+    assert!(run(json!(["ls", "-la"])).contains("a.txt"));
+    assert_eq!(run(json!(["pwd"])).trim_end(), root.to_str().unwrap());
+    assert_eq!(run(json!(["cat", "a.txt"])), "hi\n");
+    let probe = "import os;print(os.getppid(),os.getpid()==os.getpgrp(),os.getcwd())";
+    assert_eq!(
+        run(json!([common::FRAMEWORK_PYTHON, "-c", probe])),
+        format!("{} True {}\n", std::process::id(), root.display())
+    );
+    run(venv);
+    assert!(root.join(".venv/pyvenv.cfg").is_file());
+    assert!(root.join(".venv/bin/python").is_file());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_cleanup_stops_double_forked_writers_after_exit_and_cancellation() {
     use cognix::runtime::Runtime;
 
     let code = r#"
 import os, sys, time
 from pathlib import Path
 
-writer = '''
-import os, sys, time
-from pathlib import Path
-
-# Reparent before signaling readiness, keeping stdout and stderr open.
-if os.fork() != 0:
-    os._exit(0)
-name = sys.argv[1]
-while os.getppid() != 1:
-    time.sleep(0.005)
-assert os.getpgrp() != int(sys.argv[2])
-with open(name + '.writes', 'wb', buffering=0) as output:
-    output.write(b'x')
-    Path(name).touch()
-    for _ in range(300):
-        time.sleep(0.01)
-        output.write(b'x')
-'''
-for name, flags in [('session', {'setsid': True}), ('group', {'setpgroup': 0})]:
-    pid = os.posix_spawn(sys.executable, [sys.executable, '-c', writer, name, str(os.getpgrp())], os.environ, **flags)
+group = os.getpgrp()
+for name in ('first', 'second'):
+    pid = os.fork()
+    if pid == 0:
+        if os.fork() != 0:
+            os._exit(0)
+        # Reparent before signaling readiness, keeping stdout and stderr open.
+        while os.getppid() != 1:
+            time.sleep(0.005)
+        assert os.getpgrp() == group
+        with open(name + '.writes', 'wb', buffering=0) as output:
+            output.write(b'x')
+            Path(name).touch()
+            for _ in range(300):
+                time.sleep(0.01)
+                output.write(b'x')
+        os._exit(0)
     assert os.waitpid(pid, 0)[1] == 0
 deadline = time.monotonic() + 3
-while not all(Path(name).is_file() for name in ('session', 'group')):
+while not all(Path(name).is_file() for name in ('first', 'second')):
     assert time.monotonic() < deadline
     time.sleep(0.005)
 if sys.argv[1] == 'wait':
@@ -495,7 +541,7 @@ sys.exit(23)
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let started = || {
-                    ["session", "group"]
+                    ["first", "second"]
                         .iter()
                         .all(|name| root.join(name).is_file())
                 };
@@ -505,7 +551,7 @@ sys.exit(23)
                 cancel.cancel();
                 assert!(
                     started(),
-                    "detached children did not start before cancellation"
+                    "double-forked children did not start before cancellation"
                 );
             })
         });
@@ -526,7 +572,7 @@ sys.exit(23)
             );
         }
         let lengths = || {
-            ["session.writes", "group.writes"]
+            ["first.writes", "second.writes"]
                 .map(|name| fs::metadata(project.path().join(name)).unwrap().len())
         };
         let at_return = lengths();
@@ -534,4 +580,81 @@ sys.exit(23)
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(lengths(), at_return);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_proxy_and_tcp_relay_reject_foreign_and_detached_clients() {
+    use cognix::runtime::Runtime;
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        thread,
+    };
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().to_owned();
+    let outsider = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("ready").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        for port in fs::read_to_string(root.join("ports")).unwrap().lines() {
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", port.parse::<u16>().unwrap())).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let _ = stream
+                .write_all(b"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
+            match stream.read(&mut [0]) {
+                Ok(0) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                other => panic!("foreign client received a response: {other:?}"),
+            }
+        }
+        fs::write(root.join("done"), "").unwrap();
+    });
+    let script = r#"
+import os, socket, sys, time, urllib.parse
+from pathlib import Path
+ports = [urllib.parse.urlsplit(os.environ['HTTP_PROXY']).port, int(os.environ['COGNIX_TCP_PORT'])]
+if len(sys.argv) > 1:
+    assert os.getpgrp() != int(sys.argv[1])
+    for port in ports:
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as s:
+            try:
+                s.sendall(b'CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n')
+                assert s.recv(1) == b''
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+else:
+    Path('ports').write_text('\n'.join(map(str, ports)))
+    Path('ready').touch()
+    for flags in ({'setsid': True}, {'setpgroup': 0}):
+        pid = os.posix_spawn(sys.executable, [sys.executable, 'client.py', str(os.getpgrp())], os.environ, **flags)
+        assert os.waitpid(pid, 0)[1] == 0
+    while not Path('done').exists():
+        time.sleep(.005)
+"#;
+    fs::write(project.path().join("client.py"), script).unwrap();
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|kind, _| kind != "network"),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let result = runtime.execute(
+        "run_command",
+        json!({"argv":[common::FRAMEWORK_PYTHON,"client.py"],"tcp_relay":"example.test:443"}),
+    );
+    outsider.join().unwrap();
+    assert_eq!(result["status"], "passed", "{result}");
+    assert!(
+        result["network_requests"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "{result}"
+    );
 }

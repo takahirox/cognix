@@ -622,7 +622,7 @@ impl Endpoint {
 
 #[derive(Clone, Copy)]
 pub(super) struct Owner {
-    pub coalition: Option<u64>,
+    pub group: Option<super::Group>,
     pub pid: i32,
 }
 
@@ -639,7 +639,7 @@ async fn serve(
         let (stream, peer) = listener.accept().await?;
         // Match the *client* end of this connected four-tuple, before even
         // parsing a request. A local process knowing the port has no grant.
-        if !workspace::owns_tcp_client(owner.coalition, owner.pid, peer, port).unwrap_or(false) {
+        if !workspace::owns_tcp_client(owner.group, owner.pid, peer, port).unwrap_or(false) {
             continue;
         }
         let policy = policy.clone();
@@ -846,7 +846,7 @@ mod tests {
             let relay = (stage == "relay").then(|| dest.clone());
             let session = Session::new(policy, relay, None).unwrap();
             session.attach(Owner {
-                coalition: None,
+                group: None,
                 pid: std::process::id() as i32,
             });
             let port = session.relay.as_ref().unwrap_or(&session.proxy).port;

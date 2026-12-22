@@ -1,6 +1,7 @@
 //! Host-owned TCP endpoint for a single approved workspace command.
 //! Seatbelt's "localhost" filter also permits wildcard binds on macOS.
 //! Give project code only the corresponding private Unix socket paths.
+use super::Group;
 use crate::{network::Fetch, schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -190,6 +191,7 @@ impl Paths {
         let connect = self.connect.clone();
         let endpoint = self.endpoint;
         let path = self.listen.clone();
+        let (owner, attached) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
         // The caller may be inside another Tokio runtime. Create and drop
         // this one on its own thread, including on socket setup failures.
@@ -202,7 +204,12 @@ impl Paths {
                 let inbound = inbound.map(TcpListener::from_std).transpose()?.zip(path);
                 let outbound = connect.map(UnixListener::bind).transpose()?;
                 let _ = ready.send(());
-                serve(inbound, outbound, endpoint, stopped).await
+                // Reserve both paths before spawn, but wait for the child's
+                // group before forwarding anything on the private sockets.
+                let Ok(group) = attached.await else {
+                    return Ok(());
+                };
+                serve(inbound, outbound, endpoint, group, stopped).await
             })
         })?;
         if started.recv().is_err() {
@@ -210,6 +217,7 @@ impl Paths {
             return Err(io::Error::other("Loopback relay did not start"));
         }
         Ok(Relay {
+            owner: Some(owner),
             stop: Some(stop),
             worker: Some(worker),
         })
@@ -220,6 +228,7 @@ async fn serve(
     inbound: Option<(TcpListener, PathBuf)>,
     outbound: Option<UnixListener>,
     endpoint: SocketAddr,
+    group: Group,
     mut stopped: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     const MAX_STREAMS: usize = 64;
@@ -236,12 +245,15 @@ async fn serve(
                     other => other?,
                 };
                 if peer.ip().is_loopback() {
-                    streams.spawn(forward_inbound(tcp, inbound.as_ref().unwrap().1.clone()));
+                    streams.spawn(forward_inbound(tcp, inbound.as_ref().unwrap().1.clone(), group));
                 }
             }
             pair = async { outbound.as_ref().unwrap().accept().await },
                 if outbound.is_some() && streams.len() < MAX_STREAMS => {
                 let (local, _) = pair?;
+                if !group.owns_peer(&local) {
+                    continue;
+                }
                 streams.spawn(async move {
                     let tcp = TcpStream::connect(endpoint).await?;
                     forward(tcp, local).await
@@ -251,7 +263,7 @@ async fn serve(
     }
 }
 
-async fn forward_inbound(tcp: TcpStream, path: PathBuf) -> io::Result<()> {
+async fn forward_inbound(tcp: TcpStream, path: PathBuf, group: Group) -> io::Result<()> {
     // Abort unfinished accepted connections at teardown so an immediate
     // rerun can still use an exclusive bind on Darwin.
     socket2::SockRef::from(&tcp).set_linger(Some(std::time::Duration::ZERO))?;
@@ -266,7 +278,8 @@ async fn forward_inbound(tcp: TcpStream, path: PathBuf) -> io::Result<()> {
         Ok(_) => {}
     }
     match UnixStream::connect(path).await {
-        Ok(local) => forward(tcp, local).await,
+        Ok(local) if group.owns_peer(&local) => forward(tcp, local).await,
+        Ok(_) => Ok(()),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(()),
         Err(e) if peer_disconnected(&e) => Ok(()),
         Err(e) => Err(e),
@@ -296,11 +309,18 @@ fn peer_disconnected(error: &io::Error) -> bool {
 // Dropping the current-thread runtime closes every pending connection. Join
 // even on launch failure so nothing outlives the command or its private paths.
 pub(super) struct Relay {
+    owner: Option<oneshot::Sender<Group>>,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
 impl Relay {
+    pub(super) fn attach(&mut self, group: Group) {
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.send(group);
+        }
+    }
+
     pub(super) fn finished(&self) -> bool {
         self.worker
             .as_ref()
@@ -308,6 +328,7 @@ impl Relay {
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
+        self.owner.take();
         self.stop.take();
         if let Some(worker) = self.worker.take() {
             join(worker)?;
@@ -382,6 +403,7 @@ mod tests {
     async fn early_probe_does_not_stop_listener() -> io::Result<()> {
         let paths = paths();
         let mut relay = paths.start()?;
+        relay.attach(Group(unsafe { libc::getpgrp() }));
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut probe = TcpStream::connect(paths.endpoint).await?;
             assert!(matches!(
@@ -403,6 +425,7 @@ mod tests {
         let paths = paths();
         std::fs::write(paths.listen.as_ref().unwrap(), b"not a socket")?;
         let mut relay = paths.start()?;
+        relay.attach(Group(unsafe { libc::getpgrp() }));
         let _client = TcpStream::connect(paths.endpoint).await?;
         tokio::time::timeout(Duration::from_secs(3), async {
             while !relay.finished() {
@@ -421,6 +444,7 @@ mod tests {
     async fn client_reset_during_response_does_not_stop_listener() -> io::Result<()> {
         let paths = paths();
         let mut relay = paths.start()?;
+        relay.attach(Group(unsafe { libc::getpgrp() }));
         tokio::time::timeout(Duration::from_secs(3), async {
             let server = UnixListener::bind(paths.listen.as_ref().unwrap())?;
             let mut client = TcpStream::connect(paths.endpoint).await?;
