@@ -12,6 +12,45 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Workspace commands in Documents (Issue #94)
+
+Tested on Apple Silicon macOS 27.2.1 (26B131) with Terminal.app as the
+responsible application. The [command tests](../tests/commands.rs) use
+the default workspace-write runtime and disposable projects. To repeat the
+protected-folder check from a terminal with access to Documents, run
+
+```sh
+cargo test --locked --test commands workspace_documents_with_ensurepip -- --ignored --exact --nocapture
+```
+
+The pre-existing file, working directory and direct parent checks passed.
+The full virtual environment check failed. Output below uses `~` for the
+home directory.
+
+```text
+["ls","-la"] exit 0
+total 8
+drwxr-xr-x@   3 501  20    96 Dec 22 09:26 .
+drwx------@ 149 501  20  4768 Dec 22 09:26 ..
+-rw-r--r--@   1 501  20     3 Dec 22 09:26 a.txt
+
+["pwd"] exit 0
+~/Documents/cognix-probe-qXSQ57
+
+["cat","a.txt"] exit 0
+hi
+
+["python3","-m","venv",".venv"] exit 1
+Error: Command '['~/Documents/cognix-probe-qXSQ57/.venv/bin/python3', '-Im', 'ensurepip', '--upgrade', '--default-pip']' returned non-zero exit status 1.
+```
+
+`python3 -m venv --without-pip .venv` exited 0 in Documents. The full
+command also failed outside Documents. Running the pip bootstrap separately
+in a temporary project with Apple Python 3.9.6 and Homebrew Python 3.15.3
+exposed the same error in both cases, `[Errno 1] Operation not permitted:
+'/etc/apache2/mime.types'`. The workspace profile permits metadata lookup
+but excludes the file's contents. The read policy remains unchanged.
+
 ## Session local development (Issue #82)
 
 Tested source tree `32271f2e0c52` and test tree `e9f42a861813` on Apple
