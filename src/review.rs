@@ -78,9 +78,20 @@ fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
                 return false;
             }
         }
+        // A quota on throughput can be retried. Only qualify "quota" in
+        // this clause, so a separate usage or spend limit still wins.
+        let rate_quota = [
+            "per second",
+            "per minute",
+            "per hour",
+            "request rate",
+            "token rate",
+        ]
+        .iter()
+        .any(|rate| part.contains(rate));
         if no_credits
             || (short_error && part.starts_with("usage limit "))
-            || part.contains("insufficient quota")
+            || (!rate_quota && part.contains("insufficient quota"))
             || part.contains("insufficient credits")
             || part.contains("usage exhausted")
         {
@@ -89,11 +100,22 @@ fn allowance_exhausted(diagnostic: &str, short_error: bool) -> bool {
         // Match "quota reached" and "reached your monthly usage quota",
         // keeping the verb tied to the allowance rather than a nearby rate limit.
         limits.into_iter().chain(["quota", "credits"]).any(|noun| {
+            if noun == "quota" && rate_quota {
+                return false;
+            }
             part.match_indices(noun).any(|(index, _)| {
                 let before = part[..index].split_whitespace().rev().find(|word| {
                     !matches!(
                         *word,
-                        "your" | "the" | "current" | "daily" | "weekly" | "monthly" | "usage"
+                        "your"
+                            | "the"
+                            | "current"
+                            | "session"
+                            | "account"
+                            | "daily"
+                            | "weekly"
+                            | "monthly"
+                            | "usage"
                     )
                 });
                 let after = part[index + noun.len()..]

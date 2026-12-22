@@ -440,25 +440,31 @@ fn reviewer_error_then_allow(status: u16, body: String) -> Server {
 
 #[tokio::test]
 async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
-    let root = tempfile::tempdir().unwrap();
-    let server = reviewer_error_then_allow(
-        429,
+    for body in [
         "Too many requests. Rate limit exceeded. Check your usage limit settings.".into(),
-    );
-    let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
-    setup_review(&mut agent, &server, Duration::from_secs(3));
-    let report = agent.run("Create new").await;
-    let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0], requests[1]);
-    assert_eq!(
-        report["events"][0]["result"]["automatic_review"]["decision"],
-        "allow"
-    );
-    assert_eq!(
-        fs::read_to_string(root.path().join("new")).unwrap(),
-        "content"
-    );
+        json!({"error":{
+            "code":"rate_limit_exceeded",
+            "message":"Quota exceeded for requests per minute. Retry in 1s."
+        }})
+        .to_string(),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let server = reviewer_error_then_allow(429, body);
+        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+        setup_review(&mut agent, &server, Duration::from_secs(3));
+        let report = agent.run("Create new").await;
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(
+            report["events"][0]["result"]["automatic_review"]["decision"],
+            "allow"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("new")).unwrap(),
+            "content"
+        );
+    }
 }
 
 #[tokio::test]
@@ -574,6 +580,16 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
         (429, json!({"code":"usage_quota_reached"}).to_string()),
         (429, "You have reached your monthly usage quota.".into()),
         (429, "You have reached your weekly usage limit.".into()),
+        (429, "You have reached your session usage limit.".into()),
+        (429, "You have reached your account spend limit.".into()),
+        (
+            429,
+            json!({"error":{
+                "code":"usage_quota_reached",
+                "message":"Quota exceeded for requests per minute."
+            }})
+            .to_string(),
+        ),
         (429, "You have hit your usage limit.".into()),
         (429, "You have no credits remaining.".into()),
         (429, usage.to_string()),
