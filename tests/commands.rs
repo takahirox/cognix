@@ -446,26 +446,23 @@ fn full_access_requires_opt_in_and_uses_the_project_executable() {
 #[test]
 fn workspace_reads_project_and_creates_virtual_environment() {
     let project = tempfile::tempdir().unwrap();
-    check_workspace_project(
-        project.path(),
-        json!(["python3", "-m", "venv", "--without-pip", ".venv"]),
-    );
+    check_workspace_project(project.path());
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires a TCC-protected Documents directory and terminal access"]
-fn workspace_documents_with_ensurepip() {
+fn workspace_reads_documents_and_creates_virtual_environment() {
     let documents = Path::new(&std::env::var_os("HOME").unwrap()).join("Documents");
     let project = tempfile::Builder::new()
         .prefix("cognix-probe-")
         .tempdir_in(documents)
         .unwrap();
-    check_workspace_project(project.path(), json!(["python3", "-m", "venv", ".venv"]));
+    check_workspace_project(project.path());
 }
 
 #[cfg(target_os = "macos")]
-fn check_workspace_project(project: &Path, venv: Value) {
+fn check_workspace_project(project: &Path) {
     let root = project.canonicalize().unwrap();
     fs::write(root.join("a.txt"), "hi\n").unwrap();
     let run = |argv: Value| {
@@ -486,7 +483,7 @@ fn check_workspace_project(project: &Path, venv: Value) {
         run(json!([common::FRAMEWORK_PYTHON, "-c", probe])),
         format!("{} True {}\n", std::process::id(), root.display())
     );
-    run(venv);
+    run(json!(["python3", "-m", "venv", "--without-pip", ".venv"]));
     assert!(root.join(".venv/pyvenv.cfg").is_file());
     assert!(root.join(".venv/bin/python").is_file());
 }

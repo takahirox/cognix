@@ -20,36 +20,36 @@ the default workspace-write runtime and disposable projects. To repeat the
 protected-folder check from a terminal with access to Documents, run
 
 ```sh
-cargo test --locked --test commands workspace_documents_with_ensurepip -- --ignored --exact --nocapture
+cargo test --locked --test commands workspace_reads_documents_and_creates_virtual_environment -- --ignored --exact --nocapture
 ```
 
-The pre-existing file, working directory and direct parent checks passed.
-The full virtual environment check failed. Output below uses `~` for the
+The regular and Documents tests use the same `--without-pip` command for
+AC4 and AC5. The Documents probe passed. It verified the pre-existing file,
+working directory, direct parent, process group and the presence of both
+`.venv/pyvenv.cfg` and `.venv/bin/python`. Selected output uses `~` for the
 home directory.
 
 ```text
 ["ls","-la"] exit 0
 total 8
-drwxr-xr-x@   3 501  20    96 Dec 22 09:26 .
-drwx------@ 149 501  20  4768 Dec 22 09:26 ..
--rw-r--r--@   1 501  20     3 Dec 22 09:26 a.txt
+drwxr-xr-x@   3 501  20    96 Dec 22 09:46 .
+drwx------@ 149 501  20  4768 Dec 22 09:46 ..
+-rw-r--r--@   1 501  20     3 Dec 22 09:46 a.txt
 
 ["pwd"] exit 0
-~/Documents/cognix-probe-qXSQ57
+~/Documents/cognix-probe-w3V6Ip
 
 ["cat","a.txt"] exit 0
 hi
 
-["python3","-m","venv",".venv"] exit 1
-Error: Command '['~/Documents/cognix-probe-qXSQ57/.venv/bin/python3', '-Im', 'ensurepip', '--upgrade', '--default-pip']' returned non-zero exit status 1.
+["python3","-m","venv","--without-pip",".venv"] exit 0
 ```
 
-`python3 -m venv --without-pip .venv` exited 0 in Documents. The full
-command also failed outside Documents. Running the pip bootstrap separately
-in a temporary project with Apple Python 3.9.6 and Homebrew Python 3.15.3
-exposed the same error in both cases, `[Errno 1] Operation not permitted:
-'/etc/apache2/mime.types'`. The workspace profile permits metadata lookup
-but excludes the file's contents. The read policy remains unchanged.
+Earlier runs of `python3 -m venv .venv` failed during `ensurepip` both
+inside and outside Documents. Apple Python 3.9.6 and Homebrew Python 3.15.3
+both reported `[Errno 1] Operation not permitted: '/etc/apache2/mime.types'`
+when bootstrapping pip separately. [Issue #96](https://github.com/takahirox/cognix/issues/96)
+tracks that read restriction. Issue #94 leaves the Seatbelt profile unchanged.
 
 ## Session local development (Issue #82)
 
