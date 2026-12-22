@@ -146,6 +146,20 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(operation["after"], final_text);
 }
 
+fn assert_marker_rejected(result: &Value) {
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["reason"], "invalid_arguments");
+    assert_eq!(result["executed"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
+    );
+    assert_eq!(result["changes"][0]["committed_substeps"], json!([]));
+    assert!(result["changes"][0]["after_sha256"].is_null());
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment() {
@@ -210,17 +224,7 @@ async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment()
         let report = agent.run("Rewrite page.ts").await;
         assert_eq!(report["status"], "final_answer", "{}", report["error"]);
         assert_eq!(report["checks"][0]["result"]["output"], original);
-        let blocked = &report["events"][2]["result"];
-        assert_eq!(blocked["reason"], "invalid_arguments", "{blocked}");
-        assert_eq!(blocked["executed"], false);
-        assert!(
-            blocked["error"]
-                .as_str()
-                .unwrap()
-                .contains("read_patch_source")
-        );
-        assert_eq!(blocked["changes"][0]["committed_substeps"], json!([]));
-        assert!(blocked["changes"][0]["after_sha256"].is_null());
+        assert_marker_rejected(&report["events"][2]["result"]);
         assert!(reviewer.requests.lock().unwrap().is_empty());
         assert_eq!(report["modified_files"], json!([]));
         assert!(!root.path().join("copy.ts").exists());
@@ -229,6 +233,40 @@ async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment()
             original.as_bytes()
         );
     }
+}
+
+#[tokio::test]
+async fn source_read_cannot_be_reused_as_a_legacy_excerpt_in_another_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = "page.ts";
+    let original = format!("const page = `\n{}\n`;\n", "あいう".repeat(180));
+    fs::write(root.path().join(path), &original).unwrap();
+    let chars: Vec<_> = original.chars().collect();
+    let head: String = chars[..192].iter().collect();
+    let tail: String = chars[chars.len() - 192..].iter().collect();
+    let excerpt = format!("{head}\n[... omitted ...]\n{tail}");
+    let reviewer = Server::new(|_, _| response(ALLOW));
+    let mut agent = task(
+        root.path(),
+        vec![
+            propose(vec![call("read_patch_source", json!({"path":path}))]),
+            propose(vec![call(
+                "apply_patch",
+                json!({"version":2,"changes":[{"op":"add","path":"copy.ts","content":excerpt}]}),
+            )]),
+        ],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Copy page.ts").await;
+    assert_eq!(report["events"][0]["result"]["content"], original);
+    assert_marker_rejected(&report["events"][1]["result"]);
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+    assert_eq!(report["modified_files"], json!([]));
+    assert!(!root.path().join("copy.ts").exists());
+    assert_eq!(
+        fs::read(root.path().join(path)).unwrap(),
+        original.as_bytes()
+    );
 }
 
 const MARKER: &str = "[patch text omitted from history]";
@@ -268,6 +306,16 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
             "ready.js",
             "function ready() {}\n/[/*]/.test(name);\nconst count = 42;\n",
         ),
+        (
+            "typed.ts",
+            "function ready(): void {}\n/[/*]/.test(name);\nconst count = 42;\n",
+        ),
+        (
+            "class.js",
+            "class Ready {}\n/[/*]/.test(name);\nconst count = 42;\n",
+        ),
+        ("title.css", "h1 { color: #fff; width: 42px; }\n"),
+        ("count.sh", "echo \"$((1 + (42)))\"\n"),
         ("counts.cpp", "int counts[] = {1'000, 42, 2'000};\n"),
         (
             "block.js",
@@ -291,17 +339,7 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("loop.rs", "'outer: loop { let n = 42; break 'outer; }\n"),
     ] {
         let (rejected, bytes, reviews) = attempt_marker_update(path, original, "42").await;
-        assert_eq!(rejected["status"], "failed", "{path}: {rejected}");
-        assert_eq!(rejected["reason"], "invalid_arguments");
-        assert_eq!(rejected["executed"], false);
-        assert_eq!(rejected["changes"][0]["committed_substeps"], json!([]));
-        assert!(rejected["changes"][0]["after_sha256"].is_null());
-        assert!(
-            rejected["error"]
-                .as_str()
-                .unwrap()
-                .contains("read_patch_source")
-        );
+        assert_marker_rejected(&rejected);
         assert_eq!(reviews, 0);
         assert_eq!(bytes, original.as_bytes());
     }
@@ -311,6 +349,9 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
         ("help.h", "#define HELP \"old\"\n"),
+        ("help.css", "h1::after { color: #fff; content: 'old'; }\n"),
+        ("help.sh", "echo \"$((1 + 2)) example: old\"\n"),
+        ("literal.sh", "echo '$((old))'\n"),
         ("count.cpp", "#define COUNT 42 // avoid old\n"),
         (
             "example.go",

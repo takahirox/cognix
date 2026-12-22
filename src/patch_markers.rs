@@ -6,6 +6,8 @@ use std::ops::Range;
 pub(super) enum Syntax {
     HashComments,
     Globs,
+    Shell,
+    Css,
     Python,
     JavaScript { jsx: bool },
     Cxx,
@@ -23,10 +25,9 @@ impl Syntax {
         }
         match name.rsplit_once('.').map(|(_, ext)| ext) {
             Some("mk" | "mak") => Self::HashComments,
-            Some(
-                "sh" | "bash" | "zsh" | "ksh" | "fish" | "gitignore" | "dockerignore" | "npmignore"
-                | "ignore",
-            ) => Self::Globs,
+            Some("sh" | "bash" | "zsh" | "ksh") => Self::Shell,
+            Some("fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore") => Self::Globs,
+            Some("css") => Self::Css,
             Some("py" | "pyi" | "pyw") => Self::Python,
             Some("js" | "jsx" | "mjs" | "cjs" | "tsx") => Self::JavaScript { jsx: true },
             Some("ts" | "mts" | "cts") => Self::JavaScript { jsx: false },
@@ -47,11 +48,11 @@ impl Syntax {
         let mut interpolations = Vec::<(Literal, usize)>::new();
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
-        let mut scan_blocks = true;
-        let slash_comments = matches!(
+        let slash_line_comments = matches!(
             self,
             Self::JavaScript { .. } | Self::Rust | Self::Cxx | Self::Go | Self::Common
         );
+        let mut scan_blocks = slash_line_comments || self == Self::Css;
         std::iter::from_fn(move || {
             while let Some(ch) = rest.chars().next() {
                 let start = text.len() - rest.len();
@@ -69,7 +70,7 @@ impl Syntax {
                     }
                 }
                 // Comments and whitespace leave the preceding JS token in effect.
-                if slash_comments && ch == '/' && !matches!(js.position, JsPosition::JsxText) {
+                if ch == '/' && !matches!(js.position, JsPosition::JsxText) {
                     if scan_blocks && rest.starts_with('*') {
                         match after_block_comment(&rest[1..], self == Self::Rust) {
                             Some(tail) => rest = tail,
@@ -80,7 +81,7 @@ impl Syntax {
                         }
                         continue;
                     }
-                    if rest.starts_with('/') {
+                    if slash_line_comments && rest.starts_with('/') {
                         rest = after_line(rest);
                         continue;
                     }
@@ -92,13 +93,18 @@ impl Syntax {
                     }
                 }
                 if let Some((_, depth)) = interpolations.last_mut() {
+                    let (open, close) = if self == Self::Shell {
+                        ('(', ')')
+                    } else {
+                        ('{', '}')
+                    };
                     match ch {
-                        '{' => *depth += 1,
-                        '}' if *depth == 1 => {
+                        c if c == open => *depth += 1,
+                        c if c == close && *depth == 1 => {
                             let (literal, _) = interpolations.pop().unwrap();
                             rest = literal.scan(rest, &mut interpolations);
                         }
-                        '}' => *depth -= 1,
+                        c if c == close => *depth -= 1,
                         '(' | '[' if self == Self::Python => *depth += 1,
                         ')' | ']' if self == Self::Python && *depth > 1 => *depth -= 1,
                         // Only a top-level colon starts a format specifier.
@@ -164,7 +170,7 @@ impl Syntax {
                         rest = after_line(rest)
                     }
                     '#' if matches!(self, Self::HashComments | Self::Python)
-                        || (matches!(self, Self::Common | Self::Globs)
+                        || (matches!(self, Self::Common | Self::Globs | Self::Shell)
                             && (start == 0 || text[..start].ends_with(char::is_whitespace))) =>
                     {
                         rest = after_line(rest);
@@ -200,7 +206,7 @@ enum JsPosition {
     AfterControl,
     AfterExport,
     AfterAsync,
-    FunctionDeclaration,
+    DeclarationHeader,
     JsxTag,
     JsxText,
 }
@@ -275,6 +281,13 @@ impl JsContext {
         if matches!(self.position, JsxTag | JsxText) {
             return self.consume_jsx(ch, token);
         }
+        // Class headers and TypeScript return types precede a statement
+        // block. Keep that context through names, type arguments and calls
+        // such as `extends mixin(Base)`, without skipping quotes or markers.
+        if matches!(self.position, DeclarationHeader) && !matches!(ch, '{' | '}' | ';' | '(' | ')')
+        {
+            return None;
+        }
         if js_word(ch) {
             let tail = token.trim_start_matches(js_word);
             self.position = match &token[..token.len() - tail.len()] {
@@ -284,10 +297,11 @@ impl JsContext {
                 "export" if matches!(self.position, Statement) => AfterExport,
                 "default" if matches!(self.position, AfterExport) => AfterExport,
                 "async" if matches!(self.position, Statement | AfterExport) => AfterAsync,
-                "function" if matches!(self.position, Statement | AfterExport | AfterAsync) => {
-                    FunctionDeclaration
+                "class" | "function"
+                    if matches!(self.position, Statement | AfterExport | AfterAsync) =>
+                {
+                    DeclarationHeader
                 }
-                _ if matches!(self.position, FunctionDeclaration) => AfterControl,
                 "if" | "while" | "for" | "with" | "catch" | "switch" => AfterControl,
                 "else" | "do" | "try" | "finally" => Statement,
                 "return" | "throw" | "case" | "typeof" | "void" | "delete" | "yield" | "await"
@@ -307,18 +321,15 @@ impl JsContext {
             // Prefix and postfix operators preserve the operand position.
             '+' | '-' if token[1..].starts_with(ch) => return Some(&token[2..]),
             '!' => return Some(&token[1..]),
-            '*' if matches!(self.position, FunctionDeclaration) => FunctionDeclaration,
             '(' => {
-                self.resume.push(
-                    if matches!(self.position, AfterControl | FunctionDeclaration) {
-                        Statement
-                    } else {
-                        AfterValue
-                    },
-                );
+                self.resume.push(match self.position {
+                    AfterControl => Statement,
+                    DeclarationHeader => DeclarationHeader,
+                    _ => AfterValue,
+                });
                 ExpectOperand
             }
-            '{' if matches!(self.position, Statement | AfterControl) => {
+            '{' if matches!(self.position, Statement | AfterControl | DeclarationHeader) => {
                 self.resume.push(Statement);
                 Statement
             }
@@ -400,7 +411,7 @@ fn after_raw_string(after_r: &str) -> Option<&str> {
 struct Literal<'a> {
     delimiter: &'a str,
     multiline: bool,
-    template: bool,
+    expansion: Option<&'static str>,
     formatted: bool,
 }
 
@@ -408,7 +419,11 @@ impl<'a> Literal<'a> {
     fn open(syntax: Syntax, before: &str, token: &'a str) -> Self {
         let python = syntax == Syntax::Python && !token.starts_with('`');
         let triple = python && (token.starts_with("\"\"\"") || token.starts_with("'''"));
-        let template = matches!(syntax, Syntax::JavaScript { .. }) && token.starts_with('`');
+        let expansion = match syntax {
+            Syntax::JavaScript { .. } if token.starts_with('`') => Some("{"),
+            Syntax::Shell if token.starts_with('"') => Some("(("),
+            _ => None,
+        };
         let formatted = python && {
             let prefix = before
                 .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
@@ -420,13 +435,15 @@ impl<'a> Literal<'a> {
         };
         Self {
             delimiter: &token[..if triple { 3 } else { 1 }],
-            multiline: triple || template || (syntax == Syntax::Rust && token.starts_with('"')),
-            template,
+            multiline: triple
+                || expansion.is_some()
+                || (syntax == Syntax::Rust && token.starts_with('"')),
+            expansion,
             formatted,
         }
     }
 
-    // Return the opening brace to the code scanner. Each nested expression
+    // Return the opening delimiter to the code scanner. Each nested expression
     // keeps its own nesting depth and literal to resume without recursion.
     fn scan(self, text: &'a str, stack: &mut Vec<(Self, usize)>) -> &'a str {
         let mut chars = text.char_indices();
@@ -437,7 +454,10 @@ impl<'a> Literal<'a> {
             }
             match ch {
                 '\r' | '\n' if !self.multiline => break,
-                '$' if self.template && chars.as_str().starts_with('{') => {
+                '$' if self
+                    .expansion
+                    .is_some_and(|s| chars.as_str().starts_with(s)) =>
+                {
                     stack.push((self, 0));
                     return chars.as_str();
                 }
