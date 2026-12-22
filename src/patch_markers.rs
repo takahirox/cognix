@@ -20,7 +20,7 @@ pub(super) enum Syntax {
 }
 
 impl Syntax {
-    pub(super) fn for_path(path: &str) -> Self {
+    pub(super) fn for_source(path: &str, text: &str) -> Self {
         let name = path.rsplit('/').next().unwrap().to_ascii_lowercase();
         if matches!(name.as_str(), "makefile" | "gnumakefile") || name.starts_with("makefile.") {
             return Self::HashComments;
@@ -42,8 +42,32 @@ impl Syntax {
             Some("go") => Self::Go,
             Some("rs") => Self::Rust,
             Some("md" | "markdown") => Self::Markdown,
+            None => Self::from_shebang(text).unwrap_or(Self::Common),
             _ => Self::Common,
         }
+    }
+
+    fn from_shebang(text: &str) -> Option<Self> {
+        let mut words = text
+            .strip_prefix("#!")?
+            .lines()
+            .next()?
+            .split_ascii_whitespace();
+        let mut interpreter = words.next()?.rsplit('/').next()?;
+        if interpreter == "env" {
+            interpreter = words
+                .find(|word| !word.starts_with('-') && !word.contains('='))?
+                .rsplit('/')
+                .next()?;
+        }
+        if matches!(interpreter, "sh" | "bash" | "dash" | "ksh" | "zsh") {
+            return Some(Self::Shell);
+        }
+        let version = interpreter.strip_prefix("python")?;
+        version
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.')
+            .then_some(Self::Python)
     }
 
     // Keep byte offsets so the caller can check provenance across edits.
@@ -100,7 +124,7 @@ impl Syntax {
                     }
                 }
                 // Comments and whitespace leave the preceding JS token in effect.
-                if ch == '/' && !matches!(js.position, JsPosition::JsxText) {
+                if ch == '/' && !matches!(js.position, JsPosition::JsxText { .. }) {
                     // In unknown formats, a path like src/*.ts must not pair
                     // with the */ in a later glob such as dist/*/index.ts.
                     if scan_blocks
@@ -334,8 +358,12 @@ enum JsPosition {
     ModuleClause,
     DeclarationHeader,
     FunctionExpressionHeader,
-    JsxTag,
-    JsxText,
+    JsxTag {
+        code: bool,
+    },
+    JsxText {
+        code: bool,
+    },
 }
 
 impl JsContext {
@@ -357,7 +385,7 @@ impl JsContext {
     fn consume_jsx<'a>(&mut self, ch: char, token: &'a str) -> Option<&'a str> {
         use JsPosition::*;
         let close = match self.position {
-            JsxText => token.strip_prefix("</").and_then(|tag| {
+            JsxText { .. } => token.strip_prefix("</").and_then(|tag| {
                 tag.trim_start_matches(|c| js_word(c) || matches!(c, '-' | '.' | ':'))
                     .trim_start()
                     .strip_prefix('>')
@@ -369,15 +397,21 @@ impl JsContext {
             return Some(tail);
         }
         match ch {
-            '>' => self.position = JsxText,
+            '>' => {
+                if let JsxTag { code } = self.position {
+                    self.position = JsxText { code };
+                }
+            }
             '{' => {
                 self.resume.push(self.position);
                 self.position = ExpectOperand;
                 // Template interpolations also track this brace.
                 return None;
             }
-            '[' => return None,
-            '"' | '\'' if matches!(self.position, JsxTag) => return None,
+            // Only literal children of <code> are explicit examples. Braced
+            // expressions and nested elements have their own context.
+            '[' if !matches!(self.position, JsxText { code: true }) => return None,
+            '"' | '\'' if matches!(self.position, JsxTag { .. }) => return None,
             _ => {}
         }
         Some(&token[ch.len_utf8()..])
@@ -405,9 +439,15 @@ impl JsContext {
                 self.position = Statement;
             }
         }
-        // A braced function body starts with a statement, but a function
-        // expression can be followed by division.
-        if ch == '{' && matches!(self.position, AfterArrow | FunctionExpressionHeader) {
+        // A method's parameter list ends in AfterValue. Like other function
+        // bodies, its block starts with a statement, so a nested function
+        // is a declaration. Keep division possible after the closing brace.
+        if ch == '{'
+            && matches!(
+                self.position,
+                AfterValue | AfterArrow | FunctionExpressionHeader
+            )
+        {
             self.resume.push(AfterValue);
             self.position = Statement;
             return None;
@@ -419,18 +459,21 @@ impl JsContext {
             && ch == '<'
             && matches!(
                 self.position,
-                Statement | ExpectOperand | AfterDefault | JsxText | JsxTag
+                Statement | ExpectOperand | AfterDefault | JsxText { .. } | JsxTag { .. }
             )
             && Self::opens_jsx(&token[1..])
         {
             self.resume.push(match self.position {
-                JsxTag | JsxText => self.position,
+                JsxTag { .. } | JsxText { .. } => self.position,
                 _ => AfterValue,
             });
-            self.position = JsxTag;
+            let code = token
+                .strip_prefix("<code")
+                .is_some_and(|tail| tail.starts_with('>') || tail.starts_with(char::is_whitespace));
+            self.position = JsxTag { code };
             return Some(&token[1..]);
         }
-        if matches!(self.position, JsxTag | JsxText) {
+        if matches!(self.position, JsxTag { .. } | JsxText { .. }) {
             return self.consume_jsx(ch, token);
         }
         // Static imports and re-exports end at their module string. Dynamic
@@ -483,6 +526,10 @@ impl JsContext {
                 }
                 "type" if matches!(self.position, AfterExport) => AfterExport,
                 "interface" if declaration => DeclarationHeader,
+                // An enum may also follow modifiers such as `export const`.
+                "enum" if declaration || tail.trim_start().starts_with(js_word) => {
+                    DeclarationHeader
+                }
                 "default" if matches!(self.position, AfterExport) => AfterDefault,
                 "async" if declaration => AfterAsync,
                 "class" | "function" if declaration || matches!(self.position, AfterAsync) => {

@@ -70,11 +70,14 @@ even inside expressions. The parser checks the full `content` of adds and
 replacements. For updates the planner checks the assembled result, so it catches
 markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
-common delimiters. Python floor division, globs in Makefiles, shell scripts,
+common delimiters. For extensionless scripts it recognizes Python and shell
+shebangs such as `#!/usr/bin/env python3` and `#!/bin/sh`.
+Python floor division, globs in Makefiles, shell scripts,
 YAML and ignore files, and slashes inside JavaScript and TypeScript regex
-literals do not start comments. This includes regexes after a re-export or
-TypeScript type alias without a trailing semicolon and after a declaration
-inside a function expression or arrow function. The scanner also checks
+literals do not start comments. This includes regexes after a re-export,
+TypeScript type alias or enum without a trailing semicolon and after a
+declaration inside a function expression, arrow function or class method.
+The scanner also checks
 unquoted URLs in YAML and `.env` values after the `://` delimiter. In YAML,
 apostrophes in plain text such as `It's ready` leave the text visible.
 CSS color values such as `#fff` leave
@@ -84,7 +87,9 @@ The scanner recognizes shell comments immediately after separators such as
 delimiter, markers remain visible and quotes in the body cannot hide later
 commands. The scanner checks shell arithmetic expansions inside double quotes and
 expressions in Python f-strings, JavaScript and TypeScript template literals
-and JSX, including after a closing tag. Rust labels and lifetimes leave code
+and JSX, including after a closing tag. JSX can show literal examples inside
+`<code>` elements. Braced expressions in their attributes and children still
+undergo the check. Rust labels and lifetimes leave code
 visible to the scanner. Examples can appear in triple-quoted Python strings,
 Go raw strings, multiline Rust strings and nested Rust comments. Markdown
 examples can use matching runs of backticks on one line or closed code
