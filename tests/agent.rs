@@ -1125,6 +1125,31 @@ async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_an_insertion_after_renaming_the_preceding_statement() {
+    let insertion = ("run();", "audit();\nrun();");
+    for approved in [true, false] {
+        check_checkpoint_replays_after(
+            approved,
+            "init();\nrun();",
+            insertion,
+            Some(("init()", "start()")),
+            &[insertion],
+            ("run();", "check();\nrun();"),
+        )
+        .await;
+    }
+    // Renaming the preceding call to the same name adds no statement.
+    check_checkpoint_replays(
+        false,
+        "init();\nrun();",
+        insertion,
+        &[],
+        ("init()", "audit()"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn recovery_tracks_a_modifier_after_renaming_its_statement() {
     for (approved, indent) in [(true, ""), (false, ""), (true, "  ")] {
         let modifier = if approved { "await " } else { "" };

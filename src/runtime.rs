@@ -1422,6 +1422,22 @@ impl Runtime {
         (allowed, audit)
     }
 
+    // A destination review can exhaust the allowance while the command
+    // is still running. Stop its children without canceling the session.
+    fn stop_on_review_limit(
+        &self,
+        cancel: &Cancellation,
+        plan: &ActionPlan,
+        audit: &Value,
+    ) -> Option<Value> {
+        let reason = self.review_limit()?;
+        cancel.cancel();
+        Some(
+            json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
+            "status":"limit_reached","executed":false,"error":reason}),
+        )
+    }
+
     async fn serve_broker(
         &mut self,
         command: PreparedCommand,
@@ -1442,6 +1458,10 @@ impl Runtime {
                         &job.network_lifetime,
                     )
                     .await;
+                if let Some(event) = self.stop_on_review_limit(&job.cancel, &plan, &audit) {
+                    job.requests.push(event);
+                    break;
+                }
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
                 Self::serve_broker_get(&mut job, request, fetch, event, allowed);
@@ -1674,7 +1694,7 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
-        match action {
+        let mut result = match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
             }
@@ -1683,7 +1703,14 @@ impl Runtime {
                 self.serve_proxy(command, plan, args, history).await
             }
             _ => self.commit(action),
+        }?;
+        // The command's child cancellation reports "canceled". Preserve
+        // the actual cause so the agent keeps the session usable.
+        if let Some(reason) = self.review_limit() {
+            result["status"] = json!("limit_reached");
+            result["limit"] = json!(reason);
         }
+        Ok(result)
     }
 
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {

@@ -695,6 +695,22 @@ impl Replacement {
                 &change.insertion_at(at),
             );
         }
+        // Left alignment can borrow the end of the preceding name:
+        // inserting "audit();\n" after "init();\n" starts at "it".
+        // If a rename absorbs that position, restore the shared suffix
+        // and count complete units at the equivalent right boundary.
+        if change.range.start < self.range.start && change.range.end >= self.range.start {
+            let shared = &original[self.range.start..self.rightmost_insertion(original)];
+            let end = self.range.start + shared.trim_end_matches(Self::identifier_char).len();
+            if change.range.end < end {
+                let unit = self.insertion_at(end);
+                let restored = [&change.text, &original[change.range.end..end]].concat();
+                // A match at the start replaces the preceding name itself.
+                return Self::occurrences(&unit.text, &restored)
+                    .filter(|&offset| offset > 0)
+                    .count();
+            }
+        }
         // Left alignment can move a modifier's trailing space into the
         // indentation. A rename starts at the identifier itself.
         if !change.range.is_empty() && self.range.start < change.range.start {
