@@ -123,7 +123,27 @@ pub struct Ollama {
     usage: Usage,
     url: String,
     client: reqwest::Client,
-    timeout: Duration,
+    pub(crate) timeout: Duration,
+}
+
+pub(crate) enum RequestError {
+    Network(reqwest::Error),
+    Read(StatusCode, reqwest::Error),
+    Oversized,
+}
+
+impl From<RequestError> for Error {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Oversized => Error::Provider("Ollama response exceeds 1 MiB".into()),
+            RequestError::Network(e) | RequestError::Read(_, e) if e.is_timeout() => Error::Provider(
+                "Ollama request timed out; increase --model-timeout or select a smaller local model".into(),
+            ),
+            RequestError::Network(e) | RequestError::Read(_, e) => Error::Provider(format!(
+                "Ollama request failed (start 'ollama serve'; check local model/timeout): {e}"
+            )),
+        }
+    }
 }
 
 /// A verified local tag and the model reference to send to `/api/pull`.
@@ -332,6 +352,34 @@ impl Ollama {
         checked_response(status, value)
     }
 
+    // Keep status and transport errors intact for the reviewer's retry policy.
+    // Callers own the cancellation and deadline around the entire operation.
+    pub(crate) async fn request_bytes(
+        &self,
+        path: &str,
+        data: Option<&Value>,
+    ) -> Result<(StatusCode, Vec<u8>), RequestError> {
+        let url = format!("{}{path}", self.url);
+        let request = match data {
+            Some(v) => self.client.post(url).json(v),
+            None => self.client.get(url),
+        };
+        let mut response = request.send().await.map_err(RequestError::Network)?;
+        let status = response.status();
+        let mut raw = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| RequestError::Read(status, e))?
+        {
+            if raw.len() + chunk.len() > 1024 * 1024 {
+                return Err(RequestError::Oversized);
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        Ok((status, raw))
+    }
+
     async fn request_json(
         &self,
         path: &str,
@@ -342,7 +390,6 @@ impl Ollama {
             return Err(Error::Canceled);
         }
         let future = async {
-            let url = format!("{}{path}", self.url);
             let nested_patch = data
                 .as_ref()
                 .and_then(|d| d["tools"].as_array())
@@ -351,27 +398,7 @@ impl Ollama {
                         tool["function"]["parameters"]["properties"]["changes"].is_object()
                     })
                 });
-            let request = match data {
-                Some(v) => self.client.post(url).json(&v),
-                None => self.client.get(url),
-            };
-            let network = |e: reqwest::Error| {
-                if e.is_timeout() {
-                    return Error::Provider("Ollama request timed out; increase --model-timeout or select a smaller local model".into());
-                }
-                Error::Provider(format!(
-                    "Ollama request failed (start 'ollama serve'; check local model/timeout): {e}"
-                ))
-            };
-            let mut response = request.send().await.map_err(network)?;
-            let status = response.status();
-            let mut raw = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(network)? {
-                if raw.len() + chunk.len() > 1024 * 1024 {
-                    return Err(Error::Provider("Ollama response exceeds 1 MiB".into()));
-                }
-                raw.extend_from_slice(&chunk);
-            }
+            let (status, raw) = self.request_bytes(path, data.as_ref()).await?;
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
             if nested_patch && value["message"]["tool_calls"].is_array() {

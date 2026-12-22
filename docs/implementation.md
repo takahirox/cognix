@@ -219,12 +219,26 @@ For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or
 denies the prepared action, or sends it to the same default-No confirmation
-used in manual mode. Review failures, timeouts and oversize contexts also use
-that prompt. When canceled, the request returns without prompting or committing.
+used in manual mode. When canceled, the request returns without prompting or committing.
 The review result includes a reason and a digest of the prepared action and
 policy. Manual confirmations recorded by the runtime travel separately from
 assistant claims and untrusted tool output.
 [Ollama structured chat output](https://github.com/ollama/ollama/blob/v0.34.4/docs/api.md#chat-request-structured-outputs)
+
+The [reviewer](../src/review.rs) retries the same evidence after 100 ms and
+200 ms for HTTP 408, 429, 5xx, temporary rate limits, overload and connection
+failures. Both delays and all attempts share one `--model-timeout` deadline.
+Command termination also interrupts a pending destination review. Exhausted
+usage or spend limits take precedence over a retryable HTTP status.
+Authentication errors, invalid requests and invalid verdicts end review immediately.
+
+A failed review blocks only the pending operation. Its event records
+`status: failed`, `executed: false`, an actionable error and
+`automatic_review.failure` without a decision. The proxy and private GET
+broker return HTTP 503 to HTTP clients. Concurrent requests waiting for the
+same destination share that failure. No grant or refusal is cached, so later
+requests can be reviewed again. Actual denials still enforce the existing
+task and session restrictions.
 
 `sandbox-exec` is a deprecated macOS facility. An unavailable or failed sandbox
 never triggers an unsandboxed retry. Explicit full access disables command
