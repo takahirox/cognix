@@ -266,7 +266,7 @@ session-wide choice.
 | Profile | Command permissions |
 | --- | --- |
 | `read-only` | Filesystem reads, scratch writes and no child processes. |
-| `workspace-write` | Filesystem reads, live project and scratch writes, and subprocess cleanup scoped to a dedicated macOS resource coalition. |
+| `workspace-write` | Filesystem reads, live project and scratch writes, and subprocess cleanup scoped to the command’s process group. |
 | Full access approval mode | Commands use ordinary OS access and the inherited environment without a Cognix sandbox or approval. |
 
 In the sandboxed profiles, the selected command starts from the project root,
@@ -288,12 +288,13 @@ command. Command results
 preserve exit/signal and bounded output. A project command can write directly
 without generating a patch-ledger entry.
 
-Workspace-write uses a temporary launchd job with a dedicated resource coalition.
-Cognix verifies the coalition before the sandboxed program starts. Children
-created by `posix_spawn` inherit both Seatbelt and coalition membership. Cleanup
-signals coalition members by process identity and checks the kernel task count
-until it reaches zero. Full-access commands use process-group cleanup and can
-detach. Cleanup provides no resource quotas.
+Workspace-write starts `sandbox-exec` directly to preserve the terminal's
+macOS privacy grants. Cognix creates a new session before applying Seatbelt,
+signals group members by process identity and verifies that the group
+drains. Descendants that use `posix_spawn` to change sessions or groups
+can outlive cleanup. They retain the sandbox but fail the
+[process group ownership checks](implementation.md#outbound-command-connections).
+Full-access commands can also detach. Cleanup provides no resource quotas.
 
 ### Destination-scoped network requests
 
@@ -360,7 +361,7 @@ No model argument, allowlist entry, failure or retry adds permission.
 Tests use ordinary `run_command` arguments. With the session grant,
 `local_http` supplies an optional path and expected text for a foreground
 server. Cognix verifies the first listener, records the actual endpoint
-and stops the job. The command deadline and cleanup cover descendants.
+and stops the command’s process group.
 Fixed GETs and the private GET broker stay isolated from direct access.
 The public destination proxy, `network_scope` and optional `tcp_relay`
 retain independent approval and reporting in `network_requests`.

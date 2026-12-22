@@ -12,6 +12,46 @@ performed by this implementation node. Review and integration remain downstream.
 The [Python validation record](validation-python.md) and its two raw JSON records
 are historical evidence only. They are not Rust test results.
 
+## Workspace commands in Documents (Issue #94)
+
+Tested on Apple Silicon macOS 27.2.1 (26B131) with Terminal.app as the
+responsible application. The [command tests](../tests/commands.rs) use
+the default workspace-write runtime and disposable projects. To repeat the
+protected-folder check from a terminal with access to Documents, run
+
+```sh
+cargo test --locked --test commands workspace_reads_documents_and_creates_virtual_environment -- --ignored --exact --nocapture
+```
+
+The regular and Documents tests use the same `--without-pip` command for
+AC4 and AC5. The Documents probe passed. It verified the pre-existing file,
+working directory, direct parent, process group and the presence of both
+`.venv/pyvenv.cfg` and `.venv/bin/python`. Selected output uses `~` for the
+home directory.
+
+```text
+["ls","-la"] exit 0
+total 8
+drwxr-xr-x@   3 501  20    96 Dec 22 09:46 .
+drwx------@ 149 501  20  4768 Dec 22 09:46 ..
+-rw-r--r--@   1 501  20     3 Dec 22 09:46 a.txt
+
+["pwd"] exit 0
+~/Documents/cognix-probe-w3V6Ip
+
+["cat","a.txt"] exit 0
+hi
+
+["python3","-m","venv","--without-pip",".venv"] exit 0
+```
+
+Earlier runs of `python3 -m venv .venv` failed during `ensurepip` both
+inside and outside Documents. Apple Python 3.9.6 and Homebrew Python 3.15.3
+both reported `[Errno 1] Operation not permitted: '/etc/apache2/mime.types'`
+when bootstrapping pip separately. Issue #94 left the Seatbelt profile
+unchanged. The [Issue #96 tests](#filesystem-reads-in-both-command-profiles-issue-96)
+below cover pip with the updated read policy.
+
 ## Session local development (Issue #82)
 
 Tested source tree `32271f2e0c52` and test tree `e9f42a861813` on Apple
@@ -53,8 +93,10 @@ The optional public API trial was not run. No post-merge checks are required.
 
 ## Filesystem reads in both command profiles (Issue #96)
 
-Tested on Apple Silicon macOS 27.2.1 with Rust 1.94.0. These results
-supersede the command read restrictions recorded for Issue #66 below.
+Retested with PR #95's workspace process handling from `b4cc676` on Apple
+Silicon macOS 27.2.1 with Rust 1.94.0 (source tree `f8c9c8653392`, test
+tree `958c4001910d`). These results supersede the command read restrictions
+recorded for Issue #66 below.
 
 - The [command tests](../tests/commands.rs) read a disposable file outside
   the project directly and through a symlink in both profiles. Workspace
@@ -69,6 +111,12 @@ supersede the command read restrictions recorded for Issue #66 below.
 - The [profile tests](../src/commands/runtime_read_tests.rs) confirmed
   that an existing hard link outside the project prevents launch and
   that an executable in an untrusted directory remains ineligible.
+
+The workspace tests also passed direct launch, process-group cleanup and
+proxy and relay ownership checks. On the first `cargo test --locked --all-targets`
+run, `early_probe_does_not_stop_listener` failed. It passed in isolation
+and on the full rerun (406 passed, 2 ignored). The ignored tests require
+a local Ollama model and terminal access to Documents, respectively.
 
 ## Homebrew runtime reads (Issue #66)
 

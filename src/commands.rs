@@ -515,10 +515,10 @@ impl PreparedCommand {
                 "Read-only project; no direct network; scratch writes only."
             }
             _ if self.local_dev.is_some() => {
-                "Writes to the live project and private scratch. No .git access. Children inherit the sandbox and direct local TCP permission and are stopped with the command."
+                "Writes to the live project and private scratch. No .git access. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) => {
-                "Writes to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox and are stopped with the command."
+                "Writes to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::FullAccess => {
                 "Full access to files, network and inherited environment."
@@ -948,7 +948,8 @@ fn sanitize_descriptors(buffer: &mut [libc::proc_fdinfo]) -> std::io::Result<()>
 }
 
 #[cfg(target_os = "macos")]
-fn command_exited(pid: i32) -> std::io::Result<bool> {
+// Some(true) means a successful exit, None means still running.
+fn command_exit(pid: i32) -> std::io::Result<Option<bool>> {
     // WNOWAIT leaves the leader's PID reserved until group cleanup completes.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let result = unsafe {
@@ -962,12 +963,35 @@ fn command_exited(pid: i32) -> std::io::Result<bool> {
     if result < 0 {
         let error = std::io::Error::last_os_error();
         return if error.kind() == std::io::ErrorKind::Interrupted {
-            Ok(false)
+            Ok(None)
         } else {
             Err(error)
         };
     }
-    Ok(unsafe { info.si_pid() } != 0)
+    Ok((info.si_pid != 0).then_some(info.si_code == libc::CLD_EXITED && info.si_status == 0))
+}
+
+#[derive(Clone, Copy)]
+struct Group(i32);
+
+impl Group {
+    #[cfg(target_os = "macos")]
+    fn contains(self, pid: i32) -> bool {
+        pid > 1 && unsafe { libc::getpgid(pid) } == self.0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn owns_peer(self, socket: &impl AsRawFd) -> bool {
+        unsafe extern "C" {
+            fn cognix_peer_pid(fd: i32) -> i32;
+        }
+        self.contains(unsafe { cognix_peer_pid(socket.as_raw_fd()) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn owns_peer(self, _: &impl AsRawFd) -> bool {
+        false
+    }
 }
 
 enum RunningCommand {
@@ -977,6 +1001,18 @@ enum RunningCommand {
 }
 
 impl RunningCommand {
+    fn spawn(command: Command, _prepared: &PreparedCommand) -> Result<(fs::File, Self), String> {
+        #[cfg(target_os = "macos")]
+        if _prepared.policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
+            && _prepared.fetch.is_none()
+        {
+            let (reader, job) = workspace::Job::spawn(command)?;
+            return Ok((reader, Self::Workspace(job)));
+        }
+        let (reader, child) = spawn_captured(command)?;
+        Ok((reader, Self::Local(child)))
+    }
+
     fn id(&self) -> i32 {
         match self {
             Self::Local(child) => child.id() as i32,
@@ -986,27 +1022,24 @@ impl RunningCommand {
     }
 
     fn exited(&mut self) -> std::io::Result<bool> {
-        match self {
-            Self::Local(child) => {
-                #[cfg(target_os = "macos")]
-                return command_exited(child.id() as i32);
-                #[cfg(not(target_os = "macos"))]
-                return child.try_wait().map(|status| status.is_some());
-            }
-            #[cfg(target_os = "macos")]
-            Self::Workspace(job) => job.exit_status().map(|status| status.is_some()),
+        #[cfg(target_os = "macos")]
+        return command_exit(self.id()).map(|status| status.is_some());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let Self::Local(child) = self;
+            child.try_wait().map(|status| status.is_some())
         }
     }
 }
 
-fn spawn_local(mut command: Command) -> Result<(fs::File, RunningCommand), String> {
+fn spawn_captured(mut command: Command) -> Result<(fs::File, Child), String> {
     // One pipe keeps stdout/stderr ordering and permits a single combined byte cap.
     let (reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
     command
         .stdout(writer.try_clone().map_err(|e| e.to_string())?)
         .stderr(writer);
     let child = spawn_isolated(command)?;
-    Ok((OwnedFd::from(reader).into(), RunningCommand::Local(child)))
+    Ok((OwnedFd::from(reader).into(), child))
 }
 
 fn spawn_isolated(mut command: Command) -> Result<Child, String> {
@@ -1186,7 +1219,7 @@ pub(crate) fn capture_response(
     Ok((result, None))
 }
 
-fn private_scratch(root: &Path) -> Result<(PathBuf, tempfile::TempDir, PathBuf), String> {
+fn private_scratch(root: &Path) -> Result<(tempfile::TempDir, PathBuf), String> {
     let scratch_parent = std::env::temp_dir()
         .canonicalize()
         .map_err(|e| e.to_string())?;
@@ -1198,7 +1231,7 @@ fn private_scratch(root: &Path) -> Result<(PathBuf, tempfile::TempDir, PathBuf),
         .tempdir_in(&scratch_parent)
         .map_err(|e| e.to_string())?;
     let scratch = temp.path().canonicalize().map_err(|e| e.to_string())?;
-    Ok((scratch_parent, temp, scratch))
+    Ok((temp, scratch))
 }
 
 fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), String> {
@@ -1227,7 +1260,7 @@ pub(crate) fn start_download(
     prepared: &PreparedCommand,
 ) -> Result<(Child, tempfile::TempDir), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved download")?;
-    let (_, temp, scratch) = private_scratch(&prepared.root)?;
+    let (temp, scratch) = private_scratch(&prepared.root)?;
     let mut command = Command::new(&prepared.invocation);
     sandbox_environment(&mut command, &scratch)?;
     command
@@ -1274,14 +1307,10 @@ fn capture(
     let direct: Option<String> = None;
     let mut temporary = None;
     let mut sandbox = None;
-    #[cfg(target_os = "macos")]
-    let mut workspace_scratch_parent = None;
     let mut command = Command::new(&prepared.invocation);
     command.current_dir(root).stdin(Stdio::null());
     if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
-        let (scratch_parent, temp, scratch) = private_scratch(root)?;
-        #[cfg(not(target_os = "macos"))]
-        let _ = scratch_parent;
+        let (temp, scratch) = private_scratch(root)?;
         if let Some(fetch) = &prepared.fetch {
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
@@ -1295,10 +1324,6 @@ fn capture(
                 command.stdin(reader);
             }
         } else {
-            #[cfg(target_os = "macos")]
-            if mode == SandboxMode::WorkspaceWrite {
-                workspace_scratch_parent = Some(scratch_parent);
-            }
             let validation = validate_project_reads(root, cancel, deadline);
             if cancel.is_canceled() {
                 return Ok((unexecuted("canceled"), Vec::new()));
@@ -1391,36 +1416,11 @@ fn capture(
             .env_remove("EXA_API_KEY")
             .args(&prepared.argv[1..]);
     }
-    #[cfg(target_os = "macos")]
-    let job = if let Some(scratch_parent) = workspace_scratch_parent {
-        match workspace::Job::prepare(&command, &scratch_parent, cancel, deadline).map_err(|e| {
-            format!("Cannot prepare workspace command containment; command not run: {e}")
-        })? {
-            Some(job) => Some(job),
-            None => {
-                return Ok((
-                    unexecuted(if cancel.is_canceled() {
-                        "canceled"
-                    } else {
-                        "limit_reached"
-                    }),
-                    Vec::new(),
-                ));
-            }
-        }
-    } else {
-        None
-    };
     let mut relay = paths
         .as_ref()
         .map(loopback::Paths::start)
         .transpose()
         .map_err(|e| format!("Cannot start approved loopback relay; command not run: {e}"))?;
-    #[cfg(target_os = "macos")]
-    if let Some(session) = &mut local_dev {
-        let (_, job) = job.as_ref().ok_or("Direct TCP requires a workspace job")?;
-        session.attach(job);
-    }
     // Refuse to launch if the submitted path no longer resolves to the approved executable.
     let executable_check = prepared.check_executable();
     if cancel.is_canceled() {
@@ -1430,28 +1430,29 @@ fn capture(
         return Ok((unexecuted("limit_reached"), Vec::new()));
     }
     executable_check?;
-    #[cfg(target_os = "macos")]
-    let (mut reader, mut child) = if let Some((reader, mut job)) = job {
-        job.start()
-            .map_err(|e| format!("Command launch failed: {e}"))?;
-        (reader, RunningCommand::Workspace(job))
-    } else {
-        spawn_local(command)?
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (mut reader, mut child) = spawn_local(command)?;
+    let (mut reader, mut child) = RunningCommand::spawn(command, prepared)?;
     #[cfg(test)]
     boundary("spawned");
     // A signal handler only sets an atomic flag: spawn ownership, commit and ledger
     // updates cannot be unwound by SIGINT, even at the return from spawn/rename.
     let pid = child.id();
+    if let Some(relay) = &mut relay {
+        relay.attach(Group(pid));
+    }
     #[cfg(target_os = "macos")]
-    if let Some(proxy) = &prepared.proxy {
-        let coalition = match &child {
+    {
+        let group = match &child {
             RunningCommand::Local(_) => None,
-            RunningCommand::Workspace(job) => Some(job.coalition()),
+            RunningCommand::Workspace(job) => {
+                if let Some(session) = &mut local_dev {
+                    session.attach(job);
+                }
+                Some(job.group())
+            }
         };
-        proxy.attach(proxy::Owner { coalition, pid });
+        if let Some(proxy) = &prepared.proxy {
+            proxy.attach(proxy::Owner { group, pid });
+        }
     }
     let fd = reader.as_raw_fd();
     // SAFETY: fd belongs to reader and remains open throughout the loop.
@@ -1570,13 +1571,13 @@ fn capture(
                     network_lifetime.cancel();
                 }
                 #[cfg(target_os = "macos")]
-                if let RunningCommand::Workspace(job) = &mut child {
+                if let RunningCommand::Workspace(_) = &child {
                     // A clean exit can precede the probe reading the final bytes.
                     // Keep polling under the same deadline, cancellation and output cap.
                     if local_dev
                         .as_ref()
                         .is_some_and(local_dev::Session::request_started)
-                        && matches!(job.exit_status(), Ok(Some(status)) if status.success())
+                        && matches!(command_exit(pid), Ok(Some(true)))
                     {
                         finishing_http = true;
                         continue;
@@ -1648,18 +1649,20 @@ fn capture(
                     );
                 }
             }
-            let cleanup = job
-                .stop(verification.is_some())
-                .map(|sent| host_stopped_leader = sent)
-                .err();
-            (job.exit_status(), cleanup)
+            match job.stop(verification.is_some()) {
+                Ok((status, sent)) => {
+                    host_stopped_leader = sent;
+                    (Ok(Some(status)), None)
+                }
+                Err(error) => (Ok(None), Some(error)),
+            }
         }
     };
     if let Some(env) = sandbox {
         let _ = prepared.sandbox.set(env);
     }
-    // With the workspace coalition stopped, only buffered bytes remain. Drain
-    // them without waiting for EOF, and still apply the combined output cap.
+    // Drain buffered output without waiting for EOF. A detached descendant
+    // may still have the pipe open. Keep the combined output cap.
     #[cfg(target_os = "macos")]
     if drain_after_cleanup && cleanup_error.is_none() {
         let remaining = limit - output.len();

@@ -352,14 +352,19 @@ write directly to the live project and private scratch space. This supports
 Python virtual environments with pip, Homebrew Node.js, npm and Cargo,
 Apple Make and system Ruby.
 
-Cognix uses a temporary macOS launchd job for workspace commands and
-tracks the job's resource coalition so process group and session changes stay
-within cleanup scope. Apple developer tool shims use the standalone Command
-Line Tools when installed. Workspace commands stop before launch if the macOS
-job or identity-based process signaling is unavailable.
+Cognix starts each workspace command directly so it inherits the terminal's
+macOS privacy grants. For a project in Documents, Desktop or Downloads,
+the terminal needs access to that folder. Cognix stops the command's process
+group on exit, cancellation or a limit. Children that start a separate
+group or session through `posix_spawn` can keep running and writing to the
+project. They retain the sandbox and cannot use the command's proxy, TCP
+relay or listener handoff.
+
+Apple developer tool shims use the standalone Command Line Tools when
+installed. Workspace commands require identity-based process signaling.
+
 `read-only` permits command writes only to scratch and prevents child
-processes. Approved `apply_patch`
-calls can write in either profile. Check
+processes. Approved `apply_patch` calls can write in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
 for trusted executable paths and process limits.
 

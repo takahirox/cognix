@@ -243,16 +243,30 @@ task and session restrictions.
 
 `sandbox-exec` is a deprecated macOS facility. An unavailable or failed sandbox
 never triggers an unsandboxed retry. Explicit full access disables command
-isolation and ordinary approval and retains usual OS restrictions. Workspace-write
-uses a temporary launchd job with a dedicated resource coalition. Cognix verifies
-the coalition before launch and checks that its kernel task count reaches zero
-during cleanup. Cleanup starts when the command exits, including when children
-still hold the output pipe open. Cognix then drains the buffered output.
-Children created by `posix_spawn` inherit the coalition, even
-if they change groups or sessions. A containment setup failure stops the command
-before execution. Full-access commands use process-group cleanup and can detach.
-Seatbelt provides no total CPU, memory, disk or process quota.
-[Apple XNU resource coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md)
+isolation and ordinary approval and retains usual OS restrictions.
+
+For `workspace-write`, Cognix spawns `/usr/bin/sandbox-exec` directly so
+the child inherits the terminal's macOS privacy grants (TCC), including
+access to protected project folders such as `~/Documents`. Before exec,
+`setsid` creates a private session and process group. The child uses the
+rebuilt environment and a single pipe for stdout and stderr.
+
+[Workspace cleanup](../src/commands/workspace.rs) starts on exit, cancellation
+or a limit even if children still hold the pipe. Cognix observes the leader
+with `waitid(WNOWAIT)` to keep its PID and group ID reserved. It enumerates
+the group with `proc_listpgrppids`, checks membership and signals each process
+by PID and version. This covers double-forked and reparented group members.
+Only when the exited leader is the sole member does Cognix reap it and drain
+buffered output without waiting for EOF. If it cannot confirm cleanup within
+the deadline, Cognix reports `cleanup_failed` and cancels the session.
+
+Seatbelt denies the `setsid` and `setpgid` syscalls. A descendant can still
+leave the group using `posix_spawn` with `POSIX_SPAWN_SETSID` or
+`POSIX_SPAWN_SETPGROUP`. Such processes can outlive cleanup and retain the
+sandbox, including project writes. They fail the group checks for new proxy
+and relay connections, listener handoffs and HTTP verification. Full-access
+commands can also detach. Seatbelt provides no total CPU, memory, disk or
+process quota.
 
 ### Outbound command connections
 
@@ -266,7 +280,7 @@ DNS permission is added. Ordinary proxy commands can look up the single
 Mach service `com.apple.trustd.agent` for native certificate evaluation,
 including pip's use of SecTrust. Before reading a request or forwarding bytes,
 Cognix matches the established client socket's loopback address pair and
-ports against the workspace job's resource coalition or the single
+ports against the workspace process group or the single
 unreaped read-only process. Merely knowing a proxy port grants no access.
 
 [Runtime decisions](../src/outbound.rs) serialize prompts and bind the
@@ -371,11 +385,13 @@ no IP rules. After approval Cognix creates the socket directory outside the
 project with owner-only permissions (`0700` subject to umask).
 For `listen`, Seatbelt allows socket creation and listening at one
 fixed Unix path. The command cannot substitute a symlink or write the
-directory. Cognix binds the approved IPv4 port exclusively before releasing
-the workspace launcher, then forwards accepted loopback streams to that
+directory. Cognix binds the approved IPv4 port exclusively before launching
+the workspace command, then forwards accepted loopback streams to that
 server socket. Start the client once the server signals readiness. For
-`connect`, the command can open one host-owned Unix socket. Each connection
-goes to the fixed TCP endpoint. With `both`, Cognix holds the listener while
+`connect`, the command can open one host-owned Unix socket. Cognix checks the Unix peer's
+process group in both directions. Other local programs can still connect
+to the public loopback listener. Each outbound connection goes to the
+fixed TCP endpoint. With `both`, Cognix holds the listener while
 serving the client path, so an occupied port stops execution before a request
 can reach another service.
 
@@ -385,7 +401,7 @@ closes only that connection. Invalid socket paths, outbound TCP connection
 failures and other relay errors still stop the command. Normal command time
 and output ceilings apply. On exit, cancellation, failure or a limit,
 Cognix stops the worker, closes pending streams and the listener, and uses
-the existing coalition cleanup for project processes. The private paths
+process-group cleanup for project processes. The private paths
 are removed on return. A failed setup never selects another port or full
 access. Applications that require direct TCP binds, UDP, IPv6 or persistent
 services cannot use this interface.
@@ -404,7 +420,7 @@ and relay choose different ports so their rules cannot reopen access.
 Fixed rules retain preflight on both address families. A fixed test rule
 conflicting with a refusal is rejected. A fixed serve rule grants no raw
 client access and checks its exact IPv4 GET before review. Ordinary
-workspace isolation, command approvals and resource coalition cleanup
+workspace isolation, command approvals and process-group cleanup
 apply throughout. A public destination review shares the command deadline
 and can proceed while socket handoffs and HTTP verification continue.
 
@@ -426,7 +442,7 @@ alone creates listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
 can connect to services on this Mac on non-excluded TCP ports.
 
 A private Unix socket outside the project accepts repeated requests from
-members of the job coalition. Each request carries an IP version and a
+members of the command’s process group. Each request carries an IP version and a
 two-byte port. The host reserves the wildcard address without listening,
 reads back the assigned port for port zero, binds loopback on that port
 and releases the reservation. It checks the actual port before sending
@@ -452,7 +468,7 @@ runtimes that bypass the hooks are unsupported.
 With `local_http` the host takes the first successful listener's address
 from the descriptor and reports the URL as `http_endpoint`. Before sending
 bytes, Cognix waits up to two seconds within the command deadline for an
-established peer socket in the job coalition. The [SDK helper](../src/commands/peer.c)
+established peer socket in the command’s process group. The [SDK helper](../src/commands/peer.c)
 uses `proc_pidfdinfo` to match both loopback addresses and both ports in
 the selected address family. An unrelated listener cannot provide a
 successful response.
@@ -465,11 +481,11 @@ original command deadline. Verification fails if the leader exits before the
 GET, the response is incomplete, the status is wrong or the body lacks the
 expected text. After a response,
 Cognix allows up to 50 ms for a one-shot server to exit, sends SIGTERM to
-remaining coalition members and allows 250 ms before forced cleanup. A
+remaining group members and allows 250 ms before forced cleanup. A
 matching response requires exit zero or a terminating signal that Cognix
 successfully sent to the command leader. Nonzero exits, including errors
 during shutdown, remain failures. The actual signal or exit code stays visible.
-Cancellation, time and output limits also stop the probe and drain the job.
+Cancellation, time and output limits also stop the probe and drain the group.
 
 ## Limits, cancellation and reporting
 
