@@ -594,15 +594,16 @@ impl Replacement {
         if whole.range.is_empty() || whole.text.is_empty() {
             return vec![whole];
         }
-        // Keep keys and list items available as anchors even when a value
-        // changes or a new item changes the punctuation beside an old one.
+        // Keep keys, list items and call names available as anchors even
+        // when a value, neighboring item or argument list also changes.
         fn tokens(text: &str) -> Vec<&str> {
             use similar::DiffableStr;
             text.tokenize_words()
                 .into_iter()
-                .flat_map(|word| word.split_inclusive([';', '=', '[', ']', ',']))
+                .flat_map(|word| word.split_inclusive([';', '=', '(', '[', ']', ',']))
                 .flat_map(|part| {
-                    let (word, separator) = part.split_at(part.trim_end_matches([',', ']']).len());
+                    let (word, separator) =
+                        part.split_at(part.trim_end_matches([',', ']', '(']).len());
                     [word, separator]
                 })
                 .filter(|part| !part.is_empty())
@@ -877,6 +878,38 @@ impl UpdateEffect {
     // retry alone, tolerating whitespace changes before the protected span.
     fn repeats_on_source(&self, source: &str, after: &str) -> bool {
         let retry = Replacement::between(source, 0..source.len(), after);
+        if self.matches_retry(source, &retry) {
+            return true;
+        }
+        if !retry.text.contains(char::is_whitespace)
+            || !self
+                .replacements
+                .iter()
+                .any(|r| !r.range.is_empty() && !r.text.is_empty())
+        {
+            return false;
+        }
+        // Use the current keys as anchors when formatting has changed.
+        // A following setting may share the replacement's last bytes
+        // (e.g. the 'e' in false -> true). Isolate the value at the key
+        // before trimming those bytes, regardless of the following value.
+        Replacement::changes(source, after).iter().any(|change| {
+            if change.range.is_empty() || change.text.is_empty() {
+                return false;
+            }
+            let Some((value, _)) = change.text.split_once(char::is_whitespace) else {
+                return self.matches_retry(source, change);
+            };
+            let start = change.range.start;
+            let end = source[start..]
+                .find(char::is_whitespace)
+                .map_or(source.len(), |n| start + n);
+            let value = Replacement::between(source, start..end, value);
+            !value.range.is_empty() && self.matches_retry(source, &value)
+        })
+    }
+
+    fn matches_retry(&self, source: &str, retry: &Replacement) -> bool {
         // Deletions have their own checks. For an insertion, the offset
         // alone is ambiguous, so require the previous copy at that point.
         if retry.text.is_empty()

@@ -1125,6 +1125,47 @@ async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_a_repeated_suffix_bundled_with_arguments() {
+    check_checkpoint_replays(
+        true,
+        "foo.bar()",
+        ("foo.bar()", "foo.barAsync()"),
+        &[("foo.barAsync()", "foo.barAsyncAsync(args)")],
+        ("foo.barAsync()", "foo.barAsync(args)"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_blocks_a_formatted_denied_change_bundled_with_a_new_setting() {
+    check_checkpoint_replays_after(
+        false,
+        "enabled=false\n",
+        ("enabled=false", "enabled=true"),
+        Some(("enabled=false", "enabled = false")),
+        &[
+            ("enabled = false", "enabled = true\nvisible = true"),
+            ("enabled = false", "enabled = true\ncount = 2"),
+            ("enabled = false", "visible = true\nenabled = true"),
+        ],
+        ("enabled = false", "enabled = auto\nvisible = true"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_allows_a_new_statement_bundled_with_arguments() {
+    check_checkpoint_replays(
+        true,
+        "run();",
+        ("run();", "await run();"),
+        &[("await run();", "await check();\nawait await run(args);")],
+        ("await run();", "await check();\nawait run(args);"),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn recovery_blocks_a_repeated_suffix_after_changing_the_receiver_and_arguments() {
     let suffix = ("bar", "barAsync");
     check_checkpoint_replays_after(
