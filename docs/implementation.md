@@ -226,14 +226,16 @@ assistant claims and untrusted tool output.
 [Ollama structured chat output](https://github.com/ollama/ollama/blob/v0.34.4/docs/api.md#chat-request-structured-outputs)
 
 The [reviewer](../src/review.rs) retries the same evidence after 100 ms and
-200 ms for HTTP 408, 429, 5xx, temporary rate limits, overload and connection
-failures. Both delays and all attempts share one `--model-timeout` deadline.
+200 ms for HTTP 408, 429, 5xx (including service overload) and connection
+failures. The HTTP status still determines retry eligibility when the body
+exceeds 1 MiB. Both delays and all attempts share one `--model-timeout` deadline.
 Command termination also interrupts a pending destination review.
 Authentication errors, invalid requests and invalid verdicts end review immediately.
 
-Explicit usage or spend exhaustion takes precedence over a retryable HTTP
-status. The reviewer shares the working model's allowance, so exhaustion
-stops the task with `limit_reached`. Cognix keeps completed edits, skips
+The [Ollama provider](../src/provider.rs) checks whether the top-level
+`error` string contains “usage limit” (case-insensitive). This is the only
+message check for reviewer retries and takes precedence over any HTTP status.
+A match stops the task with `limit_reached`. Cognix keeps completed edits, skips
 pending calls and sends no further review or recovery requests for that task.
 A working model HTTP 429 still stops the task even without an error body.
 

@@ -287,8 +287,10 @@ fresh patch for the remaining work. There is no automatic rollback.
   selected by a reviewer or a fallback.
 
 If an automatic review encounters a temporary error such as HTTP 429,
-Cognix retries within the review timeout. Explicit usage or spend exhaustion
-stops the task immediately with `limit_reached` and preserves completed edits.
+Cognix retries within the review timeout. If Ollama's top-level `error` string
+contains “usage limit” (case-insensitive), Cognix immediately stops the task
+with `limit_reached` and preserves completed edits. All other reviewer HTTP 429
+responses qualify for retry.
 Authentication errors and invalid requests skip retries. If review fails,
 including for an invalid verdict or oversized evidence, Cognix blocks the
 pending operation and reports **Automatic approval review failed** with the

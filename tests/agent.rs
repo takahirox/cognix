@@ -2306,9 +2306,7 @@ async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recover
     for limit in [
         Reply {
             status: 429,
-            ..Reply::json(
-                json!({"error":{"code":"spend_limit_exceeded","message":"PRIVATE_INPUT"}}),
-            )
+            ..Reply::json(json!({"error":"USAGE LIMIT resets tomorrow PRIVATE_INPUT"}))
         },
         Reply::json(json!({"error":"usage limit PRIVATE_INPUT"})),
     ] {
@@ -2352,7 +2350,7 @@ async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recover
             limited["automatic_review"]["failure"]
                 .as_str()
                 .unwrap()
-                .contains("usage or spend limit")
+                .contains("usage limit")
         );
         assert_eq!(report["events"][2]["result"]["status"], "not_run");
         for index in [1, 2] {

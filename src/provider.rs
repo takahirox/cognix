@@ -160,16 +160,22 @@ pub struct Ollama {
     pub(crate) timeout: Duration,
 }
 
+pub(crate) fn is_usage_limit(value: &Value) -> bool {
+    value["error"]
+        .as_str()
+        .is_some_and(|s| s.to_lowercase().contains("usage limit"))
+}
+
 pub(crate) enum RequestError {
     Network(reqwest::Error),
     Read(StatusCode, reqwest::Error),
-    Oversized,
+    Oversized(StatusCode),
 }
 
 impl From<RequestError> for Error {
     fn from(error: RequestError) -> Self {
         match error {
-            RequestError::Oversized => Error::Provider("Ollama response exceeds 1 MiB".into()),
+            RequestError::Oversized(_) => Error::Provider("Ollama response exceeds 1 MiB".into()),
             RequestError::Network(e) | RequestError::Read(_, e) if e.is_timeout() => Error::Provider(
                 "Ollama request timed out; increase --model-timeout or select a smaller local model".into(),
             ),
@@ -419,7 +425,7 @@ impl Ollama {
             .map_err(|e| RequestError::Read(status, e))?
         {
             if raw.len() + chunk.len() > 1024 * 1024 {
-                return Err(RequestError::Oversized);
+                return Err(RequestError::Oversized(status));
             }
             raw.extend_from_slice(&chunk);
         }
@@ -454,11 +460,7 @@ impl Ollama {
             let (status, raw) = Self::read_response(response).await?;
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
-            if path == "/api/chat"
-                && value["error"]
-                    .as_str()
-                    .is_some_and(|s| s.to_lowercase().contains("usage limit"))
-            {
+            if path == "/api/chat" && is_usage_limit(&value) {
                 return Err(limit());
             }
             if nested_patch && value["message"]["tool_calls"].is_array() {
