@@ -1,7 +1,9 @@
+mod progress;
+
 use crate::{
     Cancellation, Error,
     context::Context,
-    provider::{Provider, normalize},
+    provider::{Generation, Provider, normalize},
     runtime::{ApprovalMode, Runtime, SandboxMode},
     schema,
 };
@@ -15,7 +17,7 @@ pub struct Agent<P: Provider> {
     pub provider: P,
     pub runtime: Runtime,
     pub messages: Vec<Value>,
-    pub max_steps: usize,
+    pub max_steps: Option<usize>,
     pub context_budget: usize,
     pub total_steps: usize,
     pub activity: Box<dyn FnMut(&str)>,
@@ -26,6 +28,7 @@ pub struct Agent<P: Provider> {
 impl<P: Provider> Agent<P> {
     pub fn new(provider: P, runtime: Runtime) -> Self {
         let mut system = SYSTEM.to_owned();
+        system.push_str(" Plan large tasks as independently verifiable steps. Finish one complete edit per response and check its result before starting the next. Keep dependent changes together.");
         system.push_str(PATCH);
         system.push_str(RULES);
         let permissions = match (runtime.approval_mode, runtime.sandbox_mode) {
@@ -46,7 +49,13 @@ impl<P: Provider> Agent<P> {
         if let Some(policy) = &runtime.loopback {
             system.push_str(&format!(" The host offers a reviewed TCP relay for this exact command only: {}. Use the unchanged argv without http_get. The server listens on the COGNIX_LOOPBACK_LISTEN Unix socket and the client uses COGNIX_LOOPBACK_CONNECT. Only approved directions are available.", json!(policy)));
         }
-        if let Some(policy) = &runtime.local_dev {
+        if runtime
+            .local_dev
+            .as_ref()
+            .is_some_and(crate::commands::LocalDevPolicy::is_session)
+        {
+            system.push_str(r#" Local development is enabled for reviewed commands. Run unchanged tests with argv alone. For a foreground server add "local_http":{"path":"/","expect":"expected text"} to verify the first loopback listener and stop the job. Report http_endpoint and the check result. Use explicit loopback and fixed or OS-assigned ports. Existing local services are reachable. Omit http_get."#);
+        } else if let Some(policy) = &runtime.local_dev {
             system.push_str(&format!(" The host offers direct local TCP for this exact command after review: {}. Use run_command with unchanged argv alone. The proxy still requests public destinations on demand. Omit http_get. Serve mode checks the page and stops the server automatically. Test mode lets the command run its own TCP test.", json!(policy)));
         }
         if runtime.search_unavailability().is_none() {
@@ -66,7 +75,7 @@ impl<P: Provider> Agent<P> {
             provider,
             runtime,
             messages,
-            max_steps: 16,
+            max_steps: None,
             context_budget,
             total_steps: 0,
             activity: Box::new(|_| {}),
@@ -96,13 +105,28 @@ impl<P: Provider> Agent<P> {
         });
         self.runtime.begin_task(stop_on_denial);
         self.messages.push(json!({"role":"user","content":task}));
+        let first_message = self.messages.len();
+        let first_event = self.runtime.events.len();
         let result = self.loop_task(stop_on_denial).await;
-        self.context.set_retries(&self.messages, 0);
+        self.context.set_recovery(&self.messages, 0);
         self.runtime.end_task();
         match result {
             Ok(reply) => self.report("final_answer", None, &reply),
             Err(Error::Canceled) => self.report("canceled", Some(Error::Canceled.to_string()), ""),
-            Err(Error::Limit(e)) => self.report("limit_reached", Some(e), ""),
+            Err(Error::Limit(e)) => {
+                let mut report = self.report("limit_reached", Some(e), "");
+                report["outstanding"] =
+                    json!(progress::outstanding(&self.runtime.events[first_event..]));
+                // Later status updates can omit unfinished items from earlier plans.
+                let notes: Vec<_> = self.messages[first_message..]
+                    .iter()
+                    .filter(|m| m["role"] == "assistant")
+                    .filter_map(|m| m["content"].as_str().filter(|s| !s.trim().is_empty()))
+                    .collect();
+                report["last_plan"] = json!(notes.last());
+                report["unverified_notes"] = json!(notes);
+                report
+            }
             Err(Error::Length(e)) => self.report("provider_length", Some(e), ""),
             Err(Error::Context(e)) => self.report("context_limit", Some(e), ""),
             Err(Error::Provider(e)) => self.report("error", Some(e), ""),
@@ -115,9 +139,8 @@ impl<P: Provider> Agent<P> {
 
     async fn loop_task(&mut self, stop_on_denial: bool) -> Result<String, Error> {
         const MAX_RETRIES: usize = 2;
-        const MAX_BLOCKED_BATCHES: usize = 3;
-        let mut blocked_batches = 0;
-        let mut stopped = false;
+        let mut progress = progress::Progress::default();
+        let task_start = self.runtime.events.len();
         let tools = schema::session_tools(self.runtime.search_providers());
         let capacity = self
             .provider
@@ -127,42 +150,49 @@ impl<P: Provider> Agent<P> {
             &self.messages,
             &tools,
             capacity,
-            self.provider.num_predict(),
+            self.provider.minimum_output(),
             &self.runtime.omission_notice,
         );
         let mut retries = 0;
-        for step in 0..self.max_steps {
+        let mut stops = 0;
+        let mut steps = 0;
+        loop {
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
-            let compacted = self.context.prepare(&self.messages, retries)?;
-            if compacted || retries > 0 {
-                self.runtime.protect_denied_updates();
+            if self.max_steps == Some(steps) {
+                return Err(Error::Limit(format!(
+                    "Maximum model steps reached ({steps})"
+                )));
             }
+            let compacted = self.context.prepare(&self.messages, stops.min(2))?;
             let label = if compacted {
                 "History compacted"
             } else {
                 "Context"
             };
-            self.diagnostic(format!("{label}: {}", self.context.budget()));
+            let target = self.provider.output_target(capacity, stops > 0);
+            let budget = self.context.allowance(target);
+            self.diagnostic(format!("{label}: {}", self.context.budget(budget)));
             (self.activity)("Waiting for model");
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
             self.total_steps += 1;
+            steps += 1;
             let response = self
                 .provider
-                .chat(&self.context.messages, &tools, &self.runtime.cancel)
+                .chat_step(&self.context.messages, &tools, budget, &self.runtime.cancel)
                 .await;
             if self.runtime.cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
             let usage = self.provider.last_usage();
             let counts = self.context.observe(usage);
-            let mut message = match response {
+            match response {
                 Err(Error::Context(reason)) => {
                     let detail = format!("{reason}. {counts}");
-                    if step + 1 == self.max_steps {
+                    if self.max_steps == Some(steps) {
                         return Err(Error::Limit(format!(
                             "{detail}. Maximum model steps reached"
                         )));
@@ -172,113 +202,145 @@ impl<P: Provider> Agent<P> {
                             "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
                         )));
                     }
-                    self.runtime.protect_denied_updates();
                     self.diagnostic(format!("{detail}. History compacted for retry"));
                     continue;
                 }
-                Err(Error::Length(reason)) => {
-                    let detail = format!("{reason}. {counts}");
+                Ok(Generation::Length { reason, checkpoint }) => {
+                    stops += 1;
+                    if let Some(message) = checkpoint {
+                        // Only the retained calls enter history. The measured
+                        // generation also includes the discarded suffix.
+                        if let Some(reply) = self
+                            .process_message(message, None, stop_on_denial, &mut progress)
+                            .await?
+                        {
+                            return Ok(reply);
+                        }
+                    }
+                    let completed = self.runtime.events[task_start..]
+                        .iter()
+                        .filter(|event| event["tool"] == "apply_patch")
+                        .filter_map(|event| event["result"]["changes"].as_array())
+                        .flatten()
+                        .filter(|change| change["status"] == "ok" && change["executed"] == true)
+                        .count();
+                    let detail = format!(
+                        "{reason}. {counts}. Length stops: {stops}. Completed changes: {completed}"
+                    );
+                    if self.max_steps == Some(steps) {
+                        return Err(Error::Limit(format!(
+                            "{detail}. Maximum model steps reached"
+                        )));
+                    }
                     if retries == MAX_RETRIES {
                         return Err(Error::Length(format!(
                             "{detail}. Stopped after {retries} retries. Try smaller actions or adjust --num-predict and --num-ctx."
                         )));
                     }
-                    if step + 1 == self.max_steps {
-                        return Err(Error::Limit(format!(
-                            "{detail}. Maximum model steps reached"
-                        )));
-                    }
                     retries += 1;
-                    self.diagnostic(format!("{detail}. Requesting a smaller complete action (retry {retries}/{MAX_RETRIES})"));
-                    continue;
+                    self.diagnostic(format!(
+                        "{detail}. Requesting only unfinished work (retry {retries}/{MAX_RETRIES})"
+                    ));
                 }
-                other => normalize(other?)?,
-            };
-            if usage.prompt.is_some() || usage.generated.is_some() {
-                self.diagnostic(format!("Model usage: {counts}"));
-            }
-            retries = 0;
-            let mut batch = HashSet::new();
-            if let Some(calls) = message["tool_calls"].as_array_mut() {
-                for (index, call) in calls.iter_mut().enumerate() {
-                    if call["function"]["name"] == "web_search"
-                        && self.runtime.sensitive_query(&call["function"]["arguments"])
+                Ok(Generation::Complete(message)) => {
+                    if usage.prompt.is_some() || usage.generated.is_some() {
+                        self.diagnostic(format!("Model usage: {counts}"));
+                    }
+                    retries = 0;
+                    if let Some(reply) = self
+                        .process_message(message, usage.generated, stop_on_denial, &mut progress)
+                        .await?
                     {
-                        return Err(Error::Provider(
-                            "Search query contained a credential; no calls from batch executed"
-                                .into(),
-                        ));
-                    }
-                    if call.get("id").is_none() {
-                        call["id"] = json!(format!("cognix-{}-{index}", self.total_steps));
-                    }
-                    let id = call["id"].as_str().unwrap().to_owned();
-                    if self.call_ids.contains(&id) || !batch.insert(id) {
-                        return Err(Error::Provider(
-                            "Duplicate tool call ID; no calls from batch executed".into(),
-                        ));
+                        return Ok(reply);
                     }
                 }
-            }
-            self.call_ids.extend(batch);
-            self.context.append(&message, usage.generated);
-            self.messages.push(message.clone());
-            if self.runtime.cancel.is_canceled() {
-                return Err(Error::Canceled);
-            }
-            let calls = message["tool_calls"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if calls.is_empty() {
-                return Ok(message["content"].as_str().unwrap().into());
-            }
-            let mut blocked = false;
-            let mut progressed = false;
-            for call in calls {
-                let name = call["function"]["name"].as_str().unwrap();
-                let arguments = call["function"]["arguments"].clone();
-                let result = if self.runtime.cancel.is_canceled() || stopped {
-                    let reason = if stopped {
-                        "User requested a stop on denial"
-                    } else {
-                        "Session canceled before this call"
-                    };
-                    let result = json!({"status":"not_run","executed":false,"error":reason});
-                    self.runtime.record_result(name, arguments, result)
-                } else {
-                    (self.activity)(&format!("Tool: {name}"));
-                    self.runtime
-                        .execute_with_history(name, arguments, &self.messages)
-                        .await
-                };
-                self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
-                (self.activity)(&format!("Result: {}", result["status"]));
-                let refused = crate::action::was_refused(&result);
-                stopped |= stop_on_denial && refused;
-                if result["status"] == "canceled" && !stopped {
-                    self.runtime.cancel.cancel();
-                }
-                blocked |= refused;
-                progressed |= !refused && result["executed"] == true;
-            }
-            if self.runtime.cancel.is_canceled() {
-                return Err(Error::Canceled);
-            }
-            if stopped {
-                return Ok("Stopped on denial as requested.".into());
-            }
-            if self.runtime.approval_mode == ApprovalMode::Auto && blocked && !progressed {
-                blocked_batches += 1;
-                if blocked_batches >= MAX_BLOCKED_BATCHES {
-                    return Err(Error::Limit("Repeated refusals without progress. Check the denied actions and their reasons before continuing.".into()));
-                }
-            } else {
-                blocked_batches = 0;
+                Err(error) => return Err(error),
             }
         }
-        // A separate report status preserves step exhaustion independently of tool results.
-        Err(Error::Limit("Maximum model steps reached".into()))
+    }
+
+    async fn process_message(
+        &mut self,
+        message: Value,
+        generated: Option<usize>,
+        stop_on_denial: bool,
+        progress: &mut progress::Progress,
+    ) -> Result<Option<String>, Error> {
+        let mut stopped = false;
+        let mut message = normalize(message)?;
+        let mut batch = HashSet::new();
+        if let Some(calls) = message["tool_calls"].as_array_mut() {
+            for (index, call) in calls.iter_mut().enumerate() {
+                if call["function"]["name"] == "web_search"
+                    && self.runtime.sensitive_query(&call["function"]["arguments"])
+                {
+                    return Err(Error::Provider(
+                        "Search query contained a credential; no calls from batch executed".into(),
+                    ));
+                }
+                if call.get("id").is_none() {
+                    call["id"] = json!(format!("cognix-{}-{index}", self.total_steps));
+                }
+                let id = call["id"].as_str().unwrap().to_owned();
+                if self.call_ids.contains(&id) || !batch.insert(id) {
+                    return Err(Error::Provider(
+                        "Duplicate tool call ID; no calls from batch executed".into(),
+                    ));
+                }
+            }
+        }
+        self.call_ids.extend(batch);
+        self.context.append(&message, generated);
+        self.messages.push(message.clone());
+        if self.runtime.cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        let calls = message["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if calls.is_empty() {
+            return Ok(Some(message["content"].as_str().unwrap().into()));
+        }
+        let batch_start = self.runtime.events.len();
+        for call in calls {
+            let name = call["function"]["name"].as_str().unwrap();
+            let arguments = call["function"]["arguments"].clone();
+            let skip = if stopped {
+                Some("User requested a stop on denial")
+            } else if self.runtime.cancel.is_canceled() {
+                Some("Session canceled before this call")
+            } else {
+                self.runtime.review_limit()
+            };
+            let result = if let Some(reason) = skip {
+                let result = json!({"status":"not_run","executed":false,"error":reason});
+                self.runtime.record_result(name, arguments, result)
+            } else {
+                (self.activity)(&format!("Tool: {name}"));
+                self.runtime
+                    .execute_with_history(name, arguments, &self.messages)
+                    .await
+            };
+            self.messages.push(json!({"role":"tool","tool_name":name,"tool_call_id":call["id"],"content":result.to_string()}));
+            (self.activity)(&format!("Result: {}", result["status"]));
+            let refused = crate::action::was_refused(&result);
+            stopped |= stop_on_denial && refused;
+            if result["status"] == "canceled" && !stopped {
+                self.runtime.cancel.cancel();
+            }
+        }
+        if self.runtime.cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        if let Some(reason) = self.runtime.review_limit() {
+            return Err(Error::Limit(reason.to_owned()));
+        }
+        if stopped {
+            return Ok(Some("Stopped on denial as requested.".into()));
+        }
+        progress.observe(&self.runtime, batch_start)?;
+        Ok(None)
     }
     pub fn cancellation(&self) -> Cancellation {
         self.runtime.cancel.clone()
