@@ -6,7 +6,7 @@ and future work. Every session and library caller uses the same
 [patch planner and executor](patch-planning.md).
 
 The supported implementation is the Rust `cognix` Cargo package. `src/agent.rs`
-owns the reusable in-memory conversation and bounded loop; `provider.rs` defines
+owns the reusable in-memory conversation and agent loop. `provider.rs` defines
 the narrow async `Provider` interface and Ollama adapter; `runtime.rs` and
 `commands.rs` enforce tool and sandbox boundaries. `src/main.rs` and `terminal.rs`
 provide terminal input, approval and evidence rendering. `src/lib.rs` exposes the
@@ -288,6 +288,15 @@ The ordinary command deadline, output ceiling and cancellation apply.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
+The proxy records `stopped` in `network_requests` when the command lifetime
+ends during approval, DNS lookup, connection setup, a CONNECT upgrade or
+tunnel, a TCP relay, or an HTTP exchange including its response body.
+A clean stream close adds no error. An observed
+I/O error remains `failed` even if the command exits successfully. The proxy
+does not infer request success or purpose from the destination or exit code.
+For `--task`, `failed`, `denied` and `not_run` network events cause exit 1.
+A `stopped` event leaves the command result and other failures in effect.
+
 Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
 The fixed GET client, private GET socket, `--allow-loopback` relay and
 full-access mode run separately. Proxy setup errors stop launch without a retry.
@@ -371,72 +380,70 @@ services cannot use this interface.
 
 ### Direct local TCP
 
-The [local development policy](../src/commands/local_dev.rs) accepts one
-[CLI rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos).
-Raw TCP cannot enforce HTTP origin or hostname distinctions. Reject any
-`deny_network` origin using the port, including implicit 80 or 443, plus
-11434 and the actual Ollama port. The runtime records the effective port
-with each session refusal. Before review, it rejects test mode on any such
-port because the client could replay the refused request.
-The direct exception uses the ordinary
-workspace launcher, filesystem checks, descriptor isolation and resource
-coalition. Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
-can start without reading its host configuration.
+The [local development policy](../src/commands/local_dev.rs) accepts a
+[session grant](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
+or a legacy fixed command rule. Before each review Cognix excludes port
+11434, the configured Ollama port and the effective ports of denied
+origins, including implicit 80 and 443. Session access also excludes the
+ports of refused GETs. Raw TCP cannot distinguish hostnames, schemes or
+paths. Both the host and Seatbelt enforce these exclusions. The proxy
+and relay choose different ports so their rules cannot reopen access.
 
-Both modes retain the [command proxy](#outbound-command-connections) and
-optional fixed public TCP relay. Their ephemeral listeners skip the selected
-local port. The host handles new destination reviews independently of socket
-handoff and HTTP verification. A pending review shares the command deadline.
-Command cleanup cancels pending reviews, closes the proxy and stops the job.
-The local rule and probe results remain separate from `network_requests`.
+Fixed rules retain preflight on both address families. A fixed test rule
+conflicting with a refusal is rejected. A fixed serve rule grants no raw
+client access and checks its exact IPv4 GET before review. Ordinary
+workspace isolation, command approvals and resource coalition cleanup
+apply throughout. A public destination review shares the command deadline
+and can proceed while socket handoffs and HTTP verification continue.
+
+Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
+can start without reading its host configuration.
 
 For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
 the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
 `127.0.0.1` and IPv6 loopback. Seatbelt still enforces direct client access.
-Node verifies TLS with its own trust store. Cognix disables npm's update
-notifier in these jobs to avoid a registry check on local-only launches.
+Node verifies TLS with its own trust store. Like all sandboxed commands,
+these jobs inherit `npm_config_update_notifier=false` from the rebuilt
+environment to avoid a registry check on local-only launches.
 
 Seatbelt's `localhost` filter also matches wildcard and assigned LAN
-addresses on the tested Mac. An address inventory can become stale while
-a command runs. The [host](../src/commands/local_dev/macos.rs) therefore
-owns every bind. The profile permits inbound TCP on the selected local port
-and explicitly denies both `network-bind` and the `bind` system call.
-Test mode adds `remote tcp "localhost:PORT"` for outbound TCP, including
-other services on this Mac using that port.
+addresses on the tested Mac. An unbound socket can acquire a wildcard
+address through `listen`. The sandbox denies native bind and listen calls
+and inbound network permission. The [host](../src/commands/local_dev/macos.rs)
+alone creates listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
+can connect to services on this Mac on non-excluded TCP ports.
 
-Before launch, Cognix checks the port by binding both wildcard and loopback
-addresses for each IP family. It releases all four sockets before startup
-so an availability check on an unused port gets a connection refusal.
-On macOS a bound wildcard socket can make that check time out.
+A private Unix socket outside the project accepts repeated requests from
+members of the job coalition. Each request carries an IP version and a
+two-byte port. The host reserves the wildcard address without listening,
+reads back the assigned port for port zero, binds loopback on that port
+and releases the reservation. It checks the actual port before sending
+the bound socket via `SCM_RIGHTS`. Up to 64 handoffs can be pending.
+A busy port returns an error to the caller.
 
-Cognix also creates two private Unix sockets outside the project before
-launch. Failure of either step prevents launch. The sandbox can read the
-private directory and connect to those two paths. Each path selects one
-fixed address, `127.0.0.1` or IPv6-only `::1`. The host checks the peer PID
-against the job coalition and repeats both binds for that family to detect
-late conflicts. It holds the wildcard only through the loopback bind and
-passes the loopback descriptor with `SCM_RIGHTS`. No client-supplied address
-reaches the host. The hook acknowledges receipt and waits for EOF
-on the Unix socket. The host drops its TCP descriptor before sending EOF,
-so the application controls listener shutdown. Each address can be claimed
-once per command.
+A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
+the descriptor at bind time. Only `listen()` asks the host to start
+listening. Connecting, closing or detaching releases the host's copy
+without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
+uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain a
+bound socket for a loopback client source or request listening for a
+server. If a Node client sets only a source port, the preload selects
+loopback for the connection's IP family. Both hooks resolve `localhost`
+for clients locally and wait for channel EOF so the host drops its copy
+before connecting or serving.
+The regular libuv listener would call the
+denied `listen` syscall again. The preload passes accepted sockets to
+Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
+26. The host selects the backlog. Custom pre-bind socket options and
+runtimes that bypass the hooks are unsupported.
 
-Cognix sets `PYTHONPATH` for a [Python startup hook](../src/commands/local_dev/sitecustomize.py)
-and `NODE_OPTIONS` for a [Node preload](../src/commands/local_dev/listen.cjs).
-They adapt explicit numeric loopback binds through Python's socket class
-and Node's server listen API. A small [Node-API addon](../src/commands/local_dev/claim.c)
-receives the descriptor. Applications listen, accept and transfer data over
-ordinary TCP. These hooks provide compatibility. Skipping them leaves native
-binds denied. Other runtimes, custom bind implementations, additional socket
-options set before bind and repeated binds within a job are unsupported.
-
-Serve mode checks the canonical GET against the same session refusals and
-origin rules as brokered requests before review. It retries connection
-refusals until the command deadline. Before sending bytes, Cognix waits
-up to two seconds within that deadline for an
-established peer socket in the job's coalition. The [SDK helper](../src/commands/peer.c)
-uses `proc_pidfdinfo` to match both IPv4 addresses and both ports. An
-unrelated listener racing startup cannot supply a successful response.
+With `local_http` the host takes the first successful listener's address
+from the descriptor and reports the URL as `http_endpoint`. Before sending
+bytes, Cognix waits up to two seconds within the command deadline for an
+established peer socket in the job coalition. The [SDK helper](../src/commands/peer.c)
+uses `proc_pidfdinfo` to match both loopback addresses and both ports in
+the selected address family. An unrelated listener cannot provide a
+successful response.
 Hyper sends one GET over that same stream without DNS, proxies or redirects.
 Use an ASCII origin path of at most 2048 bytes and 1–1024 bytes of literal
 expected UTF-8 text. The body limit is 4 MiB. Results include the HTTP
@@ -456,7 +463,7 @@ Cancellation, time and output limits also stop the probe and drain the job.
 
 | Limit | Default / behavior |
 | --- | --- |
-| Model iterations | 16 per user task; `--max-steps` changes it. |
+| Model iterations | Uncapped by default. A positive `--max-steps` overrides `max_steps` in the config file. |
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
@@ -467,6 +474,32 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command time | 30 seconds; `--command-timeout` (maximum 86,400 seconds). |
 | Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
+
+Each interactive task and each `--task` starts with a fresh budget. Each working
+model request counts once, including retries and the final response. Tool calls
+in the last response still run under the session policy. Exhaustion returns
+`limit_reached` without an extra request. The report keeps the execution ledger,
+identifies outstanding work and shows the task's model notes in order, labeled
+as unverified. Earlier notes can mention pending work omitted from later updates.
+The reported step count remains cumulative across the session.
+
+The [progress check](../src/agent/progress.rs) tracks failures per task across
+model responses, including after history compaction. Four equivalent failures
+without progress return `limit_reached` with the blocking action and its result.
+One response counts at most once per action. Comparison uses the tool and
+arguments, treating omitted `http_get` as false. For prepared commands it uses
+the resolved invocation path and executable identity. Fixed GETs use the
+normalized request URL and retain any download destination. The ledger keeps
+the original arguments. A failed search attempt counts even when the fallback
+succeeds. New or changed nonempty results count as progress.
+Comparison ignores call IDs, process IDs
+and model narration. A command's own process ID also counts as incidental when
+it appears as a standalone number in output. The ledger retains the original
+output. Changed failure evidence such as a different exit code,
+output or HTTP status starts a new count for that action. A committed patch or
+a new or changed successful observation clears prior failure counts. Repeating
+an unchanged successful read does not clear them. These comparisons grant no
+permissions and leave the refusal checks in force.
 
 Working requests initially target a quarter of the context window. After a
 length stop the target rises to the response ceiling for the remaining task.
@@ -506,7 +539,7 @@ still exceed the window. Reduce the reserve or increase the supported context.
 
 Ollama can reject a prompt as too long even when the local estimate fits.
 On an explicit overflow, Cognix shortens all remaining eligible messages
-because the actual excess is unknown. It retries once within the model step
+because the actual excess is unknown. It retries once within any configured step
 limit if the history shrank and still fits the local budget. A second
 rejection stops the task.
 
@@ -527,7 +560,7 @@ Diagnostics count length stops and successfully executed changes in the task.
 The model is asked for only unfinished work, one smaller step at a time.
 The second stop strengthens that guidance for the rest of the task. A complete
 response resets the consecutive retry counter. Two consecutive retries are
-allowed within the task's model step limit. Another length stop returns
+allowed within any configured step limit. Another length stop returns
 `provider_length`. Cancellation, provider errors and usage limits do not
 trigger these retries.
 

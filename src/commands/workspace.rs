@@ -435,13 +435,27 @@ fn members(coalition: u64) -> io::Result<impl Iterator<Item = i32>> {
 }
 
 unsafe extern "C" {
-    fn cognix_connected_tcp(pid: i32, fd: i32, local: u16, remote: u16, client: bool) -> bool;
+    fn cognix_connected_tcp(
+        pid: i32,
+        fd: i32,
+        local: u16,
+        remote: u16,
+        client: bool,
+        ipv6: bool,
+    ) -> bool;
 }
 
 // Check the server end of this particular connection before writing any HTTP
 // bytes. Checking a listening PID alone would race port reuse or SO_REUSEPORT.
-pub(super) fn owns_connection(coalition: u64, server: u16, client: u16) -> io::Result<bool> {
-    owns_tcp(Some(coalition), 0, server, client, false)
+pub(super) fn owns_connection(coalition: u64, server: SocketAddr, client: u16) -> io::Result<bool> {
+    owns_tcp(
+        Some(coalition),
+        0,
+        server.port(),
+        client,
+        false,
+        server.is_ipv6(),
+    )
 }
 
 // A read-only child cannot fork and remains unreaped throughout the check.
@@ -457,7 +471,7 @@ pub(super) fn owns_tcp_client(
     if peer.ip() != Ipv4Addr::LOCALHOST {
         return Ok(false);
     }
-    owns_tcp(coalition, leader, peer.port(), remote, true)
+    owns_tcp(coalition, leader, peer.port(), remote, true, false)
 }
 
 fn owns_tcp(
@@ -466,6 +480,7 @@ fn owns_tcp(
     local: u16,
     remote: u16,
     client: bool,
+    ipv6: bool,
 ) -> io::Result<bool> {
     let processes = match coalition {
         Some(id) => members(id)?.collect(),
@@ -490,7 +505,7 @@ fn owns_tcp(
             // SAFETY: the SDK helper accepts only integer identifiers, and
             // returns false for closed descriptors and incomplete results.
             if fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
-                && unsafe { cognix_connected_tcp(pid, fd.proc_fd, local, remote, client) }
+                && unsafe { cognix_connected_tcp(pid, fd.proc_fd, local, remote, client, ipv6) }
                 && coalition.is_none_or(|id| process_coalition(pid).ok() == Some(id))
             {
                 return Ok(true);
@@ -512,7 +527,7 @@ fn only_client_checks_accept_a_write_shutdown_socket() {
     let (_stream, peer) = listener.accept().unwrap();
     let pid = std::process::id() as i32;
     assert!(owns_tcp_client(None, pid, peer, addr.port()).unwrap());
-    assert!(!owns_tcp(None, pid, peer.port(), addr.port(), false).unwrap());
+    assert!(!owns_tcp(None, pid, peer.port(), addr.port(), false, false).unwrap());
 }
 
 #[test]

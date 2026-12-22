@@ -83,6 +83,18 @@ pub fn render(report: &Value) -> String {
     if let Some(e) = report["error"].as_str() {
         out.push_str(&format!("{e}\n"));
     }
+    if let Some(remaining) = report["outstanding"].as_str() {
+        writeln!(out, "Outstanding: {remaining}").unwrap();
+    }
+    if let Some(notes) = report["unverified_notes"]
+        .as_array()
+        .filter(|n| !n.is_empty())
+    {
+        out.push_str("\nModel notes before tool results (unverified):\n");
+        for note in notes.iter().filter_map(Value::as_str) {
+            writeln!(out, "{note}").unwrap();
+        }
+    }
     if let Some(reply) = report["model_reply"].as_str().filter(|s| !s.is_empty()) {
         out.push_str(&format!(
             "\nModel response (not verification evidence):\n{reply}\n"
@@ -125,6 +137,9 @@ pub fn render(report: &Value) -> String {
         }
         if let Some(scope) = r.get("local_dev") {
             out.push_str(&format!("  Direct local TCP: {scope}\n"));
+            if let Some(endpoint) = r["http_endpoint"].as_str() {
+                out.push_str(&format!("  HTTP endpoint: {endpoint}\n"));
+            }
             if let Some(matched) = r.get("body_matched") {
                 out.push_str(&format!("  Expected body text matched: {matched}\n"));
             }

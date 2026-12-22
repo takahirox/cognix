@@ -594,16 +594,17 @@ impl Replacement {
         if whole.range.is_empty() || whole.text.is_empty() {
             return vec![whole];
         }
-        // Keep keys, list items and call names available as anchors even
-        // when a value, neighboring item or argument list also changes.
+        // Keep keys, list items and call names available as anchors. A
+        // separate dot isolates method suffixes when the receiver and
+        // arguments also change.
         fn tokens(text: &str) -> Vec<&str> {
             use similar::DiffableStr;
             text.tokenize_words()
                 .into_iter()
-                .flat_map(|word| word.split_inclusive([';', '=', '(', '[', ']', ',']))
+                .flat_map(|word| word.split_inclusive([';', '=', '.', '(', '[', ']', ',']))
                 .flat_map(|part| {
                     let (word, separator) =
-                        part.split_at(part.trim_end_matches([',', ']', '(']).len());
+                        part.split_at(part.trim_end_matches([',', ']', '(', '.']).len());
                     [word, separator]
                 })
                 .filter(|part| !part.is_empty())
@@ -634,11 +635,14 @@ impl Replacement {
 
     fn occurrences(unit: &str, text: &str) -> impl Iterator<Item = usize> {
         // An embedded edit must be a complete unit. In particular
-        // "read, " is not an insertion inside the identifier "thread".
+        // "read, " is not an insertion inside the identifier "thread",
+        // and "log();" is not a standalone call inside "metrics.log();".
         let identifier = Self::identifier_char;
         text.match_indices(unit)
             .filter(move |&(start, matched)| {
-                !(matched.starts_with(identifier) && text[..start].ends_with(identifier)
+                !(matched.starts_with(identifier)
+                    && (text[..start].ends_with(identifier)
+                        || text[..start].trim_end_matches([' ', '\t']).ends_with('.'))
                     || matched.ends_with(identifier)
                         && text[start + matched.len()..].starts_with(identifier))
             })
@@ -790,6 +794,18 @@ impl Replacement {
         // the same edit also appends a line.
         let prefix = &original[change.range.start..self.range.start];
         let suffix = &original[self.range.end..change.range.end];
+        // Formatting can widen a value change to include the assignment
+        // operator. Compare the value at this key, never a later setting.
+        // Restore the shared end of the line before isolating either value.
+        if prefix.trim() == "="
+            && !self.text.contains('\n')
+            && let Some(value) = change.text.trim_start().strip_prefix('=')
+        {
+            let tail = |at| original[at..].split('\n').next().unwrap();
+            let expected = [&self.text, tail(self.range.end)].concat();
+            let proposed = [value, tail(change.range.end)].concat();
+            return usize::from(proposed.split('\n').next().unwrap().trim() == expected.trim());
+        }
         let unit = [prefix, &self.text, suffix].concat();
         // A shared boundary fixes the position. The same value in another
         // setting does not repeat this replacement.

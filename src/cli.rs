@@ -170,7 +170,7 @@ impl Config {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Cognix: bounded local edit-and-verify agent. Ctrl-C cancels; /exit quits."
+    about = "Cognix: local edit-and-verify agent. Ctrl-C cancels; /exit quits."
 )]
 pub struct Args {
     #[arg(long, default_value = ".")]
@@ -213,11 +213,13 @@ pub struct Args {
     /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
     #[arg(long, value_name = "JSON")]
     pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
-    /// Review direct local TCP for one workspace argv and port. Serve checks HTTP and stops. Test adds local client access on that port. Both permit separately approved public destinations.
-    #[arg(long, value_name = "JSON", conflicts_with = "allow_loopback")]
+    /// Allow reviewed workspace commands this session to listen on loopback and access existing local services via raw TCP. Public destinations still need approval. Optional JSON restricts access to one command and port.
+    #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
-    #[arg(long, default_value = "16", value_parser = |s: &str| parse_number(s).and_then(positive))]
-    pub max_steps: usize,
+    /// Cap working model requests per task (positive integer). No cap by default.
+    /// Repeated failures without progress stop the task even without a cap.
+    #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
     /// Maximum working response tokens (default: half of --num-ctx).
@@ -277,9 +279,7 @@ impl Args {
         if use_config("ollama_url") {
             args.ollama_url = config.ollama_url.unwrap_or(args.ollama_url);
         }
-        if use_config("max_steps") {
-            args.max_steps = config.max_steps.unwrap_or(args.max_steps);
-        }
+        args.max_steps = args.max_steps.or(config.max_steps);
         if use_config("num_ctx") {
             args.num_ctx = config.num_ctx.unwrap_or(args.num_ctx);
         }
