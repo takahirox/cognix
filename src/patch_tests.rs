@@ -2372,28 +2372,32 @@ mod execution {
 
     #[test]
     fn replace_restores_a_single_editor_save_at_exchange() {
-        for rename in [false, true] {
+        for (rename, saved) in [
+            (false, "editor save\r\n".to_owned()),
+            (true, "editor save\r\n".to_owned()),
+            (true, "x".repeat(FILE_BYTES + 1)),
+        ] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path();
             let source = root.join("source");
             write(root, "source", "original");
             let mut r = session(root);
             let digest = observe(&mut r, "source");
-            let saved = "editor save\r\n";
             let editor = root.join("save");
             let inode = if rename {
-                fs::write(&editor, saved).unwrap();
+                fs::write(&editor, &saved).unwrap();
                 editor.metadata().unwrap().ino()
             } else {
                 source.metadata().unwrap().ino()
             };
             let target = source.clone();
+            let contents = saved.clone();
             r.hook = Some(Box::new(move |step| {
                 if step == "at_exchange" {
                     if rename {
                         fs::rename(&editor, &target).unwrap();
                     } else {
-                        fs::write(&target, saved).unwrap();
+                        fs::write(&target, &contents).unwrap();
                     }
                 }
             }));
@@ -2404,7 +2408,9 @@ mod execution {
                     add("later", "never")
                 ]}),
             );
-            assert_eq!(fs::read(&source).unwrap(), saved.as_bytes(), "{result}");
+            let restored = fs::read(&source).unwrap();
+            assert_eq!(restored.len(), saved.len(), "{result}");
+            assert_eq!(restored, saved.as_bytes(), "{result}");
             assert_eq!(source.metadata().unwrap().ino(), inode);
             assert_eq!(fs::read_dir(root).unwrap().count(), 1);
             assert_eq!(result["status"], "failed");

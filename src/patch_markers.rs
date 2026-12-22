@@ -48,6 +48,7 @@ impl Syntax {
     pub(super) fn marker_ranges(self, text: &str) -> impl Iterator<Item = Range<usize>> {
         let mut rest = text;
         let mut interpolations = Vec::<(Literal, Nesting)>::new();
+        let mut heredocs = Vec::<QuotedHeredoc>::new();
         let mut js = JsContext::default();
         let mut scan_fences = self == Self::Markdown;
         let slash_line_comments = matches!(
@@ -60,6 +61,17 @@ impl Syntax {
                 let start = text.len() - rest.len();
                 let token = rest;
                 rest = &rest[ch.len_utf8()..];
+                // Redirections take effect after the command line. Keep
+                // scanning arguments and other commands on that line.
+                if ch == '\n' && !heredocs.is_empty() {
+                    for doc in heredocs.drain(..) {
+                        let Some(tail) = doc.after_body(rest) else {
+                            break;
+                        };
+                        rest = tail;
+                    }
+                    continue;
+                }
                 if scan_fences && (start == 0 || text[..start].ends_with('\n')) {
                     let (depth, line) = blockquote_prefix(token);
                     if let Some((delimiter, width, body)) = opening_fence(line) {
@@ -117,6 +129,12 @@ impl Syntax {
                     match ch {
                         c if c == *open => *depth += 1,
                         c if c == *close && *depth == 1 => {
+                            // An array subscript can itself be followed by a slice.
+                            if self == Self::Shell && c == ']' && shell_substring(rest) {
+                                *open = '{';
+                                *close = '}';
+                                continue;
+                            }
                             let (literal, _) = interpolations.pop().unwrap();
                             rest = literal.scan(rest, &mut interpolations);
                         }
@@ -168,6 +186,9 @@ impl Syntax {
                             rest = tail;
                         }
                     }
+                    '\'' if self == Self::Markdown
+                        && text[..start].ends_with(char::is_alphanumeric)
+                        && rest.starts_with(char::is_alphanumeric) => {}
                     'r' if self == Self::Rust => rest = after_raw_string(rest).unwrap_or(rest),
                     'R' if self == Self::Cxx && rest.starts_with('"') => {
                         let prefix = text[..start].rsplit(|c| !cxx_word(c)).next().unwrap();
@@ -185,7 +206,7 @@ impl Syntax {
                         }
                     }
                     '\\' if rest.starts_with(['\\', '"', '\'', '`'])
-                        || (self == Self::Shell && rest.starts_with(['(', ')'])) =>
+                        || (self == Self::Shell && rest.starts_with(['(', ')', '\n'])) =>
                     {
                         rest = &rest[1..];
                     }
@@ -193,6 +214,12 @@ impl Syntax {
                         let literal = Literal::open(self, &text[..start], token);
                         let body = &token[literal.delimiter.len()..];
                         rest = literal.scan(body, &mut interpolations);
+                    }
+                    '<' if self == Self::Shell && !text[..start].ends_with(['<', '\\']) => {
+                        if let Some((doc, tail)) = QuotedHeredoc::open(token) {
+                            heredocs.push(doc);
+                            rest = tail;
+                        }
                     }
                     '<' if matches!(self, Self::Markdown | Self::Common)
                         && rest.starts_with("!--") =>
@@ -206,7 +233,8 @@ impl Syntax {
                         || (matches!(self, Self::Common | Self::Globs | Self::Shell)
                             && (start == 0 || text[..start].ends_with(char::is_whitespace))) =>
                     {
-                        rest = after_line(rest);
+                        // Leave the newline for any pending heredocs.
+                        rest = rest.trim_start_matches(|c| !matches!(c, '\r' | '\n'));
                     }
                     _ => {}
                 }
@@ -241,6 +269,7 @@ enum JsPosition {
     AfterFor,
     AfterExport,
     AfterAsync,
+    ImportClause,
     DeclarationHeader,
     JsxTag,
     JsxText,
@@ -318,6 +347,19 @@ impl JsContext {
         if matches!(self.position, JsxTag | JsxText) {
             return self.consume_jsx(ch, token);
         }
+        // A static import ends at its module string. Dynamic import() and
+        // import.meta are expressions and can be followed by division.
+        if matches!(self.position, ImportClause) && !matches!(ch, '(' | '.' | ';' | '=') {
+            match ch {
+                '"' | '\'' => self.position = Statement,
+                '{' => {
+                    self.resume.push(ImportClause);
+                    self.position = ExpectOperand;
+                }
+                _ => {}
+            }
+            return None;
+        }
         // Class headers and TypeScript return types precede a statement
         // block. Keep that context through names, type arguments and calls
         // such as `extends mixin(Base)`, without skipping quotes or markers.
@@ -332,7 +374,10 @@ impl JsContext {
             // break. A slash on its own can still be division.
             if line_break
                 && matches!(self.position, AfterValue)
-                && matches!(word, "function" | "class" | "async" | "export")
+                && matches!(
+                    word,
+                    "function" | "class" | "async" | "export" | "import" | "interface"
+                )
             {
                 self.position = Statement;
             }
@@ -342,6 +387,10 @@ impl JsContext {
                 // A declaration resumes at a statement after its body, while
                 // a function expression can be followed by division.
                 "export" if matches!(self.position, Statement) => AfterExport,
+                "import" if matches!(self.position, Statement) => ImportClause,
+                "interface" if matches!(self.position, Statement | AfterExport) => {
+                    DeclarationHeader
+                }
                 "default" if matches!(self.position, AfterExport) => AfterExport,
                 "async" if matches!(self.position, Statement | AfterExport) => AfterAsync,
                 "class" | "function"
@@ -492,12 +541,78 @@ enum Nesting {
     Backtick,
 }
 
-// In a double-quoted ${name[index]}, only the subscript is an expression.
-// Keep defaults and text following the expansion in the surrounding literal.
-fn shell_subscript(parameter: &str) -> Option<&str> {
+struct QuotedHeredoc<'a> {
+    delimiter: &'a str,
+    strip_tabs: bool,
+}
+
+impl<'a> QuotedHeredoc<'a> {
+    fn open(token: &'a str) -> Option<(Self, &'a str)> {
+        let rest = token.strip_prefix("<<")?;
+        let strip_tabs = rest.starts_with('-');
+        let word = rest
+            .strip_prefix('-')
+            .unwrap_or(rest)
+            .trim_start_matches([' ', '\t']);
+        let quote = word.chars().next()?;
+        let boundary = |c: char| c.is_whitespace() || ";&|()<>".contains(c);
+        let (delimiter, tail) = match quote {
+            '\'' | '"' => word[1..].split_once(quote)?,
+            '\\' => word[1..].split_at(word[1..].find(boundary)?),
+            _ => return None,
+        };
+        if delimiter.contains(['\r', '\n']) || !tail.starts_with(boundary) {
+            return None;
+        }
+        Some((
+            Self {
+                delimiter,
+                strip_tabs,
+            },
+            tail,
+        ))
+    }
+
+    fn after_body(self, mut body: &str) -> Option<&str> {
+        while !body.is_empty() {
+            let (line, tail) = body.split_once('\n').unwrap_or((body, ""));
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let line = if self.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if line == self.delimiter {
+                return Some(tail);
+            }
+            body = tail;
+        }
+        None
+    }
+}
+
+// Bash evaluates both offset and length as arithmetic. The four default
+// value operators instead introduce words in the surrounding literal.
+fn shell_substring(rest: &str) -> bool {
+    rest.strip_prefix(':')
+        .is_some_and(|offset| !offset.starts_with(['-', '=', '?', '+']))
+}
+
+fn shell_expression(parameter: &str) -> Option<(&str, Nesting)> {
     let name = parameter.strip_prefix(['#', '!']).unwrap_or(parameter);
-    let rest = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    (rest.len() < name.len() && rest.starts_with('[')).then_some(rest)
+    let rest = name.strip_prefix(['@', '*']).unwrap_or_else(|| {
+        name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    });
+    if rest.len() == name.len() {
+        return None;
+    }
+    if rest.starts_with('[') {
+        Some((rest, Nesting::Paired('[', ']', 0)))
+    } else if shell_substring(rest) {
+        Some((rest, Nesting::Paired('{', '}', 1)))
+    } else {
+        None
+    }
 }
 
 struct Literal<'a> {
@@ -556,10 +671,10 @@ impl<'a> Literal<'a> {
                         Some('{') if rest.starts_with('{') => (rest, Nesting::Paired('{', '}', 0)),
                         Some('(') if rest.starts_with('(') => (rest, Nesting::Paired('(', ')', 0)),
                         Some('(') if rest.starts_with('{') => {
-                            let Some(subscript) = shell_subscript(&rest[1..]) else {
+                            let Some(expression) = shell_expression(&rest[1..]) else {
                                 continue;
                             };
-                            (subscript, Nesting::Paired('[', ']', 0))
+                            expression
                         }
                         _ => continue,
                     };
