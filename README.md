@@ -470,77 +470,91 @@ before cleanup still counts as a failure.
 
 ### Run an unchanged local server or HTTP test on macOS
 
-Use `--allow-local-dev` in `workspace-write` to run an existing foreground
-Python or Node.js command that uses ordinary TCP sockets. This permission
-is off by default. Choose one exact argv and one available TCP port
-(1–65535) per session.
-Each invocation needs manual or automatic approval. The model cannot change
-the rule, and failed commands receive no additional access.
+Use `--allow-local-dev` in `workspace-write` for a trusted project.
+**Reviewed commands and their children can exchange raw TCP data with
+existing local services on this Mac.** Other programs on the Mac can reach
+the listeners. This permission is off by default. It lasts for the session
+and leaves command approval, any `--allow-command` restrictions and public
+destination approvals in place.
 
-For an app that starts on `127.0.0.1:43131` and returns “Orbit” at `/`
-after calling an HTTPS API, run this from the project directory.
+For example, run a test suite and then check a foreground server in the
+same session. Neither command nor port needs to be declared in advance.
+
+```sh
+cognix --allow-local-dev \
+  --task 'Run npm test, then npm start. Check / for Orbit, report the HTTP endpoint and stop the server.'
+```
+
+Python and Node.js can start several servers at once, close them and reuse
+ports. Bind to `127.0.0.1` or `::1` with a fixed port or port zero. Read the
+OS-assigned port from `server.address().port` in Node or
+`sock.getsockname()[1]` in Python. For instance, an existing Node HTTP test
+can use the following pattern.
+
+```js
+import http from 'node:http';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+
+const server = http.createServer((req, res) => res.end('Orbit')).listen(0, '127.0.0.1');
+await once(server, 'listening');
+try {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/`);
+    assert.equal(response.status, 200);
+} finally {
+    server.close();
+}
+```
+
+Cognix can make two `run_command` calls for the example task.
+
+```json
+{"argv":["npm","test"]}
+```
+
+```json
+{"argv":["npm","start"],"local_http":{"path":"/","expect":"Orbit"}}
+```
+
+Tests run to completion. With `local_http`, Cognix checks the **first
+loopback listener** supplied to the job, verifies ownership of the connection,
+sends one GET and stops the job. The report includes the actual URL in
+`http_endpoint`, status, body match, exit code and cleanup result.
+Success requires HTTP 200, the expected text in the body, a clean exit or
+a shutdown signal sent by Cognix, and verified cleanup. Keep secrets out
+of the path and expected text, which appear in approval and reports.
+The command deadline covers startup, approvals and verification.
+
+The [outbound proxy](#install-dependencies-and-fetch-public-resources-on-macos),
+`network_scope` and optional `tcp_relay` still apply to public destinations.
+Check `network_requests` separately. A server can handle a refusal and
+still return the expected page. Include “Stop on denial.” in the task to
+stop the job on refusal. Fixed GETs and commands with `http_get` use their
+own broker without direct local access.
+
+Raw TCP cannot filter HTTP requests. Ports used by `deny_network` origins,
+previously refused GETs, the configured Ollama service and port 11434 are
+excluded. For a narrower grant, the existing JSON form still restricts
+access to one exact command and port. For example, the following rule
+allows only a listener and a host check on IPv4, without local clients.
 
 ```sh
 cognix --allow-local-dev '{"argv":["npm","start"],"port":43131,"mode":"serve","path":"/","expect":"Orbit"}' \
-  --task 'Run npm start once and report the HTTP check, API access and shutdown.'
+  --task 'Run npm start once and report the HTTP check and shutdown.'
 ```
 
-In **serve** mode the command can listen but cannot connect to local services.
-Cognix waits for the app, verifies the connection belongs to the launched
-job, sends one HTTP GET to `127.0.0.1`, and stops the job. Success requires
-HTTP 200, the expected text in the body, a clean exit or a shutdown signal
-sent by Cognix, and verified cleanup. A previously refused GET blocks the
-same serve probe before launch.
-The report keeps the actual exit code, including a shutdown signal such as
-`-15`. The path and expected text appear in review and reports. Avoid secrets.
+A fixed `{"argv":["npm","test"],"port":3000,"mode":"test"}` rule allows
+clients and listeners only on port 3000. Alternatively use the
+[port-scoped relay](#test-a-loopback-server-on-macos) for projects that
+support Unix sockets. Choose one of the two flags.
 
-For an existing test that starts its own server and connects to it on port
-3000, use **test** mode. Its exit status determines success.
-
-```sh
-cognix --allow-local-dev '{"argv":["npm","test"],"port":3000,"mode":"test"}' \
-  --task 'Run npm test and report the result.'
-```
-
-In either mode, the agent can submit just `{"argv":["npm","start"]}` or
-`{"argv":["npm","test"]}` to match the host rule. A local-only app needs
-only command approval. The command and its children use the
-[outbound proxy](#install-dependencies-and-fetch-public-resources-on-macos)
-for public destinations. New destinations need separate review, even during
-startup or the HTTP check. Loopback traffic stays local. For Node.js, use a
-version with environment proxy support for the default HTTP and HTTPS agents
-and `fetch` (tested with Node 26). Custom clients may ignore these settings.
-
-The default `network_scope` is `command`. Authorized `session` grants and
-an optional fixed `tcp_relay` work in both modes. Neither expands local
-permissions. Check `network_requests` alongside the process and HTTP results.
-A server can handle a denial and still return the expected page. Include
-`Stop on denial.` in the task to stop the job on refusal. Cognix does not
-replay the command or probe after a denial.
-
-Both modes let other programs on this Mac reach the listener. Test mode also
-allows the command and children to exchange arbitrary TCP data with local
-services on that port. Refusing an HTTP(S) request blocks test mode on
-that port for the rest of the session, since raw TCP cannot filter requests.
-Use a trusted project. For stricter isolation use
-the [port-scoped relay](#test-a-loopback-server-on-macos).
-
-Cognix uses Python's `sitecustomize` and Node's `--require` startup hooks to
-supply real TCP sockets bound by the host. The hooks adapt Python
-`socket.bind` and Node `net.Server.listen` in memory. Project files and
-commands stay unchanged. The sandbox denies native binds even if a program
-skips the hooks. Other runtimes, isolated Python and custom socket libraries
-that bypass these APIs cannot start a listener.
-
-Use an explicit `127.0.0.1` or `::1` address and a fixed port. Each command
-can bind once per address family. The serve probe requires IPv4. Wildcard
-listeners, port zero, port fallback, UDP and persistent servers are
-unsupported. An occupied port stops launch. The ordinary command deadline
-applies to startup, approvals and verification (30 seconds by default).
-Choose either `--allow-local-dev` or `--allow-loopback`. Omit `http_get`
-on the matching command. Ollama ports
-and ports in `deny_network` are excluded. See the
-[implementation limits](docs/implementation.md#direct-local-tcp).
+Cognix uses Python's `sitecustomize` and Node's `--require` to supply real
+loopback sockets without project edits. The sandbox blocks native binds
+and listener creation, including wildcard hosting. Isolated Python, other
+runtimes and libraries that bypass these hooks cannot start listeners.
+UDP and persistent servers are unsupported. Use Node with environment
+proxy support for public requests from the default agents and `fetch`
+(tested with Node 26). See the [implementation limits](docs/implementation.md#direct-local-tcp).
 
 ### Test a loopback server on macOS
 

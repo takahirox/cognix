@@ -113,6 +113,535 @@ except ConnectionRefusedError:
     fn run(rt: &mut Runtime, argv: &Value) -> Value {
         rt.execute("run_command", json!({"argv":argv}))
     }
+    fn session(root: &Path) -> Runtime {
+        let mut rt = Runtime::new(
+            root,
+            Box::new(|kind, preview| {
+                assert_eq!(kind, "command");
+                assert!(preview.contains("existing local services"), "{preview}");
+                true
+            }),
+            Cancellation::default(),
+        )
+        .unwrap();
+        rt.local_dev = Some("session".parse().unwrap());
+        rt.timeout = Duration::from_secs(6);
+        rt
+    }
+
+    #[test]
+    fn session_runs_node_tests_then_verifies_a_different_start_command() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let fixed = port();
+        let script = r#"
+import http from 'node:http';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const host = '127.0.0.1';
+async function check(server, body, hostname = host) {
+    const {address, port} = server.address();
+    assert.equal(address, host);
+    assert.ok(port > 0);
+    const res = await fetch('http://' + hostname + ':' + port + '/', {headers:{connection:'close'}});
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), body);
+}
+const first = http.createServer((_, res) => res.end('one')).listen(0, 'localhost');
+await once(first, 'listening');
+await check(first, 'one', 'localhost');
+const second = http.createServer((_, res) => res.end('two'));
+const fixed = Number(process.argv[2]);
+let callbacks = 0;
+second.listen(first.address().port, host, function () {
+    assert.equal(this, second);
+    callbacks++;
+});
+const [busy] = await once(second, 'error');
+assert.equal(busy.code, 'EADDRINUSE');
+assert.equal(callbacks, 0);
+for (const port of [0, fixed, fixed, fixed]) {
+    second.listen(port, host);
+    await once(second, 'listening');
+    assert.equal(callbacks, 1);
+    assert.notEqual(first.address().port, second.address().port);
+    if (port) assert.equal(second.address().port, port);
+    await Promise.all([check(first, 'one'), check(second, 'two')]);
+    await new Promise(resolve => second.close(resolve));
+}
+for (const args of [[], [null], [{host, port: undefined}]]) {
+    second.listen(...args);
+    await once(second, 'listening');
+    await check(second, 'two');
+    await new Promise(resolve => second.close(resolve));
+}
+await new Promise(resolve => second.listen(resolve));
+await check(second, 'two');
+await new Promise(resolve => second.close(resolve));
+
+const controller = new AbortController();
+second.listen({host, port: 0, signal: controller.signal});
+await once(second, 'listening');
+const {port} = second.address();
+await check(second, 'two');
+const closed = once(second, 'close');
+controller.abort();
+assert.equal(second.listening, false);
+await closed;
+second.listen(port, host);
+await once(second, 'listening');
+await check(second, 'two');
+second.close();
+first.close();
+"#;
+        fs::write(root.join("test.mjs"), script).unwrap();
+        fs::write(
+            root.join("app.py"),
+            APP.replace("'ready'", "server.server_port"),
+        )
+        .unwrap();
+        let mut rt = session(root);
+        let tests = json!(["node", "test.mjs", fixed.to_string()]);
+        let result = run(&mut rt, &tests);
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_port_reusable(fixed);
+
+        let start = json!({"argv":[PYTHON,"app.py","0"],
+            "local_http":{"path":"/ready","expect":"hello from the project"}});
+        rt.approve = Box::new(|_, _| false);
+        assert_eq!(run(&mut rt, &json!(["pwd"]))["status"], "denied");
+        rt.approve = Box::new(|_, preview| {
+            assert!(preview.contains("hello from the project"));
+            true
+        });
+        let result = rt.execute("run_command", start);
+        assert_eq!(result["status"], "passed", "{result}");
+        let actual: u16 = result["output"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(actual, 0);
+        assert_eq!(
+            result["http_endpoint"],
+            format!("http://127.0.0.1:{actual}/ready")
+        );
+        assert_eq!(result["http_status"], 200);
+        assert_eq!(result["server_stopped"], true);
+        assert_port_reusable(actual);
+    }
+
+    #[test]
+    fn node_localhost_respects_dns_order_and_client_source() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            "node",
+            "--dns-result-order=ipv6first",
+            "--input-type=module",
+            "-e",
+            r#"
+import http from 'node:http';
+import dns from 'node:dns';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+const port = Number(process.argv[1]);
+assert.deepEqual(await dns.promises.lookup('localhost', {all: true}),
+                 [{address: '::1', family: 6}, {address: '127.0.0.1', family: 4}]);
+const servers = ['127.0.0.1', 'localhost'].map(host =>
+    http.createServer((req, res) => res.end(req.socket.remoteAddress)).listen(port, host));
+await Promise.all(servers.map(server => once(server, 'listening')));
+assert.equal(servers[1].address().address, '::1');
+
+async function check(options, expected) {
+    const request = http.get({host: 'localhost', port, agent: false, ...options});
+    const [res] = await once(request, 'response');
+    let body = '';
+    for await (const chunk of res) body += chunk;
+    assert.equal(body, expected);
+}
+await check({autoSelectFamily: false}, '::1');
+await check({autoSelectFamily: false, lookup: (host, opts, cb) =>
+    dns.lookup(host, {...opts, order: 'ipv4first'}, cb)}, '127.0.0.1');
+await check({localAddress: '::1'}, '::1');
+await check({localAddress: '127.0.0.1'}, '127.0.0.1');
+dns.setDefaultResultOrder('ipv4first');
+await check({autoSelectFamily: false}, '127.0.0.1');
+await check({localAddress: '::1'}, '::1');
+for (const server of servers) server.close();
+"#,
+            port().to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn node_http_clients_bind_loopback_sources() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        rt.ollama_port = port();
+        let argv = json!([
+            "node",
+            "--input-type=module",
+            "-e",
+            r#"
+import http from 'node:http';
+import dns from 'node:dns';
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {createConnection} from 'node:net';
+const [fixed, implicit, tcp, excluded] = process.argv.slice(1).map(Number);
+await assert.rejects(dns.promises.lookup('localhost.invalid'), {code: 'ENOTFOUND'});
+for (const [family, expected] of [[4, '127.0.0.1'], [6, '::1']]) {
+    const {address: host, family: resolved} = await dns.promises.lookup('localhost', {family});
+    assert.equal(resolved, family);
+    assert.equal(host, expected);
+    const server = http.createServer(({socket}, res) => {
+        res.end(JSON.stringify([socket.remoteAddress, socket.remotePort]));
+    }).listen(0, host);
+    await once(server, 'listening');
+    const options = {host, port: server.address().port, agent: false};
+    const client = createConnection({host: 'localhost', family, port: options.port, localPort: tcp});
+    await once(client, 'connect');
+    assert.equal(client.localAddress, host);
+    assert.equal(client.localPort, tcp);
+    client.end();
+    await once(client, 'close');
+
+    for (const source of [{localAddress: host}, {localAddress: host, localPort: 0},
+                          {host: 'localhost', family, localAddress: host, localPort: fixed},
+                          {localPort: implicit}]) {
+        const [res] = await once(http.get({...options, ...source}), 'response');
+        assert.equal(res.statusCode, 200);
+        let body = '';
+        for await (const chunk of res) body += chunk;
+        const [address, port] = JSON.parse(body);
+        assert.equal(address, host);
+        assert.ok(port > 0);
+        if (source.localPort) assert.equal(port, source.localPort);
+    }
+    const wildcard = family === 6 ? '::' : '0.0.0.0';
+    for (const blocked of [{localAddress: host, localPort: excluded}, {localPort: excluded},
+                           {localAddress: host, port: excluded}, {localAddress: wildcard},
+                           {localAddress: wildcard, localPort: implicit}]) {
+        await assert.rejects(once(http.get({...options, ...blocked}), 'response'),
+                             {code: 'EPERM', syscall: blocked.port ? 'connect' : 'bind'});
+    }
+    await new Promise(resolve => server.close(resolve));
+}
+"#,
+            port().to_string(),
+            port().to_string(),
+            port().to_string(),
+            rt.ollama_port.to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn python_concurrent_http_and_ipv6_verification() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        fs::write(root.join("app.py"), APP).unwrap();
+        let mut rt = session(root);
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+from app import HTTPServer, Handler
+from http.client import HTTPConnection
+from threading import Thread
+import socket
+try:
+    socket.gethostbyname('localhost.invalid')
+except socket.gaierror:
+    pass
+else:
+    raise AssertionError('unexpected non-localhost resolution')
+ip = socket.gethostbyname('localhost')
+assert ip == '127.0.0.1' == socket.gethostbyname(b'localhost')
+with HTTPServer(('localhost', 0), Handler) as first:
+    port = 0
+    for _ in range(3):
+        with HTTPServer((ip, port), Handler) as second:
+            port = second.server_port
+            assert port and port != first.server_port
+            for server in (first, second):
+                worker = Thread(target=server.handle_request, daemon=True)
+                worker.start()
+                host = 'localhost' if server is first else ip
+                client = HTTPConnection(host, server.server_port, timeout=2,
+                                        source_address=('127.0.0.1', 0))
+                client.request('GET', '/ready')
+                response = client.getresponse()
+                assert response.status == 200 and response.read() == b'hello from the project'
+                client.close()
+                worker.join()
+"#
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        let result = rt.execute(
+            "run_command",
+            json!({
+            "argv":[PYTHON, "-c", r#"
+from app import HTTPServer, Handler
+import errno
+import socket
+with socket.socket() as temporary:
+    temporary.bind(('127.0.0.1', 0))
+    assert temporary.getsockname()[1] != 0
+    temporary.setblocking(False)
+    try:
+        temporary.accept()
+    except OSError as exc:
+        assert exc.errno == errno.EINVAL, exc
+    else:
+        raise AssertionError('bind started a listener')
+HTTPServer.address_family = socket.AF_INET6
+with HTTPServer(('::1', 0), Handler) as server:
+    print(server.server_port, flush=True)
+    server.serve_forever()
+"#], "local_http":{"path":"/ready","expect":"hello"}}),
+        );
+        assert_eq!(result["status"], "passed", "{result}");
+        let port = result["output"].as_str().unwrap().lines().next().unwrap();
+        assert_eq!(
+            result["http_endpoint"],
+            format!("http://[::1]:{port}/ready")
+        );
+    }
+
+    #[test]
+    fn python_byte_addresses_and_duplicated_bindings_serve_http() {
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("app.py"), APP).unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+from app import Handler
+from http.client import HTTPConnection
+import socket
+
+for family, host in [(socket.AF_INET, b'127.0.0.1'), (socket.AF_INET6, b'::1')]:
+    with socket.socket(family) as original:
+        original.bind((host, 0))
+        address = original.getsockname()
+        assert address[0] == host.decode() and address[1] != 0
+        pending = original.dup()
+    # Closing the last duplicate without listening must release the port.
+    pending.close()
+    with socket.socket(family) as original:
+        original.bind((host, address[1]))
+        listener = original.dup()
+    with listener, listener.dup() as sibling:
+        listener.listen()
+        sibling.listen()
+        client = HTTPConnection(*address[:2], timeout=2)
+        client.request('GET', '/ready')
+        conn, peer = listener.accept()
+        with conn:
+            Handler(conn, peer, None)
+        response = client.getresponse()
+        assert response.status == 200 and response.read() == b'hello from the project'
+        client.close()
+"#
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn python_asyncio_serves_http_on_copied_and_rewrapped_listeners() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+import asyncio, os, socket, ssl, sys
+
+async def handle(reader, writer):
+    request = await reader.readuntil(b'\r\n\r\n')
+    assert request.startswith(b'GET /ready ')
+    writer.write(b'HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    await writer.drain()
+    writer.close()
+    await writer.wait_closed()
+
+async def main():
+    fixed = int(sys.argv[1])
+    for method, family, host, port, listening in [
+        ('fromfd', socket.AF_INET, '127.0.0.1', 0, True),
+        ('fromfd', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('detach', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('ssl', socket.AF_INET, '127.0.0.1', fixed, False),
+        ('fromfd', socket.AF_INET, '127.0.0.1', fixed, True),
+        ('detach', socket.AF_INET6, '::1', 0, True),
+        ('detach', socket.AF_INET6, '::1', 0, False),
+    ]:
+        if listening:
+            original = socket.create_server((host, port), family=family)
+        else:
+            original = socket.socket(family)
+            original.bind((host, port))
+        with original:
+            address = original.getsockname()[:2]
+            assert address[0] == host and address[1] and (port == 0 or address[1] == port)
+            if method == 'fromfd':
+                listener = socket.fromfd(original.fileno(), original.family, original.type)
+            elif method == 'detach':
+                listener = socket.socket(fileno=original.detach())
+            else:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                with context.wrap_socket(original, server_side=True) as wrapped:
+                    wrapped.listen()
+                    # asyncio accepts a plain socket here. Test HTTP without a TLS fixture.
+                    listener = socket.socket(fileno=wrapped.detach())
+        async with await asyncio.start_server(handle, sock=listener):
+            reader, writer = await asyncio.open_connection(*address)
+            writer.write(b'GET /ready HTTP/1.0\r\n\r\n')
+            await writer.drain()
+            response = await reader.read()
+            assert response.startswith(b'HTTP/1.0 200 ') and response.endswith(b'\r\n\r\nok')
+            writer.close()
+            await writer.wait_closed()
+
+    # A detached fd can outlive the last Python wrapper without ever listening.
+    for close in (os.close, socket.close):
+        with socket.socket() as unused:
+            unused.bind(('127.0.0.1', fixed))
+            close(unused.detach())
+    with socket.socket() as reused:
+        reused.bind(('127.0.0.1', fixed))
+
+asyncio.run(main())
+"#,
+            port().to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn session_keeps_denials_and_native_listener_isolation() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        let existing = listener();
+        let model = listener();
+        let denied = listener();
+        let refused = listener();
+        let port_of = |l: &TcpListener| l.local_addr().unwrap().port();
+        rt.ollama_port = port_of(&model);
+        rt.denied_network_origins = vec![format!("https://service.invalid:{}", port_of(&denied))];
+        rt.approve = Box::new(|_, _| false);
+        let get = json!(["curl", format!("http://127.0.0.1:{}/", port_of(&refused))]);
+        assert_eq!(run(&mut rt, &get)["status"], "denied");
+        rt.approve = Box::new(|_, _| true);
+        let argv = json!([
+            PYTHON,
+            "-c",
+            r#"
+import _socket, socket, sys, errno
+def blocked(op):
+    try: op()
+    except PermissionError as e: assert e.errno == errno.EPERM
+    else: raise AssertionError('permission missing')
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as client:
+    blocked(client.listen)
+# A copy of an old connection must not start a new server on the same endpoint.
+with socket.create_server(('127.0.0.1', 0)) as server:
+    address = server.getsockname()
+    client = socket.create_connection(address, timeout=1)
+    accepted, _ = server.accept()
+with client, accepted, socket.socket() as pending:
+    pending.bind(address)
+    with socket.fromfd(accepted.fileno(), accepted.family, accepted.type) as copy:
+        blocked(copy.listen)
+    pending.setblocking(False)
+    try: pending.accept()
+    except OSError as e: assert e.errno == errno.EINVAL, e
+    else: raise AssertionError('copy started the pending listener')
+with socket.socket() as s:
+    blocked(lambda: s.connect(('localhost', int(sys.argv[2]))))
+for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
+    family = socket.AF_INET6 if ':' in host else socket.AF_INET
+    for port in map(int, sys.argv[2:]):
+        with socket.socket(family) as s:
+            blocked(lambda: s.connect((host, port)))
+            blocked(lambda: s.bind((host, port)))
+    with socket.socket(family) as s:
+        blocked(lambda: _socket.socket.listen(s))
+        blocked(lambda: _socket.socket.bind(s, (host, 0)))
+for host in ['0.0.0.0', '::']:
+    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as s:
+        blocked(lambda: s.bind((host, 0)))
+        blocked(lambda: s.bind((host.encode(), 0)))
+with socket.socket() as s:
+    s.settimeout(1)
+    blocked(lambda: s.connect(('192.0.2.1', 80)))
+"#,
+            port_of(&existing).to_string(),
+            port_of(&model).to_string(),
+            "11434",
+            port_of(&denied).to_string(),
+            port_of(&refused).to_string()
+        ]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        existing.set_nonblocking(true).unwrap();
+        existing.accept().unwrap();
+        for service in [model, denied, refused] {
+            service.set_nonblocking(true).unwrap();
+            assert_eq!(
+                service.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn local_http_never_grants_access() {
+        let project = tempfile::tempdir().unwrap();
+        let mut rt = session(project.path());
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| panic!("unexpected review"));
+        let mut args = json!({"argv":["pwd"],"local_http":{"path":"/","expect":"ok"}});
+        assert_eq!(rt.execute("run_command", args.clone())["executed"], false);
+        rt.local_dev = Some("session".parse().unwrap());
+        args["local_http"]["port"] = json!(11434);
+        assert_eq!(rt.execute("run_command", args.clone())["executed"], false);
+        args["local_http"] = json!({"path":"//remote","expect":"ok"});
+        assert_eq!(rt.execute("run_command", args)["executed"], false);
+        rt.allowed_commands = vec![vec!["ls".into()]];
+        assert_eq!(run(&mut rt, &json!(["pwd"]))["status"], "not_run");
+        rt.allowed_commands.clear();
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| true);
+        let result = run(
+            &mut rt,
+            &json!([
+                PYTHON,
+                "-c",
+                "import socket; socket.socket().bind(('127.0.0.1',0))"
+            ]),
+        );
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("PermissionError")
+        );
+    }
+
     #[test]
     fn unchanged_app_and_integration_test_reuse_one_port() {
         let project = tempfile::tempdir().unwrap();
@@ -621,19 +1150,28 @@ with HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler) as server:
 import socket,sys,os,time
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(("127.0.0.1",int(sys.argv[1])))
+s.bind(("127.0.0.1", 0 if sys.argv[2] == "cancel" else int(sys.argv[1])))
 s.listen()
+if sys.argv[2] == "cancel":
+    second = socket.socket()
+    second.bind(("127.0.0.1", int(sys.argv[1])))
+    second.listen()
 if os.fork() == 0:
     c,_ = s.accept()
     assert c.recv(256).startswith(b"GET /ready ")
-    open("ready","w").close()
+    with open("ready.tmp","w") as marker: marker.write(str(s.getsockname()[1]))
+    os.replace("ready.tmp", "ready")
     if sys.argv[2]=="overflow": print("x"*2048,flush=True)
 time.sleep(15)
 "#,
                 port.to_string(),
                 mode
             ]);
-            let mut rt = runtime(root, &serve(&argv, port));
+            let mut rt = if mode == "cancel" {
+                session(root)
+            } else {
+                runtime(root, &serve(&argv, port))
+            };
             rt.output_limit = 512;
             if mode == "timeout" {
                 rt.timeout = Duration::from_secs(1);
@@ -649,9 +1187,22 @@ time.sleep(15)
                     cancel.cancel();
                 })
             });
-            let result = run(&mut rt, &argv);
+            let result = if mode == "cancel" {
+                rt.execute(
+                    "run_command",
+                    json!({"argv":argv, "local_http":{"path":"/ready","expect":"ok"}}),
+                )
+            } else {
+                run(&mut rt, &argv)
+            };
             if let Some(worker) = worker {
                 worker.join().unwrap();
+                let actual: u16 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+                assert_eq!(
+                    result["http_endpoint"],
+                    format!("http://127.0.0.1:{actual}/ready")
+                );
+                assert_port_reusable(actual);
             }
             assert_eq!(result["status"], status, "{result}");
             assert!(ready.exists(), "{result}");
