@@ -165,9 +165,6 @@ impl<P: Provider> Agent<P> {
                 )));
             }
             let compacted = self.context.prepare(&self.messages, stops.min(2))?;
-            if compacted {
-                self.runtime.protect_denied_updates();
-            }
             let label = if compacted {
                 "History compacted"
             } else {
@@ -204,13 +201,11 @@ impl<P: Provider> Agent<P> {
                             "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
                         )));
                     }
-                    self.runtime.protect_denied_updates();
                     self.diagnostic(format!("{detail}. History compacted for retry"));
                     continue;
                 }
                 Ok(Generation::Length { reason, checkpoint }) => {
                     stops += 1;
-                    self.runtime.protect_denied_updates();
                     if let Some(message) = checkpoint {
                         // Only the retained calls enter history. The measured
                         // generation also includes the discarded suffix.

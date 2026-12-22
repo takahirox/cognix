@@ -87,8 +87,8 @@ The [executor](patch-planning.md#executor-handoff) commits sequentially.
 Each result carries an ordered `changes` list with `committed_substeps`,
 `created_directories`, hashes and per-change status. A `partial` result
 preserves the stop reason and completed effects. The agent retains original
-arguments and results when working history is compacted. A new model call
-cannot repeat the same committed or denied operation in that task.
+arguments and results when working history is compacted. Each tool result
+stays paired with its call ID.
 
 ## File boundary
 
@@ -551,8 +551,8 @@ patch-only response. Each needs a following native call to establish its end.
 The last call is always discarded, even if its arguments look valid. Cognix
 never extracts individual changes from an incomplete group, parses prose as
 calls or joins arguments across requests. Commands and mixed batches are
-ineligible. Each retained patch still goes through normal planning, approval,
-cancellation and replay checks as a single group.
+ineligible. Each retained patch still goes through normal planning, approval
+and cancellation checks as a single group.
 
 Only retained calls and their actual tool results enter history. The next
 request accounts for those calls separately from the discarded generation.
@@ -569,12 +569,19 @@ history. The agent keeps call IDs across compaction and rejects the entire
 batch before execution if an ID repeats within the batch or session. For
 calls without a provider ID, it generates one from the model step and call
 position. A new complete proposal can repeat a command under the same rules
-as before compaction. Cognix blocks equivalent completed patch operations
-for the rest of the task because the original span may still match after
-an edit. During recovery this also protects denied edits. If a replacement
-repeats a protected insertion at the same location alongside new text,
-Cognix rejects the entire patch before approval. The model can propose
-the remaining insertion separately.
+as before compaction.
+
+The model sees each completed change in the tool result with its `path`,
+`op` and resulting file digest (`after_sha256`). Moves include the destination
+in `to`. Deletions leave no file and have a null result digest. For a partial
+patch, the per-change status and committed substeps identify what remains.
+The executor still guards recorded directory creations, file publications,
+source removals and interrupted moves within the task.
+
+Cognix records each denial as a tool result and never retries it automatically.
+Every new valid patch proposal requires fresh approval for the entire group,
+even if it contains the same edits as a denied proposal. Cognix does not
+compare edit text to decide whether to approve or block a proposal.
 
 ### Continuing after a refusal
 
@@ -582,10 +589,9 @@ The original ledger retains approval decisions, refusal reasons and
 execution results through compaction and length recovery. Auto mode
 includes refused local proposals in later review evidence. A refused patch
 also adds a Seatbelt write denial for its literal project path to subsequent
-workspace commands and their children for this task. A different proposed
-patch still needs its own approval. A refused HTTP request remains blocked
-for the session across direct and brokered requests. Local TCP client grants
-cannot reopen a refused port. A refused GET blocks public tunnels to its
+workspace commands and their children for this task. A refused HTTP request
+remains blocked for the session across direct and brokered requests.
+Local TCP client grants cannot reopen a refused port. A refused GET blocks public tunnels to its
 host and port, even after a session grant. A refused public TCP destination
 also blocks fixed and brokered GETs to that endpoint. In auto mode, a
 refused proxy destination or broker GET also
@@ -605,10 +611,10 @@ Auto mode stops after three consecutive blocked batches without progress.
 The standalone user instruction `Stop on denial.` also stops pending calls
 in the current batch.
 
-Checks for refused actions and repeated patches recognize normalized
-patch paths, argument defaults and aliases for the same executable with the
-same arguments. They also recognize commands wrapped in `/usr/bin/env` with
-an optional `--` and no options or variable assignments. For supported `cat` and `grep`
+Command refusal checks recognize argument defaults and aliases for the same
+executable with the same arguments. They also recognize commands wrapped
+in `/usr/bin/env` with an optional `--` and no options or variable assignments.
+For supported `cat` and `grep`
 forms and recognized scripts, refusal checks compare relative paths, absolute
 project paths and symlinks that resolve within the project. The interpreter
 determines which options Cognix recognizes before a script path.
@@ -627,10 +633,7 @@ arguments can match direct argv after word splitting and executable
 resolution. For complex scripts Cognix compares the command string literally.
 It does not analyze shell branches, redirections, compiler inputs or child
 process behavior. Search patterns and script arguments remain significant.
-For edits to the same file, Cognix checks whether a
-different replacement span would produce the same result on the original file. It keeps
-the source snapshot in memory for that task. Approval and the execution ledger
-retain the submitted arguments.
+Approval and the execution ledger retain the submitted arguments.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may
