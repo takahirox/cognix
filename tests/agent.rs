@@ -486,23 +486,78 @@ async fn compaction_preserves_user_turns_and_progress_and_blocks_replays() {
     let view = &requests[2]["body"]["messages"];
     assert_eq!(view[1]["content"], task);
     assert_eq!(view[3], agent.messages[3]);
-    assert_eq!(view[4]["content"], "Pending: test the build");
+    assert_eq!(view.as_array().unwrap().len(), 5);
+    assert_eq!(view[4]["tool_calls"], json!([]));
+    let (plan, note) = view[4]["content"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('\n')
+        .unwrap();
+    assert_eq!(plan, "Pending: test the build");
+    assert!(!note.contains("const orbit"));
+    let note: Value = serde_json::from_str(note).unwrap();
+    let records = &note["history"];
+    assert_eq!(records[0]["status"], "ok");
+    let saved = &records[0]["changes"][0];
+    assert_eq!(saved["op"], "add");
+    assert_eq!(saved["path"], "scene.ts");
+    assert_eq!(saved["status"], "ok");
     assert_eq!(
-        view[4]["tool_calls"][0]["function"]["arguments"],
-        json!({"compacted":true})
+        saved["after_sha256"],
+        cognix::runtime::hash(code.as_bytes())
     );
+    assert_eq!(
+        fs::read(t.path().join("scene.ts")).unwrap(),
+        code.as_bytes()
+    );
+    assert_eq!(records[1]["status"], "denied");
+    assert_eq!(records[1]["changes"][0]["path"], "denied");
+    assert!(records[1]["changes"][0]["after_sha256"].is_null());
     assert_eq!(
         agent.messages[4]["tool_calls"][0]["function"]["arguments"]["changes"][0]["content"],
         code
     );
-    for (index, status) in ["ok", "denied"].iter().enumerate() {
-        let result = &view[5 + index];
-        assert_eq!(view[4]["tool_calls"][index]["id"], result["tool_call_id"]);
-        assert_eq!(
-            serde_json::from_str::<Value>(result["content"].as_str().unwrap()).unwrap()["status"],
-            *status
-        );
+}
+
+#[tokio::test]
+async fn compaction_keeps_only_complete_calls_and_matching_results() {
+    let long = "argument".repeat(3000);
+    let proposal = calls(vec![
+        read_source("file"),
+        call("run_command", json!({"argv":["echo", long]})),
+        create("short", "ok"),
+        read_source("short"),
+    ]);
+    let responses =
+        std::cell::RefCell::new(VecDeque::from([proposal, answer("done"), answer("again")]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(
+            json!({"done":true,"message":responses.borrow_mut().pop_front().unwrap()}),
+        )
+    });
+    let (t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    agent.runtime.allowed_commands = vec![vec!["pwd".into()]];
+    let report = agent.run("Read and edit").await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["events"][1]["result"]["executed"], false);
+    assert_eq!(fs::read(t.path().join("short")).unwrap(), b"ok");
+    assert_eq!(agent.run("Continue").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    let view = requests[1]["body"]["messages"].as_array().unwrap();
+    assert_eq!(view.len(), 5);
+    let calls = view[2]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (i, path) in ["file", "short"].iter().enumerate() {
+        assert_eq!(calls[i]["function"]["name"], "read_patch_source");
+        assert_eq!(calls[i]["function"]["arguments"], json!({"path":path}));
+        assert_eq!(calls[i]["id"], view[3 + i]["tool_call_id"]);
     }
+    assert!(!view[2].to_string().contains("argumentargument"));
+    assert_eq!(
+        &requests[2]["body"]["messages"].as_array().unwrap()[..5],
+        view
+    );
 }
 
 #[tokio::test]
@@ -636,12 +691,9 @@ async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
     let view = &requests[1]["body"]["messages"];
     assert!(view[2].get("thinking").is_none());
     assert!(agent.messages[2].get("thinking").is_some());
-    assert_eq!(view[2]["tool_calls"], agent.messages[2]["tool_calls"]);
-    assert_eq!(view[3], agent.messages[3]);
-    let retained = [&view[2], &view[3]]
-        .iter()
-        .map(|m| m.to_string().len().div_ceil(3) + 8)
-        .sum::<usize>();
+    assert_eq!(view[2]["tool_calls"], json!([]));
+    assert_eq!(view.as_array().unwrap().len(), 3);
+    let retained = view[2].to_string().len().div_ceil(3) + 8;
     assert!(report["diagnostics"].to_string().contains(&format!(
         "History compacted: estimated prompt usage {} tokens",
         5800 + retained
@@ -1565,14 +1617,15 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
 #[tokio::test]
 async fn recovery_instruction_removal_preserves_the_measured_prompt_and_reply() {
     // The instruction alone adds either 45 or 105 tokens. Once removed,
-    // only the shorter reply and its tool result fit alongside the 5860-token prefix.
+    // only the shorter reply fits alongside the 5960-token prefix, even after
+    // accounting for the call bytes removed during compaction.
     for (retry_prompt, generated, expected, requests) in [
-        (5905, 95, "context_limit", 2),
-        (5965, 95, "context_limit", 2),
-        (5965, 65, "final_answer", 3),
+        (6005, 350, "context_limit", 2),
+        (6065, 350, "context_limit", 2),
+        (6065, 65, "final_answer", 3),
     ] {
         let responses = std::cell::RefCell::new(VecDeque::from([
-            json!({"done":true,"done_reason":"length","prompt_eval_count":5860}),
+            json!({"done":true,"done_reason":"length","prompt_eval_count":5960}),
             json!({"done":true,"prompt_eval_count":retry_prompt,"eval_count":generated,
                 "message":{"role":"assistant","content":"","tool_calls":[create("saved","ok")]}}),
             json!({"done":true,"message":answer("finished")}),

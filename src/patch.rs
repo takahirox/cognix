@@ -1,8 +1,6 @@
 //! Read-only patch preparation. Execution lives in a separate child module.
 #[path = "patch_executor.rs"]
 mod executor;
-#[path = "patch_markers.rs"]
-mod markers;
 use super::{Runtime, hash, openat};
 pub(super) use executor::complete_report;
 use serde::{Deserialize, Serialize};
@@ -12,7 +10,6 @@ use std::{
     ffi::{CStr, CString},
     fs::{File, Metadata},
     io::Read,
-    ops::Range,
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::fs::MetadataExt,
@@ -25,7 +22,6 @@ pub(crate) const FILE_BYTES: usize = 65536;
 const ARG_BYTES: usize = 1024 * 1024;
 const TOTAL_BYTES: usize = 256 * 1024;
 const PREVIEW_CHARS: usize = 8192;
-const PREVIEW_GAP: &str = "[Content preview truncated; inspect complete_escaped() before approval]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
@@ -269,41 +265,6 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     Ok(())
 }
 
-fn omission_error(path: &str) -> PatchError {
-    error(
-        Reason::Text,
-        path,
-        "Internal omission marker in proposed text. Use read_patch_source for existing files and submit the actual text, or recover missing content from the original source.",
-    )
-}
-
-fn validate_publication(
-    text: &str,
-    before: &str,
-    unchanged: &[(Range<usize>, usize)],
-    path: &str,
-) -> Result<()> {
-    // An update can change the interpreter as well as the body.
-    let markers = |source| markers::Syntax::for_source(path, source).marker_ranges(source);
-    let original: HashSet<_> = markers(before).collect();
-    let trimmed = text.trim();
-    for marker in markers(text) {
-        // An existing marker may survive unrelated edits only if its bytes came
-        // from a single unchanged span and it was already exposed there.
-        let retained = unchanged.iter().any(|(output, source)| {
-            if output.start > marker.start || output.end < marker.end {
-                return false;
-            }
-            let start = source + (marker.start - output.start);
-            original.contains(&(start..start + marker.len()))
-        });
-        if !retained || trimmed == &text[marker] {
-            return Err(omission_error(path));
-        }
-    }
-    Ok(())
-}
-
 impl PatchIntent {
     pub(crate) fn parse(arguments: &[u8]) -> Result<Self> {
         if arguments.len() > ARG_BYTES {
@@ -355,7 +316,6 @@ impl PatchIntent {
             }
             if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
-                validate_publication(content, "", &[], change.path())?;
                 total += content.len();
             }
             let edits = change.edits();
@@ -444,21 +404,16 @@ fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
         return Err(error(Reason::Limit, location, "Result exceeds 64 KiB"));
     }
     let mut out = String::with_capacity(size as usize);
-    let mut unchanged = Vec::with_capacity(ranges.len() + 1);
     let mut end = 0;
-    // Include the unchanged tail in the same output-to-source mapping.
-    ranges.push((before.len(), before.len(), ""));
     for (a, b, replacement) in ranges {
-        let start = out.len();
         out.push_str(&before[end..a]);
-        unchanged.push((start..out.len(), end));
         out.push_str(replacement);
         end = b;
     }
+    out.push_str(&before[end..]);
     if !edits.is_empty() && out == before {
         return Err(error(Reason::Edit, location, "Combined edits are a no-op"));
     }
-    validate_publication(&out, before, &unchanged, location)?;
     Ok(out)
 }
 
@@ -680,7 +635,7 @@ impl PatchPlan {
     pub(crate) fn complete_escaped(&self) -> String {
         escape(&self.inspect().to_string())
     }
-    pub(crate) fn preview(&self) -> String {
+    pub(crate) fn preview(&self, notice: &str) -> String {
         let mut out = format!("Patch plan {} (not authorization)\n", self.digest());
         for dir in &self.new_directories {
             out.push_str(&format!(
@@ -752,7 +707,7 @@ impl PatchPlan {
             budget = budget.saturating_sub(count);
         }
         if truncated {
-            out.push_str(&format!("\n{PREVIEW_GAP}\n"));
+            out.insert_str(0, &format!("Note: {notice}. Content preview truncated. Inspect the complete plan before approval.\n"));
         }
         out
     }
@@ -1034,6 +989,24 @@ const PLAN_CONSTRAINTS: &[&str] = &[
 ];
 
 impl Runtime {
+    // Check assembled bytes, including notices split across multiple edits.
+    pub(super) fn check_omission_notice(&self, plan: &PatchPlan) -> Result<()> {
+        for op in &plan.operations {
+            if op
+                .after
+                .as_ref()
+                .is_some_and(|text| text.contains(&self.omission_notice))
+            {
+                return Err(error(
+                    Reason::Text,
+                    &op.path,
+                    "Internal omission notice in proposed content. Re-read the file with read_patch_source and resend the full content. For a missing file, recover the original source first.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Read-only preparation. A returned plan grants no authority.
     pub(crate) fn prepare_patch(&self, intent: &PatchIntent) -> Result<PatchPlan> {
         self.prepare_patch_checked(intent, || {})
@@ -1065,20 +1038,6 @@ impl Runtime {
                 inspection.destination(dest, i)?;
             }
             let operation = plan_operation(change, before)?;
-            if let Some(text) = operation.after.as_deref() {
-                let source = operation.before.as_ref().map_or("", |s| s.content.as_str());
-                let outputs = self.events.iter().filter_map(|event| {
-                    let field = if event["tool"] == "read_patch_source" {
-                        "content"
-                    } else {
-                        "output"
-                    };
-                    event["result"][field].as_str()
-                });
-                if crate::context::copies_output_excerpt(text, source, outputs) {
-                    return Err(omission_error(change.path()));
-                }
-            }
             total += operation.after_bytes;
             if total > TOTAL_BYTES {
                 return Err(error(
@@ -1151,7 +1110,7 @@ impl Runtime {
                 "Previously absent parent appeared",
             ));
         }
-        Ok(PatchPlan {
+        let plan = PatchPlan {
             version: 2,
             root: inspection.root,
             parents: inspection.parents,
@@ -1159,7 +1118,9 @@ impl Runtime {
             operations,
             total_result_bytes: total,
             constraints: PLAN_CONSTRAINTS.to_vec(),
-        })
+        };
+        self.check_omission_notice(&plan)?;
+        Ok(plan)
     }
 }
 

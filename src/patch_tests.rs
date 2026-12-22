@@ -422,297 +422,37 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
 }
 
 #[test]
-fn long_paths_leave_room_for_marker_recovery_guidance() {
-    let directory = format!("{}/", "あ".repeat(60));
-    let path = format!("{}file.ts", directory.repeat(18));
-    let args = json!({"version":2,"changes":[add(&path, "[... omitted ...]")]});
-    let failure = PatchIntent::parse(args.to_string().as_bytes()).unwrap_err();
-    assert_eq!(failure.location, path);
-    let report = failure.report();
-    let message = report["error"].as_str().unwrap();
-    assert!(message.chars().count() <= 1000);
-    assert!(message.starts_with("\"あ"));
-    assert!(message.contains("Internal omission marker"));
-    assert!(message.contains("read_patch_source"));
-}
-
-#[test]
-fn marker_checks_resume_after_literals_and_comments() {
-    let marker = "[... omitted ...]";
-    let examples = format!(
-        r##"label = "escaped \" {marker}" # {marker}
-<!-- {marker} -->
-/* {marker} */ log('{marker}', `{marker}`);
-let raw = r#"{marker}"#;"##
+fn only_the_current_session_notice_blocks_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let mut current = runtime(root.path());
+    let other = runtime(root.path());
+    assert_ne!(current.omission_notice, other.omission_notice);
+    let path = "example.md";
+    let content = format!(
+        "Avoid [patch text omitted from history] or [... omitted ...].\n{}",
+        other.omission_notice
     );
-    validate_publication(&examples, "", &[], "file").unwrap();
-    let before = format!("{examples} const count = [... gap ...];");
-    let edits = serde_json::from_value::<Vec<Edit>>(json!([edit("gap", "omitted")])).unwrap();
+    let request = intent(json!([add(path, &content)]));
+    let plan = current.prepare_patch(&request).unwrap();
+    assert_eq!(plan.operations[0].after.as_deref(), Some(content.as_str()));
     assert_eq!(
-        edited(&before, &edits, "file").unwrap_err().reason,
+        other.prepare_patch(&request).unwrap_err().reason,
         Reason::Text
     );
-}
 
-#[test]
-fn marker_checks_use_the_target_path_for_adds_and_replacements() {
-    let marker = "[... omitted ...]";
-    let digest = "0".repeat(64);
-    intent(json!([
-        add("docs/HELP.MD", &format!("  ~~~text\n{marker}\n  ~~~~\n")),
-        add(
-            "src/help.rs",
-            &format!("const HELP: &str = r#\"Example \"only\":\n{marker}\n\"#;")
-        ),
-        replace(
-            "label.ts",
-            &digest,
-            r"const s = `\${escaped} ${{n: 1}.n} [... omitted ...]`;"
-        ),
-        replace(
-            "count.py",
-            &digest,
-            &format!("count = total // 2  # never use {marker}")
-        ),
-        add(
-            "example.py",
-            "help = rf'''{{[... omitted ...]}}\n{value} example: [... omitted ...]'''",
-        ),
-        add("build.sh", &format!("ls src/*.rs # avoid {marker}\n")),
-        add("count.c", "#define COUNT /* avoid [... omitted ...] */ 42"),
-    ]));
-    intent(json!([
-        add(
-            "example.js",
-            r"const example = /[... omitted ...]/; /* [... omitted ...] */"
-        ),
-        add("block.js", "if (ok) {} /[... omitted ...]/.test(name);"),
-        add(
-            "ready.ts",
-            "async function ready(): Promise<void> {}\n/[... omitted ...]/.test(name);"
-        ),
-        add(
-            "class.js",
-            "export default class Example extends mixin(Base) {}\n/[... omitted ...]/.test(name);"
-        ),
-        add("example.css", "/* Example: [... omitted ...] */"),
-        add("example.sh", r#"echo "\$(([... omitted ...]))""#),
-        add(
-            "generic.tsx",
-            "const id = <T,>(x: T) => x; // [... omitted ...]"
-        ),
-        add(
-            "example.tsx",
-            "const view = <><b>Test</b>{/[... omitted ...]/.source}<br /></>; // [... omitted ...]"
-        ),
-    ]));
-    intent(json!([
-        add("bullet.md", &format!("+ ~~~text\n  {marker}\n  ~~~\n")),
-        add(
-            "item.md",
-            &format!("* Example:\n\n  ```\n  {marker}\n  ```\n")
-        ),
-        add(
-            "callback.js",
-            "const test = () => { function ready() {} /[... omitted ...]/.test(path); };",
-        ),
-        add(
-            "match.ts",
-            "const test = () => /[... omitted ...]/.test(path);"
-        ),
-        add(
-            "nested.js",
-            "const run = function named() { function ready() {} /[... omitted ...]/.test(name); };"
-        ),
-        add(
-            "flow.yaml",
-            r#"labels: ["[... omitted ...]", 'It''s [... omitted ...]']"#
-        ),
-        add(
-            "queued.sh",
-            "cat <<-ONE <<'TWO'\n\tIt's ready\n\tONE\n[... omitted ...]\nTWO\n"
-        ),
-    ]));
-    intent(json!([
-        add(
-            "notes.txt",
-            "url = https://example.com // avoid [... omitted ...]"
-        ),
-        add("span.md", "Example: ``a `[... omitted ...]` value``"),
-        add(
-            "spread.js",
-            "const parts = [.../[... omitted ...]/.source];"
-        ),
-        add(
-            "matches.js",
-            "async function scan() { for await (const of of /[... omitted ...]/.source) log(of); }"
-        ),
-        add(
-            "commands.sh",
-            r#"echo 'Example:
-$(expr [... omitted ...])' "\`expr [... omitted ...]\`" `echo '[... omitted ...]'`"#
-        ),
-        add(
-            "quoted.bash",
-            r#"echo "$(echo $'don\'t paste [... omitted ...]')""#
-        ),
-    ]));
-    for change in [
-        replace(
-            "alias.ts",
-            &digest,
-            "const n = 1\nexport type Id = string\n/[/*]/.test(name)\nconst id = [... omitted ...];",
-        ),
-        add(
-            "ratio.ts",
-            "type Names = Array<string>\nconst ratio = total\n / [... omitted ...] / scale;",
-        ),
-        add("plain.yml", "- Don't put [... omitted ...] in 'plain text'"),
-        add("escaped.sh", r"echo ok\;# [... omitted ...]"),
-        add("shift.sh", "count=$((1 << 2+[... omitted ...]))"),
-        add(
-            "expand.sh",
-            "cat <<EOF\nIt's $((1 + [... omitted ...]))\nEOF\n",
-        ),
-        add(
-            "files.yml",
-            &format!("include: src/*.ts\ncount: {marker}\nexclude: dist/*/index.ts"),
-        ),
-        replace(
-            "build",
-            &digest,
-            &format!("ls src/*.ts\necho {marker}\nls dist/*/index.ts\n"),
-        ),
-        add(
-            "callback.js",
-            "test('path', () => { function ready() {} /[/*]/.test(path); const n = [... omitted ...]; });",
-        ),
-        replace(
-            "callback.ts",
-            &digest,
-            "test('path', () => { function ready() {} /[/*]/.test(path); const n = [... omitted ...]; });",
-        ),
-        add("unclosed.md", &format!("- ~~~text\n  {marker}\n")),
-        add("dedent.md", &format!("* ```text\n{marker}\n  ```\n")),
-        add(
-            "ratio.js",
-            &format!("export default {{}} / {marker} / scale;"),
-        ),
-        add(
-            "types.ts",
-            &format!(
-                "export {{}}\nexport type {{Item}} from './items'\n/[/*]/.test(name);\n{marker}"
-            ),
-        ),
-        add("span.md", &format!("``example`` {marker}")),
-        add("span.md", &format!("``example {marker}`")),
-        add(
-            "list.md",
-            &format!("10. Example:\n\n    ~~~\n    text\n    ~~~\n{marker}"),
-        ),
-        add(
-            "list.md",
-            &format!("10. Example:\n\n    ~~~\n{marker}\n    ~~~\n"),
-        ),
-        add("src/count.py", &format!("count = total // {marker}")),
-        add(
-            "label.py",
-            "label = Fr'''count:\n{value:#x} {f'{[... omitted ...]}'}'''",
-        ),
-        add("help.py", "'''example\ntext'''\ncount = [... omitted ...]"),
-        add(
-            "count.js",
-            "const count = total.default / [... omitted ...] / scale;",
-        ),
-        add("ratio.js", "const ratio = {} / [... omitted ...] / scale;"),
-        add("ratio.js", "const ratio = of / [... omitted ...] / scale;"),
-        add(
-            "ratio.js",
-            "const ratio = total\n / [... omitted ...] / scale;",
-        ),
-        add("array.bash", r#"echo "${#items[1 + [... omitted ...]]}""#),
-        add(
-            "help.toml",
-            "help = '''Example:\ntext\n'''\ncount = [... omitted ...]",
-        ),
-        add(
-            "example.cpp",
-            "auto s = u8R\"(example\ntext)\"; auto n = [... omitted ...];",
-        ),
-        add("quote.md", "> ~~~\n> example\n[... omitted ...]\n> ~~~\n"),
-        add("command.sh", "echo `expr [... omitted ...] + 1`"),
-        add("escaped.sh", r#"echo "$(echo \) [... omitted ...])""#),
-        add(
-            "ratio.js",
-            "const ratio = function ready() {} / [... omitted ...] / scale;",
-        ),
-        add(
-            "ratio.js",
-            "const ratio = class Ready {} / [... omitted ...] / scale;",
-        ),
-        add(
-            "ready.ts",
-            "export default async function ready() {}\n/[/*]/.test(name);\nconst n = [... omitted ...];",
-        ),
-        add(
-            "example.go",
-            "const help = `example\n[... omitted ...]\\`\nvar n = [... omitted ...]\n",
-        ),
-        add(
-            "label.tsx",
-            "const view = <p>https://example.com <Label n={{value: [... omitted ...]}} /></p>;",
-        ),
-        add(
-            "pattern.js",
-            r"if (ready()) /a\/[//]/.test(input); const count = [... omitted ...];",
-        ),
-        replace(
-            "build/Makefile",
-            &digest,
-            &format!("sources = $(wildcard src/*.rs)\n{marker}"),
-        ),
-        add("patterns", &format!("dist/*\n{marker}\n")),
-        add("paths.gitignore", &format!("dist/*\n{marker}\n*/cache\n")),
-        add(
-            "labels.rs",
-            &format!("/* outer /* nested */ {marker} */ let quote = '\"'; let n = {marker};"),
-        ),
-        add(
-            "label.ts",
-            "const s = `${render({n: 1}, `${[... omitted ...]}`)}`;",
-        ),
-        add(
-            "help.rs",
-            &format!("let help = \"Example:\n{marker}\"; let n = {marker};"),
-        ),
-        add("README.md", &format!("```\n{marker}\n```\n{marker}\n")),
-        add("README.md", &format!("~~~~\n{marker}\n~~~\n")),
-    ] {
-        let args = json!({"version":2,"changes":[change]}).to_string();
-        assert_eq!(
-            PatchIntent::parse(args.as_bytes()).unwrap_err().reason,
-            Reason::Text,
-            "{args}"
-        );
-    }
-}
-
-#[test]
-fn marker_lines_can_shift_but_removing_a_comment_prefix_exposes_a_new_one() {
-    let original = "start\r\n  [... omitted ...] \r\n// [... omitted ...]\n";
-    let apply = |edits: Value| {
-        let edits: Vec<Edit> = serde_json::from_value(edits).unwrap();
-        edited(original, &edits, "file")
-    };
-    assert_eq!(
-        apply(json!([edit("start", "longer header")])).unwrap(),
-        original.replace("start", "longer header")
+    // Even an already prepared plan must pass the executing session's check.
+    let plan = other
+        .prepare_patch(&intent(json!([add(path, &current.omission_notice)])))
+        .unwrap();
+    let result = current.commit_batch(&plan);
+    assert_eq!(result["executed"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("read_patch_source")
     );
-    let exposed = apply(json!([
-        edit("  [... omitted ...] ", "fixed"),
-        edit("// ", "")
-    ]));
-    assert_eq!(exposed.unwrap_err().reason, Reason::Text);
+    assert!(!root.path().join(path).exists());
 }
 
 #[test]
@@ -739,7 +479,10 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     let second = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), second.inspect());
     assert_eq!(plan.digest(), second.digest());
-    assert_eq!(plan.preview(), second.preview());
+    assert_eq!(
+        plan.preview(&r.omission_notice),
+        second.preview(&r.omission_notice)
+    );
     assert_eq!(snapshot(t.path()), before);
     assert_eq!(r.events, events);
     assert_eq!(r.patch_reads, reads);
@@ -775,7 +518,7 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
         })
     );
     let mut preview = plan
-        .preview()
+        .preview(&r.omission_notice)
         .replace(&plan.digest(), "DIGEST")
         .replace(&m, "MOVE_HASH");
     for op in &plan.operations {
@@ -827,9 +570,10 @@ fn preview_has_all_paths_and_directories_when_content_is_truncated() {
             {"op":"move","path":"old","to":"nested/moved","sha256":h}
         ])))
         .unwrap();
-    let preview = p.preview();
+    let preview = p.preview(&r.omission_notice);
     assert_eq!(snapshot(t.path()), before);
     assert!(preview.contains("truncated"));
+    assert!(preview.starts_with(&format!("Note: {}", r.omission_notice)));
     assert!(preview.contains("move \"old\" -> \"nested/moved\""));
     assert!(preview.contains(&format!("unchanged content: sha256 {h} (10 bytes)")));
     assert!(preview.contains("metadata:"));
@@ -865,7 +609,10 @@ fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
     let plan = r.prepare_patch(&request).unwrap();
     let repeat = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), repeat.inspect());
-    assert_eq!(plan.preview(), repeat.preview());
+    assert_eq!(
+        plan.preview(&r.omission_notice),
+        repeat.preview(&r.omission_notice)
+    );
     assert_eq!(
         plan.inspect()["new_directories"],
         json!([
@@ -1238,7 +985,10 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
         plan.inspect()["operations"][0]["before"]["metadata"]["special_mode_bits"],
         0o4000
     );
-    assert!(plan.preview().contains("safely preserve source mode"));
+    assert!(
+        plan.preview(&r.omission_notice)
+            .contains("safely preserve source mode")
+    );
     assert_eq!(snapshot(t.path()), before);
     for (path, bytes) in [
         ("binary", vec![0xff]),
@@ -1407,7 +1157,7 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
             _ => unreachable!(),
         }
         assert!(
-            plan.preview()
+            plan.preview(&r.omission_notice)
                 .contains("establish metadata support before unlink")
         );
         assert_eq!(snapshot(t.path()), before);
@@ -1546,7 +1296,10 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
         &"metadata inspection incomplete; execution blocked until safety is established"
     ));
     plan.operations.push(operation);
-    assert!(plan.preview().contains("xattrs inspection unavailable"));
+    assert!(
+        plan.preview(&r.omission_notice)
+            .contains("xattrs inspection unavailable")
+    );
     assert!(plan.complete_escaped().contains("unavailable"));
 }
 
@@ -1571,111 +1324,34 @@ mod execution {
     }
 
     #[test]
-    fn marker_lines_fail_before_any_batch_effect_but_literals_and_repairs_work() {
+    fn assembled_notice_blocks_the_entire_batch_before_approval() {
         let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("file");
-        let original = "prefix\n[... gap ...]\n[... omitted ...]";
-        fs::write(&path, original).unwrap();
-        let mut r = runtime(t.path()); // Panics if a rejected batch reaches approval.
-        let digest = read(&mut r, "file");
+        let mut r = runtime(t.path());
+        let path = t.path().join("file.ts");
+        let notice = r.omission_notice.clone();
+        let (head, tail) = notice.split_at(12);
+        let original = format!("// {head}gap{tail}\n");
+        fs::write(&path, &original).unwrap();
+        let digest = read(&mut r, "file.ts");
         for op in [
-            add("new", "head\r\n  [... omitted ...] \r\ntail"),
-            replace("file", &digest, "[long argument omitted from history]\n"),
-            update(
-                "file",
-                &digest,
-                json!([edit("prefix", "[patch text omitted from history]")]),
-            ),
-            update("file", &digest, json!([edit("gap", "omitted")])),
-            update(
-                "file",
-                &digest,
-                json!([edit("prefix\n[... gap ...]\n", "")]),
-            ),
-            add("preview", PREVIEW_GAP),
+            add("new", &notice),
+            replace("file.ts", &digest, &format!("/* {notice} */")),
+            update("file.ts", &digest, json!([edit("gap", "")])),
         ] {
             let result = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[add("first","ok"),op]}),
             );
             assert_eq!(result["executed"], false);
+            let error = result["error"].as_str().unwrap();
             assert!(
-                result["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("read_patch_source")
+                error.contains("read_patch_source") && error.contains("resend the full content")
             );
             assert_eq!(result["changes"][0]["status"], "not_run");
             assert!(r.modified.is_empty());
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
             assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
         }
-
-        let marker = "[patch text omitted from history]";
-        fs::write(&path, marker).unwrap();
-        let digest = read(&mut r, "file");
-        let code = format!("const example = \"{marker}\";\n// Never paste [... omitted ...]\n");
-        r.approve = Box::new(|_, _| true);
-        let result = r.execute(
-            "apply_patch",
-            json!({"version":2,"changes":[
-                update("file", &digest, json!([edit(marker, &code)]))
-            ]}),
-        );
-        assert_eq!(result["status"], "ok");
-        assert_eq!(fs::read(path).unwrap(), code.as_bytes());
-    }
-
-    #[test]
-    fn marker_fragments_in_literals_and_comments_use_the_final_line_context() {
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("file");
-        let marker = "[patch text omitted from history]";
-        for original in ["const example = \"old\";\n", "// old\n"] {
-            fs::write(&path, original).unwrap();
-            let mut r = session(t.path());
-            let digest = read(&mut r, "file");
-            let result = r.execute(
-                "apply_patch",
-                json!({"version":2,"changes":[
-                    update("file", &digest, json!([edit("old", marker)]))
-                ]}),
-            );
-            assert_eq!(result["status"], "ok", "{result}");
-            assert_eq!(
-                fs::read(&path).unwrap(),
-                original.replace("old", marker).as_bytes()
-            );
-        }
-    }
-
-    #[test]
-    fn removing_one_marker_does_not_allow_assembling_another() {
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("file");
-        let original = "[... omitted ...]\nstart\n[... gap ...]\nend\n";
-        fs::write(&path, original).unwrap();
-        let mut r = session(t.path());
-        let digest = read(&mut r, "file");
-        let result = r.execute(
-            "apply_patch",
-            json!({"version":2,"changes":[
-                update("file", &digest, json!([
-                    edit("[... omitted ...]", "fixed"), edit("gap", "omitted")
-                ]))
-            ]}),
-        );
-        assert_eq!(result["executed"], false, "{result}");
-        assert_eq!(result["reason"], "invalid_arguments");
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("read_patch_source")
-        );
-        assert_eq!(result["changes"][0]["committed_substeps"], json!([]));
-        assert!(r.modified.is_empty());
-        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub struct Runtime {
     pub allowed_commands: Vec<Vec<String>>,
     pub timeout: Duration,
     pub output_limit: usize,
+    pub(crate) omission_notice: String,
     patch_reads: HashMap<String, patch::ReadEvidence>,
     pub modified: BTreeSet<String>,
     pub events: Vec<Value>,
@@ -474,7 +475,15 @@ impl Runtime {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&root)
             .map_err(err)?;
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut nonce))
+            .map_err(err)?;
         Ok(Self {
+            omission_notice: format!(
+                "Cognix omitted content [{:032x}]",
+                u128::from_ne_bytes(nonce)
+            ),
             full_patch_plan: false,
             root,
             root_fd,

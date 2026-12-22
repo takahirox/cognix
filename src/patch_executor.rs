@@ -116,7 +116,7 @@ impl Runtime {
                 }
             }
         }
-        let mut preview = plan.preview();
+        let mut preview = plan.preview(&self.omission_notice);
         if self.full_patch_plan {
             preview.push_str("\nComplete escaped plan\n");
             preview.push_str(&plan.complete_escaped());
@@ -131,6 +131,9 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn commit_batch(&mut self, plan: &PatchPlan) -> Value {
+        if let Err(error) = self.check_omission_notice(plan) {
+            return error.report();
+        }
         let mut directories = plan.parents.clone();
         directories.insert(String::new(), plan.root.clone());
         let mut batch = Batch {
