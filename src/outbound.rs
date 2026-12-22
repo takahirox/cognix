@@ -140,7 +140,7 @@ impl Connections {
         transport: Transport,
     ) -> Option<proxy::Decision> {
         if self.blocked.contains(dest) {
-            return Some(Err(proxy::BLOCKED));
+            return Some(Err(proxy::REFUSED));
         }
         if self.session.remove(dest) {
             self.record(json!({"scope":scope(dest, transport, SESSION),"status":"reused"}));
@@ -318,7 +318,7 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
         assert_eq!(review.dest, a);
         assert!(other.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
-        runtime.decide(&job, review, allowed, None);
+        runtime.decide(&job, review, Authorization::confirmed(allowed), None);
         let event = job.events.try_recv().unwrap();
         let pending = runtime.proxy_event(&job, event, &parent).unwrap();
         assert_eq!(pending.dest, b);
@@ -451,7 +451,13 @@ impl Runtime {
         Some(Review { dest, plan })
     }
 
-    fn decide(&mut self, job: &Job, review: Review, allowed: bool, audit: Option<Value>) {
+    fn decide(
+        &mut self,
+        job: &Job,
+        review: Review,
+        authorization: Authorization,
+        audit: Option<Value>,
+    ) {
         let Review { dest, plan } = review;
         let mut connections = job.connections.lock().unwrap();
         let reply = connections.pending.remove(&dest).unwrap();
@@ -464,27 +470,39 @@ impl Runtime {
             return;
         }
         connections.reviewing = None;
-        let mut event = json!({"scope":plan.evidence["requested_network"],
-            "status":if allowed {"approved"} else {"denied"}});
+        let mut event = json!({"scope":plan.evidence["requested_network"]});
         if let Some(audit) = audit {
             event["automatic_review"] = audit;
         }
-        if allowed {
-            let grant = if job.session {
-                self.outbound.session.insert(dest.clone());
-                Grant::SessionApproved
-            } else {
-                Grant::Command
-            };
-            connections.grants.insert(dest, grant);
-        } else {
-            connections.blocked.insert(dest.clone());
-            self.outbound.denied.insert(dest);
-            event["error"] =
-                json!("Destination refused for this session. Continue independent work.");
-        }
+        let decision = match authorization {
+            Authorization::Approved => {
+                event["status"] = json!("approved");
+                let grant = if job.session {
+                    self.outbound.session.insert(dest.clone());
+                    Grant::SessionApproved
+                } else {
+                    Grant::Command
+                };
+                connections.grants.insert(dest, grant);
+                Ok(())
+            }
+            Authorization::Denied => {
+                connections.blocked.insert(dest.clone());
+                self.outbound.denied.insert(dest);
+                event["status"] = json!("denied");
+                event["error"] =
+                    json!("Destination refused for this session. Continue independent work.");
+                Err(proxy::REFUSED)
+            }
+            Authorization::Failed(error) => {
+                event["status"] = json!("failed");
+                event["executed"] = json!(false);
+                event["error"] = json!(error);
+                Err(proxy::REVIEW_FAILED)
+            }
+        };
         connections.record(event);
-        let _ = reply.send(if allowed { Ok(()) } else { Err(proxy::BLOCKED) });
+        let _ = reply.send(decision);
     }
 
     pub(super) fn serve_proxy_sync(
@@ -514,7 +532,7 @@ impl Runtime {
                 let fallback =
                     (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
                 let allowed = self.confirm(&review.plan, &digest, fallback, None, &job.lifetime);
-                self.decide(&job, review, allowed, None);
+                self.decide(&job, review, Authorization::confirmed(allowed), None);
             }
         }
         job.finish()
@@ -531,10 +549,10 @@ impl Runtime {
         while let Some(event) = job.events.recv().await {
             if let Some(review) = self.proxy_event(&job, event, parent) {
                 let evidence = self.action_evidence("run_command", args, &review.plan);
-                let (allowed, audit) = self
+                let (authorization, audit) = self
                     .authorize(&review.plan, evidence, history, None, &job.lifetime)
                     .await;
-                self.decide(&job, review, allowed, Some(audit));
+                self.decide(&job, review, authorization, Some(audit));
             }
         }
         job.finish()

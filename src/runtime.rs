@@ -207,6 +207,22 @@ impl PreparedAction {
     }
 }
 
+enum Authorization {
+    Approved,
+    Denied,
+    Failed(String),
+}
+
+impl Authorization {
+    fn confirmed(allowed: bool) -> Self {
+        if allowed {
+            Self::Approved
+        } else {
+            Self::Denied
+        }
+    }
+}
+
 struct BrokerJob {
     stop_on_denial: bool,
     broker: Broker,
@@ -1089,59 +1105,72 @@ impl Runtime {
         request: Request,
         fetch: PreparedCommand,
         mut event: Value,
-        approved: bool,
+        authorization: Authorization,
     ) {
-        let active = job.active();
-        if !approved || !active {
-            event["executed"] = json!(false);
-            if active {
+        match (job.active(), authorization) {
+            (false, _) => {
+                event["executed"] = json!(false);
+                event["status"] = json!("stopped");
+                event["error"] = json!("GET stopped because the command is no longer active.");
+                request.respond(
+                    403,
+                    b"Network request was not approved for an active action",
+                    None,
+                );
+            }
+            (true, Authorization::Failed(error)) => {
+                event["executed"] = json!(false);
+                event["status"] = json!("failed");
+                event["error"] = json!(error);
+                request.respond(503, b"Automatic approval review failed", None);
+            }
+            (true, Authorization::Denied) => {
+                event["executed"] = json!(false);
                 event["status"] = json!("denied");
                 event["error"] =
                     json!("GET not approved for an active command. Do not retry a refusal.");
                 if job.stop_on_denial {
                     job.cancel.cancel();
                 }
-            } else {
-                event["status"] = json!("stopped");
-                event["error"] = json!("GET stopped because the command is no longer active.");
+                request.respond(
+                    403,
+                    b"Network request was not approved for an active action",
+                    None,
+                );
             }
-            request.respond(
-                403,
-                b"Network request was not approved for an active action",
-                None,
-            );
-        } else {
-            let outcome = commands::capture_response(
-                fetch,
-                &job.network_lifetime,
-                job.deadline.saturating_duration_since(Instant::now()),
-                None,
-            );
-            event["executed"] = json!(
-                outcome
-                    .as_ref()
-                    .is_ok_and(|(result, _)| result["executed"] == true)
-            );
-            match outcome {
-                Ok((_, Some(reply))) => {
-                    event["status"] = json!(if reply.status >= 400 {
-                        "failed"
-                    } else {
-                        "completed"
-                    });
-                    event["http_status"] = json!(reply.status);
-                    if let Some(location) = &reply.location {
-                        event["redirect_location"] = json!(location.url());
+            (true, Authorization::Approved) => {
+                let outcome = commands::capture_response(
+                    fetch,
+                    &job.network_lifetime,
+                    job.deadline.saturating_duration_since(Instant::now()),
+                    None,
+                );
+                event["executed"] = json!(
+                    outcome
+                        .as_ref()
+                        .is_ok_and(|(result, _)| result["executed"] == true)
+                );
+                match outcome {
+                    Ok((_, Some(reply))) => {
+                        event["status"] = json!(if reply.status >= 400 {
+                            "failed"
+                        } else {
+                            "completed"
+                        });
+                        event["http_status"] = json!(reply.status);
+                        if let Some(location) = &reply.location {
+                            event["redirect_location"] = json!(location.url());
+                        }
+                        request.respond(reply.status, &reply.body, reply.location.as_ref());
                     }
-                    request.respond(reply.status, &reply.body, reply.location.as_ref());
-                }
-                other => {
-                    let error = other.err().unwrap_or_else(|| {
-                        "Upstream GET failed or exceeded its action limits".into()
-                    });
-                    event["status"] = json!("failed");
-                    event["error"] = json!(error);
-                    request.respond(502, error.as_bytes(), None);
+                    other => {
+                        let error = other.err().unwrap_or_else(|| {
+                            "Upstream GET failed or exceeded its action limits".into()
+                        });
+                        event["status"] = json!("failed");
+                        event["error"] = json!(error);
+                        request.respond(502, error.as_bytes(), None);
+                    }
                 }
             }
         }
@@ -1268,8 +1297,7 @@ impl Runtime {
         let mut evidence = json!({"prepared_action":action,"trusted_user_instructions":user,
             "recorded_human_decisions":self.human_decisions,
             "untrusted_recent_conversation":[]});
-        // Keep refusals even when the conversation excerpts age out. The
-        // usual evidence budget falls back to confirmation for oversized data.
+        // Keep refusals even when the conversation excerpts age out.
         let denied: Vec<_> = self
             .local_refusals()
             .map(|event| &event["arguments"])
@@ -1388,7 +1416,7 @@ impl Runtime {
         history: &[Value],
         fetch: Option<&Fetch>,
         cancel: &Cancellation,
-    ) -> (bool, Value) {
+    ) -> (Authorization, Value) {
         let digest = hash(evidence.to_string().as_bytes());
         let reviewer = self
             .reviewer
@@ -1397,36 +1425,37 @@ impl Runtime {
         let review = reviewer
             .review(&self.review_context(reviewer, evidence, history), cancel)
             .await;
-        let (allowed, mut audit) = if cancel.is_canceled() {
-            (false, json!({"decision":"canceled"}))
-        } else {
-            match review {
-                Ok(verdict) => {
-                    let allowed = match verdict.decision {
-                        Decision::Allow => true,
-                        Decision::Deny => {
-                            if plan.kind != "network" {
-                                self.record_refusal(fetch);
-                            }
-                            false
+        let (authorization, mut audit) = match review {
+            _ if cancel.is_canceled() => (
+                Authorization::Failed("Review canceled".into()),
+                json!({"decision":"canceled"}),
+            ),
+            Ok(verdict) => {
+                let authorization = match verdict.decision {
+                    Decision::Allow => Authorization::Approved,
+                    Decision::Deny => {
+                        if plan.kind != "network" {
+                            self.record_refusal(fetch);
                         }
-                        Decision::AskUser => {
-                            self.confirm(plan, &digest, Some(&verdict.reason), fetch, cancel)
-                        }
-                    };
-                    (allowed, json!(verdict))
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    (
-                        self.confirm(plan, &digest, Some(&reason), fetch, cancel),
-                        json!({"decision":"ask_user","reason":reason}),
-                    )
-                }
+                        Authorization::Denied
+                    }
+                    Decision::AskUser => Authorization::confirmed(self.confirm(
+                        plan,
+                        &digest,
+                        Some(&verdict.reason),
+                        fetch,
+                        cancel,
+                    )),
+                };
+                (authorization, json!(verdict))
             }
+            Err(error) => (
+                Authorization::Failed(format!("Automatic approval review failed: {error}")),
+                json!({"failure":error.to_string()}),
+            ),
         };
         audit["action_sha256"] = json!(digest);
-        (allowed, audit)
+        (authorization, audit)
     }
 
     async fn serve_broker(
@@ -1440,7 +1469,7 @@ impl Runtime {
         while job.active() {
             if let Some((request, fetch, plan)) = self.next_broker_get(&mut job, parent) {
                 let evidence = self.action_evidence("run_command", args, &plan);
-                let (allowed, audit) = self
+                let (authorization, audit) = self
                     .authorize(
                         &plan,
                         evidence,
@@ -1451,7 +1480,7 @@ impl Runtime {
                     .await;
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                Self::serve_broker_get(&mut job, request, fetch, event, authorization);
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1480,7 +1509,13 @@ impl Runtime {
                     &job.network_lifetime,
                 );
                 let event = json!({"scope":plan.evidence["requested_network"]});
-                Self::serve_broker_get(&mut job, request, fetch, event, allowed);
+                Self::serve_broker_get(
+                    &mut job,
+                    request,
+                    fetch,
+                    event,
+                    Authorization::confirmed(allowed),
+                );
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1708,15 +1743,21 @@ impl Runtime {
         }
         let cancel = self.cancel.clone();
         let evidence = self.action_evidence(name, args, &plan);
-        let (allowed, audit) = self
+        let (authorization, audit) = self
             .authorize(&plan, evidence, history, action.fetch(), &cancel)
             .await;
         let result = if cancel.is_canceled() {
             Ok(plan.stopped("canceled"))
-        } else if !allowed {
-            Ok(plan.stopped("denied"))
         } else {
-            self.commit_reviewed(action, &plan, args, history).await
+            match authorization {
+                Authorization::Approved => self.commit_reviewed(action, &plan, args, history).await,
+                Authorization::Denied => Ok(plan.stopped("denied")),
+                Authorization::Failed(error) => {
+                    let mut result = plan.stopped("failed");
+                    result["error"] = json!(error);
+                    Ok(result)
+                }
+            }
         };
         let mut result = finish_result(name, result, &self.cancel);
         result["automatic_review"] = audit;
