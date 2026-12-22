@@ -662,6 +662,13 @@ impl PreparedCommand {
         }
     }
 
+    // Capture the path passed to Command and the file it resolved to. A
+    // multi-call executable can behave differently under another name.
+    pub(crate) fn invocation_identity(&self) -> Value {
+        let path: PathBuf = self.invocation.components().collect();
+        json!([path, self.metadata.dev(), self.metadata.ino()])
+    }
+
     // The normalized key can trigger review or block a replay. It never
     // substitutes for the original argv in policy, approval or execution.
     pub(crate) fn replay_identity(

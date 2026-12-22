@@ -329,6 +329,58 @@ async fn sandbox_scratch_and_broker_paths_do_not_hide_repeated_command_failures(
 
 #[tokio::test]
 #[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_resolved_command_and_keep_the_original_argv() {
+    let programs = ["cat", "/bin/cat", "/bin/./cat", "/bin/cat"];
+    let script = programs
+        .iter()
+        .map(|program| {
+            calls(vec![call(
+                "run_command",
+                json!({"argv":[program,"missing"]}),
+            )])
+        })
+        .collect();
+    let (_t, agent) = setup(script);
+    for (check, program) in stalled_checks(agent, 4).await.iter().zip(programs) {
+        assert_eq!(check["arguments"]["argv"], json!([program, "missing"]));
+        assert_eq!(check["result"]["exit_code"], 1);
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn equivalent_retries_use_the_fixed_get_url_and_keep_distinct_queries() {
+    let server = common::Server::new(|_, _| common::Reply {
+        status: 503,
+        ..common::Reply::json(json!("unavailable"))
+    });
+    let urls = (0..5)
+        .map(|i| {
+            format!(
+                "{}/{}docs?v={}",
+                server.url,
+                "./".repeat(i),
+                usize::from(i > 0)
+            )
+        })
+        .collect::<Vec<_>>();
+    let script = urls
+        .iter()
+        .map(|url| calls(vec![call("run_command", json!({"argv":["curl",url]}))]))
+        .collect();
+    let (_t, agent) = setup(script);
+    for (i, check) in stalled_checks(agent, 5).await.iter().enumerate() {
+        assert_eq!(check["arguments"]["argv"][1], urls[i]);
+        assert_eq!(check["result"]["exit_code"], 22);
+        assert_eq!(
+            check["result"]["source_url"],
+            format!("{}/docs?v={}", server.url, usize::from(i > 0))
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
 async fn repeated_failed_broker_gets_stop_even_when_curl_exits_zero() {
     let server = common::Server::new(|_, _| common::Reply {
         status: 503,

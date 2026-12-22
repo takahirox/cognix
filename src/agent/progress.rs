@@ -34,30 +34,27 @@ impl Progress {
             if refused {
                 blocked = Some(event);
             }
-            let mut args = event["arguments"].clone();
-            if tool == "run_command" {
-                if args["http_get"] == false {
-                    args.as_object_mut().unwrap().remove("http_get");
-                }
-                if args["network_scope"] == "command"
-                    && runtime
-                        .task_command(index)
-                        .is_some_and(|command| command.proxy_enabled)
-                {
-                    args.as_object_mut().unwrap().remove("network_scope");
-                }
-            }
+            let args = comparison_args(runtime, index);
             let previous = self.latest.insert((tool.into(), args), index);
             let same = previous.filter(|&i| same_outcome(runtime, i, index));
+            let attempt_failed = failed_search_attempt(result).is_some();
             let success = !refused
                 && matches!(result["status"].as_str(), Some("ok" | "passed"))
                 && fixed_get_error(result).is_none()
-                && failed_request(result).is_none();
-            if (success && same.is_none()) || (tool == "apply_patch" && result["executed"] == true)
-            {
+                && failed_request(result).is_none()
+                && !attempt_failed;
+            // A fallback can supply new evidence and still leave a failed
+            // provider attempt to count if the same results keep returning.
+            let new_results = attempt_failed
+                && !refused
+                && result["results"].as_array().is_some_and(|r| !r.is_empty())
+                && previous.is_none_or(|i| events[i]["result"]["results"] != result["results"]);
+            let committed = tool == "apply_patch" && result["executed"] == true;
+            if committed || (success && same.is_none()) || new_results {
                 self.failures.clear();
                 progressed = true;
-            } else if !success {
+            }
+            if !committed && !success {
                 // Carry the count forward only for equivalent outcomes, at
                 // most once per model response. Later results can supersede it.
                 let prior = previous.and_then(|i| self.failures.remove(&i));
@@ -87,6 +84,39 @@ impl Progress {
         }
         Ok(())
     }
+}
+
+// Normalize only the comparison copy. Keep options, download destinations
+// and ordinary operands literal, including URLs passed to arbitrary programs.
+fn comparison_args(runtime: &Runtime, index: usize) -> Value {
+    let event = &runtime.events[index];
+    let mut args = event["arguments"].clone();
+    if event["tool"] != "run_command" {
+        return args;
+    }
+    if args["http_get"] == false {
+        args.as_object_mut().unwrap().remove("http_get");
+    }
+    if let Some(command) = runtime.task_command(index) {
+        args["argv"][0] = command.invocation.clone();
+        if args["network_scope"] == "command" && command.proxy_enabled {
+            args.as_object_mut().unwrap().remove("network_scope");
+        }
+    } else if let Some(url) = event["result"]["source_url"].as_str() {
+        // Fixed GETs run the system curl with the parsed URL.
+        let argv = args["argv"].as_array_mut().unwrap();
+        argv[0] = crate::network::CURL.into();
+        *argv.last_mut().unwrap() = url.into();
+    }
+    args
+}
+
+fn failed_search_attempt(result: &Value) -> Option<&Value> {
+    // If fallback was denied, report that refusal even if Exa also failed.
+    result["attempts"]
+        .as_array()?
+        .iter()
+        .rfind(|attempt| attempt["status"] != "ok")
 }
 
 // A fixed GET can fail response validation after curl exits zero.
@@ -455,14 +485,25 @@ fn blocker(kind: &str, event: &Value) -> Error {
         "web_search" => &result["provider"],
         _ => &Value::Null,
     };
-    let detail = if let Some(request) = failed_request(result) {
-        let http = request["http_status"]
+    let http = |record: &Value| {
+        record["http_status"]
             .as_u64()
             .map(|code| format!(" (HTTP {code})"))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let detail = if let Some(attempt) = failed_search_attempt(result) {
         format!(
-            "{tool} network request {}{http}. {target} {}",
+            "{tool} {} returned {}{}. {}",
+            attempt["provider"],
+            attempt["status"],
+            http(attempt),
+            attempt["error"].as_str().unwrap_or_default()
+        )
+    } else if let Some(request) = failed_request(result) {
+        format!(
+            "{tool} network request {}{}. {target} {}",
             request["status"],
+            http(request),
             request["error"].as_str().unwrap_or_default()
         )
     } else if let Some(error) = fixed_get_error(result) {
@@ -841,6 +882,58 @@ not ok 1 - check
                 outcome.unwrap();
             }
             assert_eq!(runtime.events[i]["result"], result);
+        }
+    }
+
+    fn fallback_search(results: Value) -> Value {
+        let result = crate::web_search::combine(
+            json!({"status":"failed","executed":true,"http_status":503,"error":"Unavailable"}),
+            json!({"status":"ok","executed":true,"http_status":200,"results":results}),
+            false,
+        );
+        json!({"tool":"web_search","arguments":{"query":"docs"},"result":result})
+    }
+
+    #[test]
+    fn equivalent_retries_report_failed_search_attempts_despite_successful_fallback() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        let search = fallback_search(json!([]));
+        assert_eq!(search["result"]["status"], "ok");
+        for i in 0..4 {
+            runtime.events.push(search.clone());
+            let outcome = progress.observe(&runtime, i);
+            assert_eq!(runtime.events[i], search);
+            if i == 3 {
+                let error = outcome.unwrap_err().to_string();
+                for detail in ["web_search", "Exa", "HTTP 503", "Unavailable"] {
+                    assert!(error.contains(detail), "{error}");
+                }
+            } else {
+                outcome.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn changed_fallback_results_clear_failures_until_results_repeat() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for (i, page) in [1, 2, 3, 4, 4, 4, 4].into_iter().enumerate() {
+            let start = runtime.events.len();
+            runtime.events.push(fallback_search(json!([{
+                "url":format!("https://docs.test/{page}")
+            }])));
+            runtime.events.push(json!({
+                "tool":"read_patch_source","arguments":{"path":"missing"},
+                "result":{"status":"failed","error":"missing file"}
+            }));
+            let outcome = progress.observe(&runtime, start);
+            if i == 6 {
+                assert!(outcome.unwrap_err().to_string().contains("Exa"));
+            } else {
+                outcome.unwrap();
+            }
         }
     }
 
