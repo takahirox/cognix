@@ -262,6 +262,14 @@ fn validate_text(text: &str, location: &str) -> Result<()> {
     Ok(())
 }
 
+fn omission_error(path: &str) -> PatchError {
+    error(
+        Reason::Text,
+        path,
+        "Internal omission marker in proposed text. Use read_patch_source for existing files and submit the actual text, or recover missing content from the original source.",
+    )
+}
+
 fn validate_publication(
     text: &str,
     before: &str,
@@ -282,11 +290,7 @@ fn validate_publication(
             original.contains(&(start..start + marker.len()))
         });
         if !retained || trimmed == &text[marker] {
-            return Err(error(
-                Reason::Text,
-                path,
-                "Internal omission marker in proposed text. Use read_patch_source for existing files and submit the actual text, or recover missing content from the original source.",
-            ));
+            return Err(omission_error(path));
         }
     }
     Ok(())
@@ -1053,6 +1057,16 @@ impl Runtime {
                 inspection.destination(dest, i)?;
             }
             let operation = plan_operation(change, before)?;
+            if let Some(text) = operation.after.as_deref() {
+                let source = operation.before.as_ref().map_or("", |s| s.content.as_str());
+                let outputs = self
+                    .events
+                    .iter()
+                    .filter_map(|e| e["result"]["output"].as_str());
+                if crate::context::copies_output_excerpt(text, source, outputs) {
+                    return Err(omission_error(change.path()));
+                }
+            }
             total += operation.after_bytes;
             if total > TOTAL_BYTES {
                 return Err(error(

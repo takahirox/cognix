@@ -494,6 +494,18 @@ fn marker_checks_use_the_target_path_for_adds_and_replacements() {
         ),
         add("ratio.js", "const ratio = {} / [... omitted ...] / scale;"),
         add(
+            "ratio.js",
+            "const ratio = function ready() {} / [... omitted ...] / scale;",
+        ),
+        add(
+            "ready.ts",
+            "export default async function ready() {}\n/[/*]/.test(name);\nconst n = [... omitted ...];",
+        ),
+        add(
+            "example.go",
+            "const help = `example\n[... omitted ...]\\`\nvar n = [... omitted ...]\n",
+        ),
+        add(
             "label.tsx",
             "const view = <p>https://example.com <Label n={{value: [... omitted ...]}} /></p>;",
         ),
@@ -2291,6 +2303,56 @@ mod execution {
         assert_eq!(fs::read(root.join(recovery)).unwrap(), b"original");
         assert_eq!(fs::read(root.join("source")).unwrap(), b"newer");
         assert_eq!(fs::read(root.join("dest")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn replace_restores_a_single_editor_save_at_exchange() {
+        for rename in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path();
+            let source = root.join("source");
+            write(root, "source", "original");
+            let mut r = session(root);
+            let digest = observe(&mut r, "source");
+            let saved = "editor save\r\n";
+            let editor = root.join("save");
+            let inode = if rename {
+                fs::write(&editor, saved).unwrap();
+                editor.metadata().unwrap().ino()
+            } else {
+                source.metadata().unwrap().ino()
+            };
+            let target = source.clone();
+            r.hook = Some(Box::new(move |step| {
+                if step == "at_exchange" {
+                    if rename {
+                        fs::rename(&editor, &target).unwrap();
+                    } else {
+                        fs::write(&target, saved).unwrap();
+                    }
+                }
+            }));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[
+                    replace("source", digest.as_str().unwrap(), "stale replacement"),
+                    add("later", "never")
+                ]}),
+            );
+            assert_eq!(fs::read(&source).unwrap(), saved.as_bytes(), "{result}");
+            assert_eq!(source.metadata().unwrap().ino(), inode);
+            assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["reason"], "stale_state");
+            assert_eq!(result["executed"], false);
+            let change = &result["changes"][0];
+            assert_eq!(change["committed_substeps"], json!([]));
+            assert!(change["after_sha256"].is_null());
+            assert!(change["recovery_path"].is_null());
+            assert_eq!(result["changes"][1]["status"], "not_run");
+            assert!(r.modified.is_empty());
+            assert_eq!(r.events.last().unwrap()["result"], result);
+        }
     }
 
     #[test]

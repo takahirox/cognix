@@ -9,6 +9,7 @@ pub(super) enum Syntax {
     Python,
     JavaScript { jsx: bool },
     Cxx,
+    Go,
     Rust,
     Markdown,
     Common,
@@ -33,6 +34,7 @@ impl Syntax {
                 "c" | "h" | "cc" | "hh" | "cpp" | "hpp" | "cxx" | "hxx" | "c++" | "h++" | "ipp"
                 | "inl" | "cppm" | "ixx",
             ) => Self::Cxx,
+            Some("go") => Self::Go,
             Some("rs") => Self::Rust,
             Some("md" | "markdown") => Self::Markdown,
             _ => Self::Common,
@@ -48,7 +50,7 @@ impl Syntax {
         let mut scan_blocks = true;
         let slash_comments = matches!(
             self,
-            Self::JavaScript { .. } | Self::Rust | Self::Cxx | Self::Common
+            Self::JavaScript { .. } | Self::Rust | Self::Cxx | Self::Go | Self::Common
         );
         std::iter::from_fn(move || {
             while let Some(ch) = rest.chars().next() {
@@ -120,6 +122,23 @@ impl Syntax {
                             return Some(start..start + marker.len());
                         }
                     }
+                    // C++ digit separators belong to the number. Start at a
+                    // token boundary so u8'x' still opens a character literal.
+                    '0'..='9' if self == Self::Cxx && !text[..start].ends_with(cxx_word) => {
+                        rest = rest.trim_start_matches(cxx_word);
+                        while let Some(group) = rest.strip_prefix('\'') {
+                            if !group.starts_with(|c: char| c.is_ascii_hexdigit()) {
+                                break;
+                            }
+                            rest = group.trim_start_matches(cxx_word);
+                        }
+                    }
+                    // A backslash is ordinary text in a Go raw string.
+                    '`' if self == Self::Go => {
+                        if let Some((_, tail)) = rest.split_once('`') {
+                            rest = tail;
+                        }
+                    }
                     'r' if self == Self::Rust => rest = after_raw_string(rest).unwrap_or(rest),
                     // A label or lifetime has no closing quote. Only a single
                     // character or an escape can start a Rust character literal.
@@ -158,6 +177,10 @@ impl Syntax {
     }
 }
 
+fn cxx_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 // A slash can begin a pattern where an operand or statement is expected.
 // Remember where to resume after parentheses, braces and JSX elements so
 // statement blocks allow a following regex but object literals allow division.
@@ -175,6 +198,9 @@ enum JsPosition {
     AfterValue,
     AfterDot,
     AfterControl,
+    AfterExport,
+    AfterAsync,
+    FunctionDeclaration,
     JsxTag,
     JsxText,
 }
@@ -233,7 +259,10 @@ impl JsContext {
         }
         if jsx
             && ch == '<'
-            && matches!(self.position, Statement | ExpectOperand | JsxText | JsxTag)
+            && matches!(
+                self.position,
+                Statement | ExpectOperand | AfterExport | JsxText | JsxTag
+            )
             && Self::opens_jsx(&token[1..])
         {
             self.resume.push(match self.position {
@@ -250,6 +279,15 @@ impl JsContext {
             let tail = token.trim_start_matches(js_word);
             self.position = match &token[..token.len() - tail.len()] {
                 _ if matches!(self.position, AfterDot) => AfterValue,
+                // A declaration resumes at a statement after its body, while
+                // a function expression can be followed by division.
+                "export" if matches!(self.position, Statement) => AfterExport,
+                "default" if matches!(self.position, AfterExport) => AfterExport,
+                "async" if matches!(self.position, Statement | AfterExport) => AfterAsync,
+                "function" if matches!(self.position, Statement | AfterExport | AfterAsync) => {
+                    FunctionDeclaration
+                }
+                _ if matches!(self.position, FunctionDeclaration) => AfterControl,
                 "if" | "while" | "for" | "with" | "catch" | "switch" => AfterControl,
                 "else" | "do" | "try" | "finally" => Statement,
                 "return" | "throw" | "case" | "typeof" | "void" | "delete" | "yield" | "await"
@@ -259,7 +297,7 @@ impl JsContext {
             return Some(tail);
         }
         self.position = match ch {
-            '/' if matches!(self.position, Statement | ExpectOperand) => {
+            '/' if matches!(self.position, Statement | ExpectOperand | AfterExport) => {
                 if let Some(tail) = after_regex(&token[1..]) {
                     self.position = AfterValue;
                     return Some(tail);
@@ -269,12 +307,15 @@ impl JsContext {
             // Prefix and postfix operators preserve the operand position.
             '+' | '-' if token[1..].starts_with(ch) => return Some(&token[2..]),
             '!' => return Some(&token[1..]),
+            '*' if matches!(self.position, FunctionDeclaration) => FunctionDeclaration,
             '(' => {
-                self.resume.push(if matches!(self.position, AfterControl) {
-                    Statement
-                } else {
-                    AfterValue
-                });
+                self.resume.push(
+                    if matches!(self.position, AfterControl | FunctionDeclaration) {
+                        Statement
+                    } else {
+                        AfterValue
+                    },
+                );
                 ExpectOperand
             }
             '{' if matches!(self.position, Statement | AfterControl) => {

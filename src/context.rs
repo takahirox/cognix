@@ -257,13 +257,31 @@ pub(crate) const OMISSION_MARKERS: &[&str] = &[
     ARG_GAP,
 ];
 
-fn excerpt(text: &str) -> String {
-    let head: String = text.chars().take(192).collect();
-    let tail: String = text.chars().rev().take(192).collect();
-    format!(
-        "{head}\n{OUTPUT_GAP}\n{}",
-        tail.chars().rev().collect::<String>()
-    )
+fn output_parts(text: &str) -> Option<(&str, &str)> {
+    const SIDE: usize = 192;
+    // Only shorten outputs longer than 420 characters.
+    text.chars().nth(420)?;
+    let head_end = text.char_indices().nth(SIDE)?.0;
+    let tail_start = text.char_indices().nth_back(SIDE - 1)?.0;
+    Some((&text[..head_end], &text[tail_start..]))
+}
+
+// Recognize a copied gap from older transcripts even inside a literal or
+// comment. A quoted marker alone carries no evidence of a copied excerpt.
+pub(crate) fn copies_output_excerpt<'a>(
+    text: &str,
+    before: &'a str,
+    outputs: impl Iterator<Item = &'a str>,
+) -> bool {
+    text != before
+        && text.contains(OUTPUT_GAP)
+        && std::iter::once(before)
+            .chain(outputs)
+            .filter_map(output_parts)
+            .any(|(head, tail)| {
+                let excerpt = format!("{head}\n{OUTPUT_GAP}\n{tail}");
+                text.matches(&excerpt).count() > before.matches(&excerpt).count()
+            })
 }
 
 // Keep every role, call ID and result in order. Never turn tool data into instructions.
@@ -309,11 +327,15 @@ fn compact(message: &Value) -> Option<Value> {
                 fields.remove("content");
                 fields.insert("content_omitted".into(), json!(true));
             }
-            if let Some(output) = fields
-                .get_mut("output")
-                .filter(|v| v.as_str().is_some_and(|s| s.chars().count() > 420))
+            if let Some((head, tail)) = fields
+                .get("output")
+                .and_then(Value::as_str)
+                .and_then(output_parts)
             {
-                *output = json!(excerpt(output.as_str()?));
+                // Never splice an omission marker into otherwise reusable source.
+                let parts = json!({"head":head,"tail":tail});
+                fields.remove("output");
+                fields.insert("output_excerpt".into(), parts);
             }
             // Do not truncate URLs into a different destination.
             fields.remove("source_url");

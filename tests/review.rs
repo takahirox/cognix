@@ -146,6 +146,91 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(operation["after"], final_text);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment() {
+    for (open, close, op) in [("const page = `", "`;", "replace"), ("/*", "*/", "add")] {
+        let root = tempfile::tempdir().unwrap();
+        let path = "page.ts";
+        let original = format!("{open}\n{}\n{close}\n", "source text ".repeat(65));
+        fs::write(root.path().join(path), &original).unwrap();
+        let sha = cognix::runtime::hash(original.as_bytes());
+        let step = std::cell::Cell::new(0);
+        let model = Server::new(move |_, request| {
+            let message = match step.replace(step.get() + 1) {
+                0 => propose(vec![
+                    call("read_patch_source", json!({"path":path})),
+                    call("run_command", json!({"argv":["cat",path]})),
+                ]),
+                1 => {
+                    return Reply {
+                        status: 400,
+                        ..Reply::json(
+                            json!({"error":"input length exceeds maximum context length"}),
+                        )
+                    };
+                }
+                2 => {
+                    let result: Value =
+                        serde_json::from_str(request["messages"][4]["content"].as_str().unwrap())
+                            .unwrap();
+                    assert_eq!(result["compacted"], true);
+                    assert!(result.get("output").is_none());
+                    assert!(!result.to_string().contains("[... omitted ...]"));
+                    // Try to publish the previous inline format using the actual
+                    // fragments from the compacted model request.
+                    let parts = &result["output_excerpt"];
+                    let excerpt = format!(
+                        "{}\n[... omitted ...]\n{}",
+                        parts["head"].as_str().unwrap(),
+                        parts["tail"].as_str().unwrap()
+                    );
+                    let change = if op == "replace" {
+                        json!({"op":op,"path":path,"sha256":sha,"content":excerpt})
+                    } else {
+                        json!({"op":op,"path":"copy.ts","content":excerpt})
+                    };
+                    propose(vec![call(
+                        "apply_patch",
+                        json!({"version":2,"changes":[change]}),
+                    )])
+                }
+                _ => json!({"role":"assistant","content":"Finished"}),
+            };
+            Reply::json(json!({"done":true,"message":message}))
+        });
+        let reviewer = Server::new(|_, _| response(ALLOW));
+        let timeout = Duration::from_secs(3);
+        let mut fixture = task(root.path(), vec![]);
+        setup_review(&mut fixture, &reviewer, timeout);
+        let mut agent = Agent::new(
+            Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
+            fixture.runtime,
+        );
+        let report = agent.run("Rewrite page.ts").await;
+        assert_eq!(report["status"], "final_answer", "{}", report["error"]);
+        assert_eq!(report["checks"][0]["result"]["output"], original);
+        let blocked = &report["events"][2]["result"];
+        assert_eq!(blocked["reason"], "invalid_arguments", "{blocked}");
+        assert_eq!(blocked["executed"], false);
+        assert!(
+            blocked["error"]
+                .as_str()
+                .unwrap()
+                .contains("read_patch_source")
+        );
+        assert_eq!(blocked["changes"][0]["committed_substeps"], json!([]));
+        assert!(blocked["changes"][0]["after_sha256"].is_null());
+        assert!(reviewer.requests.lock().unwrap().is_empty());
+        assert_eq!(report["modified_files"], json!([]));
+        assert!(!root.path().join("copy.ts").exists());
+        assert_eq!(
+            fs::read(root.path().join(path)).unwrap(),
+            original.as_bytes()
+        );
+    }
+}
+
 const MARKER: &str = "[patch text omitted from history]";
 
 async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value, Vec<u8>, usize) {
@@ -179,6 +264,11 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
         ("count.py", "count = total // 42\n"),
         ("label.py", "label = f\"count: {42}\"\n"),
         ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
+        (
+            "ready.js",
+            "function ready() {}\n/[/*]/.test(name);\nconst count = 42;\n",
+        ),
+        ("counts.cpp", "int counts[] = {1'000, 42, 2'000};\n"),
         (
             "block.js",
             "if (ready) {} /[/*]/.test(name);\nconst n = 42;\n",
@@ -222,6 +312,10 @@ async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
         ("help.h", "#define HELP \"old\"\n"),
         ("count.cpp", "#define COUNT 42 // avoid old\n"),
+        (
+            "example.go",
+            "package example\nconst help = `Never paste this marker:\nold\ninto a file.\\`\n",
+        ),
         ("help.jsx", "const view = <p>It's {'old'} o'clock</p>;\n"),
         ("comment.rs", "/* outer /* nested */ example: old */\n"),
         (

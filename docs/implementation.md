@@ -496,9 +496,11 @@ records paths, per-change outcomes and committed substeps, including partial
 progress. A shortened `read_patch_source` result retains the path and hash
 and flags `content_omitted`. Call `read_patch_source` again for the actual
 source. Cognix can also omit thinking, long command arguments, search results
-and URLs, and keep only the first and last 192 characters of long command
-output. The original transcript remains available to approval review and the
-execution ledger stays intact.
+and URLs. For long command output, it replaces `output` with an
+`output_excerpt` object. Its `head` and `tail` fields keep the first and last
+192 characters separately so no placeholder appears between source fragments.
+The original transcript remains available to approval review and the execution
+ledger stays intact.
 Tool content remains untrusted. Compaction grants no permissions. A local
 `context_limit` stops before another request if the retained history and reserve
 still exceed the window. Reduce the reserve or increase the supported context.
