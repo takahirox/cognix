@@ -90,11 +90,9 @@ pub struct Runtime {
 struct TaskHistory {
     start: usize,
     stop_on_denial: bool,
-    protect_denied_updates: bool,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, TaskCommand>,
-    batches: HashMap<usize, Vec<patch::Effect>>,
     committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
@@ -665,7 +663,7 @@ impl Runtime {
             ));
         }
         let digest = hash(&source.bytes);
-        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest, text);
+        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest);
         self.parent_unchanged(parent_parts, &parent)?;
         if !evidence.captured() {
             return Err("Source changed during observation".into());
@@ -807,9 +805,6 @@ impl Runtime {
         match name {
             "apply_patch" => {
                 let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
-                if let Some(task) = &mut self.task_history {
-                    task.batches.insert(self.events.len(), batch.effects());
-                }
                 return Ok((PreparedAction::Batch(Box::new(batch)), plan));
             }
             "read_patch_source" => {
@@ -1371,15 +1366,12 @@ impl Runtime {
     // Only approval refusals have validated plans. Never interpret paths from
     // malformed or unstarted tool calls as sandbox rules.
     fn denied_patch_paths(&self) -> impl Iterator<Item = &str> {
-        self.task_history.iter().flat_map(|task| {
-            task.local_refusals.iter().flat_map(|i| {
-                task.batches
-                    .get(i)
-                    .into_iter()
-                    .flatten()
-                    .flat_map(patch::Effect::paths)
-            })
-        })
+        self.local_refusals()
+            .filter(|event| event["tool"] == "apply_patch")
+            .filter_map(|event| event["result"]["changes"].as_array())
+            .flatten()
+            .flat_map(|change| [change["path"].as_str(), change["to"].as_str()])
+            .flatten()
     }
 
     pub(crate) fn review_limit(&self) -> Option<&str> {
@@ -1535,13 +1527,6 @@ impl Runtime {
         });
     }
 
-    pub(crate) fn protect_denied_updates(&mut self) {
-        if let Some(history) = &mut self.task_history {
-            // After recovery, also guard equivalent denied edits proposed with a new hash.
-            history.protect_denied_updates = true;
-        }
-    }
-
     pub(crate) fn end_task(&mut self) {
         self.task_history = None;
     }
@@ -1560,10 +1545,11 @@ impl Runtime {
     ) -> Option<&'static str> {
         let task = self.task_history.as_ref()?;
         // Commands need the resolved executable, so preparation checks them instead.
-        if name == "run_command" && command.is_none() {
+        // Fresh patch calls always need their own plan and approval. Prior
+        // denials remain in review evidence and the command sandbox.
+        if name == "apply_patch" || (name == "run_command" && command.is_none()) {
             return None;
         }
-        let mut intent = None;
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
             if event["tool"] != name {
                 continue;
@@ -1571,8 +1557,6 @@ impl Runtime {
             let result = &event["result"];
             let reason = if result["status"] == "denied" {
                 "This action was already denied in this task"
-            } else if name == "apply_patch" && result["executed"] == true {
-                "This patch already ran. Check the recorded result before continuing"
             } else if command.is_some()
                 && self.approval_mode == ApprovalMode::Auto
                 && result["executed"] == true
@@ -1588,23 +1572,6 @@ impl Runtime {
                 continue;
             };
             let previous = &event["arguments"];
-            if let Some(effects) = task.batches.get(&index) {
-                let next = intent
-                    .get_or_insert_with(|| patch::PatchIntent::parse(args.to_string().as_bytes()));
-                if next.as_ref().is_ok_and(|intent| {
-                    effects.iter().enumerate().any(|(i, effect)| {
-                        effect.replayed(
-                            self,
-                            intent,
-                            result["status"] == "denied",
-                            &result["changes"][i],
-                        )
-                    })
-                }) {
-                    return Some(reason);
-                }
-                continue;
-            }
             let same = match command {
                 Some((command, identity)) => command.matches_replay(
                     identity,

@@ -134,34 +134,11 @@ enum Change {
         sha256: String,
     },
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
     old_text: String,
     new_text: String,
-}
-
-impl Edit {
-    fn range_in(&self, before: &str) -> std::result::Result<std::ops::Range<usize>, &'static str> {
-        let start = before
-            .find(&self.old_text)
-            .ok_or("Anchor is absent from original bytes")?;
-        // Start one character later so overlapping occurrences (aa in aaa) count.
-        let next = start + before[start..].chars().next().unwrap().len_utf8();
-        if before[next..].contains(&self.old_text) {
-            return Err("Anchor must occur exactly once in original bytes");
-        }
-        Ok(start..start + self.old_text.len())
-    }
-
-    // Compare isolated effects without applying the file size limit to an
-    // intermediate result. Another edit in the same update may shrink it.
-    fn isolated_result(&self, before: &str) -> Option<String> {
-        let range = self.range_in(before).ok()?;
-        let mut after = before.to_owned();
-        after.replace_range(range, &self.new_text);
-        Some(after)
-    }
 }
 
 // Rejected calls have no parsed Change. Only expose known operation labels.
@@ -365,10 +342,24 @@ impl PatchIntent {
 fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
     let mut ranges = Vec::new();
     for edit in edits {
-        let range = edit
-            .range_in(before)
-            .map_err(|detail| error(Reason::Edit, location, detail))?;
-        ranges.push((range.start, range.end, edit.new_text.as_str()));
+        let Some(start) = before.find(&edit.old_text) else {
+            return Err(error(
+                Reason::Edit,
+                location,
+                "Anchor is absent from original bytes",
+            ));
+        };
+        // Search again one Unicode character after the first start, so overlapping
+        // occurrences (aa in aaa) count without quadratic byte-window comparisons.
+        let next = start + before[start..].chars().next().unwrap().len_utf8();
+        if before[next..].contains(&edit.old_text) {
+            return Err(error(
+                Reason::Edit,
+                location,
+                "Anchor must occur exactly once in original bytes",
+            ));
+        }
+        ranges.push((start, start + edit.old_text.len(), edit.new_text.as_str()));
     }
     ranges.sort_by_key(|r| r.0);
     if ranges.windows(2).any(|r| r[0].1 > r[1].0) {
@@ -446,20 +437,13 @@ impl Fingerprint {
 pub(super) struct ReadEvidence {
     state: Fingerprint,
     sha256: String,
-    content: String,
     metadata: Option<MetadataObservation>,
 }
 impl ReadEvidence {
     pub(super) fn captured(&self) -> bool {
         self.metadata.is_some()
     }
-    pub(super) fn new(
-        parent: &File,
-        name: &str,
-        m: &Metadata,
-        sha256: &str,
-        content: &str,
-    ) -> Self {
+    pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
         // An internal observation needs both file identity and metadata.
         // A raced or failed descriptor capture leaves read evidence unavailable.
         let state = Fingerprint::new(m);
@@ -474,7 +458,6 @@ impl ReadEvidence {
         Self {
             state,
             sha256: sha256.into(),
-            content: content.into(),
             metadata,
         }
     }
@@ -498,7 +481,7 @@ struct Operation {
     after_bytes: usize,
     destination_absent: bool,
     mode: Option<u32>,
-    edits: Vec<Edit>,
+    edits: Vec<Value>,
     constraints: Vec<&'static str>,
 }
 #[derive(Debug, Serialize)]
@@ -518,673 +501,7 @@ pub(crate) struct PatchPlan {
     constraints: Vec<&'static str>,
 }
 
-// Task-private replay evidence. Compare edits on the same original bytes
-// even after a fresh read or a change of anchor.
-pub(super) struct Effect {
-    path: String,
-    to: Option<String>,
-    before_sha256: Option<String>,
-    after_sha256: Option<String>,
-    update: Option<UpdateEffect>,
-}
-
-struct UpdateEffect {
-    original: String,
-    replacements: Vec<Replacement>,
-}
-
-// Retain only the changed span of each validated edit. Unchanged anchor
-// text must not count as a repeated insertion in a later replacement.
-struct Replacement {
-    range: std::ops::Range<usize>,
-    text: String,
-}
-
-impl Replacement {
-    fn between(original: &str, mut range: std::ops::Range<usize>, mut new: &str) -> Self {
-        let mut old = &original[range.clone()];
-        while let Some(ch) = old.chars().next_back() {
-            let Some(rest) = new.strip_suffix(ch) else {
-                break;
-            };
-            range.end -= ch.len_utf8();
-            old = &old[..old.len() - ch.len_utf8()];
-            new = rest;
-        }
-        while let Some(ch) = old.chars().next() {
-            let Some(rest) = new.strip_prefix(ch) else {
-                break;
-            };
-            range.start += ch.len_utf8();
-            old = &old[ch.len_utf8()..];
-            new = rest;
-        }
-        // Repeated text can put shared bytes on either side of the anchor.
-        // Align insertions and deletions to the left even when a diff
-        // matched an earlier copy outside this range.
-        let text = if old.is_empty() != new.is_empty() {
-            let unit = if new.is_empty() { old } else { new };
-            let shift: usize = original[..range.start]
-                .chars()
-                .rev()
-                .zip(unit.chars().rev().cycle())
-                .take_while(|(a, b)| a == b)
-                .map(|(c, _)| c.len_utf8())
-                .sum();
-            range = range.start - shift..range.end - shift;
-            if new.is_empty() {
-                String::new()
-            } else {
-                let (head, tail) = new.split_at(new.len() - shift % new.len());
-                [tail, head].concat()
-            }
-        } else {
-            new.to_owned()
-        };
-        Self { range, text }
-    }
-
-    // A wider anchor can include several independent changes. Split those
-    // at unchanged words and keep offsets in the original file.
-    fn changes(original: &str, target: &str) -> Vec<Self> {
-        if original == target {
-            return vec![];
-        }
-        let whole = Self::between(original, 0..original.len(), target);
-        if whole.range.is_empty() || whole.text.is_empty() {
-            return vec![whole];
-        }
-        // Keep keys, list items and call names available as anchors. A
-        // separate dot isolates method suffixes when the receiver and
-        // arguments also change.
-        fn tokens(text: &str) -> Vec<&str> {
-            use similar::DiffableStr;
-            text.tokenize_words()
-                .into_iter()
-                .flat_map(|word| word.split_inclusive([';', '=', '.', '(', '[', ']', ',']))
-                .flat_map(|part| {
-                    let (word, separator) =
-                        part.split_at(part.trim_end_matches([',', ']', '(', '.']).len());
-                    [word, separator]
-                })
-                .filter(|part| !part.is_empty())
-                .collect()
-        }
-        let old = tokens(original);
-        let new = tokens(target);
-        // Prefer an unchanged item over repeated separators and whitespace.
-        let diff = similar::TextDiff::configure()
-            .algorithm(similar::Algorithm::Patience)
-            .diff_slices(&old, &new);
-        let mut offset = 0;
-        let mut changes = Vec::new();
-        for op in diff.ops() {
-            let len = old[op.old_range()].iter().map(|s| s.len()).sum::<usize>();
-            if op.tag() != similar::DiffTag::Equal {
-                let replacement = new[op.new_range()].concat();
-                changes.push(Self::between(original, offset..offset + len, &replacement));
-            }
-            offset += len;
-        }
-        changes
-    }
-
-    fn identifier_char(c: char) -> bool {
-        c.is_alphanumeric() || c == '_'
-    }
-
-    fn occurrences(unit: &str, text: &str) -> impl Iterator<Item = usize> {
-        // An embedded edit must be a complete unit. In particular
-        // "read, " is not an insertion inside the identifier "thread",
-        // and "log();" is not a standalone call inside "metrics.log();".
-        let identifier = Self::identifier_char;
-        text.match_indices(unit)
-            .filter(move |&(start, matched)| {
-                !(matched.starts_with(identifier)
-                    && (text[..start].ends_with(identifier)
-                        || text[..start].trim_end_matches([' ', '\t']).ends_with('.'))
-                    || matched.ends_with(identifier)
-                        && text[start + matched.len()..].starts_with(identifier))
-            })
-            .map(|(start, _)| start)
-    }
-
-    // An insertion can slide right while its leading bytes match the
-    // original. Moving past a matching prefix rotates it to the end.
-    fn rightmost_insertion(&self, original: &str) -> usize {
-        let shift: usize = original[self.range.start..]
-            .chars()
-            .zip(self.text.chars().cycle())
-            .take_while(|(a, b)| a == b)
-            .map(|(c, _)| c.len_utf8())
-            .sum();
-        self.range.start + shift
-    }
-
-    fn insertion_at(&self, at: usize) -> Self {
-        let (prefix, rest) = self
-            .text
-            .split_at((at - self.range.start) % self.text.len());
-        Self {
-            range: at..at,
-            text: [rest, prefix].concat(),
-        }
-    }
-
-    // A modifier such as "await " belongs to the following word.
-    // A standalone line such as "setup\n" is itself a complete edit.
-    fn is_modifier(&self) -> bool {
-        let word = self.text.trim();
-        !word.is_empty()
-            && word != self.text
-            && !self.text.contains(['\r', '\n'])
-            && word.chars().all(Self::identifier_char)
-    }
-
-    fn insertion_count(&self, original: &str, existing: &[Self], change: &Self) -> usize {
-        // Bundling another statement can change how much of the original
-        // suffix was trimmed. Intersect the equivalent insertion positions
-        // and prefer a boundary outside an identifier at either end.
-        if change.range.is_empty() && (change.range != self.range || self.text.contains('\n')) {
-            let start = self.range.start.max(change.range.start);
-            let end = self
-                .rightmost_insertion(original)
-                .min(change.rightmost_insertion(original));
-            let Some(shared) = original.get(start..end) else {
-                return 0;
-            };
-            let at = start + shared.trim_end_matches(Self::identifier_char).len();
-            return self.insertion_at(at).aligned_insertion_count(
-                original,
-                existing,
-                &change.insertion_at(at),
-            );
-        }
-        // Left alignment can borrow the end of the preceding name:
-        // inserting "audit();\n" after "init();\n" starts at "it".
-        // If a rename absorbs that position, restore the shared suffix
-        // and count complete units at the equivalent right boundary.
-        if change.range.start < self.range.start && change.range.end >= self.range.start {
-            let shared = &original[self.range.start..self.rightmost_insertion(original)];
-            let end = self.range.start + shared.trim_end_matches(Self::identifier_char).len();
-            if change.range.end < end {
-                let unit = self.insertion_at(end);
-                let restored = [&change.text, &original[change.range.end..end]].concat();
-                // A match at the start replaces the preceding name itself.
-                return Self::insertion_occurrences(&unit.text, &restored)
-                    .filter(|&offset| offset > 0)
-                    .count();
-            }
-        }
-        // A rename starts at the following identifier. Rotate the insertion
-        // back past any suffix borrowed from the preceding statement so
-        // every copy in the replacement includes the entire inserted unit.
-        if !change.range.is_empty() && self.range.start < change.range.start {
-            let gap = &original[self.range.start..change.range.start];
-            if !self.text.starts_with(gap) {
-                return 0;
-            }
-            return self
-                .insertion_at(change.range.start)
-                .aligned_insertion_count(original, existing, change);
-        }
-        self.aligned_insertion_count(original, existing, change)
-    }
-
-    // A call in a newly inserted block belongs to that block. Resume
-    // counting at the protected scope after its closing brace. Look for
-    // braces at line boundaries so e.g. print("{") does not open a block.
-    fn insertion_occurrences<'a>(unit: &'a str, text: &'a str) -> impl Iterator<Item = usize> + 'a {
-        let mut scanned = 0;
-        let mut depth = 0;
-        Self::occurrences(unit, text).filter(move |&offset| {
-            for line in text[scanned..offset].lines() {
-                let line = line.trim();
-                depth -= i32::from(line.starts_with('}'));
-                depth += i32::from(line.ends_with('{'));
-            }
-            scanned = offset;
-            depth == 0
-        })
-    }
-
-    fn aligned_insertion_count(&self, original: &str, existing: &[Self], change: &Self) -> usize {
-        let at = self.range.start;
-        if change.range.end < at {
-            return 0;
-        }
-        // Only additional copies at the insertion point repeat a delimiter.
-        // A later statement or line can have its own terminator.
-        if !self.text.contains(char::is_alphanumeric) {
-            let rest = if change.range.start == at {
-                change.text.trim_start_matches(&self.text)
-            } else if change.range.end == at {
-                change.text.trim_end_matches(&self.text)
-            } else {
-                return 0;
-            };
-            return (change.text.len() - rest.len()) / self.text.len();
-        }
-        if change.range.start == at && at < original.len() && self.is_modifier() {
-            // A rename folds the modifier and its anchor into one
-            // replacement. Match the current anchor so a new statement
-            // before it can use the same modifier independently.
-            let prefix = if change.range.is_empty() {
-                Some(change.text.as_str())
-            } else {
-                existing
-                    .iter()
-                    .find(|old| old.range == change.range)
-                    .map(|old| old.text.trim_start_matches(&self.text))
-                    .filter(|anchor| !anchor.is_empty())
-                    .and_then(|anchor| change.text.strip_suffix(anchor))
-                    .filter(|prefix| !prefix.ends_with(Self::identifier_char))
-            };
-            if let Some(prefix) = prefix {
-                let start = prefix.trim_end_matches(&self.text).len();
-                return Self::occurrences(&self.text, prefix)
-                    .filter(|&offset| offset >= start)
-                    .count();
-            }
-        }
-        Self::insertion_occurrences(&self.text, &change.text).count()
-    }
-
-    fn replacement_count(&self, original: &str, change: &Self) -> usize {
-        if change.range.start > self.range.start || change.range.end < self.range.end {
-            return 0;
-        }
-        // Restore shared edges trimmed by between() when extra work widens
-        // the range. For example, false -> true trims the final 'e' unless
-        // the same edit also appends a line.
-        let prefix = &original[change.range.start..self.range.start];
-        let suffix = &original[self.range.end..change.range.end];
-        // Formatting can widen a value change to include the assignment
-        // operator. Compare the value at this key, never a later setting.
-        // Restore the shared end of the line before isolating either value.
-        let value = if prefix.trim() == "=" {
-            change.text.trim_start().strip_prefix('=')
-        } else if prefix.is_empty()
-            && original[..self.range.start].trim_end().ends_with('=')
-            && (change.text.contains('#') || change.text.contains("//"))
-        {
-            Some(change.text.as_str())
-        } else {
-            None
-        };
-        if let Some(value) = value
-            && !self.text.contains('\n')
-        {
-            let tail = |at| original[at..].split('\n').next().unwrap();
-            let expected = [&self.text, tail(self.range.end)].concat();
-            let proposed = [value, tail(change.range.end)].concat();
-            // A comment can share the original value's last bytes, e.g.
-            // false -> true # enable. Compare after restoring those bytes.
-            let line = proposed.split('\n').next().unwrap().trim();
-            return usize::from(line.strip_prefix(expected.trim()).is_some_and(|rest| {
-                let rest = rest.trim_start();
-                rest.is_empty() || rest.starts_with(['#', ';']) || rest.starts_with("//")
-            }));
-        }
-        if change.range == self.range {
-            return Self::occurrences(&self.text, &change.text).count();
-        }
-        let unit = [prefix, &self.text, suffix].concat();
-        // A shared boundary fixes the position. The same value in another
-        // setting does not repeat this replacement.
-        Self::occurrences(&unit, &change.text)
-            .filter(|&start| {
-                (!prefix.is_empty() || start == 0)
-                    && (!suffix.is_empty() || start + unit.len() == change.text.len())
-            })
-            .count()
-    }
-
-    fn deletion_count(&self, original: &str, change: &Self) -> usize {
-        // Removing another identical copy with a fresh anchor extends
-        // the deletion relative to the original file.
-        if !change.text.is_empty()
-            || change.range.start > self.range.start
-            || change.range.end < self.range.end
-        {
-            return 0;
-        }
-        let unit = &original[self.range.clone()];
-        // Earlier, unrelated removals in the same span do not move the
-        // start of the protected run of copies.
-        let removed = &original[self.range.start..change.range.end];
-        (removed.len() - removed.trim_start_matches(unit).len()) / unit.len()
-    }
-
-    fn repeated_in(&self, original: &str, existing: &[Self], proposed: &[Self]) -> bool {
-        let count = |changes: &[Self]| {
-            changes
-                .iter()
-                .map(|change| {
-                    if self.text.is_empty() {
-                        self.deletion_count(original, change)
-                    } else if self.range.is_empty() {
-                        self.insertion_count(original, existing, change)
-                    } else {
-                        self.replacement_count(original, change)
-                    }
-                })
-                .sum::<usize>()
-        };
-        if count(proposed) > count(existing) {
-            return true;
-        }
-        // The modifier count already checks the following statement. An
-        // exact addition earlier in the same insertion can modify a new one.
-        if self.text.is_empty() || (self.range.is_empty() && self.is_modifier()) {
-            return false;
-        }
-        let at_location = |change: &&Self| change.range == self.range;
-        let current = existing.iter().find(at_location);
-        let before = current.map_or("", |old| old.text.as_str());
-        // Exact additions also cover edits within an identifier (a -> ab -> abb).
-        proposed
-            .iter()
-            .filter(at_location)
-            .any(|change| Self::between(before, 0..before.len(), &change.text).text == self.text)
-    }
-}
-
-impl UpdateEffect {
-    fn new(original: &str, edits: &[Edit]) -> Self {
-        Self {
-            original: original.to_owned(),
-            // Use the same boundaries as replay checks, including separate
-            // insertions on either side of an unchanged anchor.
-            replacements: edits
-                .iter()
-                .flat_map(|edit| {
-                    let target = edit.isolated_result(original).expect("validated edit");
-                    Replacement::changes(original, &target)
-                })
-                .collect(),
-        }
-    }
-
-    fn includes_deletion(&self, removed: &Replacement) -> bool {
-        self.replacements
-            .iter()
-            .any(|r| r.text.is_empty() && r.deletion_count(&self.original, removed) > 0)
-    }
-
-    // A diff against the original can fold a retry into a neighboring change
-    // (e.g. adding arguments beside an inserted method suffix). Compare the
-    // retry alone, tolerating whitespace changes before the protected span.
-    fn repeats_on_source(&self, source: &str, after: &str) -> bool {
-        let retry = Replacement::between(source, 0..source.len(), after);
-        if self.matches_retry(source, &retry) {
-            return true;
-        }
-        if !retry.text.contains(char::is_whitespace)
-            || !self
-                .replacements
-                .iter()
-                .any(|r| !r.range.is_empty() && !r.text.is_empty())
-        {
-            return false;
-        }
-        // Use the current keys as anchors when formatting has changed.
-        // A following setting may share the replacement's last bytes
-        // (e.g. the 'e' in false -> true). Isolate the value at the key
-        // before trimming those bytes, regardless of the following value.
-        Replacement::changes(source, after).iter().any(|change| {
-            if change.range.is_empty() || change.text.is_empty() {
-                return false;
-            }
-            let Some((value, _)) = change.text.split_once(char::is_whitespace) else {
-                return self.matches_retry(source, change);
-            };
-            let start = change.range.start;
-            let end = source[start..]
-                .find(char::is_whitespace)
-                .map_or(source.len(), |n| start + n);
-            let value = Replacement::between(source, start..end, value);
-            !value.range.is_empty() && self.matches_retry(source, &value)
-        })
-    }
-
-    fn matches_retry(&self, source: &str, retry: &Replacement) -> bool {
-        // Deletions have their own checks. For an insertion, the offset
-        // alone is ambiguous, so require the previous copy at that point.
-        if retry.text.is_empty()
-            || (retry.range.is_empty() && !source[retry.range.start..].starts_with(&retry.text))
-        {
-            return false;
-        }
-        self.replacements.iter().any(|prior| {
-            prior.text == retry.text
-                && self.original[prior.range.clone()] == source[retry.range.clone()]
-                && self.same_prefix(prior.range.start, source, retry.range.start)
-        })
-    }
-
-    fn same_prefix(&self, at: usize, source: &str, current: usize) -> bool {
-        let before = &self.original[..at];
-        let now = &source[..current];
-        let significant = |c: &char| !c.is_whitespace();
-        if before
-            .chars()
-            .filter(significant)
-            .eq(now.chars().filter(significant))
-        {
-            return true;
-        }
-        // A header or changed receiver can move a fresh anchor. Require a
-        // unique adjacent name and the same punctuation up to the edit.
-        fn context(prefix: &str) -> (&str, &str) {
-            let head = prefix.trim_end_matches(|c| !Replacement::identifier_char(c));
-            let name = &head[head.trim_end_matches(Replacement::identifier_char).len()..];
-            (name, &prefix[head.len()..])
-        }
-        let (name, gap) = context(before);
-        let (current_name, current_gap) = context(now);
-        !name.is_empty()
-            && name == current_name
-            && gap
-                .chars()
-                .filter(significant)
-                .eq(current_gap.chars().filter(significant))
-            && self.original.matches(name).count() == 1
-            && source.matches(name).count() == 1
-    }
-
-    // Resolve each retry on the original bytes. Among repeated lines a
-    // committed deletion can leave the very same anchor available again.
-    fn repeats_deletion(&self, edits: &[Edit]) -> bool {
-        if !self.replacements.iter().any(|r| r.text.is_empty()) {
-            return false;
-        }
-        edits
-            .iter()
-            .filter_map(|edit| edit.isolated_result(&self.original))
-            .any(|after| {
-                let original = self.original.as_str();
-                let whole = Replacement::between(original, 0..original.len(), &after);
-                if whole.text.is_empty() {
-                    return self.includes_deletion(&whole);
-                }
-                if whole.range.is_empty() {
-                    return false;
-                }
-                self.repeats_line_deletion(&after)
-            })
-    }
-
-    // A new line can offset a deletion. Match intact lines before shared
-    // punctuation makes the word diff look like renames. Exclude separators
-    // so an unchanged final line can become an interior line.
-    fn repeats_line_deletion(&self, after: &str) -> bool {
-        let old: Vec<_> = self.original.split('\n').collect();
-        let new: Vec<_> = after.split('\n').collect();
-        let diff = similar::TextDiff::from_slices(&old, &new);
-        let mut offset = 0;
-        for op in diff.ops() {
-            let mut start = offset;
-            offset += old[op.old_range()]
-                .iter()
-                .map(|line| line.len() + 1)
-                .sum::<usize>();
-            if op.tag() != similar::DiffTag::Delete {
-                continue;
-            }
-            // A deletion at EOF takes the preceding separator.
-            if offset > self.original.len() {
-                start = start.saturating_sub(1);
-                offset = self.original.len();
-            }
-            let removed = Replacement::between(&self.original, start..offset, "");
-            if self.includes_deletion(&removed) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-impl Effect {
-    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.path.as_str()).chain(self.to.as_deref())
-    }
-
-    fn replays_update(&self, edits: &[Edit], protect_edits: bool, current: Option<&str>) -> bool {
-        let Some(prior) = &self.update else {
-            return false;
-        };
-        // Resolve fresh anchors against the bytes bound to the requested
-        // hash. Stale retries must still be recognized without a fresh read.
-        let source = current.unwrap_or(&prior.original);
-        let same_result = |after: &str| self.after_sha256.as_ref() == Some(&hash(after.as_bytes()));
-        // An original anchor can still resolve after unrelated edits have
-        // changed both sides of it. Check the original result as well.
-        if source != prior.original
-            && edited(&prior.original, edits, &self.path).is_ok_and(|after| same_result(&after))
-        {
-            return true;
-        }
-        if protect_edits && prior.repeats_deletion(edits) {
-            return true;
-        }
-        let existing = Replacement::changes(&prior.original, source);
-        let matches = |after: String| {
-            if same_result(&after) {
-                return true;
-            }
-            if !protect_edits {
-                return false;
-            }
-            if !existing.is_empty() && prior.repeats_on_source(source, &after) {
-                return true;
-            }
-            let proposed = Replacement::changes(&prior.original, &after);
-            prior
-                .replacements
-                .iter()
-                .any(|r| r.repeated_in(&prior.original, &existing, &proposed))
-        };
-        // Check edits independently, even if a sibling anchor is stale.
-        if protect_edits && edits.len() > 1 {
-            let mut results = edits.iter().filter_map(|edit| edit.isolated_result(source));
-            if results.any(matches) {
-                return true;
-            }
-        }
-        // Also catch the same result expressed with different edit boundaries.
-        edited(source, edits, &self.path).is_ok_and(matches)
-    }
-
-    pub(super) fn replayed(
-        &self,
-        runtime: &Runtime,
-        intent: &PatchIntent,
-        denied: bool,
-        result: &Value,
-    ) -> bool {
-        if !denied && result["executed"] != true {
-            return false;
-        }
-        let same = |a: &str, b: &str| runtime.same_project_file(a, b) == Some(true);
-        let protected = |step: &str| {
-            denied
-                || result["committed_substeps"]
-                    .as_array()
-                    .is_some_and(|steps| steps.iter().any(|s| s == step))
-        };
-        let protects_delete = self.after_sha256.is_none()
-            || (self.to.is_some()
-                && (protected("source_unlinked") || protected("source_displaced")));
-        let addition = |path: &str, digest: &str| {
-            (self.before_sha256.is_none() || self.to.is_some())
-                && self.after_sha256.as_deref() == Some(digest)
-                && same(self.to.as_deref().unwrap_or(&self.path), path)
-                && protected("destination_published")
-        };
-        let deletion = |path: &str, digest: &str| {
-            protects_delete
-                && self.before_sha256.as_deref() == Some(digest)
-                && same(&self.path, path)
-        };
-        intent.changes.iter().any(|change| match change {
-            Change::Add { path, content } => addition(path, &hash(content.as_bytes())),
-            Change::Delete { path, sha256 } => deletion(path, sha256),
-            Change::Move { path, to, sha256 } => {
-                addition(to, sha256) || deletion(path, sha256)
-                    // Preserve the exact retry guard even after only mkdir.
-                    || (self.before_sha256.as_ref() == Some(sha256)
-                        && self.to.as_ref().is_some_and(|prior| same(prior, to))
-                        && same(&self.path, path))
-            }
-            Change::Update {
-                path,
-                sha256,
-                edits,
-            } => {
-                // Outside recovery a narrower proposal after a denial can
-                // still receive its own review. Committed edits always count.
-                let protect_edits = !denied
-                    || runtime
-                        .task_history
-                        .as_ref()
-                        .is_some_and(|task| task.protect_denied_updates);
-                (protected("replaced") || protected("exchange_requires_recovery"))
-                    && (protect_edits || self.before_sha256.as_ref() == Some(sha256))
-                    && same(&self.path, path)
-                    && self.replays_update(
-                        edits,
-                        protect_edits,
-                        runtime
-                            .patch_reads
-                            .get(path)
-                            .filter(|read| read.sha256 == *sha256)
-                            .map(|read| read.content.as_str()),
-                    )
-            }
-        })
-    }
-}
-
 impl PatchPlan {
-    pub(super) fn effects(&self) -> Vec<Effect> {
-        self.operations
-            .iter()
-            .map(|op| Effect {
-                path: op.path.clone(),
-                to: op.to.clone(),
-                before_sha256: op.before.as_ref().map(|s| s.sha256.clone()),
-                after_sha256: op.after_sha256.clone(),
-                update: op
-                    .before
-                    .as_ref()
-                    .filter(|_| op.op == "update")
-                    .map(|s| UpdateEffect::new(&s.content, &op.edits)),
-            })
-            .collect()
-    }
-
     /// Complete owned inspection value; changing it cannot change this plan.
     pub(crate) fn inspect(&self) -> Value {
         serde_json::to_value(self).expect("serializable plan")
@@ -1540,7 +857,7 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
         destination_absent: change.destination().is_some(),
         before,
         after,
-        edits: change.edits().to_vec(),
+        edits: change.edits().iter().map(|e| json!(e)).collect(),
     })
 }
 
