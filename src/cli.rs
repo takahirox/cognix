@@ -3,7 +3,7 @@ use crate::{
     action::{ApprovalMode, SandboxMode},
     commands::runtime_can_read,
     network::deny_origin,
-    provider::{DEFAULT_NUM_PREDICT, DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
+    provider::{DEFAULT_OLLAMA_URL, normalize_ollama_url, validate_model},
     runtime::DownloadLimits,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, error::ErrorKind, parser::ValueSource};
@@ -222,9 +222,9 @@ pub struct Args {
     pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
-    /// Working model response tokens reserved within --num-ctx.
-    #[arg(long, default_value_t = DEFAULT_NUM_PREDICT, value_parser = |s: &str| parse_number(s).and_then(positive))]
-    pub num_predict: usize,
+    /// Maximum working response tokens (default: half of --num-ctx).
+    #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
+    pub num_predict: Option<usize>,
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
     #[arg(long, default_value = "30", value_parser = |s: &str| parse_number(s).and_then(seconds))]
@@ -283,10 +283,8 @@ impl Args {
         if use_config("num_ctx") {
             args.num_ctx = config.num_ctx.unwrap_or(args.num_ctx);
         }
-        if use_config("num_predict") {
-            args.num_predict = config.num_predict.unwrap_or(args.num_predict);
-        }
-        if args.num_predict >= args.num_ctx {
+        args.num_predict = args.num_predict.or(config.num_predict);
+        if args.num_predict.is_some_and(|n| n >= args.num_ctx) {
             return Err(clap::Error::raw(
                 ErrorKind::ValueValidation,
                 "num_predict (--num-predict) must be smaller than num_ctx (--num-ctx)",

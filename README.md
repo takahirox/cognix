@@ -87,7 +87,8 @@ example lists the built-in defaults. Both timeouts are in seconds, and
 model = "qwen3-coder:30b"
 ollama_url = "http://127.0.0.1:11434"
 num_ctx = 16384
-num_predict = 2048
+# Omit to follow changes to num_ctx automatically.
+num_predict = 8192
 model_timeout = 120
 command_timeout = 30
 approval_mode = "manual"
@@ -133,20 +134,25 @@ without progress. A new observation or committed edit allows further attempts.
 Check the reported action and execution evidence before continuing. Ctrl-C
 still cancels the session.
 
-`num_predict` sets the working model's maximum response in tokens. For example,
-`cognix --num-ctx 32768 --num-predict 4096` reserves 4,096 of the 32,768 tokens
-for each response. Use a positive value below `num_ctx` and a context size the
-model supports. A larger reserve leaves less room for instructions, history and
-tool schemas. The automatic reviewer keeps its separate 256-token output limit.
+With `--num-ctx 32768`, Cognix initially allows up to 8,192 response tokens.
+After a length stop it can use up to 16,384 for the rest of the task when
+space permits. Set `--num-predict 4096` or `num_predict = 4096` to cap every
+working response at 4,096, including retries. Use a positive value below
+`num_ctx` and a context size the model supports. Automatic review keeps its
+separate 256-token limit.
 
-Cognix reports estimated space before each request and Ollama token counts
-when available. If space runs low, it shortens older tool data in the working
-model's history and keeps the original execution records. If Ollama stops for
-length, Cognix discards the response and asks for a smaller complete step up to
-twice. A repeated `provider_length`
-stop can mean the response or the context was too long. A local `context_limit`
-means the prompt and response reserve still could not fit. Check the recorded
-progress before continuing. See [limits and recovery](docs/implementation.md#limits-cancellation-and-reporting)
+Cognix shows the effective allowance before each request and Ollama counts
+when available. It accounts for tool schemas and history, shortening older
+tool data when necessary while keeping the original execution records.
+After a length stop, complete independent patches can still go through normal
+review. Cognix discards the uncertain final call and asks for only unfinished
+work in smaller steps. A short success keeps this guidance in place until
+the task ends.
+
+Three consecutive length stops return `provider_length` unless the step cap
+is reached first. A local `context_limit` means the prompt and minimum
+response reserve still could not fit. Check the recorded progress before
+continuing. See [limits and recovery](docs/implementation.md#limits-cancellation-and-reporting)
 for the accounting method and safeguards.
 
 To enable automatic review, add these settings. `review_model` is optional.

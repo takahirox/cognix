@@ -87,8 +87,8 @@ The [executor](patch-planning.md#executor-handoff) commits sequentially.
 Each result carries an ordered `changes` list with `committed_substeps`,
 `created_directories`, hashes and per-change status. A `partial` result
 preserves the stop reason and completed effects. The agent retains original
-arguments and results when working history is compacted. A new model call
-cannot repeat the same committed or denied operation in that task.
+arguments and results when working history is compacted. Each tool result
+stays paired with its call ID.
 
 ## File boundary
 
@@ -219,8 +219,11 @@ For actions requiring approval in `auto`, Cognix prepares an independent
 local Ollama request with a security instruction and bounded structured
 evidence. It offers the reviewer zero tools. A strict JSON verdict allows or
 denies the prepared action, or sends it to the same default-No confirmation
-used in manual mode. Review failures, timeouts and oversize contexts also use
-that prompt. When canceled, the request returns without prompting or committing.
+used in manual mode. Invalid verdicts, timeouts and oversize contexts also use
+that prompt. An Ollama usage limit or HTTP 429 during review stops the task
+with `limit_reached`. Cognix keeps completed edits, skips pending calls and
+sends no further review or recovery requests for that task. When canceled,
+the request returns without prompting or committing.
 The review result includes a reason and a digest of the prepared action and
 policy. Manual confirmations recorded by the runtime travel separately from
 assistant claims and untrusted tool output.
@@ -464,8 +467,8 @@ Cancellation, time and output limits also stop the probe and drain the job.
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
-| Context accounting | Estimated prompt including tool schemas plus the configured response reserve. |
-| Generated response | `--num-predict` defaults to 2,048 tokens. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
+| Context accounting | Measured or estimated prompt including tool schemas and history, plus the effective response allowance. |
+| Generated response | `--num-predict` caps each response and defaults to half of `--num-ctx`. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
 | Provider JSON response | 1 MiB; larger response rejected. |
 | File size / patch result / new-file content | 64 KiB of UTF-8 bytes; oversized files rejected, not silently shortened. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
@@ -498,8 +501,13 @@ a new or changed successful observation clears prior failure counts. Repeating
 an unchanged successful read does not clear them. These comparisons grant no
 permissions and leave the refusal checks in force.
 
-Working requests reserve the full output limit inside the context window and
-ask Ollama to disable silent truncation. Across interactive turns, Cognix
+Working requests initially target a quarter of the context window. After a
+length stop the target rises to the response ceiling for the remaining task.
+The actual `num_predict` sent to Ollama always fits the estimated space left
+after the prompt and never exceeds the ceiling. Cognix reserves at least
+2,048 tokens or the explicit ceiling if lower. If this minimum would not fit,
+it tries compaction first. Cognix asks Ollama to disable silent truncation.
+Across interactive turns, Cognix
 keeps the working history and uses Ollama's
 `prompt_eval_count` for the previous prompt and `eval_count` for an accepted
 reply when available. It estimates new messages, missing counts and changed
@@ -535,21 +543,45 @@ because the actual excess is unknown. It retries once within any configured step
 limit if the history shrank and still fits the local budget. A second
 rejection stops the task.
 
-Ollama's `done_reason: "length"` does not identify which limit was hit. Cognix
-discards the entire response, including apparently complete calls, and requests
-a smaller self-contained step from the last valid state. Two consecutive retries
-are allowed within any configured step limit. Another length stop returns
-`provider_length`. Cancellation, provider errors and usage limits do not trigger
-these retries.
+The initial instructions ask for independently verifiable edits, keeping
+dependent changes in one patch. Ollama's `done_reason: "length"` does not
+identify which limit was hit. On a length stop, Cognix accepts only a leading
+sequence of complete, schema-valid `apply_patch` calls in a well-formed
+patch-only response. Each needs a following native call to establish its end.
+The last call is always discarded, even if its arguments look valid. Cognix
+never extracts individual changes from an incomplete group, parses prose as
+calls or joins arguments across requests. Commands and mixed batches are
+ineligible. Each retained patch still goes through normal planning, approval
+and cancellation checks as a single group.
+
+Only retained calls and their actual tool results enter history. The next
+request accounts for those calls separately from the discarded generation.
+Diagnostics count length stops and successfully executed changes in the task.
+The model is asked for only unfinished work, one smaller step at a time.
+The second stop strengthens that guidance for the rest of the task. A complete
+response resets the consecutive retry counter. Two consecutive retries are
+allowed within any configured step limit. Another length stop returns
+`provider_length`. Cancellation, provider errors and usage limits do not
+trigger these retries.
 
 Recovery requests a new model response and never dispatches calls from
 history. The agent keeps call IDs across compaction and rejects the entire
 batch before execution if an ID repeats within the batch or session. For
 calls without a provider ID, it generates one from the model step and call
 position. A new complete proposal can repeat a command under the same rules
-as before compaction. Cognix blocks equivalent completed patch operations
-for the rest of the task because the original span may
-still match after an edit.
+as before compaction.
+
+The model sees each completed change in the tool result with its `path`,
+`op` and resulting file digest (`after_sha256`). Moves include the destination
+in `to`. Deletions leave no file and have a null result digest. For a partial
+patch, the per-change status and committed substeps identify what remains.
+The executor still guards recorded directory creations, file publications,
+source removals and interrupted moves within the task.
+
+Cognix records each denial as a tool result and never retries it automatically.
+Every new valid patch proposal requires fresh approval for the entire group,
+even if it contains the same edits as a denied proposal. Cognix does not
+compare edit text to decide whether to approve or block a proposal.
 
 ### Continuing after a refusal
 
@@ -557,10 +589,9 @@ The original ledger retains approval decisions, refusal reasons and
 execution results through compaction and length recovery. Auto mode
 includes refused local proposals in later review evidence. A refused patch
 also adds a Seatbelt write denial for its literal project path to subsequent
-workspace commands and their children for this task. A different proposed
-patch still needs its own approval. A refused HTTP request remains blocked
-for the session across direct and brokered requests. Local TCP client grants
-cannot reopen a refused port. A refused GET blocks public tunnels to its
+workspace commands and their children for this task. A refused HTTP request
+remains blocked for the session across direct and brokered requests.
+Local TCP client grants cannot reopen a refused port. A refused GET blocks public tunnels to its
 host and port, even after a session grant. A refused public TCP destination
 also blocks fixed and brokered GETs to that endpoint. In auto mode, a
 refused proxy destination or broker GET also
@@ -580,10 +611,10 @@ Auto mode stops after three consecutive blocked batches without progress.
 The standalone user instruction `Stop on denial.` also stops pending calls
 in the current batch.
 
-Checks for refused actions and repeated patches recognize normalized
-patch paths, argument defaults and aliases for the same executable with the
-same arguments. They also recognize commands wrapped in `/usr/bin/env` with
-an optional `--` and no options or variable assignments. For supported `cat` and `grep`
+Command refusal checks recognize argument defaults and aliases for the same
+executable with the same arguments. They also recognize commands wrapped
+in `/usr/bin/env` with an optional `--` and no options or variable assignments.
+For supported `cat` and `grep`
 forms and recognized scripts, refusal checks compare relative paths, absolute
 project paths and symlinks that resolve within the project. The interpreter
 determines which options Cognix recognizes before a script path.
@@ -602,10 +633,7 @@ arguments can match direct argv after word splitting and executable
 resolution. For complex scripts Cognix compares the command string literally.
 It does not analyze shell branches, redirections, compiler inputs or child
 process behavior. Search patterns and script arguments remain significant.
-For edits to the same file, Cognix checks whether a
-different replacement span would produce the same result on the original file. It keeps
-the source snapshot in memory for that task. Approval and the execution ledger
-retain the submitted arguments.
+Approval and the execution ledger retain the submitted arguments.
 
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may
