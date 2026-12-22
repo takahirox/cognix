@@ -9,6 +9,7 @@ pub(super) enum Syntax {
     Shell,
     Css,
     Python,
+    Toml,
     JavaScript { jsx: bool },
     Cxx,
     Go,
@@ -29,6 +30,7 @@ impl Syntax {
             Some("fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore") => Self::Globs,
             Some("css") => Self::Css,
             Some("py" | "pyi" | "pyw") => Self::Python,
+            Some("toml") => Self::Toml,
             Some("js" | "jsx" | "mjs" | "cjs" | "tsx") => Self::JavaScript { jsx: true },
             Some("ts" | "mts" | "cts") => Self::JavaScript { jsx: false },
             Some(
@@ -59,8 +61,9 @@ impl Syntax {
                 let token = rest;
                 rest = &rest[ch.len_utf8()..];
                 if scan_fences && (start == 0 || text[..start].ends_with('\n')) {
-                    if let Some((delimiter, width, body)) = opening_fence(token) {
-                        if let Some(tail) = after_fence(delimiter, width, body) {
+                    let (depth, line) = blockquote_prefix(token);
+                    if let Some((delimiter, width, body)) = opening_fence(line) {
+                        if let Some(tail) = after_fence(delimiter, width, depth, body) {
                             rest = tail;
                             continue;
                         }
@@ -79,10 +82,19 @@ impl Syntax {
                             None if self == Self::Common => scan_blocks = false,
                             None => rest = "",
                         }
+                        if matches!(self, Self::JavaScript { .. }) {
+                            js.line_break |=
+                                token[..token.len() - rest.len()].contains(js_line_break);
+                        }
                         continue;
                     }
                     if slash_line_comments && rest.starts_with('/') {
-                        rest = after_line(rest);
+                        if matches!(self, Self::JavaScript { .. }) {
+                            rest = rest.split_once(js_line_break).map_or("", |(_, tail)| tail);
+                            js.line_break = true;
+                        } else {
+                            rest = after_line(rest);
+                        }
                         continue;
                     }
                 }
@@ -101,19 +113,14 @@ impl Syntax {
                     }
                     continue;
                 }
-                if let Some((_, Nesting::Paired(depth))) = interpolations.last_mut() {
-                    let (open, close) = if self == Self::Shell {
-                        ('(', ')')
-                    } else {
-                        ('{', '}')
-                    };
+                if let Some((_, Nesting::Paired(open, close, depth))) = interpolations.last_mut() {
                     match ch {
-                        c if c == open => *depth += 1,
-                        c if c == close && *depth == 1 => {
+                        c if c == *open => *depth += 1,
+                        c if c == *close && *depth == 1 => {
                             let (literal, _) = interpolations.pop().unwrap();
                             rest = literal.scan(rest, &mut interpolations);
                         }
-                        c if c == close => *depth -= 1,
+                        c if c == *close => *depth -= 1,
                         '(' | '[' if self == Self::Python => *depth += 1,
                         ')' | ']' if self == Self::Python && *depth > 1 => *depth -= 1,
                         // Only a top-level colon starts a format specifier.
@@ -162,6 +169,12 @@ impl Syntax {
                         }
                     }
                     'r' if self == Self::Rust => rest = after_raw_string(rest).unwrap_or(rest),
+                    'R' if self == Self::Cxx && rest.starts_with('"') => {
+                        let prefix = text[..start].rsplit(|c| !cxx_word(c)).next().unwrap();
+                        if matches!(prefix, "" | "u8" | "u" | "U" | "L") {
+                            rest = after_cxx_raw_string(&rest[1..]).unwrap_or(rest);
+                        }
+                    }
                     // A label or lifetime has no closing quote. Only a single
                     // character or an escape can start a Rust character literal.
                     '\'' if self == Self::Rust && !rest.starts_with('\\') => {
@@ -189,7 +202,7 @@ impl Syntax {
                     '-' if self == Self::Common && rest.starts_with("- ") => {
                         rest = after_line(rest)
                     }
-                    '#' if matches!(self, Self::HashComments | Self::Python)
+                    '#' if matches!(self, Self::HashComments | Self::Python | Self::Toml)
                         || (matches!(self, Self::Common | Self::Globs | Self::Shell)
                             && (start == 0 || text[..start].ends_with(char::is_whitespace))) =>
                     {
@@ -214,6 +227,7 @@ fn cxx_word(ch: char) -> bool {
 struct JsContext {
     position: JsPosition,
     resume: Vec<JsPosition>,
+    line_break: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -282,8 +296,10 @@ impl JsContext {
     fn consume<'a>(&mut self, ch: char, token: &'a str, jsx: bool) -> Option<&'a str> {
         use JsPosition::*;
         if ch.is_whitespace() {
+            self.line_break |= js_line_break(ch);
             return None;
         }
+        let line_break = std::mem::take(&mut self.line_break);
         if jsx
             && ch == '<'
             && matches!(
@@ -311,8 +327,17 @@ impl JsContext {
         }
         if js_word(ch) {
             let tail = token.trim_start_matches(js_word);
+            let word = &token[..token.len() - tail.len()];
+            // A declaration keyword cannot continue a value across a line
+            // break. A slash on its own can still be division.
+            if line_break
+                && matches!(self.position, AfterValue)
+                && matches!(word, "function" | "class" | "async" | "export")
+            {
+                self.position = Statement;
+            }
             let in_for_header = matches!(self.resume.last(), Some(AfterFor));
-            self.position = match &token[..token.len() - tail.len()] {
+            self.position = match word {
                 _ if matches!(self.position, AfterDot) => AfterValue,
                 // A declaration resumes at a statement after its body, while
                 // a function expression can be followed by division.
@@ -386,6 +411,10 @@ fn js_word(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '$')
 }
 
+fn js_line_break(ch: char) -> bool {
+    matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}')
+}
+
 // A slash inside a character class or following a backslash belongs to
 // the pattern, even when its neighbor would normally start a comment.
 fn after_regex(text: &str) -> Option<&str> {
@@ -394,7 +423,7 @@ fn after_regex(text: &str) -> Option<&str> {
     let mut escaped = false;
     while let Some(ch) = chars.next() {
         match ch {
-            '\r' | '\n' | '\u{2028}' | '\u{2029}' => break,
+            _ if js_line_break(ch) => break,
             _ if escaped => escaped = false,
             '\\' => escaped = true,
             '[' => in_class = true,
@@ -443,9 +472,32 @@ fn after_raw_string(after_r: &str) -> Option<&str> {
         .map(|(_, tail)| tail)
 }
 
+fn after_cxx_raw_string(after_quote: &str) -> Option<&str> {
+    // A raw string uses the same (at most 16 character) delimiter at both ends.
+    let end = after_quote.bytes().take(17).position(|b| b == b'(')?;
+    let delimiter = &after_quote[..end];
+    if !delimiter
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b')' | b'\\'))
+    {
+        return None;
+    }
+    after_quote[end + 1..]
+        .split_once(&format!("){delimiter}\""))
+        .map(|(_, tail)| tail)
+}
+
 enum Nesting {
-    Paired(usize),
+    Paired(char, char, usize),
     Backtick,
+}
+
+// In a double-quoted ${name[index]}, only the subscript is an expression.
+// Keep defaults and text following the expansion in the surrounding literal.
+fn shell_subscript(parameter: &str) -> Option<&str> {
+    let name = parameter.strip_prefix(['#', '!']).unwrap_or(parameter);
+    let rest = name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    (rest.len() < name.len() && rest.starts_with('[')).then_some(rest)
 }
 
 struct Literal<'a> {
@@ -453,12 +505,14 @@ struct Literal<'a> {
     multiline: bool,
     expansion: Option<char>,
     formatted: bool,
+    escapes: bool,
 }
 
 impl<'a> Literal<'a> {
     fn open(syntax: Syntax, before: &str, token: &'a str) -> Self {
         let python = syntax == Syntax::Python && !token.starts_with('`');
-        let triple = python && (token.starts_with("\"\"\"") || token.starts_with("'''"));
+        let triple = (python || syntax == Syntax::Toml)
+            && (token.starts_with("\"\"\"") || token.starts_with("'''"));
         let expansion = match syntax {
             Syntax::JavaScript { .. } if token.starts_with('`') => Some('{'),
             // The paired delimiter scanner handles both $(...) and $((...)).
@@ -481,6 +535,7 @@ impl<'a> Literal<'a> {
                 || (syntax == Syntax::Rust && token.starts_with('"')),
             expansion,
             formatted,
+            escapes: !(syntax == Syntax::Toml && token.starts_with('\'')),
         }
     }
 
@@ -495,12 +550,21 @@ impl<'a> Literal<'a> {
             }
             match ch {
                 '\r' | '\n' if !self.multiline => break,
-                '$' if self
-                    .expansion
-                    .is_some_and(|s| chars.as_str().starts_with(s)) =>
-                {
-                    stack.push((self, Nesting::Paired(0)));
-                    return chars.as_str();
+                '$' if self.expansion.is_some() => {
+                    let rest = chars.as_str();
+                    let (body, nesting) = match self.expansion {
+                        Some('{') if rest.starts_with('{') => (rest, Nesting::Paired('{', '}', 0)),
+                        Some('(') if rest.starts_with('(') => (rest, Nesting::Paired('(', ')', 0)),
+                        Some('(') if rest.starts_with('{') => {
+                            let Some(subscript) = shell_subscript(&rest[1..]) else {
+                                continue;
+                            };
+                            (subscript, Nesting::Paired('[', ']', 0))
+                        }
+                        _ => continue,
+                    };
+                    stack.push((self, nesting));
+                    return body;
                 }
                 '`' if self.expansion == Some('(') => {
                     stack.push((self, Nesting::Backtick));
@@ -510,11 +574,11 @@ impl<'a> Literal<'a> {
                     if chars.as_str().starts_with('{') {
                         chars.next();
                     } else {
-                        stack.push((self, Nesting::Paired(0)));
+                        stack.push((self, Nesting::Paired('{', '}', 0)));
                         return token;
                     }
                 }
-                '\\' => {
+                '\\' if self.escapes => {
                     // A backslash does not escape an f-string replacement field.
                     if !(self.formatted && chars.as_str().starts_with('{')) {
                         chars.next();
@@ -524,6 +588,20 @@ impl<'a> Literal<'a> {
             }
         }
         text
+    }
+}
+
+fn blockquote_prefix(mut line: &str) -> (usize, &str) {
+    let mut depth = 0;
+    loop {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 || !trimmed.starts_with('>') {
+            return (depth, line);
+        }
+        depth += 1;
+        line = trimmed[1..]
+            .strip_prefix([' ', '\t'])
+            .unwrap_or(&trimmed[1..]);
     }
 }
 
@@ -542,12 +620,17 @@ fn opening_fence(text: &str) -> Option<(char, usize, &str)> {
     Some((delimiter, width, body))
 }
 
-fn after_fence(delimiter: char, width: usize, mut body: &str) -> Option<&str> {
+fn after_fence(delimiter: char, width: usize, depth: usize, mut body: &str) -> Option<&str> {
     while !body.is_empty() {
         let (line, tail) = body.split_once('\n').unwrap_or((body, ""));
+        let (level, line) = blockquote_prefix(line);
+        if level < depth {
+            return None;
+        }
         let close = line.trim_start_matches(' ');
         let suffix = close.trim_start_matches(delimiter);
-        if line.len() - close.len() <= 3
+        if level == depth
+            && line.len() - close.len() <= 3
             && close.len() - suffix.len() >= width
             && suffix.trim().is_empty()
         {

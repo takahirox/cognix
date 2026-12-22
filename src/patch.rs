@@ -53,7 +53,14 @@ pub(crate) struct PatchError {
 }
 impl std::fmt::Display for PatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", quoted(&self.location), self.detail)
+        // Reserve space for recovery guidance in the 1000-character report.
+        // Bound the escaped display only, keeping the full path for evidence.
+        let mut location = escape(&self.location);
+        if let Some((cut, _)) = location.char_indices().nth(512) {
+            location.truncate(cut);
+            location.push('…');
+        }
+        write!(f, "\"{location}\": {}", self.detail)
     }
 }
 type Result<T> = std::result::Result<T, PatchError>;
