@@ -1097,6 +1097,26 @@ async fn recovery_blocks_a_deletion_that_still_matches_after_a_fresh_read() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_a_repeated_deletion_bundled_with_an_addition() {
+    let anchor = "audit();\nrun();";
+    let extended = "run();\nfinish();";
+    // The last unchanged line can gain a newline with the addition.
+    for (approved, original) in [
+        (true, "audit();\naudit();\nrun();\n"),
+        (false, "audit();\naudit();\nrun();"),
+    ] {
+        check_checkpoint_replays(
+            approved,
+            original,
+            (anchor, "run();"),
+            &[(anchor, extended)],
+            ("run();", extended),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn recovery_distinguishes_a_replayed_replacement_from_a_new_setting() {
     check_checkpoint_replays(
         false,

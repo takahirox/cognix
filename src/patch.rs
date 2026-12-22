@@ -727,21 +727,57 @@ impl UpdateEffect {
         }
     }
 
-    // A deletion can leave its own anchor intact among repeated lines.
-    // The cumulative diff would show a larger deletion, so also resolve
-    // each shrinking edit independently on the validated original.
+    // Resolve each retry on the original bytes. Among repeated lines a
+    // committed deletion can leave the very same anchor available again.
     fn repeats_deletion(&self, edits: &[Edit]) -> bool {
         if !self.replacements.iter().any(|r| r.text.is_empty()) {
             return false;
         }
         edits
             .iter()
-            .filter(|edit| edit.new_text.len() < edit.old_text.len())
             .filter_map(|edit| edit.isolated_result(&self.original))
             .any(|after| {
-                let removed = Replacement::between(&self.original, 0..self.original.len(), &after);
-                removed.text.is_empty() && self.replacements.contains(&removed)
+                let original = self.original.as_str();
+                let whole = Replacement::between(original, 0..original.len(), &after);
+                if whole.text.is_empty() {
+                    return self.replacements.contains(&whole);
+                }
+                if whole.range.is_empty() {
+                    return false;
+                }
+                self.repeats_line_deletion(&after)
             })
+    }
+
+    // A new line can offset a deletion. Match intact lines before shared
+    // punctuation makes the word diff look like renames. Exclude separators
+    // so an unchanged final line can become an interior line.
+    fn repeats_line_deletion(&self, after: &str) -> bool {
+        let old: Vec<_> = self.original.split('\n').collect();
+        let new: Vec<_> = after.split('\n').collect();
+        let diff = similar::TextDiff::from_slices(&old, &new);
+        let mut offset = 0;
+        for op in diff.ops() {
+            let mut start = offset;
+            offset += old[op.old_range()]
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum::<usize>();
+            if op.tag() != similar::DiffTag::Delete {
+                continue;
+            }
+            // A deletion at EOF takes the preceding separator.
+            if offset > self.original.len() {
+                start = start.saturating_sub(1);
+                offset = self.original.len();
+            }
+            // Align equivalent deletions with the leftmost recorded copy.
+            let removed = Replacement::between(&self.original, 0..offset, &self.original[..start]);
+            if self.replacements.contains(&removed) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -757,7 +793,7 @@ impl Effect {
         // Resolve fresh anchors against the bytes bound to the requested
         // hash. Stale retries must still be recognized without a fresh read.
         let source = current.unwrap_or(&prior.original);
-        if protect_edits && source != prior.original && prior.repeats_deletion(edits) {
+        if protect_edits && prior.repeats_deletion(edits) {
             return true;
         }
         let existing = Replacement::changes(&prior.original, source);
