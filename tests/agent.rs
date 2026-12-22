@@ -443,6 +443,143 @@ socket.socket().bind(("0.0.0.0", 0))"#
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn stalled_checks(mut agent: Agent<Script>, steps: usize) -> Vec<Value> {
+    agent.max_steps = Some(steps);
+    let mut report = agent.run("check").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("without progress"),
+        "{report}"
+    );
+    assert_eq!(report["steps"], steps);
+    let checks = report["checks"].as_array_mut().unwrap();
+    assert_eq!(checks.len(), steps);
+    std::mem::take(checks)
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_ignore_assigned_listeners_without_a_probe() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["/opt/homebrew/bin/python3","-c",r#"
+import socket
+with socket.create_server(('127.0.0.1', 0)) as server:
+    print(server.getsockname())
+    raise SystemExit(1)
+"#]}),
+    )]);
+    let (_t, mut agent) = setup(vec![check; 4]);
+    agent.runtime.local_dev = Some("session".parse().unwrap());
+    for event in stalled_checks(agent, 4).await {
+        let result = &event["result"];
+        assert_eq!(result["exit_code"], 1);
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("('127.0.0.1', ")
+        );
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn session_retries_distinguish_configured_ports_and_unrelated_clients() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({
+            "argv":["/opt/homebrew/bin/python3","app.py"],
+            "local_http":{"path":"/ready","expect":"ok"}
+        }),
+    )]);
+    let app = r#"
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+port, other = map(int, open('file').read().split())
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        print(self.client_address, ('127.0.0.1', other), flush=True)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'mismatch')
+with HTTPServer(('127.0.0.1', port), Handler) as server:
+    with socket.create_server(('127.0.0.1', 0)) as second:
+        if port == 0:
+            print(server.server_port, flush=True)
+        print(second.getsockname()[1], flush=True)
+        server.serve_forever()
+"#;
+    // Change only the unrelated client log or only the configured port
+    // (which the server deliberately does not print).
+    for (first, next) in [
+        ((0, 8080), (0, 8081)),
+        (
+            (common::local_dev_port(), 8080),
+            (common::local_dev_port(), 8080),
+        ),
+    ] {
+        let (t, mut agent) = setup(vec![check.clone(); 5]);
+        fs::write(t.path().join("app.py"), app).unwrap();
+        let path = t.path().join("file");
+        let configure = move |(port, other)| fs::write(&path, format!("{port} {other}")).unwrap();
+        configure(first);
+        agent.activity = Box::new(move |s| {
+            if s.starts_with("Result:") {
+                configure(next);
+            }
+        });
+        agent.runtime.local_dev = Some("session".parse().unwrap());
+        for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+            let result = &event["result"];
+            let (mut port, other) = if i == 0 { first } else { next };
+            let mut lines = result["output"].as_str().unwrap().lines();
+            if port == 0 {
+                port = lines.next().unwrap().parse().unwrap();
+            }
+            assert_eq!(
+                result["http_endpoint"],
+                format!("http://127.0.0.1:{port}/ready")
+            );
+            assert_eq!(result["body_matched"], false);
+            assert!(lines.next().unwrap().parse::<u16>().is_ok());
+            let clients = lines.next().unwrap();
+            assert!(clients.starts_with("('127.0.0.1', "));
+            assert!(clients.ends_with(&format!("('127.0.0.1', {other})")));
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(target_os = "macos")]
+async fn npm_retries_ignore_generated_debug_log_names() {
+    let check = calls(vec![call(
+        "run_command",
+        json!({"argv":["npm","run","build"]}),
+    )]);
+    let (t, mut agent) = setup(vec![check; 5]);
+    let manifest = t.path().join("package.json");
+    agent.activity = Box::new(move |s| {
+        if s.starts_with("Result:") {
+            fs::write(&manifest, "{}").unwrap();
+        }
+    });
+    for (i, event) in stalled_checks(agent, 5).await.iter().enumerate() {
+        let output = event["result"]["output"].as_str().unwrap();
+        let diagnostic = if i == 0 {
+            "ENOENT"
+        } else {
+            "Missing script: \"build\""
+        };
+        assert!(output.contains(diagnostic), "{output}");
+        assert!(output.contains("/.npm/_logs/") && output.contains("-debug-0.log"));
+    }
+}
+
 #[tokio::test]
 #[cfg(target_os = "macos")]
 async fn repeated_failures_ignore_assigned_loopback_sockets() {

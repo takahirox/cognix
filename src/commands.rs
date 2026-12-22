@@ -412,6 +412,7 @@ impl FileOperand {
 pub(crate) struct SandboxEnvironment {
     pub scratch: PathBuf,
     pub assignments: Vec<(String, String)>,
+    pub listener_requests: Vec<std::net::SocketAddr>,
 }
 
 pub(crate) struct PreparedCommand {
@@ -1353,6 +1354,7 @@ fn capture(
     #[cfg(not(target_os = "macos"))]
     let direct: Option<String> = None;
     let mut temporary = None;
+    let mut sandbox = None;
     #[cfg(target_os = "macos")]
     let mut workspace_scratch_parent = None;
     let mut command = Command::new(&prepared.invocation);
@@ -1455,9 +1457,10 @@ fn capture(
                 }
             })
             .collect();
-        let _ = prepared.sandbox.set(SandboxEnvironment {
+        sandbox = Some(SandboxEnvironment {
             scratch,
             assignments,
+            listener_requests: Vec::new(),
         });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
@@ -1712,6 +1715,9 @@ fn capture(
         RunningCommand::Workspace(job) => {
             if let Some(session) = &mut local_dev {
                 session.stop_probe();
+                if let Some(env) = &mut sandbox {
+                    session.record_ports(env);
+                }
                 if session.serving() && verification.is_none() && io_error.is_none() {
                     io_error = Some(
                         if state.is_some() {
@@ -1730,6 +1736,9 @@ fn capture(
             (job.exit_status(), cleanup)
         }
     };
+    if let Some(env) = sandbox {
+        let _ = prepared.sandbox.set(env);
+    }
     // With the workspace coalition stopped, only buffered bytes remain. Drain
     // them without waiting for EOF, and still apply the combined output cap.
     #[cfg(target_os = "macos")]

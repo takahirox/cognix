@@ -189,13 +189,26 @@ fn probe_timestamp<'a>(text: &'a str, endpoint: &hyper::Uri) -> Option<(&'a str,
     request
         .strip_prefix(endpoint.path_and_query()?.as_str())?
         .strip_prefix(" HTTP/1.1\" ")?;
-    let pattern = b"dd/aaa/dddd dd:dd:dd";
-    let matches = stamp.bytes().zip(pattern).all(|(c, &field)| match field {
-        b'd' => c.is_ascii_digit(),
-        b'a' => c.is_ascii_alphabetic(),
-        _ => c == field,
-    });
-    (stamp.len() == pattern.len() && matches).then_some((stamp, prefix.len()))
+    matches_timestamp(stamp, b"dd/aaa/dddd dd:dd:dd").then_some((stamp, prefix.len()))
+}
+
+fn matches_timestamp(stamp: &str, pattern: &[u8]) -> bool {
+    stamp.len() == pattern.len()
+        && stamp.bytes().zip(pattern).all(|(c, &field)| match field {
+            b'd' => c.is_ascii_digit(),
+            b'a' => c.is_ascii_alphabetic(),
+            _ => c == field,
+        })
+}
+
+// npm uses an ISO timestamp with underscores in the sandbox HOME. Only
+// recognize this suffix immediately after the exact scratch directory.
+fn npm_log_timestamp(text: &str) -> Option<(&str, usize)> {
+    let (prefix, index) = text.strip_suffix(".log")?.rsplit_once("-debug-")?;
+    let stamp = prefix.strip_prefix("/.npm/_logs/")?;
+    let pattern = b"dddd-dd-ddTdd_dd_dd_dddZ";
+    index.parse::<u32>().ok()?;
+    matches_timestamp(stamp, pattern).then_some((stamp, prefix.len()))
 }
 
 fn report_parts<'a>(
@@ -203,6 +216,7 @@ fn report_parts<'a>(
     tap: bool,
     spec: bool,
     listener: Option<&hyper::Uri>,
+    after_scratch: bool,
 ) -> Vec<OutputPart<'a>> {
     let mut parts = Vec::new();
     let mut start = 0;
@@ -228,10 +242,16 @@ fn report_parts<'a>(
         } else {
             unittest_duration(text, previous).or_else(|| rust_test_duration(text))
         };
+        let npm_log = if after_scratch && offset == 0 {
+            npm_log_timestamp(text)
+        } else {
+            None
+        };
         let field = duration
             .filter(|(s, _)| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
             .or_else(|| panic_thread_id(text))
-            .or_else(|| probe_timestamp(text, listener?));
+            .or_else(|| probe_timestamp(text, listener?))
+            .or(npm_log);
         if let Some((value, end)) = field {
             let end = offset + end;
             parts.push(OutputPart::Text(&output[start..end - value.len()]));
@@ -270,40 +290,34 @@ fn mark_token<'a>(parts: &mut Vec<OutputPart<'a>>, name: &'a str, token: &str) {
     }
 }
 
+fn sandbox(runtime: &Runtime, index: usize) -> Option<&crate::commands::SandboxEnvironment> {
+    runtime.task_command(index)?.sandbox.get()
+}
+
 fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
     let event = &runtime.events[index];
     let result = &event["result"];
     let output = result["output"].as_str()?;
     let pid = result["pid"].as_u64()?.to_string();
     let listener = probe_endpoint(result);
-    // Only session probes can use a different assigned port on each retry.
-    let assigned_port = listener
-        .as_ref()
-        .filter(|_| event["arguments"]["local_http"].is_object())
-        .and_then(hyper::Uri::port);
-    let sandbox = runtime
-        .task_command(index)
-        .and_then(|command| command.sandbox.get());
+    let sandbox = sandbox(runtime, index);
     let tap = output
         .lines()
         .any(|line| matches!(line, "TAP version 13" | "TAP version 14"));
     let spec = output.contains("ℹ duration_ms ");
-    let parts = |text| {
-        let mut parts = report_parts(text, tap, spec, listener.as_ref());
+    let parts = |(i, text)| {
+        let mut parts = report_parts(text, tap, spec, listener.as_ref(), i != 0);
         if let Some(env) = sandbox {
             for (name, value) in &env.assignments {
                 mark_token(&mut parts, name, value);
             }
         }
-        if let Some(port) = &assigned_port {
-            mark_token(&mut parts, "local_http", port.as_str());
-        }
         mark_token(&mut parts, "pid", &pid);
         parts
     };
     Some(match sandbox.and_then(|env| env.scratch.to_str()) {
-        Some(path) => output.split(path).map(parts).collect(),
-        None => vec![parts(output)],
+        Some(path) => output.split(path).enumerate().map(parts).collect(),
+        None => vec![parts((0, output))],
     })
 }
 
@@ -360,6 +374,14 @@ fn same_records(previous: &Value, current: &Value, key: &str) -> bool {
 fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
     let previous = &runtime.events[prior]["result"];
     let current = &runtime.events[index]["result"];
+    // A changed configured port matters even if the server logs nothing.
+    // For port-zero binds compare the request, not the resulting endpoint.
+    let listeners = |i| sandbox(runtime, i).map_or(&[][..], |env| env.listener_requests.as_slice());
+    if listeners(prior) != listeners(index)
+        || (listeners(index).is_empty() && previous["http_endpoint"] != current["http_endpoint"])
+    {
+        return false;
+    }
     if previous["output"] != current["output"] {
         let same = if current["source_url"].is_string() {
             matches!((fixed_get_parts(previous), fixed_get_parts(current)), (Some(a), Some(b)) if a == b)
@@ -603,13 +625,13 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
-    fn session_http_retries_ignore_the_listener_port_but_keep_other_diagnostics() {
+    fn session_http_retries_keep_explicit_ports_and_other_diagnostics() {
         let mut runtime = runtime();
         let mut progress = Progress::default();
-        for i in 0..6 {
-            let port = 50000 + i;
-            let other = if i == 0 { 8080 } else { 8081 };
-            let diagnostic = if i < 2 { 1 } else { 2 };
+        for i in 0..7 {
+            let port = if i == 0 { 50000 } else { 50001 };
+            let other = if i < 2 { 8080 } else { 8081 };
+            let diagnostic = if i < 3 { 1 } else { 2 };
             let result = json!({
                 "status":"failed", "executed":true, "pid":100+i, "server_stopped":true,
                 "http_endpoint":format!("http://127.0.0.1:{port}/ready"),
@@ -626,7 +648,7 @@ upstream 127.0.0.1:{other}
                     "local_http":{"path":"/ready","expect":"ok"}}, "result":result
             }));
             let outcome = progress.observe(&runtime, i);
-            if i == 5 {
+            if i == 6 {
                 assert!(matches!(outcome, Err(Error::Limit(_))));
             } else {
                 outcome.unwrap();
