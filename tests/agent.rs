@@ -1531,6 +1531,46 @@ async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() 
 }
 
 #[tokio::test]
+async fn discarded_checkpoint_id_still_conflicts_after_compaction() {
+    use common::{Reply, Server};
+    let mut first = create("saved", "once");
+    first["id"] = json!("earlier-edit");
+    let mut tail = create("tail", "discard");
+    tail["id"] = first["id"].clone();
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        Reply::json(json!({"done":true,"message":calls(vec![first])})),
+        Reply {
+            status: 400,
+            ..Reply::json(json!({"error":PROMPT_TOO_LONG}))
+        },
+        Reply::json(json!({"done":true,"done_reason":"length",
+            "message":calls(vec![create("leading", "skip"), tail])})),
+        Reply::json(json!({"done":true,"message":answer("finished")})),
+    ]));
+    let server = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
+    let (root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let mut approvals = [true].into_iter();
+    agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("unexpected approval"));
+    let report = agent.run("Create the files").await;
+    assert_eq!(report["status"], "final_answer", "{report}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests[1]["body"]["messages"][3]["tool_call_id"],
+        "earlier-edit"
+    );
+    assert!(
+        !requests[2]["body"]["messages"]
+            .to_string()
+            .contains("earlier-edit")
+    );
+    assert_eq!(report["events"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(root.path().join("saved")).unwrap(), b"once");
+    assert!(!root.path().join("leading").exists());
+    assert!(!root.path().join("tail").exists());
+}
+
+#[tokio::test]
 async fn redelivered_checkpoint_id_stops_the_entire_batch_before_approval() {
     let mut patch = create("saved", "once");
     patch["id"] = json!("checkpoint");
