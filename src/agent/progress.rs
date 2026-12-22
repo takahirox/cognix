@@ -89,6 +89,7 @@ impl Progress {
 }
 
 // A client such as curl can exit zero even when the broker recorded a failure.
+// A stopped stream records teardown, independent of the command's outcome.
 fn failed_request(result: &Value) -> Option<&Value> {
     result["network_requests"]
         .as_array()?
@@ -96,7 +97,7 @@ fn failed_request(result: &Value) -> Option<&Value> {
         .find(|request| {
             matches!(
                 request["status"].as_str(),
-                Some("failed" | "not_run" | "denied" | "stopped")
+                Some("failed" | "not_run" | "denied")
             )
         })
 }
@@ -105,6 +106,43 @@ fn failed_request(result: &Value) -> Option<&Value> {
 enum OutputPart<'a> {
     Text(&'a str),
     Assigned(&'a str),
+    TapDuration,
+}
+
+// Node's TAP reporter puts elapsed time first in each diagnostic block and
+// in a summary comment. The same field inside an assertion is evidence.
+fn tap_parts(output: &str) -> Vec<OutputPart<'_>> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut offset = 0;
+    let mut previous = "";
+    for line in output.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        // Node also prefixes test logs with "# ". Only the summary follows
+        // the test counts or ends the TAP stream.
+        let duration = text
+            .strip_prefix("# duration_ms ")
+            .filter(|_| previous.starts_with("# todo ") || offset + line.len() == output.len())
+            .or_else(|| {
+                let indent = previous.strip_suffix("---")?;
+                if indent.is_empty() || !indent.trim().is_empty() {
+                    return None;
+                }
+                text.strip_prefix(indent)?.strip_prefix("duration_ms: ")
+            });
+        if let Some(value) =
+            duration.filter(|s| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
+        {
+            let end = offset + text.len();
+            parts.push(OutputPart::Text(&output[start..end - value.len()]));
+            parts.push(OutputPart::TapDuration);
+            start = end;
+        }
+        offset += line.len();
+        previous = text;
+    }
+    parts.push(OutputPart::Text(&output[start..]));
+    parts
 }
 
 // Match only standalone tokens and keep their roles distinct. For example,
@@ -137,8 +175,15 @@ fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> 
     let sandbox = runtime
         .task_command(index)
         .and_then(|command| command.sandbox.get());
+    let tap = output
+        .lines()
+        .any(|line| matches!(line, "TAP version 13" | "TAP version 14"));
     let parts = |text| {
-        let mut parts = vec![OutputPart::Text(text)];
+        let mut parts = if tap {
+            tap_parts(text)
+        } else {
+            vec![OutputPart::Text(text)]
+        };
         if let Some(env) = sandbox {
             for (name, value) in &env.endpoints {
                 mark_token(&mut parts, name, value);
@@ -294,6 +339,75 @@ mod tests {
             Cancellation::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn stopped_streams_neither_fail_a_passing_probe_nor_mask_request_failures() {
+        for failure in [None, Some("failed"), Some("denied"), Some("not_run")] {
+            let mut runtime = runtime();
+            let mut progress = Progress::default();
+            let mut requests = vec![json!({"status":"approved"}), json!({"status":"stopped"})];
+            if let Some(status) = failure {
+                requests.push(json!({"status":status}));
+            }
+            for i in 0..4 {
+                runtime.events.push(json!({
+                    "tool":"run_command", "arguments":{"argv":["npm","start"]},
+                    "result":{"status":"passed","http_status":200,"body_matched":true,
+                        "server_stopped":true,"network_requests":requests}
+                }));
+                let outcome = progress.observe(&runtime, i);
+                match (i, failure) {
+                    (3, Some(status)) => {
+                        let error = outcome.unwrap_err().to_string();
+                        assert!(
+                            error.contains(&format!("network request \"{status}\"")),
+                            "{error}"
+                        );
+                    }
+                    _ => outcome.unwrap(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tap_retries_ignore_test_and_total_timings_but_keep_assertion_details() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for (i, (log, actual)) in [(1, 1), (2, 1), (2, 2), (2, 2), (2, 2), (2, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let output = format!(
+                "TAP version 13
+# duration_ms {log}
+# Subtest: check
+not ok 1 - check
+  ---
+  duration_ms: 0.{i}
+  error: |-
+    duration_ms: {actual}
+  ...
+1..1
+# fail 1
+# todo 0
+# duration_ms {i}.75
+"
+            );
+            runtime.events.push(json!({
+                "tool":"run_command",
+                "arguments":{"argv":["node","--test","--test-reporter=tap","fail.test.js"]},
+                "result":{"status":"failed","pid":100+i,"exit_code":1,"output":output}
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i == 5 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"]["output"], output);
+        }
     }
 
     #[test]
