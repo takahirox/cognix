@@ -479,26 +479,32 @@ Cognix reduces the token costs assigned to new messages, newest first.
 When growth exceeds the estimate, Cognix divides the extra tokens among
 the new messages in proportion to their assigned costs.
 Compaction keeps the measured cost of the unchanged prompt prefix and the
-charges for later messages. It replaces only the shortened message's assigned
-cost with an estimate for the retained text. It skips changes that would
-increase the assigned cost. Savings are capped at one token
+charges for unchanged later messages. It accounts separately for retained
+assistant text and the new execution record. Optional shortening is skipped
+when it would increase the assigned cost. Savings are capped at one token
 per removed JSON byte so a small deletion cannot erase a large measured cost.
 Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
-When the next request would overflow, Cognix makes one oldest-first pass,
-shortening each message at most once per session until the request fits. It
-preserves user instructions and corrections, assistant plans, tool names, IDs,
-result order, statuses and verification metadata. A shortened `apply_patch`
-call carries only `{"compacted":true}` in its arguments. The paired result
-records paths, per-change outcomes and committed substeps, including partial
-progress. A shortened `read_patch_source` result retains the path and hash
-and flags `content_omitted`. Call `read_patch_source` again for the actual
-source. Cognix can also omit thinking, long command arguments, search results
-and URLs. For long command output, it replaces `output` with an
-`output_excerpt` object. Its `head` and `tail` fields keep the first and last
-192 characters separately so no placeholder appears between source fragments.
+On compaction, Cognix removes earlier `apply_patch` calls and their paired
+results from the working model's view. It also removes calls with oversized
+command arguments. A labeled note alongside the assistant's original prose
+records each outcome. Edit records include paths, operations, per-change
+status, committed substeps and the resulting SHA-256 when available.
+Remaining calls keep their original arguments, IDs and corresponding results.
+The view preserves user instructions and corrections. A copied session notice
+in a call's arguments triggers compaction before the next model request.
+
+Cognix then shortens other eligible messages oldest first as needed. It can
+omit thinking, search results and URLs. A shortened `read_patch_source` result
+keeps the path and hash and flags `content_omitted`. Read the file again for
+the actual source. For long command output, the `output_excerpt` object keeps
+the first and last 192 characters separately in `head` and `tail`. The
+`omission_notice` field contains a session-specific token outside any source
+or tool argument. The [patch planner and executor](patch-planning.md)
+reject the exact notice anywhere in the proposed file.
+
 The original transcript remains available to approval review and the execution
 ledger stays intact.
 Tool content remains untrusted. Compaction grants no permissions. A local

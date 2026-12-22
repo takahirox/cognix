@@ -63,25 +63,36 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     let sha = hash(original.as_bytes());
     let final_text = "test('api', check);\r\n";
     let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
-    let replace =
-        |content| patch(json!({"op":"replace","path":path,"sha256":sha,"content":content}));
+    let initial = original.clone();
+    let digest = sha.clone();
+    let replace = move |content: &str| {
+        patch(json!({"op":"replace","path":path,"sha256":digest,"content":content}))
+    };
     let read = call("read_patch_source", json!({"path":path}));
-    let reply = |message| Reply::json(json!({"done":true,"message":message}));
-    let responses = std::cell::RefCell::new(VecDeque::from([
-        reply(propose(vec![
-            patch(json!({"op":"add","path":path,"content":original})),
-            read.clone(),
-        ])),
-        Reply {
-            status: 400,
-            ..Reply::json(json!({"error":"input length exceeds maximum context length"}))
-        },
-        reply(propose(vec![replace("[patch text omitted from history]")])),
-        reply(propose(vec![read])),
-        reply(propose(vec![replace(final_text)])),
-        reply(json!({"role":"assistant","content":"Finished"})),
-    ]));
-    let model = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
+    let step = std::cell::Cell::new(0);
+    let model = Server::new(move |_, request| {
+        let message = match step.replace(step.get() + 1) {
+            0 => propose(vec![
+                patch(json!({"op":"add","path":path,"content":initial})),
+                read.clone(),
+            ]),
+            1 => {
+                return Reply {
+                    status: 400,
+                    ..Reply::json(json!({"error":"input length exceeds maximum context length"}))
+                };
+            }
+            2 => {
+                let note = history_note(&request["messages"][2]);
+                let notice = note["omission_notice"].as_str().unwrap();
+                propose(vec![replace(&format!("/* {notice} */"))])
+            }
+            3 => propose(vec![read.clone()]),
+            4 => propose(vec![replace(final_text)]),
+            _ => json!({"role":"assistant","content":"Finished"}),
+        };
+        Reply::json(json!({"done":true,"message":message}))
+    });
     let reviewer = Server::new(|_, _| response(ALLOW));
     let timeout = Duration::from_secs(3);
     let mut fixture = task(root.path(), vec![]);
@@ -97,34 +108,49 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     let result = |message: &Value| {
         serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
     };
+    assert_eq!(view.as_array().unwrap().len(), 4);
+    assert_eq!(view[2]["tool_calls"].as_array().unwrap().len(), 1);
     assert_eq!(view[2]["tool_calls"][0]["id"], view[3]["tool_call_id"]);
-    assert_eq!(view[2]["tool_calls"][1]["id"], view[4]["tool_call_id"]);
+    assert_eq!(
+        view[2]["tool_calls"][0]["function"]["arguments"],
+        json!({"path":path})
+    );
     assert!(!view.to_string().contains("earlier source"));
     assert!(!view.to_string().contains("omitted from history"));
-    let edit = &result(&view[3])["changes"][0];
+    let note = history_note(&view[2]);
+    let notice = note["omission_notice"].as_str().unwrap();
+    assert!(!notice.is_empty());
+    assert_eq!(result(&view[3])["omission_notice"], notice);
+    let edit = &note["history"][0]["changes"][0];
+    assert_eq!(edit["op"], "add");
+    assert_eq!(edit["after_sha256"], sha);
     assert_eq!(edit["path"], path);
     assert_eq!(edit["status"], "ok");
     assert_eq!(edit["committed_substeps"], json!(["destination_published"]));
-    assert_eq!(result(&view[4])["content_omitted"], true);
-    assert!(result(&view[4]).get("content").is_none());
+    assert_eq!(result(&view[3])["content_omitted"], true);
+    assert!(result(&view[3]).get("content").is_none());
     assert_eq!(result(&agent.messages[4])["content"], original);
 
     let events = &report["events"];
     assert_eq!(events[0]["arguments"]["changes"][0]["content"], original);
     let blocked = &events[2]["result"];
-    assert_eq!(blocked["executed"], false);
-    assert!(
-        blocked["error"]
-            .as_str()
-            .unwrap()
-            .contains("read_patch_source")
-    );
-    assert_eq!(blocked["changes"][0]["committed_substeps"], json!([]));
-    assert_eq!(events[3]["result"]["content"], original);
+    assert_notice_rejected(blocked);
     assert_eq!(
-        result(&requests[4]["body"]["messages"][8])["content"],
-        original
+        events[2]["arguments"]["changes"][0]["content"],
+        format!("/* {notice} */")
     );
+    let recovery = &requests[3]["body"]["messages"];
+    assert!(recovery.to_string().contains("resend the full content"));
+    for message in recovery.as_array().unwrap() {
+        assert!(!message["tool_calls"].to_string().contains(notice));
+    }
+    assert_eq!(events[3]["result"]["content"], original);
+    let reread = requests[4]["body"]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(result(reread)["content"], original);
     let replaced = &events[4]["result"];
     assert_eq!(replaced["automatic_review"]["decision"], "allow");
     let change = &replaced["changes"][0];
@@ -146,7 +172,17 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(operation["after"], final_text);
 }
 
-fn assert_marker_rejected(result: &Value) {
+fn history_note(message: &Value) -> Value {
+    serde_json::from_str(message["content"].as_str().unwrap().lines().last().unwrap()).unwrap()
+}
+
+fn assert_notice_rejected(result: &Value) {
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("resend the full content")
+    );
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["reason"], "invalid_arguments");
     assert_eq!(result["executed"], false);
@@ -162,7 +198,7 @@ fn assert_marker_rejected(result: &Value) {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment() {
+async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
     for (open, close, op) in [("const page = `", "`;", "replace"), ("/*", "*/", "add")] {
         let root = tempfile::tempdir().unwrap();
         let path = "page.ts";
@@ -172,10 +208,21 @@ async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment()
         let step = std::cell::Cell::new(0);
         let model = Server::new(move |_, request| {
             let message = match step.replace(step.get() + 1) {
-                0 => propose(vec![
-                    call("read_patch_source", json!({"path":path})),
-                    call("run_command", json!({"argv":["cat",path]})),
-                ]),
+                0 => {
+                    let mut calls = vec![
+                        call("read_patch_source", json!({"path":path})),
+                        call("run_command", json!({"argv":["cat",path]})),
+                    ];
+                    if op == "add" {
+                        calls.push(call(
+                            "apply_patch",
+                            json!({"version":2,"changes":[
+                                {"op":"delete","path":path,"sha256":sha}
+                            ]}),
+                        ));
+                    }
+                    propose(calls)
+                }
                 1 => {
                     return Reply {
                         status: 400,
@@ -191,18 +238,13 @@ async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment()
                     assert_eq!(result["compacted"], true);
                     assert!(result.get("output").is_none());
                     assert!(!result.to_string().contains("[... omitted ...]"));
-                    // Try to publish the previous inline format using the actual
-                    // fragments from the compacted model request.
-                    let parts = &result["output_excerpt"];
-                    let excerpt = format!(
-                        "{}\n[... omitted ...]\n{}",
-                        parts["head"].as_str().unwrap(),
-                        parts["tail"].as_str().unwrap()
-                    );
+                    let notice = result["omission_notice"].as_str().unwrap();
+                    assert!(!result["output_excerpt"].to_string().contains(notice));
+                    let excerpt = format!("{open}\n{notice}\n{close}\n");
                     let change = if op == "replace" {
                         json!({"op":op,"path":path,"sha256":sha,"content":excerpt})
                     } else {
-                        json!({"op":op,"path":"copy.ts","content":excerpt})
+                        json!({"op":op,"path":path,"content":excerpt})
                     };
                     propose(vec![call(
                         "apply_patch",
@@ -224,324 +266,53 @@ async fn compacted_command_output_cannot_be_reused_inside_a_literal_or_comment()
         let report = agent.run("Rewrite page.ts").await;
         assert_eq!(report["status"], "final_answer", "{}", report["error"]);
         assert_eq!(report["checks"][0]["result"]["output"], original);
-        assert_marker_rejected(&report["events"][2]["result"]);
-        assert!(reviewer.requests.lock().unwrap().is_empty());
-        assert_eq!(report["modified_files"], json!([]));
-        assert!(!root.path().join("copy.ts").exists());
-        assert_eq!(
-            fs::read(root.path().join(path)).unwrap(),
-            original.as_bytes()
-        );
+        let events = report["events"].as_array().unwrap();
+        assert_notice_rejected(&events.last().unwrap()["result"]);
+        let reviews = reviewer.requests.lock().unwrap();
+        if op == "add" {
+            let deleted = &events[2]["result"];
+            assert_eq!(deleted["automatic_review"]["decision"], "allow");
+            assert_eq!(
+                deleted["changes"][0]["committed_substeps"],
+                json!(["source_unlinked"])
+            );
+            assert_eq!(reviews.len(), 1);
+            assert!(!root.path().join(path).exists());
+        } else {
+            assert!(reviews.is_empty());
+            assert_eq!(report["modified_files"], json!([]));
+            assert_eq!(
+                fs::read(root.path().join(path)).unwrap(),
+                original.as_bytes()
+            );
+        }
     }
 }
 
 #[tokio::test]
-async fn source_read_cannot_be_reused_as_a_legacy_excerpt_in_another_file() {
+async fn reviewed_markdown_can_discuss_legacy_markers_verbatim() {
     let root = tempfile::tempdir().unwrap();
-    let path = "page.ts";
-    let original = format!("const page = `\n{}\n`;\n", "あいう".repeat(180));
-    fs::write(root.path().join(path), &original).unwrap();
-    let chars: Vec<_> = original.chars().collect();
-    let head: String = chars[..192].iter().collect();
-    let tail: String = chars[chars.len() - 192..].iter().collect();
-    let excerpt = format!("{head}\n[... omitted ...]\n{tail}");
+    let text = "Do not paste [patch text omitted from history] or [... omitted ...] here.\n";
     let reviewer = Server::new(|_, _| response(ALLOW));
     let mut agent = task(
         root.path(),
-        vec![
-            propose(vec![call("read_patch_source", json!({"path":path}))]),
-            propose(vec![call(
-                "apply_patch",
-                json!({"version":2,"changes":[{"op":"add","path":"copy.ts","content":excerpt}]}),
-            )]),
-        ],
+        vec![propose(vec![call(
+            "apply_patch",
+            json!({"version":2,"changes":[{"op":"add","path":"guide.md","content":text}]}),
+        )])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Copy page.ts").await;
-    assert_eq!(report["events"][0]["result"]["content"], original);
-    assert_marker_rejected(&report["events"][1]["result"]);
-    assert!(reviewer.requests.lock().unwrap().is_empty());
-    assert_eq!(report["modified_files"], json!([]));
-    assert!(!root.path().join("copy.ts").exists());
+    let report = agent.run("Document the legacy markers").await;
+    let result = &report["events"][0]["result"];
+    assert_eq!(result["automatic_review"]["decision"], "allow");
     assert_eq!(
-        fs::read(root.path().join(path)).unwrap(),
-        original.as_bytes()
+        result["changes"][0]["after_sha256"],
+        cognix::runtime::hash(text.as_bytes())
     );
-}
-
-const MARKER: &str = "[patch text omitted from history]";
-
-async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value, Vec<u8>, usize) {
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join(path), original).unwrap();
-    let reviewer = Server::new(|_, _| response(ALLOW));
-    let mut agent = task(
-        root.path(),
-        vec![
-            propose(vec![call("read_patch_source", json!({"path":path}))]),
-            propose(vec![call(
-                "apply_patch",
-                update(path, original, old, MARKER),
-            )]),
-        ],
-    );
-    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let mut report = agent.run("Update the example").await;
-    let reviews = reviewer.requests.lock().unwrap().len();
-    (
-        report["events"][1]["result"].take(),
-        fs::read(root.path().join(path)).unwrap(),
-        reviews,
-    )
-}
-
-#[tokio::test]
-async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
-    for (path, original) in [
-        ("count", "#!/usr/bin/env python3\ncount = total // 42\n"),
-        ("sum", "#!/bin/sh\necho \"$((1 + 42))\"\n"),
-        (
-            "method.js",
-            "class Check { run() { function ready() {} /[/*]/.test(name); const n = 42; } }",
-        ),
-        (
-            "enum.ts",
-            "enum State { Ready }\n/[/*]/.test(name);\nconst n = 42;\n",
-        ),
-        (
-            "export.ts",
-            "export const enum State { Ready }\n/[/*]/.test(name);\nconst n = 42;\n",
-        ),
-        ("expression.jsx", "const view = <code>{42}</code>;\n"),
-        ("prop.tsx", "const view = <code title={42}>help</code>;\n"),
-        ("sibling.jsx", "const view = <p><code>ok</code>42</p>;\n"),
-        (
-            "nested.js",
-            "const run = function () { function ready() {} /[/*]/.test(name); const n = 42; };",
-        ),
-        (
-            "alias.ts",
-            "type Item = { name: string }\n/[/*]/.test(name)\nconst count = 42;\n",
-        ),
-        (
-            "heredoc.sh",
-            "cat <<EOF\nIt's ready\nEOF\ncount=$((1 + 42))\necho 'done'\n",
-        ),
-        ("message.yaml", "message: It's 42 o'clock\n"),
-        (
-            "callback.js",
-            "test('path', () => { function ready() {} /[/*]/.test(path); const n = 42; });",
-        ),
-        (
-            "callback.ts",
-            "test('path', () => /* setup */ { function ready(): void {} /[/*]/.test(path); const n = 42; });",
-        ),
-        (
-            "files.yaml",
-            "include: src/*.ts\ncount: 42\nexclude: dist/*/index.ts",
-        ),
-        (
-            "build",
-            "#!/bin/sh\nls src/*.ts\necho 42\nls dist/*/index.ts\n",
-        ),
-        ("example.md", "- ```text\n  example\n  ```\n42\n"),
-        ("count.ts", "const count = 42;\n"),
-        ("count.py", "count = total // 42\n"),
-        ("label.py", "label = f\"count: {42}\"\n"),
-        ("pattern.ts", "const pattern = /[/*]/;\nconst count = 42;\n"),
-        (
-            "import.js",
-            "import 'node:fs'\n/[/*]/.test(name)\nconst count = 42;\n",
-        ),
-        (
-            "named.ts",
-            "import {name} from './names'\n/[/*]/.test(name)\nconst count = 42;\n",
-        ),
-        (
-            "reexport.js",
-            "export {name} from './names'\n/[/*]/.test(name);\n42\n",
-        ),
-        (
-            "reexport.ts",
-            "export * as names from './names'\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        ("config.yaml", "url: https://example.com/42\n"),
-        (".env", "URL=https://example.com/42\n"),
-        (
-            "interface.ts",
-            "interface Item { name: string }\n/[/*]/.test(name)\nconst count = 42;\n",
-        ),
-        (
-            "spread.js",
-            "const parts = [.../[/*]/.exec(input)];\nconst count = 42;\n",
-        ),
-        (
-            "matches.ts",
-            "for (const m of /[/*]/.exec(input) || []) { log(m); }\nconst count = 42;\n",
-        ),
-        (
-            "ready.js",
-            "function ready() {}\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        (
-            "typed.ts",
-            "function ready(): void {}\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        (
-            "implicit.js",
-            "const name = 'ok'\nfunction ready() {}\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        (
-            "implicit.ts",
-            "let name = 'ok' // no semicolon\nfunction ready(): void {}\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        (
-            "class.js",
-            "class Ready {}\n/[/*]/.test(name);\nconst count = 42;\n",
-        ),
-        ("title.css", "h1 { color: #fff; width: 42px; }\n"),
-        ("count.sh", "echo \"$((1 + (42)))\"\n"),
-        ("array.sh", "echo \"${items[42]}\"\n"),
-        ("offset.bash", "echo \"${v:42:1}\"\n"),
-        ("length.bash", "echo \"${items[0]:1:42}\"\n"),
-        ("after.sh", "cat <<'EOF'\nexample\nEOF\necho 42\n"),
-        ("before.sh", "cat <<'EOF' && echo 42\nexample\nEOF\n"),
-        ("continued.sh", "cat <<'EOF' && \\\necho 42\nexample\nEOF\n"),
-        ("command.sh", "echo \"$(expr 42 + 1)\"\n"),
-        ("backticks.sh", "echo \"`expr 42 + 1`\"\n"),
-        ("counts.cpp", "int counts[] = {1'000, 42, 2'000};\n"),
-        (
-            "block.js",
-            "if (ready) {} /[/*]/.test(name);\nconst n = 42;\n",
-        ),
-        ("label.ts", "const label = `count: ${42}`;\n"),
-        ("Makefile", "sources = $(wildcard src/*.rs)\n42\n"),
-        ("build.sh", "ls src/*.rs\necho 42\n"),
-        (".gitignore", "dist/*\n42\n"),
-        (
-            "index.tsx",
-            "const view = <div><span>Count</span>{42}</div>;\n",
-        ),
-        ("time.jsx", "const view = <p>It's {42} o'clock</p>;\n"),
-        (
-            "link.tsx",
-            "const view = <p>https://example.com {42}</p>;\n",
-        ),
-        ("count.h", "#define COUNT 42\n"),
-        ("count.cpp", "  #if COUNT == 42\n#endif\n"),
-        ("loop.rs", "'outer: loop { let n = 42; break 'outer; }\n"),
-    ] {
-        let (rejected, bytes, reviews) = attempt_marker_update(path, original, "42").await;
-        assert_marker_rejected(&rejected);
-        assert_eq!(reviews, 0);
-        assert_eq!(bytes, original.as_bytes());
-    }
-}
-
-#[tokio::test]
-async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
-    for (path, original) in [
-        (
-            "example.jsx",
-            "const view = <p>Never paste <code>old</code> into a project file.</p>;\n",
-        ),
-        ("comment.sh", "echo ok;# Never paste old here\n"),
-        ("quoted.yml", "message: 'It''s old o''clock'\n"),
-        (
-            "bullet.md",
-            "- ```text\n  Never paste this marker:\n  old\n  ``` ",
-        ),
-        ("help.h", "#define HELP \"old\"\n"),
-        ("help.css", "h1::after { color: #fff; content: 'old'; }\n"),
-        ("help.sh", "echo \"$((1 + 2)) example: old\"\n"),
-        ("literal.sh", "echo '$((old))'\n"),
-        ("array.sh", "echo \"${items[0]} example: old\"\n"),
-        ("key.sh", "echo \"${items['old']}\"\n"),
-        ("escaped.sh", "echo \"\\${items[old]}\"\n"),
-        ("default.bash", "echo \"${v:-old}\"\n"),
-        ("offset.bash", "echo \"${v:2:1} old\"\n"),
-        ("example.md", "Don't paste 'old' into source.\n"),
-        (
-            "list.md",
-            "1.  Example:\r\n\r\n    ```text\r\n    old\r\n    ```\r\n",
-        ),
-        ("span.md", "Avoid ``old``.\n"),
-        ("example.sh", "cat <<'EOF' # literal example\nold\nEOF\n"),
-        ("tabs.bash", "cat <<-\"HELP\"\n\told\n\tHELP\n"),
-        ("help.toml", "help = \"\"\"Example:\nold\n\"\"\"\n"),
-        ("literal.toml", "help = '''Example:\nold\npath\\'''\n"),
-        (
-            "help.cpp",
-            "auto help = R\"doc(Example: \"marker\"\nold\n)doc\";\n",
-        ),
-        ("quote.md", "> Example:\r\n> ```text\r\n> old\r\n> ```\r\n"),
-        ("command.sh", "echo \"$(printf '%s' 'old')\"\n"),
-        ("backticks.sh", "echo \"`date` example: old\"\n"),
-        ("count.cpp", "#define COUNT 42 // avoid old\n"),
-        (
-            "example.go",
-            "package example\nconst help = `Never paste this marker:\nold\ninto a file.\\`\n",
-        ),
-        ("help.jsx", "const view = <p>It's {'old'} o'clock</p>;\n"),
-        ("comment.rs", "/* outer /* nested */ example: old */\n"),
-        (
-            "example.rs",
-            "const HELP: &str = \"Never paste this marker:\nold\ninto a file.\";\n",
-        ),
-        (
-            "README.md",
-            "Never paste this marker:\r\n```text\r\nold\r\n```\r\n",
-        ),
-        (
-            "example.py",
-            "\"\"\"Never paste this marker:\nold\ninto a file.\"\"\"\n",
-        ),
-    ] {
-        let (result, bytes, reviews) = attempt_marker_update(path, original, "old").await;
-        assert_eq!(result["status"], "ok", "{path}: {result}");
-        assert_eq!(result["automatic_review"]["decision"], "allow");
-        assert_eq!(
-            result["changes"][0]["committed_substeps"],
-            json!(["replaced"])
-        );
-        assert_eq!(reviews, 1);
-        assert_eq!(bytes, original.replace("old", MARKER).as_bytes());
-    }
-}
-
-#[tokio::test]
-async fn allowing_reviewer_cannot_publish_a_marker_after_deletion() {
-    let root = tempfile::tempdir().unwrap();
-    let path = "api.test.ts";
-    fs::write(root.path().join(path), "old").unwrap();
-    let reviewer = Server::new(|_, _| response(ALLOW));
-    let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
-    let mut agent = task(
-        root.path(),
-        vec![
-            propose(vec![call("read_patch_source", json!({"path":path}))]),
-            propose(vec![patch(
-                json!({"op":"delete","path":path,"sha256":cognix::runtime::hash(b"old")}),
-            )]),
-            propose(vec![patch(
-                json!({"op":"add","path":path,"content":"[patch text omitted from history]"}),
-            )]),
-        ],
-    );
-    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent
-        .run("Remove the obsolete test and add its successor")
-        .await;
     assert_eq!(
-        report["events"][1]["result"]["automatic_review"]["decision"],
-        "allow"
+        fs::read(root.path().join("guide.md")).unwrap(),
+        text.as_bytes()
     );
-    let rejected = &report["events"][2]["result"];
-    assert_eq!(rejected["status"], "failed");
-    assert_eq!(rejected["executed"], false);
-    assert!(rejected["changes"][0]["after_sha256"].is_null());
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
-    assert!(!root.path().join(path).exists());
 }
 
 #[cfg(target_os = "macos")]

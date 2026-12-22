@@ -251,10 +251,13 @@ the approved bytes in one atomic swap. A stale source or interruption before
 the swap leaves the current file in place. Deleting and adding in separate
 calls would leave a gap if the second call failed.
 
-When history is shortened, the agent can still see which edits ran. It should
-read the current file again for missing source. Before approval, Cognix rejects
-new unquoted omission markers, including those inside expressions. Quoted
-examples and comments discussing a marker are allowed.
+When Cognix compacts history, it removes earlier patch calls and arguments.
+The model sees the path, operation, outcome and resulting SHA-256 when
+available. Omitted content is marked separately with a session-specific
+notice. A patch containing that exact notice anywhere in the proposed file
+is blocked even with approval. Ordinary examples discussing older markers
+are allowed. Use `read_patch_source` to read the file again and resend the
+full content.
 
 Changes commit in order. If a batch stops, check **Recorded execution evidence**
 for created directories, published files, completed removals and recovery paths.

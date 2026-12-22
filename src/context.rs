@@ -1,6 +1,13 @@
 //! A session-local view for inference. The original transcript remains the source for review.
 use crate::{Error, provider::Usage};
 use serde_json::{Value, json};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+fn fingerprint(message: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    message.hash(&mut hasher);
+    hasher.finish()
+}
 
 const RECOVERY: &str = "\nThe previous response was cut off and discarded. Continue the same task from recorded results. Return one smaller, complete, self-contained action or a short final answer. Never continue partial arguments, replay completed side effects or retry a denial. You may request fresh checks.";
 const LAST_RETRY: &str = " The smaller response also exceeded a limit. Use the smallest possible step, such as a single short edit, or briefly report what remains blocked.";
@@ -32,6 +39,10 @@ fn message_tokens(message: &Value) -> usize {
 #[derive(Default)]
 pub(crate) struct Context {
     pub messages: Vec<Value>,
+    // The model view can have fewer messages than the original transcript.
+    originals: Vec<u64>,
+    notice: String,
+    copied_notice: bool,
     capacity: usize,
     reserve: usize,
     schemas: usize,
@@ -63,22 +74,20 @@ impl Context {
         tools: &Value,
         capacity: usize,
         reserve: usize,
+        notice: &str,
     ) {
         // Agent callers can replace the transcript. Reuse measurements only for
         // the same working prefix, including messages shortened on earlier turns.
-        if history.len() < self.messages.len()
+        if history.len() < self.originals.len()
             || self
-                .messages
+                .originals
                 .iter()
                 .zip(history)
-                .enumerate()
-                .any(|(i, (view, original))| {
-                    view != original && (i >= self.next || compact(original).as_ref() != Some(view))
-                })
+                .any(|(old, message)| *old != fingerprint(message))
         {
             *self = Self::new(tools, capacity, reserve);
-            return;
         }
+        self.notice = notice.to_owned();
         let schemas = tokens(&tools.to_string()) + 128;
         if schemas != self.schemas {
             self.used = self
@@ -105,6 +114,14 @@ impl Context {
 
     pub fn append(&mut self, message: &Value, generated: Option<usize>) {
         let cost = generated.map_or_else(|| message_tokens(message), |n| n.saturating_add(8));
+        self.originals.push(fingerprint(message));
+        if let Some(calls) = message["tool_calls"].as_array() {
+            self.copied_notice |= calls.iter().any(|call| {
+                call["function"]["arguments"]
+                    .to_string()
+                    .contains(&self.notice)
+            });
+        }
         self.costs.push(cost);
         self.used = self.used.saturating_add(cost);
         self.messages.push(message.clone());
@@ -189,11 +206,11 @@ impl Context {
     }
 
     pub fn prepare(&mut self, history: &[Value], retries: usize) -> Result<bool, Error> {
-        for message in &history[self.messages.len()..] {
+        for message in &history[self.originals.len()..] {
             self.append(message, None);
         }
         self.set_retries(history, retries);
-        if self.fits() {
+        if self.fits() && !self.copied_notice {
             return Ok(false);
         }
         if self.compact_history(false) {
@@ -213,12 +230,23 @@ impl Context {
     }
 
     fn compact_history(&mut self, exhaust_history: bool) -> bool {
+        // Fold every edit before the optional oldest-first pass, even when
+        // shortening an earlier message alone would make the request fit.
         let mut shortened = false;
+        self.copied_notice = false;
+        for index in (self.next..self.messages.len()).rev() {
+            if self.messages[index]["tool_calls"].is_array() {
+                shortened |= self.fold_calls(index);
+            }
+        }
+        if !exhaust_history && self.fits() {
+            return shortened;
+        }
         while self.next < self.messages.len() {
             let index = self.next;
             self.next += 1;
             let message = &self.messages[index];
-            let Some(shorter) = compact(message) else {
+            let Some(shorter) = compact(message, &self.notice) else {
                 continue;
             };
             let (before, original_bytes) = message_size(message);
@@ -247,15 +275,111 @@ impl Context {
         }
         shortened && self.fits()
     }
+
+    // The agent records one result per call, in order. Fold selected pairs
+    // together so no orphan tool messages reach the provider.
+    fn fold_calls(&mut self, index: usize) -> bool {
+        let count = self.messages[index]["tool_calls"].as_array().unwrap().len();
+        let mut records = Vec::new();
+        let mut removed_cost = 0;
+        let mut result_floor = 0;
+        let mut original_bytes = 0;
+        for offset in (0..count).rev() {
+            let call = &self.messages[index]["tool_calls"][offset];
+            let function = &call["function"];
+            let args = &function["arguments"];
+            let long_argv = args["argv"].as_array().is_some_and(|argv| {
+                argv.iter()
+                    .any(|arg| arg.as_str().is_some_and(|s| s.len() > 1024))
+            });
+            if function["name"] != "apply_patch"
+                && !long_argv
+                && !args.to_string().contains(&self.notice)
+            {
+                continue;
+            }
+            let pos = index + offset + 1;
+            let paired = self
+                .messages
+                .get(pos)
+                .is_some_and(|m| m["role"] == "tool" && m["tool_call_id"] == call["id"]);
+            if records.is_empty() {
+                original_bytes = self.messages[index].to_string().len();
+            }
+            let call = self.messages[index]["tool_calls"]
+                .as_array_mut()
+                .unwrap()
+                .remove(offset);
+            let result = if paired {
+                let message = self.messages.remove(pos);
+                let cost = self.costs.remove(pos);
+                removed_cost += cost;
+                result_floor += cost.saturating_sub(message.to_string().len());
+                if pos < self.measured_len {
+                    self.measured_len -= 1;
+                }
+                message["content"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+            } else {
+                None
+            };
+            records.push(history_record(
+                &call["function"]["name"],
+                &result.unwrap_or(Value::Null),
+            ));
+        }
+        if records.is_empty() {
+            return false;
+        }
+
+        let message = &mut self.messages[index];
+        message.as_object_mut().unwrap().remove("thinking");
+        // Deleted result bytes cannot pay down a measured assistant reply.
+        // Charge the retained reply and the new record separately.
+        let (prose_cost, retained) = message_size(message);
+        let reply_cost = self.costs[index].saturating_sub(original_bytes.saturating_sub(retained));
+        records.reverse();
+        let note = json!({"omission_notice":self.notice,"history":records});
+        let prose = message["content"].as_str().unwrap_or("");
+        message["content"] = json!(format!("{prose}\n{note}"));
+        let record_cost = message_tokens(message) - prose_cost;
+        self.used = self
+            .used
+            .saturating_sub(removed_cost)
+            .saturating_sub(self.costs[index]);
+        self.costs[index] = reply_cost.max(prose_cost) + record_cost.max(result_floor);
+        self.used = self.used.saturating_add(self.costs[index]);
+        self.compacted_since_measurement = true;
+        true
+    }
 }
 
-const OUTPUT_GAP: &str = "[... omitted ...]";
-const ARG_GAP: &str = "[long argument omitted from history]";
-pub(crate) const OMISSION_MARKERS: &[&str] = &[
-    "[patch text omitted from history]", // Older transcripts.
-    OUTPUT_GAP,
-    ARG_GAP,
-];
+fn history_record(name: &Value, result: &Value) -> Value {
+    let mut record = json!({"tool":name,"status":result["status"]});
+    if let Some(changes) = result["changes"].as_array() {
+        record["changes"] = Value::Array(
+            changes
+                .iter()
+                .map(|change| {
+                    let mut summary = json!({
+                        "op":change["op"], "path":change["path"],
+                        "status":change["status"], "after_sha256":change["after_sha256"],
+                        "committed_substeps":change["committed_substeps"]
+                    });
+                    if !change["to"].is_null() {
+                        summary["to"] = change["to"].clone();
+                    }
+                    summary
+                })
+                .collect(),
+        );
+    }
+    if let Some(error) = result["error"].as_str() {
+        record["error"] = json!(error);
+    }
+    record
+}
 
 fn output_parts(text: &str) -> Option<(&str, &str)> {
     const SIDE: usize = 192;
@@ -266,53 +390,11 @@ fn output_parts(text: &str) -> Option<(&str, &str)> {
     Some((&text[..head_end], &text[tail_start..]))
 }
 
-// Recognize a copied gap from older transcripts even inside a literal or
-// comment. A quoted marker alone carries no evidence of a copied excerpt.
-pub(crate) fn copies_output_excerpt<'a>(
-    text: &str,
-    before: &'a str,
-    outputs: impl Iterator<Item = &'a str>,
-) -> bool {
-    text != before
-        && text.contains(OUTPUT_GAP)
-        && std::iter::once(before)
-            .chain(outputs)
-            .filter_map(output_parts)
-            .any(|(head, tail)| {
-                let excerpt = format!("{head}\n{OUTPUT_GAP}\n{tail}");
-                text.matches(&excerpt).count() > before.matches(&excerpt).count()
-            })
-}
-
-// Keep every role, call ID and result in order. Never turn tool data into instructions.
-// Keep user corrections and assistant plans verbatim, eliding bulky implementation data.
-fn compact(message: &Value) -> Option<Value> {
+fn compact(message: &Value, notice: &str) -> Option<Value> {
     match message["role"].as_str()? {
         "assistant" => {
             let mut copy = message.clone();
             copy.as_object_mut()?.remove("thinking");
-            if let Some(calls) = copy.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                for call in calls {
-                    if call["function"]["name"] == "apply_patch"
-                        && call["function"]["arguments"].to_string().len() > 256
-                    {
-                        // The paired tool result owns paths, outcomes and committed
-                        // substeps. Never leave a reusable patch in shortened history.
-                        call["function"]["arguments"] = json!({"compacted":true});
-                        continue;
-                    }
-                    let Some(args) = call.pointer_mut("/function/arguments") else {
-                        continue;
-                    };
-                    if let Some(argv) = args.get_mut("argv").and_then(Value::as_array_mut) {
-                        for arg in argv {
-                            if arg.as_str().is_some_and(|s| s.len() > 1024) {
-                                *arg = json!(ARG_GAP);
-                            }
-                        }
-                    }
-                }
-            }
             Some(copy)
         }
         "tool" => {
@@ -344,6 +426,7 @@ fn compact(message: &Value) -> Option<Value> {
                 fields.insert("redirect_omitted".into(), json!(true));
             }
             fields.insert("compacted".into(), json!(true));
+            fields.insert("omission_notice".into(), json!(notice));
             let mut copy = message.clone();
             copy["content"] = json!(result.to_string());
             Some(copy)

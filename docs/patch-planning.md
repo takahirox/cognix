@@ -65,50 +65,18 @@ added, deleted, replaced or moved unchanged. An update still needs an existing
 unique anchor. A `replace` change takes exactly `op`, `path`, `sha256` and
 `content`. It can fill or empty a file and rejects byte-identical results.
 
-Before review, Cognix rejects new unquoted history or preview omission markers,
-even inside expressions. The parser checks the full `content` of adds and
-replacements. For updates the planner checks the assembled result, so it catches
-markers formed across edit boundaries and allows `new_text` inside an existing
-quoted string or comment. The check uses the target filename to interpret
-common delimiters. For extensionless scripts it recognizes Python and shell
-shebangs such as `#!/usr/bin/env python3` and `#!/bin/sh`.
-Python floor division, globs in Makefiles, shell scripts,
-YAML and ignore files, and slashes inside JavaScript and TypeScript regex
-literals do not start comments. This includes regexes after a re-export,
-TypeScript type alias or enum without a trailing semicolon and after a
-declaration inside a function expression, arrow function or class method.
-The scanner also checks
-unquoted URLs in YAML and `.env` values after the `://` delimiter. In YAML,
-apostrophes in plain text such as `It's ready` leave the text visible.
-CSS color values such as `#fff` leave
-the rest of the line visible. C++ digit separators do not open character literals.
-The scanner recognizes shell comments immediately after separators such as
-`;`. A quoted heredoc delimiter allows literal examples. With an unquoted
-delimiter, markers remain visible and quotes in the body cannot hide later
-commands. The scanner checks shell arithmetic expansions inside double quotes and
-expressions in Python f-strings, JavaScript and TypeScript template literals
-and JSX, including after a closing tag. JSX can show literal examples inside
-`<code>` elements. Braced expressions in their attributes and children still
-undergo the check. Rust labels and lifetimes leave code
-visible to the scanner. Examples can appear in triple-quoted Python strings,
-Go raw strings, multiline Rust strings and nested Rust comments. Markdown
-examples can use matching runs of backticks on one line or closed code
-fences, including fences in numbered and bulleted lists. For other file
-types the check recognizes quotes and backticks paired on one line and comment
-delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`. In these
-files, `/*` must start the file or follow whitespace so a glob such as
-`src/*.ts` cannot hide text up to a later `dist/*/index.ts`.
+Each session generates a unique omission notice. Compacted history and
+truncated previews label it separately from source text. The planner checks
+the complete proposed bytes of every file for that exact notice, including
+text assembled across update spans. A match in a comment, string or any
+other location blocks the whole batch before review. The executor repeats
+the check after approval and before creating directories or writing files.
+The check uses no language rules. Legacy marker examples and notices from
+other sessions remain valid text.
 
-Older transcripts joined the first and last 192 characters of command output
-with an omission marker. The planner rejects new copies of that excerpt,
-even inside a literal or comment, when it can reconstruct the excerpt from
-the current source, a recorded `read_patch_source` result for any file or
-recorded command output.
-
-An update may leave a pre-existing marker unchanged alongside other text or
-match it with `old_text` to repair the file. It cannot leave just the marker.
-On rejection, use `read_patch_source` to retrieve the current bytes or recover
-missing text from an original copy.
+On rejection, re-read the file with `read_patch_source` and resend the full
+content using `replace` with the current SHA-256. If the file is missing,
+recover the original text before proposing an `add`.
 
 ## Filesystem inspection and assumptions
 
@@ -188,12 +156,13 @@ including the digest itself. Array order follows the request and parent first us
 existing-parent maps have sorted keys. Refreshing a plan can change its digest even
 if the textual diff is unchanged, because expected metadata is part of consent.
 
-`preview()` first lists **all** operations, source/destination paths, byte counts
+The preview lists **all** operations, source/destination paths, byte counts
 and planned directory creations, with source metadata summaries and
 operation-specific execution constraints. An unchanged move shows both paths,
 its unchanged-content SHA-256 and byte count, and has no content diff. Only then
 does the preview spend the shared 8,192 escaped-character content budget on unified
-add/update/replace/delete diffs. Truncation is explicit and never removes summary paths.
+add/update/replace/delete diffs. A truncated preview starts with a labeled
+session notice and retains all summary paths.
 Path spelling is quoted;
 controls, bidi and invisible characters are escaped, with real newlines retained
 only as diff line separators. Summary size is bounded by the path/change/directory
