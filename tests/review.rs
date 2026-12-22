@@ -441,10 +441,7 @@ fn reviewer_error_then_allow(status: u16, body: String) -> Server {
 #[tokio::test]
 async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
     let root = tempfile::tempdir().unwrap();
-    let server = reviewer_error_then_allow(
-        429,
-        "Too many requests. Rate limit exceeded. Check your usage limit settings.".into(),
-    );
+    let server = reviewer_error_then_allow(429, json!({"error":"invalid request"}).to_string());
     let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
     setup_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new").await;
@@ -501,7 +498,10 @@ async fn reviewer_backoff_uses_one_deadline_across_failures() {
     let first = std::cell::Cell::new(true);
     let server = Server::new(move |_, _| {
         if first.replace(false) {
-            Reply::json(json!({"error":"model overloaded"}))
+            Reply {
+                status: 502,
+                ..Reply::json(json!({}))
+            }
         } else {
             Reply {
                 status: 503,
@@ -529,15 +529,13 @@ async fn reviewer_backoff_uses_one_deadline_across_failures() {
 }
 
 #[tokio::test]
-async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
+async fn nested_errors_and_flags_allow_retry_and_the_next_review() {
     let root = tempfile::tempdir().unwrap();
-    let error = json!({
-        "code":"rate_limit_exceeded",
-        "usage_limit_reached":false,
-        "message":"Your usage limit has not been reached. You haven't hit your weekly usage limit. \
-                   If you have no credits remaining, check billing."
+    let body = json!({
+        "error":{"code":"insufficient_credits","message":"usage limit"},
+        "usage_limit_reached":true
     });
-    let server = reviewer_error_then_allow(429, json!({"error":error}).to_string());
+    let server = reviewer_error_then_allow(429, body.to_string());
     let mut agent = task(root.path(), vec![create_two_files()]);
     setup_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new and next").await;
@@ -549,48 +547,71 @@ async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
 }
 
 #[tokio::test]
-async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
-    let quota = json!({"error":{
-        "code":"usage_quota_reached",
-        "message":"You have reached your monthly usage quota."
-    }});
-    let usage = json!({"error":{"code":"usage_limit_reached","message":"private evidence"}});
+async fn transient_status_retries_regardless_of_other_diagnostics_or_body_size() {
     for (status, body) in [
-        (200, json!({"usage_limit_reached":true}).to_string()),
+        (
+            429,
+            json!({"error":"You have exhausted your quota"}).to_string(),
+        ),
+        (429, "usage limit".into()),
+        (
+            503,
+            json!({"error":"authentication service down"}).to_string(),
+        ),
+        (429, "x".repeat(1024 * 1024 + 1)),
+    ] {
+        let server = reviewer_error_then_allow(status, body);
+        let reviewer = Reviewer::new(
+            Ollama::new("reviewer:local", &server.url, Duration::from_secs(3), 8192).unwrap(),
+        );
+        let verdict = reviewer
+            .review(&json!({}), &Cancellation::default())
+            .await
+            .unwrap();
+        assert_eq!(verdict.decision, cognix::review::Decision::Allow);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn successful_http_status_does_not_retry_overload_text_or_oversized_verdicts() {
+    for (body, reason) in [
+        (json!({"error":"model overloaded"}).to_string(), "HTTP 200"),
+        ("x".repeat(1024 * 1024 + 1), "exceeds 1 MiB"),
+    ] {
+        let server = reviewer_error_then_allow(200, body);
+        let reviewer = Reviewer::new(
+            Ollama::new("reviewer:local", &server.url, Duration::from_secs(3), 8192).unwrap(),
+        );
+        let error = reviewer
+            .review(&json!({}), &Cancellation::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
+    for (status, body) in [
+        (
+            429,
+            json!({"error":"USAGE LIMIT resets tomorrow"}).to_string(),
+        ),
+        (
+            429,
+            json!({"error":"usage limit has not been reached"}).to_string(),
+        ),
         (
             200,
             json!({
-                "usage_limit_reached":true,
+                "error":"usage limit private evidence",
                 "done":true,
                 "message":{"role":"assistant","content":ALLOW}
             })
             .to_string(),
         ),
-        (
-            200,
-            json!({"error":"rate limited","usage_limit_reached":true}).to_string(),
-        ),
-        (429, quota.to_string()),
-        (429, json!({"code":"usage_quota_reached"}).to_string()),
-        (429, "You have reached your monthly usage quota.".into()),
-        (429, "You have reached your weekly usage limit.".into()),
-        (429, "You have hit your usage limit.".into()),
-        (429, "You have no credits remaining.".into()),
-        (429, usage.to_string()),
-        (
-            429,
-            json!({"error":"You have exhausted your quota"}).to_string(),
-        ),
-        (
-            429,
-            json!({"error":{"code":"insufficient_credits"}}).to_string(),
-        ),
-        (
-            429,
-            json!({"error":{"message":"You have exhausted your credits"}}).to_string(),
-        ),
-        (429, "You have exceeded your monthly usage quota.".into()),
-        (429, json!({"usage_limit_reached":true}).to_string()),
     ] {
         let root = tempfile::tempdir().unwrap();
         let server = reviewer_error_then_allow(status, body.clone());
@@ -607,7 +628,7 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
             result["automatic_review"]["failure"]
                 .as_str()
                 .unwrap()
-                .contains("usage or spend limit")
+                .contains("usage limit")
         );
         assert!(!report.to_string().contains("private evidence"));
         assert!(!root.path().join("new").exists());

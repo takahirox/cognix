@@ -966,7 +966,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
         if scope["host"] == "quota.test" && first.replace(false) {
             Reply {
                 status: 429,
-                ..Reply::json(json!({"error":{"code":"insufficient_credits"}}))
+                ..Reply::json(json!({"error":"usage limit reached"}))
             }
         } else {
             verdict("allow")
