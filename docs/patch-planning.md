@@ -70,10 +70,11 @@ even inside expressions. The parser checks the full `content` of adds and
 replacements. For updates the planner checks the assembled result, so it catches
 markers formed across edit boundaries and allows `new_text` inside an existing
 quoted string or comment. The check uses the target filename to interpret
-common delimiters. Python floor division, globs in Makefiles, shell scripts
-and ignore files, and slashes inside JavaScript and TypeScript regex literals
-do not start comments. This includes regexes after a re-export without a
-trailing semicolon. The scanner also checks unquoted URLs in YAML and
+common delimiters. Python floor division, globs in Makefiles, shell scripts,
+YAML and ignore files, and slashes inside JavaScript and TypeScript regex
+literals do not start comments. This includes regexes after a re-export
+without a trailing semicolon or a function declaration inside an arrow
+function body. The scanner also checks unquoted URLs in YAML and
 `.env` values after the `://` delimiter. CSS color values such as `#fff` leave
 the rest of the line visible. C++ digit separators do not open character literals.
 The scanner checks shell arithmetic expansions inside double quotes and
@@ -82,9 +83,11 @@ and JSX, including after a closing tag. Rust labels and lifetimes leave code
 visible to the scanner. Examples can appear in triple-quoted Python strings,
 Go raw strings, multiline Rust strings and nested Rust comments. Markdown
 examples can use matching runs of backticks on one line or closed code
-fences, including fences indented within numbered lists. For other file
+fences, including fences in numbered and bulleted lists. For other file
 types the check recognizes quotes and backticks paired on one line and comment
-delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`.
+delimiters such as `//`, `# `, paired `/* … */` and `<!-- … -->`. In these
+files, `/*` must start the file or follow whitespace so a glob such as
+`src/*.ts` cannot hide text up to a later `dist/*/index.ts`.
 
 Older transcripts joined the first and last 192 characters of command output
 with an omission marker. The planner rejects new copies of that excerpt,

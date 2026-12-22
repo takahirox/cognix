@@ -298,6 +298,23 @@ async fn attempt_marker_update(path: &str, original: &str, old: &str) -> (Value,
 #[tokio::test]
 async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
     for (path, original) in [
+        (
+            "callback.js",
+            "test('path', () => { function ready() {} /[/*]/.test(path); const n = 42; });",
+        ),
+        (
+            "callback.ts",
+            "test('path', () => /* setup */ { function ready(): void {} /[/*]/.test(path); const n = 42; });",
+        ),
+        (
+            "files.yaml",
+            "include: src/*.ts\ncount: 42\nexclude: dist/*/index.ts",
+        ),
+        (
+            "build",
+            "#!/bin/sh\nls src/*.ts\necho 42\nls dist/*/index.ts\n",
+        ),
+        ("example.md", "- ```text\n  example\n  ```\n42\n"),
         ("count.ts", "const count = 42;\n"),
         ("count.py", "count = total // 42\n"),
         ("label.py", "label = f\"count: {42}\"\n"),
@@ -394,6 +411,10 @@ async fn allowing_reviewer_cannot_insert_a_marker_into_code() {
 #[tokio::test]
 async fn reviewed_marker_examples_keep_the_exact_source_bytes() {
     for (path, original) in [
+        (
+            "bullet.md",
+            "- ```text\n  Never paste this marker:\n  old\n  ``` ",
+        ),
         ("help.h", "#define HELP \"old\"\n"),
         ("help.css", "h1::after { color: #fff; content: 'old'; }\n"),
         ("help.sh", "echo \"$((1 + 2)) example: old\"\n"),

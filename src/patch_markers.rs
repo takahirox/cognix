@@ -27,7 +27,9 @@ impl Syntax {
         match name.rsplit_once('.').map(|(_, ext)| ext) {
             Some("mk" | "mak") => Self::HashComments,
             Some("sh" | "bash" | "zsh" | "ksh") => Self::Shell,
-            Some("fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore") => Self::Globs,
+            Some(
+                "fish" | "gitignore" | "dockerignore" | "npmignore" | "ignore" | "yaml" | "yml",
+            ) => Self::Globs,
             Some("css") => Self::Css,
             Some("py" | "pyi" | "pyw") => Self::Python,
             Some("toml") => Self::Toml,
@@ -89,7 +91,14 @@ impl Syntax {
                 }
                 // Comments and whitespace leave the preceding JS token in effect.
                 if ch == '/' && !matches!(js.position, JsPosition::JsxText) {
-                    if scan_blocks && rest.starts_with('*') {
+                    // In unknown formats, a path like src/*.ts must not pair
+                    // with the */ in a later glob such as dist/*/index.ts.
+                    if scan_blocks
+                        && rest.starts_with('*')
+                        && (self != Self::Common
+                            || start == 0
+                            || text[..start].ends_with(char::is_whitespace))
+                    {
                         match after_block_comment(&rest[1..], self == Self::Rust) {
                             Some(tail) => rest = tail,
                             // An unmatched /* in an unknown format may be a glob.
@@ -274,6 +283,7 @@ enum JsPosition {
     #[default]
     Statement,
     ExpectOperand,
+    AfterArrow,
     AfterValue,
     AfterDot,
     AfterControl,
@@ -341,6 +351,16 @@ impl JsContext {
             return None;
         }
         let line_break = std::mem::take(&mut self.line_break);
+        // A braced arrow body starts with a statement, but the arrow
+        // function itself is an expression. Comments and spaces may intervene.
+        if matches!(self.position, AfterArrow) {
+            if ch == '{' {
+                self.resume.push(AfterValue);
+                self.position = Statement;
+                return None;
+            }
+            self.position = ExpectOperand;
+        }
         if jsx
             && ch == '<'
             && matches!(
@@ -437,6 +457,10 @@ impl JsContext {
             }
             // Prefix and postfix operators preserve the operand position.
             '+' | '-' if token[1..].starts_with(ch) => return Some(&token[2..]),
+            '=' if token.starts_with("=>") => {
+                self.position = AfterArrow;
+                return Some(&token[2..]);
+            }
             '!' => return Some(&token[1..]),
             '(' => {
                 self.resume.push(match self.position {
@@ -769,9 +793,15 @@ fn list_content<'a>(line: &'a str, indent: &mut usize) -> &'a str {
         return line;
     }
     if spaces <= 3 {
-        let suffix = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
-        if (1..=9).contains(&(trimmed.len() - suffix.len())) && suffix.starts_with(['.', ')']) {
-            let rest = &suffix[1..];
+        let rest = trimmed.strip_prefix(['-', '+', '*']).or_else(|| {
+            let suffix = trimmed.trim_start_matches(|c: char| c.is_ascii_digit());
+            if (1..=9).contains(&(trimmed.len() - suffix.len())) {
+                suffix.strip_prefix(['.', ')'])
+            } else {
+                None
+            }
+        });
+        if let Some(rest) = rest {
             let content = rest.trim_start_matches(' ');
             if (1..=4).contains(&(rest.len() - content.len())) {
                 *indent = line.len() - content.len();
