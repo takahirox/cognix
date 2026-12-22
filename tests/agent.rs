@@ -1697,6 +1697,54 @@ async fn recovery_blocks_a_standalone_word_bundled_with_a_new_line() {
 }
 
 #[tokio::test]
+async fn recovery_blocks_a_denied_value_with_a_trailing_comment() {
+    check_checkpoint_replays(
+        false,
+        "enabled = false",
+        ("false", "true"),
+        &[
+            ("false", "true # enable"),
+            ("false", "true // enable"),
+            ("false", "true;"),
+            ("false", "true; // enable"),
+        ],
+        ("false", "auto # true"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_allows_a_matching_call_in_a_new_function() {
+    for original in ["run();", "init();\nrun();"] {
+        check_checkpoint_replays(
+            true,
+            original,
+            ("run();", "log();\nrun();"),
+            &[
+                ("run();", "function reset() {\n  log();\n}\nlog();\nrun();"),
+                ("run();", "print(\"{\");\nlog();\nrun();"),
+            ],
+            ("run();", "function reset() {\n  log();\n}\nrun();"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_blocks_an_insertion_bundled_with_a_rename_of_the_next_call() {
+    for approved in [true, false] {
+        check_checkpoint_replays(
+            approved,
+            "init();\nrun();",
+            ("run();", "audit();\nrun();"),
+            &[("run();", "audit();\ncheck();")],
+            ("run();", "check();"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn recovery_blocks_a_denied_replacement_during_formatting() {
     check_checkpoint_replays(
         false,
@@ -1704,6 +1752,7 @@ async fn recovery_blocks_a_denied_replacement_during_formatting() {
         ("false", "true"),
         &[
             ("enabled=false", "enabled = true"),
+            ("enabled=false", "enabled = true # enable"),
             ("enabled=false", "enabled = true\nvisible = true"),
         ],
         ("enabled=false", "enabled = auto\nvisible = true"),

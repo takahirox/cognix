@@ -685,7 +685,7 @@ impl Replacement {
         // Bundling another statement can change how much of the original
         // suffix was trimmed. Intersect the equivalent insertion positions
         // and prefer a boundary outside an identifier at either end.
-        if change.range.is_empty() && change.range != self.range {
+        if change.range.is_empty() && (change.range != self.range || self.text.contains('\n')) {
             let start = self.range.start.max(change.range.start);
             let end = self
                 .rightmost_insertion(original)
@@ -711,22 +711,41 @@ impl Replacement {
                 let unit = self.insertion_at(end);
                 let restored = [&change.text, &original[change.range.end..end]].concat();
                 // A match at the start replaces the preceding name itself.
-                return Self::occurrences(&unit.text, &restored)
+                return Self::insertion_occurrences(&unit.text, &restored)
                     .filter(|&offset| offset > 0)
                     .count();
             }
         }
-        // Left alignment can move a modifier's trailing space into the
-        // indentation. A rename starts at the identifier itself.
+        // A rename starts at the following identifier. Rotate the insertion
+        // back past any suffix borrowed from the preceding statement so
+        // every copy in the replacement includes the entire inserted unit.
         if !change.range.is_empty() && self.range.start < change.range.start {
             let gap = &original[self.range.start..change.range.start];
-            if self.text.starts_with(gap) && gap.trim().is_empty() && self.is_modifier() {
-                return self
-                    .insertion_at(change.range.start)
-                    .aligned_insertion_count(original, existing, change);
+            if !self.text.starts_with(gap) {
+                return 0;
             }
+            return self
+                .insertion_at(change.range.start)
+                .aligned_insertion_count(original, existing, change);
         }
         self.aligned_insertion_count(original, existing, change)
+    }
+
+    // A call in a newly inserted block belongs to that block. Resume
+    // counting at the protected scope after its closing brace. Look for
+    // braces at line boundaries so e.g. print("{") does not open a block.
+    fn insertion_occurrences<'a>(unit: &'a str, text: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let mut scanned = 0;
+        let mut depth = 0;
+        Self::occurrences(unit, text).filter(move |&offset| {
+            for line in text[scanned..offset].lines() {
+                let line = line.trim();
+                depth -= i32::from(line.starts_with('}'));
+                depth += i32::from(line.ends_with('{'));
+            }
+            scanned = offset;
+            depth == 0
+        })
     }
 
     fn aligned_insertion_count(&self, original: &str, existing: &[Self], change: &Self) -> usize {
@@ -768,24 +787,10 @@ impl Replacement {
                     .count();
             }
         }
-        if change.range.start <= at {
-            return Self::occurrences(&self.text, &change.text).count();
-        }
-        // A rename can absorb the insertion into a wider replacement.
-        // Restore any shared prefix (e.g. indentation) trimmed from
-        // that replacement but retained by the left-aligned insertion.
-        let prefix = &original[at..change.range.start];
-        if prefix.len() < self.text.len() && self.text.starts_with(prefix) {
-            Self::occurrences(&self.text, &[prefix, &change.text].concat()).count()
-        } else {
-            0
-        }
+        Self::insertion_occurrences(&self.text, &change.text).count()
     }
 
     fn replacement_count(&self, original: &str, change: &Self) -> usize {
-        if change.range == self.range {
-            return Self::occurrences(&self.text, &change.text).count();
-        }
         if change.range.start > self.range.start || change.range.end < self.range.end {
             return 0;
         }
@@ -797,14 +802,32 @@ impl Replacement {
         // Formatting can widen a value change to include the assignment
         // operator. Compare the value at this key, never a later setting.
         // Restore the shared end of the line before isolating either value.
-        if prefix.trim() == "="
+        let value = if prefix.trim() == "=" {
+            change.text.trim_start().strip_prefix('=')
+        } else if prefix.is_empty()
+            && original[..self.range.start].trim_end().ends_with('=')
+            && (change.text.contains('#') || change.text.contains("//"))
+        {
+            Some(change.text.as_str())
+        } else {
+            None
+        };
+        if let Some(value) = value
             && !self.text.contains('\n')
-            && let Some(value) = change.text.trim_start().strip_prefix('=')
         {
             let tail = |at| original[at..].split('\n').next().unwrap();
             let expected = [&self.text, tail(self.range.end)].concat();
             let proposed = [value, tail(change.range.end)].concat();
-            return usize::from(proposed.split('\n').next().unwrap().trim() == expected.trim());
+            // A comment can share the original value's last bytes, e.g.
+            // false -> true # enable. Compare after restoring those bytes.
+            let line = proposed.split('\n').next().unwrap().trim();
+            return usize::from(line.strip_prefix(expected.trim()).is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.is_empty() || rest.starts_with(['#', ';']) || rest.starts_with("//")
+            }));
+        }
+        if change.range == self.range {
+            return Self::occurrences(&self.text, &change.text).count();
         }
         let unit = [prefix, &self.text, suffix].concat();
         // A shared boundary fixes the position. The same value in another
