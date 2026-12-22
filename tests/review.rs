@@ -413,21 +413,35 @@ fn add_file() -> Value {
     )
 }
 
-#[tokio::test]
-async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
-    let root = tempfile::tempdir().unwrap();
+fn create_two_files() -> Value {
+    propose(vec![
+        add_file(),
+        call(
+            "apply_patch",
+            json!({"version":2,"changes":[{"op":"add","path":"next","content":"second"}]}),
+        ),
+    ])
+}
+
+fn reviewer_429_then_allow(body: String) -> Server {
     let first = std::cell::Cell::new(true);
-    let server = Server::new(move |_, _| {
+    Server::new(move |_, _| {
         if first.replace(false) {
             Reply {
                 status: 429,
-                body: "Too many requests".into(),
+                body: body.clone(),
                 delay: Duration::ZERO,
             }
         } else {
             response(ALLOW)
         }
-    });
+    })
+}
+
+#[tokio::test]
+async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
+    let root = tempfile::tempdir().unwrap();
+    let server = reviewer_429_then_allow("Too many requests".into());
     let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
     setup_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new").await;
@@ -512,20 +526,35 @@ async fn reviewer_backoff_uses_one_deadline_across_failures() {
 }
 
 #[tokio::test]
+async fn false_usage_limit_flag_allows_retry_and_the_next_review() {
+    let root = tempfile::tempdir().unwrap();
+    let error = json!({"code":"rate_limit_exceeded","usage_limit_reached":false});
+    let server = reviewer_429_then_allow(json!({"error":error}).to_string());
+    let mut agent = task(root.path(), vec![create_two_files()]);
+    setup_review(&mut agent, &server, Duration::from_secs(3));
+    let report = agent.run("Create new and next").await;
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0], requests[1]);
+    assert_ne!(requests[1], requests[2]);
+    assert_eq!(report["modified_files"], json!(["new", "next"]));
+}
+
+#[tokio::test]
 async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
-    for error in [
-        json!({"code":"usage_limit_reached","message":"private evidence"}),
-        json!("You have exhausted your quota"),
-        json!({"code":"insufficient_credits"}),
+    for body in [
+        json!({"error":{"code":"usage_limit_reached","message":"private evidence"}}).to_string(),
+        json!({"error":"You have exhausted your quota"}).to_string(),
+        json!({"error":{"code":"insufficient_credits"}}).to_string(),
+        json!({"error":{"message":"You have exhausted your credits"}}).to_string(),
+        "You have exceeded your monthly usage quota.".into(),
+        json!({"usage_limit_reached":true}).to_string(),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let server = Server::new(move |_, _| Reply {
-            status: 429,
-            ..Reply::json(json!({"error":error}))
-        });
-        let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
+        let server = reviewer_429_then_allow(body);
+        let mut agent = task(root.path(), vec![create_two_files()]);
         setup_review(&mut agent, &server, Duration::from_secs(3));
-        let report = agent.run("Create new").await;
+        let report = agent.run("Create new and next").await;
         assert_eq!(server.requests.lock().unwrap().len(), 1);
         assert_eq!(report["status"], "limit_reached");
         let result = &report["events"][0]["result"];
@@ -540,6 +569,7 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
         );
         assert!(!report.to_string().contains("private evidence"));
         assert!(!root.path().join("new").exists());
+        assert!(!root.path().join("next").exists());
     }
 }
 

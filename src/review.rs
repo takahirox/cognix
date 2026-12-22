@@ -26,9 +26,36 @@ pub struct Verdict {
     pub reason: String,
 }
 
+// Keep diagnostic fields separate. Only affirmative flags contribute their
+// names, so e.g. usage_limit_reached=false cannot stop the task.
+fn collect_error_details(value: &Value, detail: &mut String) {
+    if let Value::String(text) = value {
+        detail.push_str(text);
+        detail.push('\n');
+    } else if let Value::Object(fields) = value {
+        for (key, value) in fields {
+            if matches!(
+                key.as_str(),
+                "error" | "code" | "type" | "message" | "detail" | "reason"
+            ) {
+                collect_error_details(value, detail);
+            } else if value == true
+                && (key.ends_with("_reached")
+                    || key.ends_with("_exceeded")
+                    || key.ends_with("_exhausted"))
+            {
+                detail.push_str(key);
+                detail.push('\n');
+            }
+        }
+    }
+}
+
 // Error bodies may echo private evidence. Classify them locally and expose
 // only the status and a fixed diagnostic. Hard limits can also arrive as 429.
-fn http_failure(status: StatusCode, detail: &str) -> (bool, Error) {
+fn http_failure(status: StatusCode, body: &Value) -> (bool, Error) {
+    let mut detail = String::new();
+    collect_error_details(body, &mut detail);
     let detail = detail.to_ascii_lowercase().replace(['_', '-'], " ");
     let has = |terms: &[&str]| terms.iter().any(|term| detail.contains(term));
     if has(&[
@@ -40,8 +67,12 @@ fn http_failure(status: StatusCode, detail: &str) -> (bool, Error) {
         "quota exceeded",
         "quota exhausted",
         "exhausted your quota",
+        "exhausted your credits",
         "insufficient credits",
+        "exceeded your quota",
         "exceeded your current quota",
+        "exceeded your usage quota",
+        "exceeded your monthly usage quota",
         "billing hard limit",
         "credits exhausted",
     ]) {
@@ -157,7 +188,7 @@ impl Reviewer {
             };
             let (retry, error) = match response {
                 Err(RequestError::Read(status, _)) if !status.is_success() => {
-                    http_failure(status, "")
+                    http_failure(status, &Value::Null)
                 }
                 Err(RequestError::Network(e)) if e.is_builder() => {
                     return Err(RequestError::Network(e).into());
@@ -166,7 +197,10 @@ impl Reviewer {
                 // A disconnect can interrupt either send or the bounded body read.
                 Err(error) => (true, error.into()),
                 Ok((status, raw)) if !status.is_success() => {
-                    http_failure(status, &String::from_utf8_lossy(&raw))
+                    let body = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                        Value::String(String::from_utf8_lossy(&raw).into_owned())
+                    });
+                    http_failure(status, &body)
                 }
                 Ok((status, raw)) => {
                     let value: Value = serde_json::from_slice(&raw)
@@ -174,7 +208,7 @@ impl Reviewer {
                     let Some(error) = value.get("error") else {
                         return Ok(value);
                     };
-                    http_failure(status, &error.to_string())
+                    http_failure(status, error)
                 }
             };
             let Some(delay) = delays
