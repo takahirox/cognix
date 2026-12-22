@@ -51,6 +51,7 @@ impl Progress {
             let same = previous.filter(|&i| same_outcome(runtime, i, index));
             let success = !refused
                 && matches!(result["status"].as_str(), Some("ok" | "passed"))
+                && fixed_get_error(result).is_none()
                 && failed_request(result).is_none();
             if (success && same.is_none()) || (tool == "apply_patch" && result["executed"] == true)
             {
@@ -86,6 +87,14 @@ impl Progress {
         }
         Ok(())
     }
+}
+
+// A fixed GET can fail response validation after curl exits zero.
+fn fixed_get_error(result: &Value) -> Option<&str> {
+    if result["status"] != "passed" || !result["source_url"].is_string() {
+        return None;
+    }
+    result["error"].as_str()
 }
 
 // A client such as curl can exit zero even when the broker recorded a failure.
@@ -180,16 +189,37 @@ fn probe_endpoint(result: &Value) -> Option<hyper::Uri> {
     format!("http://127.0.0.1:{port}{path}").parse().ok()
 }
 
-// Python's default HTTP server logs the probe with a wall-clock timestamp.
-// Keep the client, request, response status and any other logs in comparison.
-fn probe_timestamp<'a>(text: &'a str, endpoint: &hyper::Uri) -> Option<(&'a str, usize)> {
-    let (prefix, request) = text.split_once("] \"GET ")?;
-    let host = endpoint.host()?.trim_matches(['[', ']']);
+fn probe_log<'a>(text: &'a str, host: &str) -> Option<(&'a str, usize, &'a str)> {
+    let (prefix, message) = text.split_once("] ")?;
     let stamp = prefix.strip_prefix(host)?.strip_prefix(" - - [")?;
-    request
+    matches_timestamp(stamp, b"dd/aaa/dddd dd:dd:dd").then_some((stamp, prefix.len(), message))
+}
+
+// Python's send_error logs a diagnostic immediately before the access line.
+// Ignore its timestamp only when the client, probe target and status match.
+fn probe_timestamp<'a>(
+    text: &'a str,
+    following: &str,
+    endpoint: &hyper::Uri,
+) -> Option<(&'a str, usize)> {
+    let host = endpoint.host()?.trim_matches(['[', ']']);
+    let (stamp, end, message) = probe_log(text, host)?;
+    let (access, code) = if let Some(error) = message.strip_prefix("code ") {
+        let (code, _) = error.split_once(", message ")?;
+        let (_, _, access) = probe_log(following.lines().next()?, host)?;
+        (access, Some(code))
+    } else {
+        (message, None)
+    };
+    let response = access
+        .strip_prefix("\"GET ")?
         .strip_prefix(endpoint.path_and_query()?.as_str())?
         .strip_prefix(" HTTP/1.1\" ")?;
-    matches_timestamp(stamp, b"dd/aaa/dddd dd:dd:dd").then_some((stamp, prefix.len()))
+    if let Some(code) = code {
+        code.parse::<u16>().ok()?;
+        response.strip_prefix(code)?.strip_prefix(' ')?;
+    }
+    Some((stamp, end))
 }
 
 fn matches_timestamp(stamp: &str, pattern: &[u8]) -> bool {
@@ -250,7 +280,7 @@ fn report_parts<'a>(
         let field = duration
             .filter(|(s, _)| s.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0))
             .or_else(|| panic_thread_id(text))
-            .or_else(|| probe_timestamp(text, listener?))
+            .or_else(|| probe_timestamp(text, &output[offset + line.len()..], listener?))
             .or(npm_log);
         if let Some((value, end)) = field {
             let end = offset + end;
@@ -435,6 +465,8 @@ fn blocker(kind: &str, event: &Value) -> Error {
             request["status"],
             request["error"].as_str().unwrap_or_default()
         )
+    } else if let Some(error) = fixed_get_error(result) {
+        format!("{tool} {target} retrieval failed. {error}")
     } else {
         format!(
             "{tool} {target} returned {}. {}",
@@ -625,6 +657,39 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
+    fn probe_retries_ignore_paired_send_error_timestamps_but_keep_diagnostics() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for i in 0..6 {
+            let other = usize::from(i > 0);
+            let message = if i < 2 { "Missing" } else { "File not found" };
+            let result = json!({
+                "status":"failed", "executed":true, "pid":100+i, "http_status":404,
+                "http_endpoint":"http://127.0.0.1:8080/ready",
+                "output":format!(
+                    "127.0.0.1 - - [22/Dec/2026 01:22:0{other}] code 404, message Missing\n\
+                     127.0.0.1 - - [22/Dec/2026 01:22:01] \"GET /other HTTP/1.1\" 404 -\n\
+                     127.0.0.1 - - [22/Dec/2026 01:22:1{i}] code 404, message {message}\n\
+                     127.0.0.1 - - [22/Dec/2026 01:22:1{i}] \"GET /ready HTTP/1.1\" 404 -\n"
+                )
+            });
+            runtime.events.push(json!({
+                "tool":"run_command", "arguments":{"argv":["python3","app.py"]}, "result":result
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i > 0 {
+                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 3);
+            }
+            if i == 5 {
+                assert!(matches!(outcome, Err(Error::Limit(_))));
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"], result);
+        }
+    }
+
+    #[test]
     fn session_http_retries_keep_explicit_ports_and_other_diagnostics() {
         let mut runtime = runtime();
         let mut progress = Progress::default();
@@ -751,6 +816,35 @@ not ok 1 - check
     }
 
     #[test]
+    fn fixed_get_retries_count_invalid_redirects_even_when_curl_passes() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        let error = "HTML redirect has no valid Location";
+        for i in 0..4 {
+            let result = json!({
+                "status":"passed","executed":true,"exit_code":0,"pid":100+i,
+                "source_url":"https://example.org/","http_status":302,
+                "content_format":"html_redirect","error":error
+            });
+            runtime.events.push(json!({
+                "tool":"run_command", "arguments":{"argv":["curl","https://example.org/"]},
+                "result":result
+            }));
+            let outcome = progress.observe(&runtime, i);
+            if i == 3 {
+                let Err(Error::Limit(detail)) = outcome else {
+                    panic!("expected stalled retrieval");
+                };
+                assert!(detail.contains("retrieval failed"), "{detail}");
+                assert!(detail.contains(error), "{detail}");
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[i]["result"], result);
+        }
+    }
+
+    #[test]
     fn combined_search_transport_failures_ignore_only_process_changes() {
         let mut runtime = runtime();
         let mut progress = Progress::default();
@@ -817,7 +911,7 @@ not ok 1 - check
             let start = runtime.events.len();
             runtime.events.push(json!({
                 "tool":"run_command", "arguments":{"argv":["curl","https://example.org/"]},
-                "result":{"status":"passed","http_status":302,
+                "result":{"status":"passed","source_url":"https://example.org/","http_status":302,
                     "redirect_location":format!("https://example.org/{dest}")}
             }));
             runtime.events.push(json!({
