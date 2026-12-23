@@ -573,10 +573,27 @@ impl PreparedCommand {
 
     // The normalized key can trigger review or block a replay. It never
     // substitutes for the original argv in policy, approval or execution.
-    pub(crate) fn replay_identity(
-        &self,
+    pub(crate) fn prepare_replay_identity(
+        &mut self,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
+        let identify = |program: usize, resolved: &Executable, is_shell: bool| {
+            let args = &self.argv[program + 1..];
+            let shell = is_shell.then(|| FileOperand::shell_options(args));
+            let simple = shell
+                .as_ref()
+                .and_then(|options| simple_shell_key(&self.root, args, options))
+                .unwrap_or_else(|| command_key(&resolved.path, args));
+            ReplayIdentity {
+                top_level_file: (self.executable.dev, self.executable.ino),
+                program,
+                file: (resolved.dev, resolved.ino),
+                shell,
+                simple,
+                operand: FileOperand::parse(&resolved.path, is_shell, args, &resolve),
+            }
+        };
+        let mut alias = None;
         let mut program = 0;
         let mut resolved = &self.executable;
         let mut inner;
@@ -596,26 +613,20 @@ impl PreparedCommand {
             let Ok(executable) = resolve_executable(&self.root, name) else {
                 break;
             };
+            // An invocation named env may be a PATH shim or just an alias for
+            // another program. Look through it for sensitive command review,
+            // but only unwrap a resolved env for refusal matching.
+            if !resolved.path.ends_with("env") {
+                alias.get_or_insert_with(|| identify(program, resolved, false));
+            }
             program = next;
             inner = executable;
             resolved = &inner;
             wrapper = resolved.wrapper(&self.argv[program + 1..]);
         }
-        let args = &self.argv[program + 1..];
-        let is_shell = wrapper == Some(Wrapper::Shell);
-        let shell = is_shell.then(|| FileOperand::shell_options(args));
-        let simple = shell
-            .as_ref()
-            .and_then(|options| simple_shell_key(&self.root, args, options))
-            .unwrap_or_else(|| command_key(&resolved.path, args));
-        ReplayIdentity {
-            top_level_file: (self.executable.dev, self.executable.ino),
-            program,
-            file: (resolved.dev, resolved.ino),
-            shell,
-            simple,
-            operand: FileOperand::parse(&resolved.path, is_shell, args, &resolve),
-        }
+        let identity = identify(program, resolved, wrapper == Some(Wrapper::Shell));
+        self.check_sensitive_command(&identity);
+        alias.unwrap_or(identity)
     }
 
     pub(crate) fn matches_replay(
@@ -696,7 +707,7 @@ impl PreparedCommand {
             || self.local_dev.is_some()
     }
 
-    pub(crate) fn check_sensitive_command(&mut self, identity: &ReplayIdentity) {
+    fn check_sensitive_command(&mut self, identity: &ReplayIdentity) {
         // A literal leading program can still require review when the script
         // is too complex for a simple replay key, e.g. "rm -f *.o".
         let script = identity
