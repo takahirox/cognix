@@ -838,7 +838,7 @@ impl Runtime {
         {
             return Err(STALE_PATCH.into());
         }
-        if self.cancel.is_canceled() {
+        if self.task_cancel().is_canceled() {
             return Ok(PatchPublication::Canceled);
         }
         #[cfg(test)]
@@ -1672,7 +1672,7 @@ impl Runtime {
         self.task_history.as_ref()?.stop_on_denial.as_ref()
     }
 
-    // A refusal interrupts workers, foreground requests and pending approvals.
+    // A refusal interrupts workers, foreground requests, patches and pending approvals.
     // Canceling one worker must never stop its siblings or the session.
     fn task_cancel(&self) -> &Cancellation {
         self.denial_signal().unwrap_or(&self.cancel)

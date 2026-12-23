@@ -920,7 +920,7 @@ fn proxy_rejects_incompatible_and_protected_targets() {
 fn start_pending_refusal(rt: &mut Runtime) {
     rt.begin_task(true);
     let first =
-        "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
+        "while [ ! -s go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
     let started = rt.execute(
         "run_command",
         json!({"argv":["sh","-c",first],"yield_time_ms":250}),
@@ -929,7 +929,7 @@ fn start_pending_refusal(rt: &mut Runtime) {
 }
 
 fn trigger_refusal(go: &Path, cancel: &Cancellation) {
-    std::fs::write(go, "").unwrap();
+    std::fs::write(go, "go").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !cancel.is_canceled() {
         assert!(
@@ -974,6 +974,63 @@ fn proxy_refusal_cancels_foreground_get_and_download_before_publication() {
 }
 
 #[test]
+fn proxy_refusal_stops_patch_before_publication_and_preserves_committed_changes() {
+    for phase in ["before_publish", "after_exchange_check"] {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::write(&existing, "before").unwrap();
+        let mut rt =
+            Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+        start_pending_refusal(&mut rt);
+        let read = rt.execute("read_patch_source", json!({"path":"existing"}));
+        // Creating the signal file during publication would invalidate the patch's root fingerprint.
+        let go = dir.path().join("go");
+        std::fs::write(&go, "").unwrap();
+        let stop = rt.denial_signal().unwrap().clone();
+        rt.hook = Some(Box::new(move |step| {
+            if step == phase {
+                trigger_refusal(&go, &stop);
+            }
+        }));
+        let result = rt.execute(
+            "apply_patch",
+            json!({"version":2,"changes":[
+                {"op":"add","path":"new","content":"first"},
+                {"op":"update","path":"existing","sha256":read["sha256"],
+                 "edits":[{"old_text":"before","new_text":"after"}]}
+            ]}),
+        );
+        assert!(rt.stopped_on_denial(), "{phase}: {result}");
+        assert_eq!(result["reason"], "canceled", "{phase}: {result}");
+        let changes = &result["changes"];
+        let new = dir.path().join("new");
+        if phase == "before_publish" {
+            assert_eq!(result["status"], "canceled");
+            assert_eq!(result["executed"], false);
+            assert_eq!(changes[0]["status"], "canceled");
+            assert_eq!(changes[1]["status"], "not_run");
+            assert!(!new.exists());
+            assert!(rt.modified.is_empty());
+        } else {
+            assert_eq!(result["status"], "partial");
+            assert_eq!(result["executed"], true);
+            assert_eq!(changes[0]["status"], "ok");
+            assert_eq!(
+                changes[0]["committed_substeps"],
+                json!(["destination_published"])
+            );
+            assert_eq!(changes[1]["status"], "canceled");
+            assert_eq!(std::fs::read_to_string(new).unwrap(), "first");
+            assert!(rt.modified.contains("new"));
+        }
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "before");
+        assert!(!rt.modified.contains("existing"));
+        rt.end_task();
+        assert!(!rt.cancel.is_canceled());
+    }
+}
+
+#[test]
 fn proxy_refusal_cancels_foreground_confirmation_and_discards_late_answer() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
@@ -1002,7 +1059,7 @@ async fn proxy_refusal_cancels_foreground_review_without_waiting_for_a_verdict()
     let go = dir.path().join("go");
     let (release, wait) = std::sync::mpsc::channel();
     let reviewer = Server::new(move |_, _| {
-        std::fs::write(&go, "").unwrap();
+        std::fs::write(&go, "go").unwrap();
         // Withhold the verdict until the pending review has returned.
         let _ = wait.recv_timeout(Duration::from_secs(5));
         verdict("allow")

@@ -311,7 +311,7 @@ fn finalize_mode(
 
 impl Batch<'_> {
     fn check_cancel(&self) -> Result<()> {
-        if self.runtime.cancel.is_canceled() {
+        if self.runtime.task_cancel().is_canceled() {
             return Err(error(Reason::Canceled, "patch", "Canceled"));
         }
         Ok(())
