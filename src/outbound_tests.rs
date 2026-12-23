@@ -917,6 +917,45 @@ fn proxy_rejects_incompatible_and_protected_targets() {
 }
 
 #[test]
+fn proxy_refusal_invalidates_another_commands_pending_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    rt.begin_task(true);
+    let stop = rt.denial_signal().unwrap().clone();
+    rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
+        if kind == "network" {
+            std::fs::write(&go, "").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.is_canceled() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(cancel.is_canceled());
+        }
+        true // A late confirmation must not grant access.
+    }));
+    route(&mut rt, "pending.test:80", "127.0.0.1:1");
+    let first =
+        "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
+    let started = rt.execute(
+        "run_command",
+        json!({"argv":["sh","-c",first],"yield_time_ms":250}),
+    );
+    assert_eq!(started["status"], "running", "{started}");
+    let args =
+        json!({"argv":["sh","-c","exec curl -fsS http://pending.test/"],"network_scope":"session"});
+    let result = rt.execute("run_command", args);
+    assert_eq!(
+        result["network_requests"][0]["status"], "stopped",
+        "{result}"
+    );
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+    rt.end_task();
+    assert!(!rt.cancel.is_canceled());
+}
+
+#[test]
 fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Server::new(|_, _| Reply::json(json!("ok")));
@@ -1444,6 +1483,64 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
     assert_eq!(fixture.requests.lock().unwrap().len(), 3);
     assert!(!Path::new(&scratch).exists());
     assert_proxy_closed(&rt);
+}
+
+#[tokio::test]
+async fn proxy_refusal_stops_concurrent_wait_before_another_destination_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("allow")));
+    route(
+        &mut rt,
+        "later.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+    rt.begin_task(true);
+    let first =
+        "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
+    let started = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-c",first],"yield_time_ms":250}),
+            &[],
+        )
+        .await;
+    assert_eq!(started["status"], "running", "{started}");
+
+    // Only the second command can release the first. Hold its own request
+    // until the proxy has reported the refusal, independent of scheduling.
+    let stop = rt.denial_signal().unwrap().clone();
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5), stop.wait())
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("proceed"), "").unwrap();
+    };
+    let second =
+        "touch go; while [ ! -e proceed ]; do sleep 0.02; done; exec curl -fsS http://later.test/";
+    let args = json!({"argv":["sh","-c",second],"network_scope":"session"});
+    let (result, ()) = tokio::join!(
+        rt.execute_with_history("run_command", args.clone(), &[]),
+        release
+    );
+    assert!(reviewer.requests.lock().unwrap().is_empty(), "{result}");
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert_eq!(result["status"], "canceled", "{result}");
+    rt.end_task();
+    let cleanup = &rt.events.last().unwrap()["result"];
+    assert_eq!(cleanup["process_id"], started["process_id"]);
+    assert_eq!(
+        cleanup["network_requests"][0]["policy_refusal"], true,
+        "{cleanup}"
+    );
+    assert_eq!(cleanup["network_requests"][0]["scope"]["port"], 11434);
+
+    rt.begin_task(true);
+    let next = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    rt.end_task();
 }
 
 #[tokio::test]

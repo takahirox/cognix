@@ -1139,7 +1139,7 @@ impl Runtime {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or("Command timeout is too large")?;
-        let cancel = self.cancel.child();
+        let cancel = self.task_cancel().child();
         let process_cancel = cancel.clone();
         let network_lifetime = cancel.child();
         let requests = network_lifetime.clone();
@@ -1662,7 +1662,7 @@ impl Runtime {
     pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
-            stop_on_denial: stop_on_denial.then(Cancellation::default),
+            stop_on_denial: stop_on_denial.then(|| self.cancel.child()),
             ..TaskHistory::default()
         });
     }
@@ -1671,8 +1671,14 @@ impl Runtime {
         self.task_history.as_ref()?.stop_on_denial.as_ref()
     }
 
+    // A refusal interrupts all workers and their pending destination reviews.
+    // Canceling one worker must never stop its siblings or the session.
+    fn task_cancel(&self) -> &Cancellation {
+        self.denial_signal().unwrap_or(&self.cancel)
+    }
+
     pub(crate) fn stopped_on_denial(&self) -> bool {
-        self.denial_signal().is_some_and(Cancellation::is_canceled)
+        !self.cancel.is_canceled() && self.denial_signal().is_some_and(Cancellation::is_canceled)
     }
 
     pub(crate) fn end_task(&mut self) {
@@ -1931,36 +1937,15 @@ impl Runtime {
     }
 
     fn redact_command_output(&self, result: &mut Value) {
-        const MASK: &str = "[REDACTED]";
-        let incomplete = result["truncated"] == true
-            || matches!(
-                result["status"].as_str(),
-                Some("running" | "stopped" | "limit_reached" | "canceled" | "cleanup_failed")
-            );
+        let keys = self.search_keys();
+        if keys.iter().all(Option::is_none) {
+            return;
+        }
+        let incomplete = process::incomplete_output(result);
         let Some(Value::String(output)) = result.get_mut("output") else {
             return;
         };
-        let mut keys = self.search_keys();
-        // A replacement key may contain the saved one. Mask longer matches first.
-        keys.sort_by_key(|key| std::cmp::Reverse(key.map_or(0, str::len)));
-        for key in keys.into_iter().flatten() {
-            if output.contains(key) {
-                // Even short credentials must not expand the bounded output.
-                let mask = if key.len() >= MASK.len() { MASK } else { "*" };
-                *output = output.replace(key, mask);
-            }
-            // Capture may stop partway through a credential.
-            if incomplete {
-                if let Some((n, _)) = key
-                    .char_indices()
-                    .rev()
-                    .find(|&(n, _)| n > 0 && output.ends_with(&key[..n]))
-                {
-                    output.truncate(output.len() - n);
-                    output.push('*');
-                }
-            }
-        }
+        *output = process::redact_output(output.as_bytes(), keys, 0, incomplete);
     }
 
     pub(crate) fn record_result(
