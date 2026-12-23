@@ -1447,6 +1447,49 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
 }
 
 #[tokio::test]
+async fn uncollected_proxy_refusal_blocks_replay_before_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("allow")));
+    rt.begin_task(false);
+    let script =
+        "while [ ! -e go ]; do sleep 0.02; done; curl -fsS http://protected.test:11434/ || true";
+    let mut args = json!({"argv":["sh","-c",script],"yield_time_ms":250});
+    let started = rt
+        .execute_with_history("run_command", args.clone(), &[])
+        .await;
+    assert_eq!(started["status"], "running", "{started}");
+    assert!(!was_refused(&started));
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    // Wait for the original proxy to close without collecting its report.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.outbound.listener.as_ref().unwrap().strong_count() != 0 {
+        assert!(Instant::now() < deadline, "command did not exit");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for executable in ["sh", "/bin/sh"] {
+        args["argv"][0] = json!(executable);
+        let replay = rt
+            .execute_with_history("run_command", args.clone(), &[])
+            .await;
+        assert_eq!(replay["executed"], false, "{replay}");
+        assert_eq!(replay["policy_refusal"], true, "{replay}");
+    }
+    let result = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":started["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(
+        result["network_requests"][0]["policy_refusal"], true,
+        "{result}"
+    );
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn refusal_during_wait_blocks_replaying_the_original_command() {
     let dir = tempfile::tempdir().unwrap();
     let reviewer = Server::new(|_, _| verdict("deny"));

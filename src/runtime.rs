@@ -1726,10 +1726,20 @@ impl Runtime {
             } else if command.is_some()
                 && self.approval_mode == ApprovalMode::Auto
                 && result["executed"] == true
-                && was_refused(result)
             {
+                let refused = was_refused(result);
+                // A yielded command can encounter a refusal before its next
+                // wait. Match that evidence against the original launch below.
                 #[cfg(target_os = "macos")]
-                if outbound::changed_refused_relay(&event["arguments"], args, result) {
+                let refused = (refused
+                    && !result["network_requests"].as_array().is_some_and(|events| {
+                        outbound::changed_refused_relay(&event["arguments"], args, events)
+                    }))
+                    || result["process_id"]
+                        .as_u64()
+                        .and_then(|id| self.processes.get(&id))
+                        .is_some_and(|job| job.blocks_replay(args));
+                if !refused {
                     continue;
                 }
                 // The parent can ignore a refused network request and exit successfully.

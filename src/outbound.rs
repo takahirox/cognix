@@ -51,12 +51,9 @@ impl Permissions {
 
 // A different fixed relay is independent only when the refusal was for
 // the original relay. Changing an unused relay cannot clear a proxy refusal.
-pub(super) fn changed_refused_relay(previous: &Value, args: &Value, result: &Value) -> bool {
+pub(super) fn changed_refused_relay(previous: &Value, args: &Value, events: &[Value]) -> bool {
     let relay = |args: &Value| Destination::parse(args["tcp_relay"].as_str()?, None).ok();
     let (Some(old), Some(new)) = (relay(previous), relay(args)) else {
-        return false;
-    };
-    let Some(events) = result["network_requests"].as_array() else {
         return false;
     };
     let mut refusals = events.iter().filter(|event| was_refused(event)).peekable();
@@ -249,8 +246,7 @@ fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destinatio
     }));
     let old = json!({"tcp_relay":"service.test:80"});
     let new = json!({"tcp_relay":"other.test:80"});
-    let can_retry =
-        |c: &Connections| changed_refused_relay(&old, &new, &json!({"network_requests":c.report}));
+    let can_retry = |c: &Connections| changed_refused_relay(&old, &new, &c.report);
     assert!(can_retry(&connections));
     connections.failure(Some(&dest), Transport::Proxy, proxy::BLOCKED, true);
     assert!(!can_retry(&connections));
@@ -322,6 +318,13 @@ impl Proxy {
 
     pub(super) fn report(&self, result: &mut Value) {
         self.connections.lock().unwrap().attach_report(result);
+    }
+
+    pub(super) fn blocks_replay(&self, previous: &Value, args: &Value) -> bool {
+        // Only collection drains the report, even after the worker exits.
+        let connections = self.connections.lock().unwrap();
+        let events = &connections.report;
+        events.iter().any(was_refused) && !changed_refused_relay(previous, args, events)
     }
 
     pub(super) fn block(&self, dest: &Destination) {
