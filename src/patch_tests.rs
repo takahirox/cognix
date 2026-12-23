@@ -1705,6 +1705,7 @@ mod execution {
         let root = t.path();
         let mut r = session(root);
         r.approval_mode = crate::runtime::ApprovalMode::Auto;
+        r.sandbox_mode = crate::runtime::SandboxMode::ReadOnly;
         r.approve = Box::new(|kind, _| {
             assert_eq!(kind, "patch");
             false
@@ -1718,6 +1719,7 @@ mod execution {
             ]}),
         );
         assert_eq!(result["status"], "denied", "{result}");
+        r.sandbox_mode = crate::runtime::SandboxMode::WorkspaceWrite;
         let result = r.execute(
             "run_command",
             json!({"argv":["/bin/sh","-c",

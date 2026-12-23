@@ -1340,6 +1340,9 @@ impl Runtime {
 
     fn needs_approval(&self, action: &PreparedAction) -> bool {
         match (self.approval_mode, action) {
+            (ApprovalMode::Auto, PreparedAction::Batch(_)) => {
+                self.sandbox_mode != SandboxMode::WorkspaceWrite
+            }
             (_, PreparedAction::Batch(_)) => true,
             (_, PreparedAction::ReadSource(_)) => false,
             (ApprovalMode::FullAccess, _) => false,
@@ -1392,7 +1395,7 @@ impl Runtime {
             evidence["denied_actions_untrusted_arguments"] = json!(denied);
         }
         let mut remaining = reviewer
-            .evidence_budget()
+            .evidence_budget_bytes()
             .saturating_sub(evidence.to_string().len());
         let mut recent = Vec::new();
         for message in history
@@ -1670,7 +1673,7 @@ impl Runtime {
     ) -> Option<&'static str> {
         let task = self.task_history.as_ref()?;
         // Commands need the resolved executable, so preparation checks them instead.
-        // Fresh patch calls always need their own plan and approval. Prior
+        // Fresh patch calls always need their own plan and policy check. Prior
         // denials remain in review evidence and the command sandbox.
         if name == "apply_patch" || (name == "run_command" && command.is_none()) {
             return None;

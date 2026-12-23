@@ -13,7 +13,7 @@ at the existing tool boundary.
 
 ## Decision and boundaries
 
-Use `apply_patch` for reviewed filesystem changes and policy-controlled
+Use `apply_patch` for project-relative filesystem changes and policy-controlled
 `run_command` for development commands. `read_patch_source` binds existing
 file edits to an observed hash and file identity. Keep inspection bounded
 and avoid adding a separate tool for each filesystem operation. A specialized tool
@@ -97,7 +97,7 @@ operation. `delete` removes one regular file. `move` has exactly `op`, `path`, `
 and `sha256`: it transfers unchanged source bytes to an absent destination.
 An `edits` field on a move is invalid, even when empty. The destination hash
 equals the source hash. Move a module and update references with one move plus
-updates to other files in the same reviewed patch. Editing the moved file needs
+updates to other files in the same patch. Editing the moved file needs
 a later patch after reading its destination; move-with-edit is deferred unless
 a concrete need justifies extending the contract. Adds and moves cannot overwrite
 destinations. No directory deletion/move, binary, chmod, ownership change or
@@ -193,7 +193,10 @@ root/parent/source identities, hashes, absent destinations/parents, source metad
 observations, execution constraints and ordered operations. A preview can exist
 even when execution is unsupported; the internal planner never prompts for
 approval. The executor must establish execution eligibility before requesting
-consent. One per-call approval covers exactly this plan and its digest.
+consent. In `auto` with `workspace-write`, pass the validated plan directly to
+the executor without a prompt or reviewer call. In `auto` with `read-only`,
+review the exact plan. Manual and full-access modes require confirmation.
+Any per-call approval covers exactly this plan and its digest.
 Show every source/destination, operation type, byte counts, directory creation,
 metadata constraints and bounded escaped diffs, including full-file deletion. For moves show both
 paths, the unchanged-content hash/byte count and metadata constraints, without
@@ -201,11 +204,11 @@ an edit diff.
 Never omit a path from the summary. Use an 8,192 escaped-character content preview
 budget with explicit truncation; provide a CLI option to inspect the complete
 escaped plan before submitting approval. EOF, blank, No and cancellation deny
-publication. Editing or refreshing the plan requires a new preview and approval.
+publication. Editing or refreshing the plan requires a new preview and policy check.
 
 The batch is **preflighted together but committed sequentially**. There is no
 claim of cross-file atomicity or crash-safe rollback. Revalidate the whole plan
-after approval, then each operation's root, parents, source/hash, destination and
+before execution, then each operation's root, parents, source/hash, destination and
 metadata immediately before its first mutation. Any mismatch before any batch
 mutation returns `failed`, reason `stale_state`, `executed: false`; no automatic
 rebase. A mismatch or failure after earlier changes stops remaining operations
@@ -230,7 +233,8 @@ parent; approval cannot override unsupported metadata handling. Missing-parent
 creation is also a recorded substep: if subsequent file publication fails, empty
 directories may remain and must be reported. Do not automatically remove them
 or reverse successful files; cleanup removes only identity-checked owned staging
-artifacts. Undo is a new reviewed patch against current hashes, never Git reset.
+artifacts. Undo uses a new patch against current hashes under the session
+policy. Never use Git reset.
 
 After any visible mutation, update in-memory evidence ownership before the next
 fallible/cancellation point. Cancellation stops new substeps, cleans owned
@@ -238,7 +242,7 @@ staging and reports committed substeps, including a move whose source remains.
 Invalidate read hashes for touched sources/destinations; the next patch needs a
 fresh read. On process/host crash there is no durable session recovery guarantee;
 partial files/directories may remain. Do not retry a lost-response patch blindly:
-reinspect actual state and obtain new approval. Durable journaling would be a
+reinspect actual state and obtain any required approval. Durable journaling would be a
 separate design if later required.
 
 Return one result per input change, in order: operation/path/destination,

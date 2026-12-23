@@ -62,7 +62,7 @@ Every session advertises the following tools, subject to search availability.
 | --- | --- | --- |
 | `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
 | `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
-| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves for one approval. |
+| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 ### File edits
@@ -80,10 +80,12 @@ Before updating, replacing, moving or deleting a file, call `read_patch_source(p
 and copy its SHA-256 into that change. This bounded no-follow project read is
 exempt from approval, returning UTF-8 content and SHA-256 while retaining
 identity and metadata evidence in memory. Command output cannot establish
-this evidence. The planner validates every change before the runtime offers
-one immutable plan for review. `--full-patch-plan` includes its full escaped
-serialization in manual previews. Auto reviews receive the exact plan.
-Full-access sessions still require confirmation for patches.
+this evidence. The planner validates every change and prepares one immutable
+plan and preview. In `auto` with `workspace-write`, the runtime passes that plan
+directly to the executor without a review request or confirmation prompt.
+In `auto` with `read-only`, the reviewer receives the exact plan. Manual and
+full-access sessions require confirmation for each patch. `--full-patch-plan`
+includes the full escaped plan in manual previews.
 
 The [executor](patch-planning.md#executor-handoff) commits sequentially.
 Each result carries an ordered `changes` list with `committed_substeps`,
@@ -152,7 +154,7 @@ Processes in one `workspace-write` command can signal each other without a
 network grant. Seatbelt blocks signals to host processes and other command
 sandboxes.
 `read-only` keeps the workspace read-only to commands and disallows descendants.
-Approved patch publication uses its own descriptor-relative boundary in both
+Patch publication uses its own descriptor-relative boundary in both
 profiles.
 
 The separate fixed GET transport accepts a single HTTP(S) GET from private scratch,
@@ -223,7 +225,18 @@ policy. Manual confirmations recorded by the runtime travel separately from
 assistant claims and untrusted tool output.
 [Ollama structured chat output](https://github.com/ollama/ollama/blob/v0.34.4/docs/api.md#chat-request-structured-outputs)
 
-The [reviewer](../src/review.rs) retries the same evidence after 100 ms and
+The [reviewer](../src/review.rs) uses the configured `num_ctx`, reduced if a
+separate review model advertises a smaller context. It estimates one token
+per four UTF-8 bytes, rounding up for the system instruction and reserving
+256 tokens for the verdict. The exact serialized action, user instructions,
+recorded decisions and prior refusals take priority. Only conversation
+excerpts that fit in the remaining space are included. If the required evidence
+alone exceeds the budget, Cognix reports
+`Exact action and authorization exceed the review budget` without sending a
+request or executing the action.
+Ollama truncation stays disabled.
+
+The reviewer retries the same evidence after 100 ms and
 200 ms for HTTP 408, 429, 5xx (including service overload) and connection
 failures. The HTTP status still determines retry eligibility when the body
 exceeds 1 MiB. Both delays and all attempts share one `--model-timeout` deadline.
@@ -624,8 +637,8 @@ The executor still guards recorded directory creations, file publications,
 source removals and interrupted moves within the task.
 
 Cognix records each denial as a tool result and never retries it automatically.
-Every new valid patch proposal requires fresh approval for the entire group,
-even if it contains the same edits as a denied proposal. Cognix does not
+Each new patch goes through the session policy again. When approval is
+required, it covers the entire group, even for edits proposed before. Cognix does not
 compare edit text to decide whether to approve or block a proposal.
 
 ### Continuing after a refusal
