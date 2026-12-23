@@ -2656,86 +2656,83 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
 }
 
 #[tokio::test]
-async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
-    for explicit in [false, true] {
-        let denied = create("blocked", "no");
-        let script = if explicit {
-            vec![calls(vec![denied, create("also", "no")])]
-        } else {
-            vec![calls(vec![denied]); 3]
-        };
-        let (root, mut agent) = setup(script);
-        let reviewer = common::Server::new(|_, _| {
-            common::Reply::json(json!({"done":true,
-                "message":answer(r#"{"decision":"deny","reason":"Outside scope"}"#)}))
-        });
-        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
-        agent.runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
-        agent.runtime.reviewer = Some(cognix::review::Reviewer::new(ollama(&reviewer)));
-        agent.runtime.approve = Box::new(|_, _| panic!("unexpected fallback"));
-        let report = agent
-            .run(if explicit {
-                "Create files. Stop on denial."
-            } else {
-                "Create files."
-            })
-            .await;
-        let reviews = reviewer.requests.lock().unwrap();
-        assert_eq!(reviews.len(), if explicit { 1 } else { 3 });
-        for (i, review) in reviews.iter().enumerate() {
-            let evidence: Value =
-                serde_json::from_str(review["body"]["messages"][1]["content"].as_str().unwrap())
-                    .unwrap();
-            let prior = evidence["denied_actions_untrusted_arguments"].as_array();
-            assert_eq!(prior.map_or(0, Vec::len), i);
-            assert_eq!(report["events"][i]["result"]["status"], "denied");
-        }
-        if explicit {
-            assert_eq!(report["steps"], 1);
-            assert_eq!(report["events"][1]["result"]["status"], "not_run");
-            assert!(report["model_reply"].as_str().unwrap().contains("Stopped"));
-        } else {
-            assert_eq!(report["steps"], 3);
-            assert_eq!(report["status"], "limit_reached");
-            assert!(report["error"].as_str().unwrap().contains("refusals"));
-        }
+async fn task_wording_does_not_interrupt_independent_work_after_a_refusal() {
+    for task in [
+        "Edit files.",
+        "Edit files. Stop on denial.",
+        "Edit files. Stop on any denial.",
+        "Edit files. Stop if anything is denied.",
+    ] {
+        let (root, mut agent) = setup(vec![
+            calls(vec![create("blocked", "no"), read_source("file")]),
+            calls(vec![create("independent", "yes")]),
+            answer("Finished independent work"),
+        ]);
+        agent.runtime.approve = Box::new(|_, preview| !preview.contains("blocked"));
+        let report = agent.run(task).await;
+        let events = &report["events"];
+        assert_eq!(events[0]["result"]["status"], "denied", "{task}");
         assert!(!root.path().join("blocked").exists());
-        assert!(!root.path().join("also").exists());
+        assert_eq!(events[1]["result"]["content"], "content", "{task}");
+        assert_eq!(events[2]["result"]["status"], "ok", "{task}");
+        assert_eq!(fs::read(root.path().join("independent")).unwrap(), b"yes");
+        assert_eq!(report["model_reply"], "Finished independent work");
     }
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn missing_source_is_recoverable_but_symlink_refusal_stops_pending_calls() {
-    let read = |path| call("read_patch_source", json!({"path":path}));
-    let add = |path| {
-        call(
-            "apply_patch",
-            json!({"version":2,"changes":[
-                {"op":"add","path":path,"content":"new"}
-            ]}),
-        )
-    };
-    let (root, mut agent) = setup(vec![calls(vec![
-        read("missing"),
-        add("recovered"),
-        read("link"),
-        add("blocked"),
-    ])]);
-    std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
-    let report = agent.run("Edit files. Stop on denial.").await;
-    let events = &report["events"];
-    assert_eq!(events[0]["result"]["status"], "failed");
-    assert_ne!(events[0]["result"]["policy_refusal"], true);
-    assert_eq!(fs::read(root.path().join("recovered")).unwrap(), b"new");
-    assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
-    assert_eq!(events[3]["result"]["status"], "not_run");
+async fn three_blocked_batches_end_an_auto_task_without_more_calls() {
+    let denied = create("blocked", "no");
+    let (root, mut agent) = setup(vec![calls(vec![denied]); 3]);
+    let reviewer = common::Server::new(|_, _| {
+        common::Reply::json(json!({"done":true,
+            "message":answer(r#"{"decision":"deny","reason":"Outside scope"}"#)}))
+    });
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+    agent.runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
+    agent.runtime.reviewer = Some(cognix::review::Reviewer::new(ollama(&reviewer)));
+    agent.runtime.approve = Box::new(|_, _| panic!("unexpected fallback"));
+    let report = agent.run("Create files.").await;
+    let reviews = reviewer.requests.lock().unwrap();
+    assert_eq!(reviews.len(), 3);
+    for (i, review) in reviews.iter().enumerate() {
+        let evidence: Value =
+            serde_json::from_str(review["body"]["messages"][1]["content"].as_str().unwrap())
+                .unwrap();
+        let prior = evidence["denied_actions_untrusted_arguments"].as_array();
+        assert_eq!(prior.map_or(0, Vec::len), i);
+        assert_eq!(report["events"][i]["result"]["status"], "denied");
+    }
+    assert_eq!(report["steps"], 3);
+    assert_eq!(report["status"], "limit_reached");
+    assert!(report["error"].as_str().unwrap().contains("refusals"));
     assert!(!root.path().join("blocked").exists());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
+async fn missing_source_is_recoverable_but_symlink_reads_are_refused() {
+    let (root, mut agent) = setup(vec![
+        calls(vec![
+            read_source("missing"),
+            create("recovered", "new"),
+            read_source("link"),
+        ]),
+        answer("Done"),
+    ]);
+    std::os::unix::fs::symlink("file", root.path().join("link")).unwrap();
+    let report = agent.run("Edit files.").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["result"]["status"], "failed");
+    assert_ne!(events[0]["result"]["policy_refusal"], true);
+    assert_eq!(fs::read(root.path().join("recovered")).unwrap(), b"new");
+    assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
+    assert_eq!(events[2]["result"]["executed"], false);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn destination_conflicts_allow_retry_but_symlink_destinations_are_refused() {
     use cognix::runtime::hash;
     let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
     let add = |path| patch(json!({"op":"add","path":path,"content":"new"}));
@@ -2751,24 +2748,20 @@ async fn destination_conflicts_allow_retry_but_symlinks_stop_pending_calls() {
                 add("file"),
                 call("read_patch_source", json!({"path":"file"})),
                 destination,
-                add("blocked"),
             ]),
-            answer("Unexpected continuation"),
+            answer("Done"),
         ]);
         let link = root.path().join("link");
         std::os::unix::fs::symlink(target, &link).unwrap();
-        let report = agent.run("Edit files. Stop on denial.").await;
+        let report = agent.run("Edit files.").await;
         let events = &report["events"];
         assert_eq!(events[0]["result"]["status"], "failed", "{report}");
         assert_ne!(events[0]["result"]["policy_refusal"], true);
         assert_eq!(events[1]["result"]["status"], "ok");
         assert_eq!(events[2]["result"]["policy_refusal"], true, "{report}");
         assert_eq!(events[2]["result"]["executed"], false);
-        assert_eq!(events[3]["result"]["status"], "not_run");
-        assert_eq!(report["model_reply"], "Stopped on denial as requested.");
         assert_eq!(fs::read_link(link).unwrap(), std::path::Path::new(target));
         assert_eq!(fs::read(root.path().join("file")).unwrap(), b"content");
-        assert!(!root.path().join("blocked").exists());
     }
 }
 

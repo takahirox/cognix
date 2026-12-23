@@ -91,7 +91,6 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    stop_on_denial: bool,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, TaskCommand>,
@@ -267,7 +266,6 @@ impl Authorization {
 }
 
 struct BrokerJob {
-    stop_on_denial: bool,
     broker: Broker,
     worker: Option<JoinHandle<Result<Value, String>>>,
     cancel: Cancellation,
@@ -1149,10 +1147,6 @@ impl Runtime {
             })
             .map_err(err)?;
         Ok(BrokerJob {
-            stop_on_denial: self
-                .task_history
-                .as_ref()
-                .is_some_and(|task| task.stop_on_denial),
             broker,
             worker: Some(worker),
             cancel,
@@ -1215,9 +1209,6 @@ impl Runtime {
                 event["status"] = json!("denied");
                 event["error"] =
                     json!("GET not approved for an active command. Do not retry a refusal.");
-                if job.stop_on_denial {
-                    job.cancel.cancel();
-                }
                 request.respond(
                     403,
                     b"Network request was not approved for an active action",
@@ -1273,9 +1264,6 @@ impl Runtime {
             Ok((prepared, plan)) => Some((request, prepared, plan)),
             Err(error) => {
                 let mut event = error.result("run_command", &job.cancel);
-                if job.stop_on_denial && was_refused(&event) {
-                    job.cancel.cancel();
-                }
                 event["scope"] = fetch.scope();
                 request.respond(403, event["error"].as_str().unwrap().as_bytes(), None);
                 job.requests.push(event);
@@ -1653,10 +1641,9 @@ impl Runtime {
         job.finish()
     }
 
-    pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
+    pub(crate) fn begin_task(&mut self) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
-            stop_on_denial,
             ..TaskHistory::default()
         });
     }
@@ -1966,7 +1953,7 @@ impl Runtime {
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
         if self.approval_mode == ApprovalMode::Auto && self.task_history.is_none() {
-            self.begin_task(false);
+            self.begin_task();
         }
         if !self.cancel.is_canceled() {
             if let Some(reason) = self.replay_blocker(name, &args, None) {
