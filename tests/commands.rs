@@ -287,6 +287,13 @@ fn workspace_creates_python_venv_with_pip() {
     );
     assert_eq!(result["status"], "passed", "{result}");
     assert!(project.path().join(".venv/bin/pip").is_file());
+    let pip = workspace_command(
+        project.path(),
+        json!([".venv/bin/python", "-m", "pip", "--version"]),
+        10,
+    );
+    assert_eq!(pip["status"], "passed", "{pip}");
+    assert!(pip["output"].as_str().unwrap().contains(".venv/"), "{pip}");
 }
 
 #[cfg(target_os = "macos")]

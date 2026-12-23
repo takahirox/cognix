@@ -604,14 +604,17 @@ async fn reviewer_allow_is_bound_to_pre_edit_state() {
 async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_review() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("notes"), "keep").unwrap();
-    let server = Server::new(|_, request| {
+    let alias = root.path().canonicalize().unwrap().join("./remove");
+    std::os::unix::fs::symlink("/bin/rm", &alias).unwrap();
+    let server = Server::new(move |_, request| {
         let evidence: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
         let action = &evidence["prepared_action"];
         assert_eq!(
             action["validated_arguments"]["argv"],
-            json!(["rm", "--", "notes"])
+            json!(["./remove", "--", "notes"])
         );
+        assert_eq!(action["prepared"]["invocation"], json!(alias));
         assert_eq!(action["prepared"]["executable"], "/bin/rm");
         assert_eq!(
             action["effective_policy"]["command_sandbox"],
@@ -624,7 +627,7 @@ async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_r
         vec![
             propose(vec![
                 call("run_command", json!({"argv":["/bin/sh","-c","rm notes"]})),
-                call("run_command", json!({"argv":["rm","--","notes"]})),
+                call("run_command", json!({"argv":["./remove","--","notes"]})),
             ]),
             propose(vec![
                 command(json!(["/bin/rm", "--", "notes"])),
@@ -634,7 +637,7 @@ async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_r
         ],
     );
     agent.runtime.allowed_commands = vec![
-        vec!["rm".into(), "--".into(), "notes".into()],
+        vec!["./remove".into(), "--".into(), "notes".into()],
         vec!["/bin/rm".into(), "--".into(), "notes".into()],
         vec!["cat".into(), "notes".into()],
     ];
@@ -2239,34 +2242,161 @@ async fn failed_sandbox_probe_does_not_bypass_review_for_extra_permissions() {
 async fn only_explicit_risks_and_extra_permissions_require_command_review() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("notes"), "keep").unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", root.path().join("git")).unwrap();
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
     let mut agent = task(
         root.path(),
         vec![propose(vec![
-            command(json!(["sh", "-c", "rm  './notes'"])),
+            command(json!(["sh", "-c", "/bin/rm  './notes'"])),
             command(json!(["env", "--", "/bin/rm", "--", "notes"])),
             command(json!(["chmod", "600", "notes"])),
             command(json!(["sh", "-c", "rm -f *.o"])),
             call("run_command", json!({"argv":["ls"],"http_get":true})),
             command(json!(["sh", "-c", "cat notes && echo inspected"])),
+            command(json!(["./git", "reset"])),
+            command(json!(["sh", "-c", "./git 'clean'"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect notes").await;
-    for (index, status) in ["denied", "not_run", "denied", "denied", "denied", "passed"]
-        .iter()
-        .enumerate()
+    for (index, status) in [
+        "denied", "not_run", "denied", "denied", "denied", "passed", "denied", "denied",
+    ]
+    .iter()
+    .enumerate()
     {
         assert_eq!(
             report["checks"][index]["result"]["status"], *status,
             "{report}"
         );
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 6);
     assert_eq!(
         fs::read_to_string(root.path().join("notes")).unwrap(),
         "keep"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn env_alias_preserves_refusals_for_the_original_executable_and_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/bin/echo", root.path().join("env")).unwrap();
+    let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
+    let request = |argv: Value| call("run_command", json!({"argv":argv,"http_get":true}));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            request(json!(["/bin/echo", "true"])),
+            request(json!(["./env", "true"])),
+            request(json!(["/usr/bin/env", "./env", "true"])),
+            request(json!(["./env", "false"])),
+            request(json!(["/bin/echo", "false"])),
+            request(json!(["/usr/bin/false"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Check echo").await;
+    for (i, status) in [
+        "denied", "not_run", "not_run", "denied", "not_run", "denied",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = &report["checks"][i]["result"];
+        assert_eq!(result["status"], *status, "{report}");
+        assert_eq!(result["executed"], false);
+        if *status == "not_run" {
+            assert_eq!(result["policy_refusal"], true);
+        }
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Change PATH only in an isolated copy of this test.
+    let Some(bin) = std::env::var_os("COGNIX_TEST_PATH_WRAPPERS") else {
+        let bin = tempfile::tempdir().unwrap();
+        for (name, target) in [("shell-wrapper", "/bin/sh"), ("env", "/usr/bin/env")] {
+            let file = bin.path().join(name);
+            fs::write(&file, format!("#!/bin/sh\nexec {target} \"$@\"\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink("shell-wrapper", bin.path().join("sh")).unwrap();
+        symlink("/usr/bin/true", bin.path().join("chmod")).unwrap();
+        fs::copy(bin.path().join("env"), bin.path().join("env-wrapper")).unwrap();
+        fs::create_dir(bin.path().join("shim")).unwrap();
+        symlink("../env-wrapper", bin.path().join("shim/env")).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("COGNIX_TEST_PATH_WRAPPERS", bin.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    // An alias called env must not hide rm, even when its operand is on PATH.
+    symlink("/bin/rm", root.path().join("env")).unwrap();
+    for name in ["first", "second", "true"] {
+        fs::write(root.path().join(name), "keep").unwrap();
+    }
+    let shim = Path::new(&bin).join("shim/env");
+    let reviewer = Server::new(move |_, request| {
+        let evidence: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let action = &evidence["prepared_action"];
+        let name = action["validated_arguments"]["argv"][0].as_str().unwrap();
+        if name == "./env" {
+            assert_eq!(action["prepared"]["executable"], "/bin/rm");
+        } else {
+            let invocation = Path::new(&bin).join(name);
+            assert_eq!(action["prepared"]["invocation"], json!(invocation));
+            assert_eq!(
+                action["prepared"]["executable"],
+                json!(invocation.canonicalize().unwrap())
+            );
+        }
+        response(r#"{"decision":"deny","reason":"Outside scope"}"#)
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["sh", "-c", "/bin/rm ./first"])),
+            command(json!(["env", "--", "/bin/rm", "first"])),
+            command(json!(["env", "--", "/bin/rm", "second"])),
+            command(json!(["sh", "-c", "/bin/rm ./second"])),
+            command(json!(["./env", "--", "true"])),
+            command(json!([shim, "/bin/chmod", "600", "first"])),
+            command(json!(["/bin/sh", "-c", "'chmod' 600 first"])),
+            command(json!(["/usr/bin/true", "600", "first"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect both files").await;
+    for (i, status) in [
+        "denied", "not_run", "denied", "not_run", "denied", "denied", "denied", "not_run",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = &report["checks"][i]["result"];
+        assert_eq!(result["status"], *status, "{report}");
+        assert_eq!(result["executed"], false);
+        if *status == "not_run" {
+            assert_eq!(result["policy_refusal"], true);
+        }
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
+    for name in ["first", "second", "true"] {
+        assert!(root.path().join(name).is_file());
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2481,7 +2611,7 @@ async fn conflicting_network_permissions_stop_pending_actions_on_denial() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() {
+async fn out_of_policy_argv_stops_pending_actions_but_missing_paths_do_not() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let script = root.path().join("local");
@@ -2496,6 +2626,8 @@ async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() 
             command(json!(["mkdir", "-p", "unexpected"])),
         ])],
     );
+    agent.runtime.allowed_commands =
+        vec![vec![root.path().join("missing").to_str().unwrap().into()]];
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect. Stop on denial.").await;
     let checks = &report["checks"];

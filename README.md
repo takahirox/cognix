@@ -214,10 +214,15 @@ Start `cognix` in a project directory or select it with `cognix --root /path/to/
 `run_command` lists files, reads source, searches text,
 and runs checks from the project root. For example, it can submit
 `["ls", "-1"]`, `["cat", "src/main.rs"]`, or `["grep", "-n", "fn main", "src/main.rs"]`.
-Use `rg` if installed in an eligible runtime directory. Bare command names are
-resolved in `/usr/bin`, `/bin`, and `/opt/homebrew/bin`, in that order. Use an
-eligible absolute path to select a different installed executable. Arguments
-are literal.
+Bare names such as `python3` use the `PATH` you started Cognix with.
+A relative executable path containing `/` starts at the project root, so
+`[".venv/bin/pytest", "-q"]` and `["./node_modules/.bin/vite", "build"]`
+can use project tools. Absolute paths also work. Arguments are literal,
+so use an absolute path in place of `~/...`.
+
+Both sandbox profiles pass your `PATH` to commands and their permitted
+children. A tool earlier on `PATH` can take precedence over a system tool.
+Cognix still sets a private `HOME` and temporary directory.
 
 ### Try multi-file patches
 
@@ -328,8 +333,9 @@ have changed files. Cognix keeps its result and never automatically reruns
 it or grants extra access.
 
 Repeat `--allow-command JSON_ARGV` to restrict command proposals to exact
-submitted arrays. This checks the top-level command. Its children inherit
-the sandbox, including filesystem and network restrictions.
+submitted arrays. Each rule also checks that the top-level executable still
+matches the one resolved at startup. Its children inherit the sandbox,
+including filesystem and network restrictions.
 
 After a refusal, Cognix instructs the model to avoid workarounds, continue
 independent work and ask for guidance if unsure. The runtime enforces
@@ -366,7 +372,7 @@ installed. Workspace commands require identity-based process signaling.
 `read-only` permits command writes only to scratch and prevents child
 processes. Approved `apply_patch` calls can write in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
-for trusted executable paths and process limits.
+for executable lookup and process limits.
 
 For dependency-backed offline Cargo builds, declare a project-local source
 such as a vendored directory in `.cargo/config.toml` and run

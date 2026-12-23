@@ -1,13 +1,16 @@
 use super::*;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 #[test]
-fn readable_files_do_not_become_trusted_executables() {
+fn absolute_script_outside_system_directories_is_an_eligible_command() {
     let fixture = tempfile::tempdir().unwrap();
     let program = fixture.path().join("program");
     fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(parse_command(&json!([program]).to_string()).is_err());
+    assert_eq!(
+        parse_command(&json!([program]).to_string()).unwrap(),
+        [program.to_str().unwrap()]
+    );
 }
 
 #[test]

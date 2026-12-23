@@ -106,30 +106,34 @@ A root change also prevents command execution.
 
 ## Verification policy and isolation
 
-In manual and auto modes, bare names resolve in the fixed order `/usr/bin`,
-`/bin`, `/opt/homebrew/bin`. Absolute invocations must resolve to installed
-executables under a trusted runtime directory. Cognix selects executable
-roots independently of Seatbelt read permissions. The trusted roots are
-`/usr`, `/bin`, `/sbin`, `/System`, `/Library/Apple`,
-`/Library/Frameworks`, `/Library/Developer/CommandLineTools`,
-`/Applications/Xcode.app/Contents/Developer`, and `Cellar`, `opt`, `lib` and
-`bin` under `/opt/homebrew`, when present. Workspace-write sets `DEVELOPER_DIR`
-to the standalone Apple Command Line Tools when they are installed.
+All profiles look up bare names in the caller's `PATH`, in order. Relative
+`PATH` entries and relative executable paths containing `/` start at the
+project root. Absolute paths work directly. Project tools and user-installed
+executables run under the selected profile regardless of installation
+directory. Cognix launches the invocation path so symlinks such as
+`.venv/bin/python` retain their environment. Brokered GETs still use
+`/usr/bin/curl`.
+
+Workspace-write sets `DEVELOPER_DIR` to the standalone Apple Command Line
+Tools when they are installed.
 Developer-tool shims can depend on Xcode services that the sandbox blocks.
 
-The optional `--allow-command` policy checks the full submitted argv before
-review. The runtime binds approval to the exact prepared action and effective
-scope, checks the root and executable identity again, and passes literal
-arguments with null stdin. A bounded project scan rejects hard-link aliases,
-skips `.git`, avoids symlink traversal and shares the command deadline.
+The optional `--allow-command` policy checks the full submitted argv and
+the executable resolved at startup before review. The prepared action records
+the invocation path, canonical target, device, inode and change time. The
+runtime binds approval to that action and its effective scope, checks the root
+and executable identity again, and passes literal arguments with null stdin.
+A bounded project scan rejects hard-link aliases, skips `.git`, avoids
+symlink traversal and shares the command deadline.
 Inspection errors or more than 100,000 entries stop launch. Simultaneous hostile
 changes from another same-user process remain outside this boundary.
 
 Both command profiles allow filesystem reads wherever macOS permits them,
 including outside the project. Tools can load system data, libraries,
 OpenSSL settings and CA bundles without per-file rules. Commands receive a
-rebuilt environment with private HOME and temporary storage and inherit no
-Cognix application descriptors. They can still read other user files by path.
+rebuilt environment with the caller's `PATH`, private `HOME` and temporary
+storage. Children inherit that `PATH` for their own lookups. Commands inherit
+no Cognix application descriptors. They can still read other user files by path.
 Seatbelt protects `.git` and denies network connections and Mach service
 lookups by default. Both profiles allow private scratch writes.
 `workspace-write` additionally permits live workspace writes and subprocesses
@@ -352,8 +356,8 @@ code. Hard command restrictions and repeated refusals return `not_run` with
 `policy_refusal=true`. Sandbox setup errors before launch return `not_run`
 with the failure reason. A process exit alone does not establish which
 sandbox rule, if any, caused the failure.
-An executable outside the trusted runtime directories triggers `Stop on denial.`
-A missing executable also returns `not_run` but does not trigger that stop.
+A missing or non-executable command returns `not_run` with a lookup error
+and does not trigger `Stop on denial.`
 A network probe that starts inside the sandbox and exits unsuccessfully
 records `failed`, `executed=true` and the actual exit code.
 

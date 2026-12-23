@@ -75,6 +75,7 @@ pub struct Runtime {
     pub cancel: Cancellation,
     /// Nonempty lists restrict proposals to exact argv matches.
     pub allowed_commands: Vec<Vec<String>>,
+    allowed_executables: HashMap<Vec<String>, commands::Executable>,
     pub timeout: Duration,
     pub output_limit: usize,
     pub(crate) omission_notice: String,
@@ -489,6 +490,14 @@ impl Drop for StagedFile<'_> {
 }
 
 impl Runtime {
+    /// Bind each CLI rule to the executable found under this session's project root and PATH.
+    pub fn allow_command(&mut self, text: &str) -> Result<(), String> {
+        let (argv, executable) = commands::parse_command_at(&self.root, text)?;
+        self.allowed_executables.insert(argv.clone(), executable);
+        self.allowed_commands.push(argv);
+        Ok(())
+    }
+
     pub fn new(root: &Path, approve: Approval, cancel: Cancellation) -> Result<Self, String> {
         let root = root.canonicalize().map_err(err)?;
         root.to_str().ok_or("Project root must have a UTF-8 path")?;
@@ -536,6 +545,7 @@ impl Runtime {
             outbound: outbound::Permissions::default(),
             cancel,
             allowed_commands: vec![],
+            allowed_executables: HashMap::new(),
             timeout: Duration::from_secs(30),
             output_limit: 16384,
             patch_reads: HashMap::new(),
@@ -972,7 +982,15 @@ impl Runtime {
         }
         let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
         let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
+        let allowed = self.allowed_executables.get(&argv);
         let mut prepared = PreparedCommand::new(&self.root, argv, policy)?;
+        if policy != ExecutionPolicy::FullAccess
+            && allowed.is_some_and(|expected| expected != &prepared.executable)
+        {
+            return Err(PrepareError::Refused(
+                "Command executable changed since --allow-command was configured".into(),
+            ));
+        }
         if args["http_get"] == true {
             prepared.enable_broker()?;
         }
@@ -1034,8 +1052,7 @@ impl Runtime {
                 return self.prepare_download(prepared);
             }
         } else if self.task_history.is_some() {
-            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
-            prepared.check_sensitive_command(&identity);
+            let identity = prepared.prepare_replay_identity(|path| self.resolve_command_file(path));
             if policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) {
                 prepared.denied_writes = self
                     .denied_patch_paths()
