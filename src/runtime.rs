@@ -1370,7 +1370,13 @@ impl Runtime {
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
                 else if plan.kind == "patch" { "This action changes project files through the bounded patch executor" }
                 else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
-                else if plan.evidence["requested_network"]["transport"] == "direct" { "This command and its children receive direct local TCP access under the specified listener and client rules for this command only. Public TCP requires separate destination approval" }
+                else if plan.evidence["requested_network"]["transport"] == "direct" {
+                    if self.approval_mode == ApprovalMode::Auto && self.local_dev.as_ref().is_some_and(commands::LocalDevPolicy::is_session) {
+                        "The command matches a destructive or sensitive operation requiring review. The session already grants local TCP access. Public TCP requires separate destination approval"
+                    } else {
+                        "This command and its children receive direct local TCP access under the specified listener and client rules for this command only. Public TCP requires separate destination approval"
+                    }
+                }
                 else if plan.evidence["requested_network"]["protocol"] == "tcp" { "This command and its children can exchange raw TCP traffic through the specified loopback relay for this command only" }
                 else if !plan.evidence["requested_network"].is_null() { "This HTTP(S) request transmits request data to a new destination for this action" }
                 else if plan.evidence["http_get_broker"] == true { "This command requests the private GET broker. Each destination requires separate approval" }

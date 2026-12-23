@@ -67,11 +67,7 @@ impl std::str::FromStr for LocalDevPolicy {
 
     fn from_str(text: &str) -> Result<Self, String> {
         if text == "session" {
-            return Ok(Self {
-                fixed: None,
-                mode: Mode::Test {},
-                excluded: BTreeSet::new(),
-            });
+            return Ok(Self::session());
         }
         // Never silently expand a previously port-scoped CLI grant.
         #[derive(Deserialize)]
@@ -102,6 +98,14 @@ impl std::str::FromStr for LocalDevPolicy {
 }
 
 impl LocalDevPolicy {
+    pub(crate) fn session() -> Self {
+        Self {
+            fixed: None,
+            mode: Mode::Test {},
+            excluded: BTreeSet::new(),
+        }
+    }
+
     pub fn is_session(&self) -> bool {
         self.fixed.is_none()
     }

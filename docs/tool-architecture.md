@@ -355,11 +355,13 @@ cannot survive as a background service.
 ### Direct TCP for local development
 
 [The local development rule](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
-is a host grant for the session. Every eligible `workspace-write` command
-requires review, including otherwise exempt inspections. The prepared
-scope in the preview, automatic review and `result.local_dev` discloses
-access to existing local services and lists excluded ports. The previous
-JSON rules retain their exact command, port and direction restrictions.
+is a host grant for the session. Auto mode applies the ordinary command
+review policy to eligible `workspace-write` commands. Manual mode prompts
+for every command with this grant, including otherwise exempt inspections.
+The prepared scope in `result.local_dev` and any approval preview or review
+discloses access to existing local services and lists excluded ports.
+Fixed JSON rules still require review and retain their exact command,
+port and direction restrictions.
 No model argument, allowlist entry, failure or retry adds permission.
 
 Tests use ordinary `run_command` arguments. With the session grant,
