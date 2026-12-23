@@ -652,7 +652,7 @@ impl Runtime {
     // a refusal or policy failure during preparation never authorizes fallback.
     fn second_search(&self, name: &str, args: &Value, first: &Value) -> Option<Value> {
         if name != "web_search"
-            || self.cancel.is_canceled()
+            || self.task_cancel().is_canceled()
             || first["executed"] != true
             || !self.search_providers().contains(&"both")
         {
@@ -1291,7 +1291,8 @@ impl Runtime {
     }
 
     fn commit(&mut self, action: PreparedAction) -> Result<Value, String> {
-        if self.cancel.is_canceled() {
+        let cancel = self.task_cancel();
+        if cancel.is_canceled() {
             return Ok(unexecuted("canceled"));
         }
         match action {
@@ -1304,7 +1305,7 @@ impl Runtime {
             }
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
+                commands::run_prepared(command, cancel, self.timeout, self.output_limit)
             }
             PreparedAction::Search(engine, command) => {
                 self.check_command_root()?;
@@ -1313,14 +1314,14 @@ impl Runtime {
                     Some(self.search_key(engine)?),
                 )?;
                 let (mut outcome, reply) =
-                    commands::capture_response(command, &self.cancel, self.timeout, Some(header))?;
+                    commands::capture_response(command, cancel, self.timeout, Some(header))?;
                 if let Some(reply) = reply {
-                    if self.cancel.is_canceled() {
+                    if cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
                     let result = engine.result(reply, &self.search_keys());
-                    if self.cancel.is_canceled() {
+                    if cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
@@ -1671,7 +1672,7 @@ impl Runtime {
         self.task_history.as_ref()?.stop_on_denial.as_ref()
     }
 
-    // A refusal interrupts all workers and their pending destination reviews.
+    // A refusal interrupts workers, foreground requests and pending approvals.
     // Canceling one worker must never stop its siblings or the session.
     fn task_cancel(&self) -> &Cancellation {
         self.denial_signal().unwrap_or(&self.cancel)
@@ -1911,7 +1912,7 @@ impl Runtime {
             let result = self.commit_reviewed(action, &plan, args, history).await;
             return finish_result(name, result, &self.cancel);
         }
-        let cancel = self.cancel.clone();
+        let cancel = self.task_cancel().clone();
         let evidence = self.action_evidence(name, args, &plan);
         let (authorization, audit) = self
             .authorize(&plan, evidence, history, action.fetch(), &cancel)
@@ -2058,7 +2059,7 @@ impl Runtime {
             );
             let fallback =
                 (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-            let cancel = self.cancel.clone();
+            let cancel = self.task_cancel().clone();
             let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
             if cancel.is_canceled() {
                 return Ok(plan.stopped("canceled"));

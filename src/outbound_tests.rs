@@ -916,26 +916,9 @@ fn proxy_rejects_incompatible_and_protected_targets() {
     assert!(!dir.path().join("side-effect").exists());
 }
 
-#[test]
-fn proxy_refusal_invalidates_another_commands_pending_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let go = dir.path().join("go");
-    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+// Release the yielded command only once the foreground operation is pending.
+fn start_pending_refusal(rt: &mut Runtime) {
     rt.begin_task(true);
-    let stop = rt.denial_signal().unwrap().clone();
-    rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
-        if kind == "network" {
-            std::fs::write(&go, "").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !stop.is_canceled() {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(5));
-            }
-            assert!(cancel.is_canceled());
-        }
-        true // A late confirmation must not grant access.
-    }));
-    route(&mut rt, "pending.test:80", "127.0.0.1:1");
     let first =
         "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
     let started = rt.execute(
@@ -943,6 +926,116 @@ fn proxy_refusal_invalidates_another_commands_pending_confirmation() {
         json!({"argv":["sh","-c",first],"yield_time_ms":250}),
     );
     assert_eq!(started["status"], "running", "{started}");
+}
+
+fn trigger_refusal(go: &Path, cancel: &Cancellation) {
+    std::fs::write(go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cancel.is_canceled() {
+        assert!(
+            Instant::now() < deadline,
+            "refusal did not cancel pending work"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn proxy_refusal_cancels_foreground_get_and_download_before_publication() {
+    for download in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt =
+            Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+        rt.download = toml::from_str("min_free_disk_gb = 0").unwrap();
+        start_pending_refusal(&mut rt);
+        let go = dir.path().join("go");
+        let stop = rt.denial_signal().unwrap().clone();
+        let fixture = Server::new(move |_, _| {
+            trigger_refusal(&go, &stop);
+            Reply::json(json!("late body"))
+        });
+        let args = if download {
+            json!({"argv":["curl","-o","asset",fixture.url]})
+        } else {
+            json!({"argv":["curl",fixture.url]})
+        };
+        let result = rt.execute("run_command", args);
+        assert_eq!(result["executed"], true, "{result}");
+        if download {
+            assert_eq!(result["download_published"], false, "{result}");
+            assert!(!dir.path().join("asset").exists());
+            assert!(rt.modified.is_empty());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1); // Only go.
+        }
+        assert_eq!(result["status"], "canceled", "{result}");
+        rt.end_task();
+        assert!(!rt.cancel.is_canceled());
+    }
+}
+
+#[test]
+fn proxy_refusal_cancels_foreground_confirmation_and_discards_late_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    start_pending_refusal(&mut rt);
+    let decisions = rt.human_decisions.len();
+    let go = dir.path().join("go");
+    rt = rt.with_cancellable_approval(Box::new(move |_, _, cancel| {
+        trigger_refusal(&go, cancel);
+        true // A late confirmation must not enter the decision history.
+    }));
+    let result = rt.execute("run_command", json!({"argv":["touch","asset"]}));
+    assert_eq!(result["status"], "canceled", "{result}");
+    assert_eq!(result["executed"], false);
+    assert_eq!(rt.human_decisions.len(), decisions);
+    assert!(!dir.path().join("asset").exists());
+    rt.end_task();
+    rt.begin_task(true);
+    let next = rt.execute("run_command", json!({"argv":["pwd"]}));
+    assert_eq!(next["status"], "passed", "{next}");
+    rt.end_task();
+}
+
+#[tokio::test]
+async fn proxy_refusal_cancels_foreground_review_without_waiting_for_a_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let (release, wait) = std::sync::mpsc::channel();
+    let reviewer = Server::new(move |_, _| {
+        std::fs::write(&go, "").unwrap();
+        // Withhold the verdict until the pending review has returned.
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        verdict("allow")
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    start_pending_refusal(&mut rt);
+    let result = rt
+        .execute_with_history("run_command", json!({"argv":["rm","go"]}), &[])
+        .await;
+    release.send(()).unwrap();
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(result["status"], "canceled", "{result}");
+    assert_eq!(result["automatic_review"]["decision"], "canceled");
+    assert_eq!(result["executed"], false);
+    rt.end_task();
+    assert!(!rt.cancel.is_canceled());
+}
+
+#[test]
+fn proxy_refusal_invalidates_another_commands_pending_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let go = dir.path().join("go");
+    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    start_pending_refusal(&mut rt);
+    let stop = rt.denial_signal().unwrap().clone();
+    rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
+        if kind == "network" {
+            trigger_refusal(&go, &stop);
+            assert!(cancel.is_canceled());
+        }
+        true // A late confirmation must not grant access.
+    }));
+    route(&mut rt, "pending.test:80", "127.0.0.1:1");
     let args =
         json!({"argv":["sh","-c","exec curl -fsS http://pending.test/"],"network_scope":"session"});
     let result = rt.execute("run_command", args);

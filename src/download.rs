@@ -173,7 +173,7 @@ impl Runtime {
         let mut result = json!({"path":path,"source_url":fetch.url(),"untrusted":true,
             "download_limits":self.download,"executed":false,"bytes":0});
         let mut transfer = Transfer {
-            cancel: &self.cancel,
+            cancel: self.task_cancel(),
             deadline: Instant::now().checked_add(self.timeout),
             limits: self.download,
             bytes: 0,
@@ -256,7 +256,7 @@ impl Runtime {
         result["total_bytes"] = json!(transfer.total);
         result["download_published"] = json!(run.is_ok());
         if let Err(error) = &run {
-            result["status"] = json!(if self.cancel.is_canceled() {
+            result["status"] = json!(if transfer.cancel.is_canceled() {
                 "canceled"
             } else if transfer.expired() {
                 "limit_reached"
