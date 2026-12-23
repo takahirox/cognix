@@ -462,7 +462,9 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     write(t.path(), "delete", "gone\n");
     write(t.path(), "old", "before\n");
     fs::create_dir(t.path().join(".hidden")).unwrap();
-    write(t.path(), ".hidden/keep", "unchanged");
+    fs::write(t.path().join(".hidden/keep"), "unchanged").unwrap();
+    let dir_mode = t.path().join(".hidden").metadata().unwrap().mode() & 0o777;
+    let file_mode = t.path().join(".hidden/keep").metadata().unwrap().mode() & 0o777;
     let mut r = runtime(t.path());
     let u = read(&mut r, "update");
     let d = read(&mut r, "delete");
@@ -505,16 +507,16 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     assert_eq!(
         projected,
         json!({
-        "version":2,"parents":{}, "new_directories":[{"path":"new","first_change":0,"mode":448},{"path":"new/shared","first_change":0,"mode":448}],
+        "version":2,"parents":{}, "new_directories":[{"path":"new","first_change":0,"mode":dir_mode},{"path":"new/shared","first_change":0,"mode":dir_mode}],
             "operations":[
-                {"op":"add","path":"new/shared/add","to":null,"before":null,"after":"new\n","after_sha256":hash(b"new\n"),"before_bytes":0,"after_bytes":4,"destination_absent":true,"mode":384,"edits":[],"constraints":["establish destination metadata/inheritance support before writes; create 0600 subject to umask"]},
+                {"op":"add","path":"new/shared/add","to":null,"before":null,"after":"new\n","after_sha256":hash(b"new\n"),"before_bytes":0,"after_bytes":4,"destination_absent":true,"mode":file_mode,"edits":[],"constraints":["establish destination metadata/inheritance support before writes"]},
                 {"op":"update","path":"update","to":null,"before":{"content":"mod old;\n","sha256":u},"after":"mod moved;\n","after_sha256":hash(b"mod moved;\n"),"before_bytes":9,"after_bytes":11,"destination_absent":false,"mode":420,"edits":[edit("old","moved")],"constraints":["establish metadata support before writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution"]},
                 {"op":"delete","path":"delete","to":null,"before":{"content":"gone\n","sha256":d},"after":null,"after_sha256":null,"before_bytes":5,"after_bytes":0,"destination_absent":false,"mode":null,"edits":[],"constraints":["establish metadata support before unlink; revalidate source mode, flags, ACLs and xattrs or refuse execution"]},
                 {"op":"move","path":"old","to":"new/shared/moved","before":{"content":"before\n","sha256":m},"after":"before\n","after_sha256":m,"before_bytes":7,"after_bytes":7,"destination_absent":true,"mode":420,"edits":[],"constraints":["establish metadata support before destination writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution; revalidate before source unlink"]}
             ],"total_result_bytes":22,"constraints":[
                 "not authorization; explicit consent to exact digest required", "revalidate whole plan after consent and each operation before mutation",
-                "recheck anchored root, parent/source identities, metadata and hashes, and every absence", "exclusive parent creation (0700) and destination publication; no clobber",
-                "sequential commits; record plan-owned directories and each committed substep; no rollback", "metadata support required before any write; safely preserve source attributes or refuse execution; add mode 0600 subject to umask"]
+                "recheck anchored root, parent/source identities, metadata and hashes, and every absence", "exclusive parent creation and destination publication; no clobber",
+                "sequential commits; record plan-owned directories and each committed substep; no rollback", "metadata support required before any write; safely preserve source attributes or refuse execution"]
         })
     );
     let mut preview = plan
@@ -530,17 +532,20 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
         preview,
         concat!(
             "Patch plan DIGEST (not authorization)\n",
-            "mkdir \"new\" (0700 subject to umask; change 0)\n",
-            "mkdir \"new/shared\" (0700 subject to umask; change 0)\n",
+            "mkdir \"new\" (mode DIR_MODE, change 0)\n",
+            "mkdir \"new/shared\" (mode DIR_MODE, change 0)\n",
             "0: add \"new/shared/add\" (0 -> 4 bytes)\n",
-            "  constraint: establish destination metadata/inheritance support before writes; create 0600 subject to umask\n",
+            "  mode: FILE_MODE\n",
+            "  constraint: establish destination metadata/inheritance support before writes\n",
             "1: update \"update\" (9 -> 11 bytes)\n",
+            "  mode: 0644\n",
             "  metadata: METADATA\n",
             "  constraint: establish metadata support before writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution\n",
             "2: delete \"delete\" (5 -> 0 bytes)\n",
             "  metadata: METADATA\n",
             "  constraint: establish metadata support before unlink; revalidate source mode, flags, ACLs and xattrs or refuse execution\n",
             "3: move \"old\" -> \"new/shared/moved\" (7 -> 7 bytes)\n",
+            "  mode: 0644\n",
             "  unchanged content: sha256 MOVE_HASH (7 bytes)\n",
             "  metadata: METADATA\n",
             "  constraint: establish metadata support before destination writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution; revalidate before source unlink\n",
@@ -548,7 +553,7 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
             "--- /dev/null\n+++ new/shared/add\n@@ -0,0 +1 @@\n+new\n",
             "--- update\n+++ update\n@@ -1 +1 @@\n-mod old;\n+mod moved;\n",
             "--- delete\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
-        )
+        ).replace("DIR_MODE", &format!("{dir_mode:04o}")).replace("FILE_MODE", &format!("{file_mode:04o}"))
     );
     let mut copy = plan.inspect();
     copy["operations"][0]["after"] = json!("tampered");
@@ -597,6 +602,7 @@ fn preview_has_all_paths_and_directories_when_content_is_truncated() {
 fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
     let t = tempfile::tempdir().unwrap();
     fs::create_dir(t.path().join("existing")).unwrap();
+    let dir_mode = t.path().join("existing").metadata().unwrap().mode() & 0o777;
     fs::create_dir(t.path().join(".hidden")).unwrap();
     write(t.path(), ".hidden/keep", "unchanged");
     let r = runtime(t.path());
@@ -616,8 +622,8 @@ fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
     assert_eq!(
         plan.inspect()["new_directories"],
         json!([
-            {"path":"existing/shared","first_change":0,"mode":448},
-            {"path":".new","first_change":2,"mode":448}
+            {"path":"existing/shared","first_change":0,"mode":dir_mode},
+            {"path":".new","first_change":2,"mode":dir_mode}
         ])
     );
     assert_eq!(
@@ -1020,6 +1026,7 @@ fn native_multibyte_source_destination_and_parent_names_are_feasible() {
         // Actual creation establishes this volume's behavior before preparation.
         fs::create_dir(t.path().join(&name)).unwrap();
         fs::create_dir(t.path().join("existing")).unwrap();
+        let dir_mode = t.path().join("existing").metadata().unwrap().mode() & 0o777;
         let source = format!("existing/{name}");
         write(t.path(), &source, "source\n");
         let mut r = runtime(t.path());
@@ -1056,9 +1063,9 @@ fn native_multibyte_source_destination_and_parent_names_are_feasible() {
         assert_eq!(
             plan.inspect()["new_directories"],
             json!([
-                {"path":"dest","first_change":0,"mode":448},
-                {"path":format!("dest/{name}"),"first_change":0,"mode":448},
-                {"path":format!("{name}/new"),"first_change":2,"mode":448},
+                {"path":"dest","first_change":0,"mode":dir_mode},
+                {"path":format!("dest/{name}"),"first_change":0,"mode":dir_mode},
+                {"path":format!("{name}/new"),"first_change":2,"mode":dir_mode},
             ])
         );
         assert_eq!(snapshot(t.path()), before);
@@ -1291,7 +1298,7 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
     let mut source = plan.operations.pop().unwrap().before.unwrap();
     // Exercise the pure operation/preview builder's explicit failure handoff.
     source.metadata.xattrs = inspect_xattrs(-1);
-    let operation = plan_operation(&request.changes[0], Some(source)).unwrap();
+    let operation = plan_operation(&request.changes[0], Some(source), 0).unwrap();
     assert!(operation.constraints.contains(
         &"metadata inspection incomplete; execution blocked until safety is established"
     ));
@@ -1321,6 +1328,123 @@ mod execution {
             hash(result["content"].as_str().unwrap().as_bytes())
         );
         result["sha256"].clone()
+    }
+
+    #[test]
+    fn patch_modes_follow_umask_and_preserve_sources() {
+        // Set the process-wide mask only in isolated copies of this test.
+        let Ok(mask) = std::env::var("COGNIX_TEST_PATCH_UMASK") else {
+            for mask in ["022", "077", "002", "477"] {
+                let output = std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        r#"umask "$COGNIX_TEST_PATCH_UMASK" && exec "$@""#,
+                        "sh",
+                    ])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env("COGNIX_TEST_PATCH_UMASK", mask)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "umask {mask}: {output:?}");
+            }
+            return;
+        };
+        if mask == "477" {
+            // The project already exists and is accessible to its owner.
+            let t = tempfile::tempdir().unwrap();
+            fs::set_permissions(t.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let mut r = session(t.path());
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[add("file","data")]}),
+            );
+            assert_eq!(result["status"], "ok", "{result}");
+            assert_eq!(result["changes"][0]["mode"], 0o200);
+            assert_eq!(
+                t.path().join("file").metadata().unwrap().mode() & 0o777,
+                0o200
+            );
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[add("new/file","data")]}),
+            );
+            assert_eq!(result["executed"], false);
+            assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
+            return;
+        }
+        let (file_mode, dir_mode) = match mask.as_str() {
+            "022" => (0o644, 0o755),
+            "077" => (0o600, 0o700),
+            "002" => (0o664, 0o775),
+            _ => unreachable!(),
+        };
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        for (path, mode) in [("private", 0o600), ("script", 0o755), ("old", 0o751)] {
+            write(root, path, "old");
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let args = json!({"version":2, "changes":[
+            add("new/sub/file", "added"),
+            update("private", &read(&mut r, "private"), json!([edit("old","new")])),
+            update("script", &read(&mut r, "script"), json!([edit("old","new")])),
+            {"op":"move","path":"old","to":"dest/moved","sha256":read(&mut r,"old")}
+        ]});
+        let (plan, action) = r.plan_batch(&args).unwrap();
+        let project = root.to_owned();
+        let mut dir_parents = ["", "new", ""].into_iter();
+        let mut file_parents = ["new/sub", "", "", "dest"].into_iter();
+        r.hook = Some(Box::new(move |step| {
+            let (parent, mode) = match step {
+                "before_mkdir_publish" => (dir_parents.next().unwrap(), 0o700),
+                "before_publish" => (file_parents.next().unwrap(), 0o600),
+                _ => return,
+            };
+            let staged = staging_path(&project.join(parent));
+            assert_eq!(staged.metadata().unwrap().mode() & 0o777, mode);
+        }));
+        let result = r.execute("apply_patch", args);
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["plan_sha256"], plan.digest());
+        let report = crate::terminal::render(&json!({"events":r.events,"checks":[]}));
+        for (i, (path, mode)) in [
+            ("new/sub/file", file_mode),
+            ("private", 0o600),
+            ("script", 0o755),
+            ("dest/moved", 0o751),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(root.join(path).metadata().unwrap().mode() & 0o777, mode);
+            assert_eq!(plan.operations[i].mode, Some(mode));
+            assert!(action.preview.contains(&format!("  mode: {mode:04o}\n")));
+            assert_eq!(result["changes"][i]["mode"], mode);
+            assert!(report.contains(&format!("Published mode {mode:04o}")));
+        }
+        for (index, path) in [(0, "new"), (0, "new/sub"), (3, "dest")] {
+            assert_eq!(root.join(path).metadata().unwrap().mode() & 0o777, dir_mode);
+            assert!(
+                plan.new_directories
+                    .iter()
+                    .any(|d| d.path == path && d.mode == dir_mode)
+            );
+            assert!(
+                action
+                    .preview
+                    .contains(&format!("mkdir \"{path}\" (mode {dir_mode:04o},"))
+            );
+            assert_eq!(
+                result["changes"][index]["created_directory_modes"][path],
+                dir_mode
+            );
+            assert!(report.contains(&format!(
+                "Created directory \"{path}\" (mode {dir_mode:04o})"
+            )));
+        }
+        assert!(!root.join("old").exists());
     }
 
     #[test]
@@ -1983,6 +2107,14 @@ mod execution {
             assert_eq!(
                 result["status"],
                 if expected == 0 { "canceled" } else { "partial" }
+            );
+            let change = &result["changes"][0];
+            assert_eq!(change["mode"].is_number(), expected >= 3);
+            assert_eq!(
+                change["created_directory_modes"]
+                    .as_object()
+                    .map_or(0, |m| m.len()),
+                expected.min(2)
             );
             assert_eq!(r.modified.contains("new/dir/b"), expected >= 3);
             assert_eq!(r.modified.contains("a"), expected == 4);

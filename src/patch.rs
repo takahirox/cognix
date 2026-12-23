@@ -545,8 +545,9 @@ impl PatchPlan {
         let mut out = format!("Patch plan {} (not authorization)\n", self.digest());
         for dir in &self.new_directories {
             out.push_str(&format!(
-                "mkdir {} (0700 subject to umask; change {})\n",
+                "mkdir {} (mode {:04o}, change {})\n",
                 quoted(&dir.path),
+                dir.mode,
                 dir.first_change
             ));
         }
@@ -562,6 +563,9 @@ impl PatchPlan {
                 op.before_bytes,
                 op.after_bytes
             ));
+            if let Some(mode) = op.mode {
+                out.push_str(&format!("  mode: {mode:04o}\n"));
+            }
             if op.op == "move" {
                 out.push_str(&format!(
                     "  unchanged content: sha256 {} ({} bytes)\n",
@@ -629,7 +633,7 @@ struct Inspection<'a> {
     runtime: &'a Runtime,
     root: Fingerprint,
     parents: BTreeMap<String, Fingerprint>,
-    missing: Vec<NewDirectory>,
+    missing: Vec<(String, usize)>, // Path and first change needing it.
     // Parent identity (or planned parent path), folded child -> exact spelling.
     names: BTreeMap<(String, String), String>,
     sources: HashSet<(u64, u64)>,
@@ -711,15 +715,11 @@ impl<'a> Inspection<'a> {
                 creation_feasible(&fd, path)?;
                 missing = true;
             }
-            if !self.missing.iter().any(|p| p.path == prefix) {
+            if !self.missing.iter().any(|(path, _)| *path == prefix) {
                 if self.missing.len() == 32 {
                     return Err(error(Reason::Limit, path, "More than 32 new directories"));
                 }
-                self.missing.push(NewDirectory {
-                    path: prefix.clone(),
-                    first_change: change,
-                    mode: 0o700,
-                });
+                self.missing.push((prefix.clone(), change));
             }
         }
         let key = if missing {
@@ -833,7 +833,23 @@ impl<'a> Inspection<'a> {
     }
 }
 
-fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> {
+// umask(2) changes process-wide state, including on other runtime threads.
+// Query the inherited mask in a child with no project input or shell environment.
+fn process_umask() -> Result<u32> {
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask"])
+        .env_clear()
+        .current_dir("/")
+        .output()
+        .map_err(|e| io("umask", e))?;
+    std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| u32::from_str_radix(text.trim(), 8).ok())
+        .filter(|mask| output.status.success() && *mask <= 0o777)
+        .ok_or_else(|| io("umask", "Cannot determine file creation mask"))
+}
+
+fn plan_operation(change: &Change, before: Option<Source>, umask: u32) -> Result<Operation> {
     let after = match change {
         Change::Add { content, .. } => Some(content.clone()),
         Change::Delete { .. } => None,
@@ -844,9 +860,7 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
     };
     let after_bytes = after.as_ref().map_or(0, String::len);
     let mut constraints = vec![match change {
-        Change::Add { .. } => {
-            "establish destination metadata/inheritance support before writes; create 0600 subject to umask"
-        }
+        Change::Add { .. } => "establish destination metadata/inheritance support before writes",
         Change::Update { .. } | Change::Replace { .. } => {
             "establish metadata support before writes; safely preserve source mode, flags, ACLs and xattrs or refuse execution"
         }
@@ -874,7 +888,11 @@ fn plan_operation(change: &Change, before: Option<Source>) -> Result<Operation> 
         after_bytes,
         after_sha256: after.as_ref().map(|s| hash(s.as_bytes())),
         mode: if after.is_some() {
-            Some(before.as_ref().map_or(0o600, |b| b.state.mode & 0o777))
+            Some(
+                before
+                    .as_ref()
+                    .map_or(0o666 & !umask, |b| b.state.mode & 0o777),
+            )
         } else {
             None
         },
@@ -889,9 +907,9 @@ const PLAN_CONSTRAINTS: &[&str] = &[
     "not authorization; explicit consent to exact digest required",
     "revalidate whole plan after consent and each operation before mutation",
     "recheck anchored root, parent/source identities, metadata and hashes, and every absence",
-    "exclusive parent creation (0700) and destination publication; no clobber",
+    "exclusive parent creation and destination publication; no clobber",
     "sequential commits; record plan-owned directories and each committed substep; no rollback",
-    "metadata support required before any write; safely preserve source attributes or refuse execution; add mode 0600 subject to umask",
+    "metadata support required before any write; safely preserve source attributes or refuse execution",
 ];
 
 impl Runtime {
@@ -933,6 +951,15 @@ impl Runtime {
             targets: HashSet::new(),
         };
         inspection.root_unchanged()?;
+        let umask = if intent
+            .changes
+            .iter()
+            .any(|change| change.destination().is_some())
+        {
+            process_umask()?
+        } else {
+            0
+        };
         let mut operations = Vec::new();
         let mut total = 0;
         for (i, change) in intent.changes.iter().enumerate() {
@@ -943,7 +970,7 @@ impl Runtime {
             if let Some(dest) = change.destination() {
                 inspection.destination(dest, i)?;
             }
-            let operation = plan_operation(change, before)?;
+            let operation = plan_operation(change, before, umask)?;
             total += operation.after_bytes;
             if total > TOTAL_BYTES {
                 return Err(error(
@@ -1003,13 +1030,7 @@ impl Runtime {
                 "Parent changed between inspections",
             ));
         }
-        if recheck.missing.iter().map(|d| &d.path).collect::<Vec<_>>()
-            != inspection
-                .missing
-                .iter()
-                .map(|d| &d.path)
-                .collect::<Vec<_>>()
-        {
+        if recheck.missing != inspection.missing {
             return Err(error(
                 Reason::StaleState,
                 "parents",
@@ -1020,7 +1041,15 @@ impl Runtime {
             version: 2,
             root: inspection.root,
             parents: inspection.parents,
-            new_directories: inspection.missing,
+            new_directories: inspection
+                .missing
+                .into_iter()
+                .map(|(path, first_change)| NewDirectory {
+                    path,
+                    first_change,
+                    mode: 0o777 & !umask,
+                })
+                .collect(),
             operations,
             total_result_bytes: total,
             constraints: PLAN_CONSTRAINTS.to_vec(),
