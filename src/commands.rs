@@ -149,6 +149,7 @@ pub(crate) struct ReplayIdentity {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FileCommand {
+    Shell,
     Script,
     Cat,
     Grep,
@@ -287,11 +288,8 @@ impl FileOperand {
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> Option<Self> {
         let name = executable.file_name()?.to_str()?;
+        // A shell name inferred from a symlink must not override a known target's operands.
         let (command, options) = match executable.to_str()? {
-            _ if is_shell => (
-                FileCommand::Script,
-                Self::short_options(args, &['-', '+'], b"efnuvx"),
-            ),
             "/bin/cat" => (FileCommand::Cat, 0),
             "/usr/bin/grep" => (FileCommand::Grep, usize::from(args.first()? == "-n")),
             _ if Self::is_python(name) => (
@@ -308,12 +306,20 @@ impl FileOperand {
                 }
                 (FileCommand::Script, options)
             }
+            _ if is_shell => (
+                FileCommand::Shell,
+                Self::short_options(args, &['-', '+'], b"efnuvx"),
+            ),
             _ => return None,
         };
         let terminated = args.get(options)? == "--";
         let start = options + usize::from(terminated);
         let index = match (command, &args[start..]) {
-            (FileCommand::Script, [script, ..]) if terminated || !script.starts_with('+') => start,
+            (FileCommand::Script | FileCommand::Shell, [script, ..])
+                if terminated || !script.starts_with('+') =>
+            {
+                start
+            }
             (FileCommand::Cat, [_]) => start,
             (FileCommand::Grep, [pattern, _]) if terminated || !pattern.starts_with('-') => {
                 start + 1
@@ -682,8 +688,9 @@ impl PreparedCommand {
             return false;
         };
         // Only the optional terminator and file spelling may differ.
+        let equivalent_shell_flags = a.command == FileCommand::Shell && shell_options;
         if a.command != b.command
-            || (!shell_options && old[..a.options] != new[..b.options])
+            || (!equivalent_shell_flags && old[..a.options] != new[..b.options])
             || (a.command == FileCommand::Grep && old[a.index - 1] != new[b.index - 1])
             || old[a.index + 1..] != new[b.index + 1..]
         {

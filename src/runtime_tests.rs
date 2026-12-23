@@ -852,6 +852,9 @@ fn command_refusals_compare_only_supported_file_operands() {
     .unwrap();
     std::fs::create_dir_all(runtime.root.join("sub/nested")).unwrap();
     std::os::unix::fs::symlink("sub/nested", runtime.root.join("link")).unwrap();
+    std::os::unix::fs::symlink("/bin/cat", runtime.root.join("sh")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/python3", runtime.root.join("bash")).unwrap();
+    std::fs::write(runtime.root.join("notes"), "private").unwrap();
     std::fs::write(runtime.root.join("task.sh"), "printf 'done\\n'").unwrap();
     let script = runtime.root.join("task.sh");
     let file = runtime.root.join("file");
@@ -860,6 +863,8 @@ fn command_refusals_compare_only_supported_file_operands() {
         json!(["sh", "task.sh", "arg"]),
         json!(["sh", "-ec", "--", "exit 1", "arg"]),
         json!(["cat", "--", "file"]),
+        json!(["/bin/cat", "notes"]),
+        json!(["./bash", "-I", "task.py"]),
         json!(["grep", "-n", "text", "file"]),
     ] {
         let result = runtime.execute("run_command", json!({"argv":argv}));
@@ -873,10 +878,13 @@ fn command_refusals_compare_only_supported_file_operands() {
         json!(["sh", "-ec", "-", "exit 1", "arg"]),
         json!(["cat", "./file"]),
         json!(["cat", "--", file]),
+        json!(["./sh", "./notes"]),
+        json!(["/usr/bin/python3", "-I", "./task.py"]),
         json!(["grep", "-n", "--", "text", "sub/../file"]),
     ] {
         let result = runtime.execute("run_command", json!({"argv":argv}));
         assert_eq!(result["status"], "not_run", "{argv}");
+        assert_eq!(result["policy_refusal"], true, "{argv}");
         assert!(
             result["error"].as_str().unwrap().contains("already denied"),
             "{argv}"
@@ -890,6 +898,7 @@ fn command_refusals_compare_only_supported_file_operands() {
         json!(["sh", "-ec", "exit 1", "--", "arg"]),
         json!(["cat", "--", "sub/file"]),
         json!(["cat", "link/../file"]), // Resolves to sub/file.
+        json!(["./bash", "-B", "./task.py"]),
         json!(["grep", "-n", "--", "./text", "file"]),
         json!(["grep", "--", "text", "file"]),
     ] {
