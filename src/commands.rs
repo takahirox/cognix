@@ -711,7 +711,10 @@ impl PreparedCommand {
             || self.fetch.is_some()
             || self.broker
             || self.loopback.is_some()
-            || self.local_dev.is_some()
+            || self
+                .local_dev
+                .as_ref()
+                .is_some_and(|(rule, _)| !rule.is_session())
     }
 
     fn check_sensitive_command(&mut self, identity: &ReplayIdentity, shell_words: &[String]) {

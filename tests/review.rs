@@ -2685,6 +2685,7 @@ async fn denied_broker_get_prevents_repeating_a_successful_parent() {
             command(json!(["cat", "runs"])),
         ])],
     );
+    agent.runtime.local_dev = Some("session".parse().unwrap());
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Try the build once").await;
     let checks = &report["checks"];

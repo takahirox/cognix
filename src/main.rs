@@ -128,7 +128,7 @@ fn configure_session(
         .is_some_and(commands::LocalDevPolicy::is_session)
     {
         show(
-            "Local development enabled for this session. Reviewed commands can listen on loopback and exchange raw TCP data with existing local services on this Mac. Public destinations still require approval.",
+            "Local development enabled for this session. Workspace commands can listen on loopback and exchange raw TCP data with existing local services on this Mac. In auto mode this permission adds no per-command review. Public destinations still require approval.",
         );
     }
     if args.approval_mode == ApprovalMode::FullAccess {

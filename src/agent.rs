@@ -54,7 +54,7 @@ impl<P: Provider> Agent<P> {
             .as_ref()
             .is_some_and(crate::commands::LocalDevPolicy::is_session)
         {
-            system.push_str(r#" Local development is enabled for reviewed commands. Run unchanged tests with argv alone. For a foreground server add "local_http":{"path":"/","expect":"expected text"} to verify the first loopback listener and stop the job. Report http_endpoint and the check result. Use explicit loopback and fixed or OS-assigned ports. Existing local services are reachable. Omit http_get."#);
+            system.push_str(r#" Local development is enabled for this session. Run unchanged tests with argv alone. For a foreground server add "local_http":{"path":"/","expect":"expected text"} to verify the first loopback listener and stop the job. Report http_endpoint and the check result. Use explicit loopback and fixed or OS-assigned ports. Existing local services are reachable. Omit http_get."#);
         } else if let Some(policy) = &runtime.local_dev {
             system.push_str(&format!(" The host offers direct local TCP for this exact command after review: {}. Use run_command with unchanged argv alone. The proxy still requests public destinations on demand. Omit http_get. Serve mode checks the page and stops the server automatically. Test mode lets the command run its own TCP test.", json!(policy)));
         }

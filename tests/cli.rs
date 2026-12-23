@@ -1402,6 +1402,7 @@ fn invalid_user_configuration_names_the_file_and_setting() {
         ("ollama_url = 'https://example.com'", "local HTTP origin"),
         ("approval_mode = 'unsafe'", "approval_mode"),
         ("sandbox_mode = 'arbitrary'", "sandbox_mode"),
+        ("allow_local_dev = 'true'", "invalid type"),
         ("review_model = 'remote-cloud'", "review_model"),
         (
             "deny_network = ['https://example.com/path']",
@@ -1626,6 +1627,69 @@ fn loopback_flag_requires_sandboxed_workspace_review() {
             assert!(!out.status.success());
             assert!(String::from_utf8_lossy(&out.stderr).contains("requires workspace-write"));
         }
+    }
+}
+
+#[test]
+fn configured_local_dev_rejects_incompatible_flags() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir(home.path().join(".cognix")).unwrap();
+    fs::write(
+        home.path().join(".cognix/config.toml"),
+        "allow_local_dev = true",
+    )
+    .unwrap();
+    for (flags, reason) in [
+        (
+            ["--approval-mode", "full-access"],
+            "requires workspace-write",
+        ),
+        (["--sandbox-mode", "read-only"], "requires workspace-write"),
+        (
+            [
+                "--allow-loopback",
+                r#"{"argv":["pwd"],"address":"127.0.0.1","port":3000,"operation":"listen"}"#,
+            ],
+            "--allow-loopback",
+        ),
+    ] {
+        let out = run(cli(home.path()).args(flags), "");
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn local_dev_cli_rule_overrides_the_session_setting() {
+    let project = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join(".cognix")).unwrap();
+    let config = project.path().join(".cognix/config.toml");
+    let server = command_task_server(json!(["pwd"]), false);
+    let fixed = r#"{"argv":["ls"],"port":3000,"mode":"test"}"#;
+    for (saved, flags, session) in [
+        (false, vec![], false),
+        (true, vec![], true),
+        (true, vec!["--allow-local-dev", fixed], false),
+        (false, vec!["--allow-local-dev"], true),
+    ] {
+        fs::write(&config, format!("allow_local_dev = {saved}")).unwrap();
+        let out = run(
+            command(project.path(), &server.url)
+                .args(flags)
+                .args(["--task", "test"]),
+            "y\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert_eq!(
+            stdout.contains("Local development enabled for this session"),
+            session,
+            "{stdout}"
+        );
+        assert_eq!(stdout.contains("Direct local TCP"), session, "{stdout}");
+        assert_eq!(stdout.contains("Approve this action?"), session, "{stdout}");
     }
 }
 

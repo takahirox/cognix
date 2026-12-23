@@ -44,6 +44,8 @@ struct Config {
     review_model: Option<String>,
     approval_mode: Option<ApprovalMode>,
     sandbox_mode: Option<SandboxMode>,
+    #[serde(default)]
+    allow_local_dev: bool,
     deny_network: Option<Vec<String>>,
     #[serde(default)]
     download: DownloadLimits,
@@ -217,7 +219,7 @@ pub struct Args {
     /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
     #[arg(long, value_name = "JSON")]
     pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
-    /// Allow reviewed workspace commands this session to listen on loopback and access existing local services via raw TCP. Public destinations still need approval. Optional JSON restricts access to one command and port.
+    /// Allow workspace commands to listen on loopback and access existing local services via raw TCP. In auto mode this session grant needs no per-command review. Public destinations still need approval. Optional JSON restricts access to one reviewed command and port.
     #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
     /// Cap working model requests per task (positive integer). No cap by default.
@@ -268,6 +270,15 @@ impl Args {
         }
         if use_config("sandbox_mode") {
             args.sandbox_mode = config.sandbox_mode.unwrap_or(args.sandbox_mode);
+        }
+        if config.allow_local_dev && args.allow_local_dev.is_none() {
+            if args.allow_loopback.is_some() {
+                return Err(clap::Error::raw(
+                    ErrorKind::ArgumentConflict,
+                    "allow_local_dev = true conflicts with --allow-loopback",
+                ));
+            }
+            args.allow_local_dev = Some(crate::commands::LocalDevPolicy::session());
         }
         if (args.allow_loopback.is_some() || args.allow_local_dev.is_some())
             && (args.approval_mode == ApprovalMode::FullAccess
