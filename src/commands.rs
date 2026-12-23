@@ -11,12 +11,14 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::CString,
     fs,
     io::Read,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
-            fs::{MetadataExt, PermissionsExt},
+            ffi::OsStrExt,
+            fs::MetadataExt,
             process::{CommandExt, ExitStatusExt},
         },
     },
@@ -97,7 +99,17 @@ pub(crate) fn resolve_executable(root: &Path, program: &str) -> Result<Executabl
     let candidate = |invocation: PathBuf| {
         let path = invocation.canonicalize().ok()?;
         let metadata = path.symlink_metadata().ok()?;
-        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then(|| Executable {
+        let name = CString::new(invocation.as_os_str().as_bytes()).ok()?;
+        // Check the effective user's access, including ACLs, before choosing a PATH entry.
+        // SAFETY: name is a live, NUL-terminated path for the duration of the call.
+        if !metadata.is_file()
+            || unsafe {
+                libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS)
+            } != 0
+        {
+            return None;
+        }
+        Some(Executable {
             invocation,
             path,
             dev: metadata.dev(),
@@ -127,6 +139,7 @@ pub(crate) enum ExecutionPolicy {
 }
 
 pub(crate) struct ReplayIdentity {
+    top_level_file: (u64, u64),
     program: usize,
     file: (u64, u64),
     shell: Option<ShellOptions>,
@@ -596,6 +609,7 @@ impl PreparedCommand {
             .and_then(|options| simple_shell_key(&self.root, args, options))
             .unwrap_or_else(|| command_key(&resolved.path, args));
         ReplayIdentity {
+            top_level_file: (self.executable.dev, self.executable.ino),
             program,
             file: (resolved.dev, resolved.ino),
             shell,
@@ -621,6 +635,11 @@ impl PreparedCommand {
         let Some(prior) = prior else {
             return false;
         };
+        // A wrapper name can be an alias for an unrelated executable. Always
+        // compare the original file and arguments before the inferred command.
+        if prior.top_level_file == current.top_level_file && argv[1..] == self.argv[1..] {
+            return true;
+        }
         if prior.simple == current.simple {
             return true;
         }
