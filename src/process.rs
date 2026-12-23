@@ -54,6 +54,9 @@ impl Transcript {
         if start == 0 || bytes.is_empty() {
             return Ok(());
         }
+        // A shorter credential can be a prefix of another. Match all of
+        // them against the original bytes before masking the longest span.
+        let mut longest = 0;
         for key in keys.into_iter().flatten() {
             let len = key.len().saturating_sub(1).min(start as usize);
             let before = self.read(start - len as u64, len)?;
@@ -62,11 +65,12 @@ impl Transcript {
                 if before.ends_with(&key.as_bytes()[..n])
                     && bytes.starts_with(&key.as_bytes()[n..n + rest])
                 {
-                    bytes[..rest].fill(b'*');
+                    longest = longest.max(rest);
                     break;
                 }
             }
         }
+        bytes[..longest].fill(b'*');
         Ok(())
     }
 
@@ -413,6 +417,31 @@ fn wait_bounds_apply_to_start_and_poll() {
         wait_time(&json!({"yield_time_ms":u64::MAX})),
         Duration::from_secs(30)
     );
+}
+
+#[test]
+fn overlapping_credentials_are_masked_across_waits_and_truncated_tails() {
+    use std::io::Write;
+    for (first, second) in [("token", "token-extended"), ("token-extended", "token")] {
+        let keys = [Some(first), Some(second), None, None];
+        let log = Transcript {
+            file: tempfile::tempfile().unwrap(),
+            started: OnceLock::new(),
+            approval: Mutex::new(None),
+        };
+        let mut cursor = 0;
+        let mut result = json!({"status":"running"});
+        (&log.file).write_all(b"01234567890123456789to").unwrap();
+        log.collect(&mut cursor, 32, &mut result, keys).unwrap();
+        (&log.file).write_all(b"ken-extended").unwrap();
+        log.collect(&mut cursor, 32, &mut result, keys).unwrap();
+        assert_eq!(result["output"], "************");
+
+        // A 29-byte response keeps 12 bytes on either side of the marker.
+        cursor = 0;
+        log.collect(&mut cursor, 29, &mut result, keys).unwrap();
+        assert_eq!(result["output"], "012345678901\n…\n************");
+    }
 }
 
 #[test]
