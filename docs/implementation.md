@@ -87,7 +87,9 @@ Full-access sessions still require confirmation for patches.
 
 The [executor](patch-planning.md#executor-handoff) commits sequentially.
 Each result carries an ordered `changes` list with `committed_substeps`,
-`created_directories`, hashes and per-change status. A `partial` result
+`created_directories`, hashes and per-change status. Each change reports the
+published file's `mode` and the modes of newly created parents by path in
+`created_directory_modes` when applicable. A `partial` result
 preserves the stop reason and completed effects. The agent retains original
 arguments and results when working history is compacted. Each tool result
 stays paired with its call ID.

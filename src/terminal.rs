@@ -244,16 +244,17 @@ pub fn render(report: &Value) -> String {
                     write!(out, " -> {}", change["to"]).unwrap();
                 }
                 writeln!(out, "  {}", change["status"].as_str().unwrap_or("unknown")).unwrap();
-                if change["created_directories"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-                {
-                    writeln!(
-                        out,
-                        "    Created directories {}",
-                        change["created_directories"]
-                    )
-                    .unwrap();
+                if let Some(mode) = change["mode"].as_u64() {
+                    writeln!(out, "    Published mode {mode:04o}").unwrap();
+                }
+                if let Some(paths) = change["created_directories"].as_array() {
+                    for path in paths.iter().filter_map(Value::as_str) {
+                        write!(out, "    Created directory {}", serde_json::json!(path)).unwrap();
+                        if let Some(mode) = change["created_directory_modes"][path].as_u64() {
+                            write!(out, " (mode {mode:04o})").unwrap();
+                        }
+                        out.push('\n');
+                    }
                 }
                 if change["executed"] == true {
                     writeln!(out, "    Committed {}", change["committed_substeps"]).unwrap();

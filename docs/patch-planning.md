@@ -156,11 +156,23 @@ including the digest itself. Array order follows the request and parent first us
 existing-parent maps have sorted keys. Refreshing a plan can change its digest even
 if the textual diff is unchanged, because expected metadata is part of consent.
 
+For additions, the plan uses `0666 & !umask` for files. New parents for
+additions and moves use `0777 & !umask`. With umask `022` these modes are
+`0644` and `0755`. With `077` they are `0600` and `0700`. Updates, replacements
+and moves keep the source file's ordinary permissions. Cognix reads the
+inherited mask using a fixed `/bin/sh -c umask` invocation with an empty
+environment outside the project. This keeps the process mask unchanged
+across threads and requires no probe writes. Before writing, the executor
+checks that the mask still yields the approved modes. If the mask would
+remove owner access needed to inspect or populate a new parent, Cognix
+refuses the patch before staging.
+
 The preview lists **all** operations, source/destination paths, byte counts
-and planned directory creations, with source metadata summaries and
-operation-specific execution constraints. An unchanged move shows both paths,
-its unchanged-content SHA-256 and byte count, and has no content diff. Only then
-does the preview spend the shared 8,192 escaped-character content budget on unified
+and planned directory creations, showing final permissions in octal,
+source metadata summaries and operation-specific execution constraints.
+An unchanged move shows both paths, its unchanged-content SHA-256 and byte
+count, and has no content diff. Only then does the preview spend the shared
+8,192 escaped-character content budget on unified
 add/update/replace/delete diffs. A truncated preview starts with a labeled
 session notice and retains all summary paths.
 Path spelling is quoted;
@@ -198,8 +210,8 @@ and compares remaining absences against the approved plan. Its checks cover
   establish safe unlink semantics and revalidate its metadata constraints too.
 - All destination absences using no-follow lookup, each new-parent absence and
   namespace conflicts/creation feasibility. An externally created parent is stale.
-- Exclusive creation of plan-owned directories, mode 0700 subject to umask, in
-  ancestor-first first-use order. Retain actual identities for later operations.
+- Exclusive creation of plan-owned directories in ancestor-first first-use
+  order. Retain actual identities for later operations.
 - Exclusive no-clobber destination publication, source-preserving staging, atomic
   exchange for updates and replacements, and move publication followed by
   source unlink. Recheck before each substep, including the source before a
@@ -207,6 +219,15 @@ and compares remaining absences against the approved plan. Its checks cover
 - Cancellation and unchanged exact consent. A refreshed or edited plan needs new
   approval. Record every visible substep in the existing ledger before any next
   fallible step; preserve partial results, user edits and owned-artifact identity.
+
+Files and directories are staged privately. After revalidation, the executor
+sets and verifies the approved mode on the pinned descriptor before publishing
+the entry. If an added file will have no owner read permission, macOS
+requires the last extended attribute check to run just before the mode
+change. Each change records the published file's numeric `mode` and maps
+each committed directory path to its numeric mode in `created_directory_modes`.
+A stopped change reports only the entries it published. The terminal displays
+these modes in octal.
 
 If an editor saves between the last source check and an atomic exchange,
 Cognix swaps the saved file back into place when it can verify both entries.

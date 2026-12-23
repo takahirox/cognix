@@ -142,7 +142,7 @@ The ordinary startup check exercises general tool calling only.
 - Missing parent directories of adds/moves are created automatically as part of
   the approved patch. List them explicitly in the preview. Existing parents must
   be directories without symlinks; record/recheck their identities. Create new
-  directories exclusively, mode 0700 subject to umask; a parent that appears
+  directories exclusively with `0777 & !umask`. A parent that appears
   during approval causes stale-state failure rather than implicit adoption.
   Deduplicate shared missing parents in the plan and create them once, in
   ancestor-first order when first needed. Later operations accept only the
@@ -224,13 +224,15 @@ a destination racing with approval.
 Readers may observe intermediate batch states; tools remain sequential but
 external readers are not locked out.
 
-Preserve ordinary permission bits on updates, replacements and moves. Use 0600
-subject to umask for adds. Apply the metadata gate above before creating even a missing
-parent; approval cannot override unsupported metadata handling. Missing-parent
-creation is also a recorded substep: if subsequent file publication fails, empty
-directories may remain and must be reported. Do not automatically remove them
-or reverse successful files; cleanup removes only identity-checked owned staging
-artifacts. Undo is a new reviewed patch against current hashes, never Git reset.
+Preserve ordinary permission bits on updates, replacements and moves. Use
+`0666 & !umask` for adds. Keep staging private during preparation and verify
+the approved final permissions before publication. Apply the metadata gate
+before creating even a missing parent. Approval cannot override unsupported
+metadata handling. Record each new parent as a committed substep. If file
+publication fails, empty directories may remain and must be reported.
+Leave published files and directories in place. Cleanup removes only
+identity-checked owned staging artifacts. Undo is a new reviewed patch
+against current hashes, never Git reset.
 
 After any visible mutation, update in-memory evidence ownership before the next
 fallible/cancellation point. Cancellation stops new substeps, cleans owned
@@ -243,7 +245,8 @@ separate design if later required.
 
 Return one result per input change, in order: operation/path/destination,
 `status`, `executed`, committed substeps, before/after hashes (absent as null),
-created directories and bounded error details. Top-level statuses are `ok`,
+created directories, published file and directory modes and bounded error
+details. Top-level statuses are `ok`,
 `failed`, `denied`, `canceled`, `limit_reached` or `partial`; use a machine-readable
 reason such as `stale_state`, `invalid_arguments` or `io_error`. `executed` is true
 if any visible mutation committed, including directory creation. `partial` means
