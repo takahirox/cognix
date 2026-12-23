@@ -141,6 +141,14 @@ impl Runtime {
         let intent = PatchIntent::parse(args.to_string().as_bytes())?;
         self.check_committed_steps(&intent)?;
         let plan = self.prepare_patch(&intent)?;
+        // We must be able to pin, inspect and populate every new parent.
+        if let Some(dir) = plan
+            .new_directories
+            .iter()
+            .find(|d| d.mode & 0o700 != 0o700)
+        {
+            return Err(io(&dir.path, "Umask prevents access to the new parent"));
+        }
         // A shared parent can be requested by any add or move. Only a plan
         // that would create it again repeats the committed mkdir.
         if let Some(task) = &self.task_history {
@@ -192,6 +200,23 @@ impl Runtime {
     pub(in crate::runtime) fn commit_batch(&mut self, plan: &PatchPlan) -> Value {
         if let Err(error) = self.check_omission_notice(plan) {
             return error.report();
+        }
+        if !plan.new_directories.is_empty() || plan.operations.iter().any(|op| op.op == "add") {
+            let umask = match process_umask() {
+                Ok(mask) => mask,
+                Err(e) => return e.report(),
+            };
+            if plan
+                .new_directories
+                .iter()
+                .any(|dir| dir.mode != 0o777 & !umask)
+                || plan
+                    .operations
+                    .iter()
+                    .any(|op| op.op == "add" && op.mode != Some(0o666 & !umask))
+            {
+                return stale("umask").report();
+            }
         }
         let mut directories = plan.parents.clone();
         directories.insert(String::new(), plan.root.clone());
@@ -264,6 +289,26 @@ fn committed(change: &mut Value, step: &str) {
         .push(json!(step));
 }
 
+// Apply the approved mode only to the pinned staging inode. chmod can
+// change ctime, but must leave the rest of the observed state intact.
+fn finalize_mode(
+    file: &File,
+    path: &str,
+    mut expected: Fingerprint,
+    mode: u32,
+) -> Result<Metadata> {
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| io(path, e))?;
+    let info = file.metadata().map_err(|e| io(path, e))?;
+    let actual = Fingerprint::new(&info);
+    expected.mode = (expected.mode & !0o777) | mode;
+    expected.changed = actual.changed;
+    if actual != expected {
+        return Err(stale(path));
+    }
+    Ok(info)
+}
+
 impl Batch<'_> {
     fn check_cancel(&self) -> Result<()> {
         if self.runtime.cancel.is_canceled() {
@@ -307,7 +352,7 @@ impl Batch<'_> {
         if check
             .missing
             .iter()
-            .map(|d| &d.path)
+            .map(|(path, _)| path)
             .ne(self.plan.new_directories[self.created..]
                 .iter()
                 .map(|d| &d.path))
@@ -401,9 +446,7 @@ impl Batch<'_> {
         let name = CString::new(staging.as_str()).unwrap();
         self.check_cancel()?;
         // SAFETY: a single generated component under the pinned parent.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), dir.mode as libc::mode_t) }
-            != 0
-        {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             return Err(io(path, std::io::Error::last_os_error()));
         }
         let (fd, staged) = openat(&parent, &staging, libc::O_RDONLY | libc::O_DIRECTORY, 0)
@@ -435,15 +478,20 @@ impl Batch<'_> {
             {
                 return Err(stale(path));
             }
+            let info = finalize_mode(&fd, path, staged.clone(), dir.mode)?;
+            if !directory_names(&fd, path)?.is_empty() || !owns(&staging) {
+                return Err(stale(path));
+            }
             self.check_cancel()?;
             rename_entry(&parent, &name, &target, RenameMode::Exclusive).map_err(|e| {
                 match e.kind() {
                     std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound => stale(path),
                     _ => io(path, e),
                 }
-            })
+            })?;
+            Ok(Fingerprint::new(&info))
         })();
-        if let Err(e) = publication {
+        let staged = publication.inspect_err(|_| {
             // Only remove an empty, still-owned staging directory.
             let anchored = self.runtime.patch_parent_unchanged(path, &parent);
             let owned = owns(&staging);
@@ -456,9 +504,9 @@ impl Batch<'_> {
                 }
                 self.recovery(change, path, &parent, &staging, false);
             }
-            return Err(e);
-        }
+        })?;
         committed(change, "mkdir");
+        change["created_directory_modes"][path] = json!(staged.mode & 0o777);
         if let Some(task) = &mut self.runtime.task_history {
             task.committed_directories.push(path.clone());
         }
@@ -671,31 +719,38 @@ impl Batch<'_> {
         temp.file
             .write_all(content.as_bytes())
             .map_err(|e| io(path, e))?;
-        if let Some(source) = &op.before {
-            temp.file
-                .set_permissions(std::fs::Permissions::from_mode(source.state.mode & 0o777))
-                .map_err(|e| io(path, e))?;
-        }
         temp.file.sync_all().map_err(|e| io(path, e))?;
-        let info = temp.file.metadata().map_err(|e| io(path, e))?;
+        let mut info = temp.file.metadata().map_err(|e| io(path, e))?;
+        // A mask can remove owner read access needed to reopen the private
+        // staging file. The approved mode still applies at publication.
+        if info.mode() & 0o400 == 0 {
+            info = finalize_mode(&temp.file, path, Fingerprint::new(&info), 0o600)?;
+        }
         let staged = Fingerprint::new(&info);
         let metadata = inspect_metadata(&temp.file, &info);
         if !supported(&metadata)
             || op.before.as_ref().is_some_and(|s| {
-                s.metadata != metadata
-                    || s.state.mode != info.mode()
-                    || s.state.uid != info.uid()
-                    || s.state.gid != info.gid()
+                s.metadata != metadata || s.state.uid != info.uid() || s.state.gid != info.gid()
             })
         {
             return Err(unsupported(path));
         }
         self.before("before_publish")?;
         self.revalidate(i, false)?;
-        let checked = Runtime::read(parent, name).map_err(|_| stale(path))?;
+        let mut checked = Runtime::read(parent, name).map_err(|_| stale(path))?;
         if Fingerprint::new(&checked.info) != staged
             || checked.bytes != content.as_bytes()
             || inspect_metadata(&checked.file, &checked.info) != metadata
+            || !temp.owns_name()
+        {
+            return Err(stale(path));
+        }
+        checked.info = finalize_mode(&temp.file, path, staged, op.mode.unwrap())?;
+        let staged = Fingerprint::new(&checked.info);
+        // macOS needs read access even for flistxattr on an open descriptor.
+        // For an unreadable add the last attribute check must precede chmod.
+        let can_reinspect = op.before.is_some() || staged.mode & 0o400 != 0;
+        if (can_reinspect && inspect_metadata(&checked.file, &checked.info) != metadata)
             || !temp.owns_name()
         {
             return Err(stale(path));
@@ -736,6 +791,7 @@ impl Batch<'_> {
                 "replaced"
             },
         );
+        change["mode"] = json!(staged.mode & 0o777);
         change["after_sha256"] = json!(op.after_sha256);
         change["after_bytes"] = json!(op.after_bytes);
         Ok((checked.file, staged))

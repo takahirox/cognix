@@ -61,7 +61,9 @@ fn creation_preview_content_and_evidence() {
     let info = fs::metadata(t.path().join("src/module.rs")).unwrap();
     assert!(info.is_file());
     assert_eq!(info.nlink(), 1);
-    assert_eq!(info.mode() & 0o777, 0o600);
+    let ordinary = t.path().join("user-edit").metadata().unwrap().mode() & 0o777;
+    assert_eq!(info.mode() & 0o777, ordinary);
+    assert_eq!(result["changes"][0]["mode"], ordinary);
     assert!(r.modified.contains("src/module.rs"));
     assert_eq!(r.events.last().unwrap()["tool"], "apply_patch");
     assert_eq!(
