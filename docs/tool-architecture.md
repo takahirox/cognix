@@ -228,11 +228,12 @@ Preserve ordinary permission bits on updates, replacements and moves. Use
 `0666 & !umask` for adds. Keep staging private during preparation and verify
 the approved final permissions before publication. Apply the metadata gate
 before creating even a missing parent. Approval cannot override unsupported
-metadata handling. Record each new parent as a committed substep. If file
-publication fails, empty directories may remain and must be reported.
-Leave published files and directories in place. Cleanup removes only
-identity-checked owned staging artifacts. Undo is a new reviewed patch
-against current hashes, never Git reset.
+metadata handling. Record each new parent as a committed substep.
+If file publication fails after a parent has been created, empty
+directories may remain and must be reported. Do not automatically remove them
+or reverse successful files; cleanup removes only identity-checked owned staging
+artifacts. Undo uses a new patch against current hashes under the session
+policy. Never use Git reset.
 
 After any visible mutation, update in-memory evidence ownership before the next
 fallible/cancellation point. Cancellation stops new substeps, cleans owned
