@@ -84,7 +84,6 @@ impl std::str::FromStr for LocalDevPolicy {
         let rule: Rule = serde_json::from_str(text)
             .map_err(|e| format!("Invalid local development policy: {e}"))?;
         let argv = schema::argv(&rule.argv)?;
-        super::resolve_executable(&argv[0])?;
         if Fetch::from_argv(&argv)?.is_some() {
             return Err("A brokered GET cannot use direct TCP".into());
         }
@@ -109,6 +108,10 @@ impl LocalDevPolicy {
 
     pub(super) fn port(&self) -> Option<u16> {
         self.fixed.as_ref().map(|f| f.port.get())
+    }
+
+    pub(crate) fn program(&self) -> Option<&str> {
+        self.fixed.as_ref().map(|rule| rule.argv[0].as_str())
     }
 
     pub(crate) fn matches(&self, argv: &[String]) -> bool {

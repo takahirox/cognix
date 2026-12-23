@@ -53,81 +53,71 @@ fn boundary(phase: &str) {
     });
 }
 
-// Executable resolution and Seatbelt reads are independent policies, even
-// where the same installation supplies both programs and libraries.
-const TRUSTED_EXECUTABLE_DIRS: &[&str] = &[
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/System",
-    "/Library/Apple",
-    "/Library/Frameworks",
-    COMMAND_LINE_TOOLS,
-    "/Applications/Xcode.app/Contents/Developer",
-    "/opt/homebrew/Cellar",
-    "/opt/homebrew/opt",
-    "/opt/homebrew/lib",
-    "/opt/homebrew/bin",
-];
-const COMMAND_PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin";
 const COMMAND_LINE_TOOLS: &str = "/Library/Developer/CommandLineTools";
 
 pub fn parse_command(text: &str) -> Result<Vec<String>, String> {
+    parse_command_at(Path::new("."), text).map(|(argv, _)| argv)
+}
+
+pub(crate) fn parse_command_at(
+    root: &Path,
+    text: &str,
+) -> Result<(Vec<String>, Executable), String> {
     let v: Value =
         serde_json::from_str(text).map_err(|e| format!("--allow-command needs JSON argv: {e}"))?;
     let argv = schema::argv(&v)?;
-    resolve_executable(&argv[0]).map_err(|e| format!("--allow-command: {e}"))?;
-    Ok(argv)
+    let fetch = Fetch::from_argv(&argv)?;
+    let executable = resolve_command(root, &argv[0], fetch.as_ref())
+        .map_err(|e| format!("--allow-command: {e}"))?;
+    Ok((argv, executable))
 }
 
-fn resolve_executable(program: &str) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
-    let path = Path::new(program);
-    let candidates = if path.is_absolute() {
-        vec![path.to_owned()]
-    } else if program.is_empty() || program.contains('/') || matches!(program, "." | "..") {
-        return Err(PrepareError::Refused(
-            "Use a bare command name or an absolute executable path".into(),
-        ));
-    } else {
-        COMMAND_PATH
-            .split(':')
-            .map(|dir| Path::new(dir).join(path))
-            .collect()
-    };
-    let mut untrusted = false;
-    for invocation in candidates {
-        let Ok(canonical) = invocation.canonicalize() else {
-            continue;
-        };
-        let Ok(metadata) = canonical.symlink_metadata() else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            continue;
-        }
-        if trusted_executable_path(&canonical) {
-            return Ok((invocation, canonical, metadata));
-        }
-        untrusted = true;
-    }
-    if untrusted {
-        return Err(PrepareError::Refused(
-            "Executable must resolve to a file in a documented system runtime directory".into(),
-        ));
-    }
-    let missing = if path.is_absolute() {
-        "Command not found or not executable at the given absolute path"
-    } else {
-        "Command not found in /usr/bin, /bin or /opt/homebrew/bin. Use an installed command or an eligible absolute path"
-    };
-    Err(missing.into())
+// Keep the invocation spelling for virtual environments and multi-call tools.
+// The canonical target and file identity bind policy, review and launch.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Executable {
+    invocation: PathBuf,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
-fn trusted_executable_path(canonical: &Path) -> bool {
-    TRUSTED_EXECUTABLE_DIRS
-        .iter()
-        .filter_map(|dir| fs::canonicalize(dir).ok())
-        .any(|dir| canonical.starts_with(dir))
+// Only brokered requests use the fixed system client, even if PATH shadows curl.
+fn resolve_command(
+    root: &Path,
+    program: &str,
+    fetch: Option<&Fetch>,
+) -> Result<Executable, String> {
+    resolve_executable(root, if fetch.is_some() { CURL } else { program })
+}
+
+pub(crate) fn resolve_executable(root: &Path, program: &str) -> Result<Executable, String> {
+    let candidate = |invocation: PathBuf| {
+        let path = invocation.canonicalize().ok()?;
+        let metadata = path.symlink_metadata().ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then(|| Executable {
+            invocation,
+            path,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    };
+    if program.contains('/') {
+        return candidate(root.join(program)).ok_or_else(|| {
+            format!("Command not found or not executable at {program:?}. Check the path and execute permission.")
+        });
+    }
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path).find_map(|dir| candidate(root.join(dir).join(program)))
+        })
+        .ok_or_else(|| {
+            format!("Command not found on PATH: {program:?}. Install it or supply a project-relative or absolute executable path.")
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,7 +153,7 @@ struct ShellOptions {
 
 // A single literal shell command can share a replay key with direct argv.
 // Leave compound scripts, substitutions and positional arguments opaque.
-fn simple_shell_key(args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
+fn simple_shell_key(root: &Path, args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
     let [script] = &args[shell.command?..] else {
         return None;
     };
@@ -174,8 +164,8 @@ fn simple_shell_key(args: &[String], shell: &ShellOptions) -> Option<Vec<String>
     }
     let words = shlex::split(script)?;
     let (program, rest) = words.split_first()?;
-    let (_, path, _) = resolve_executable(program).ok()?;
-    Some(command_key(&path, rest))
+    let executable = resolve_executable(root, program).ok()?;
+    Some(command_key(&executable.path, rest))
 }
 
 fn command_key(executable: &Path, args: &[String]) -> Vec<String> {
@@ -319,9 +309,7 @@ pub(crate) struct SandboxEnvironment {
 
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
-    invocation: PathBuf,
-    executable: PathBuf,
-    metadata: fs::Metadata,
+    pub(crate) executable: Executable,
     root: PathBuf,
     policy: ExecutionPolicy,
     pub(crate) sandbox: Arc<OnceLock<SandboxEnvironment>>,
@@ -350,8 +338,7 @@ impl PreparedCommand {
             }
             ExecutionPolicy::FullAccess => None,
         };
-        let (invocation, executable, metadata) =
-            Self::resolve(root, policy, program, fetch.is_some())?;
+        let executable = resolve_command(root, program, fetch.as_ref())?;
         // Apple's tool shims can use the standalone toolchain without consulting
         // full Xcode's GUI services and preferences, which Seatbelt bars.
         let developer_dir = (policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite)
@@ -360,14 +347,12 @@ impl PreparedCommand {
                 .join("usr/bin/clang")
                 .is_file())
         .then_some(COMMAND_LINE_TOOLS);
-        for path in [root, &invocation, &executable] {
+        for path in [root, &executable.invocation, &executable.path] {
             path.to_str().ok_or("Command paths must be UTF-8")?;
         }
         Ok(Self {
             argv,
-            invocation,
             executable,
-            metadata,
             root: root.to_owned(),
             policy,
             sandbox: Arc::default(),
@@ -463,33 +448,6 @@ impl PreparedCommand {
         Ok(())
     }
 
-    fn resolve(
-        root: &Path,
-        policy: ExecutionPolicy,
-        program: &str,
-        fetch: bool,
-    ) -> Result<(PathBuf, PathBuf, fs::Metadata), PrepareError> {
-        if let ExecutionPolicy::Sandbox(_) = policy {
-            return resolve_executable(if fetch { CURL } else { program });
-        }
-        let path = Path::new(program);
-        let mut paths = Vec::new();
-        if path.is_absolute() || program.contains('/') {
-            paths.push(root.join(path));
-        } else if let Some(path) = std::env::var_os("PATH") {
-            paths.extend(std::env::split_paths(&path).map(|p| root.join(p).join(program)));
-        }
-        paths
-            .into_iter()
-            .find_map(|invocation| {
-                let executable = invocation.canonicalize().ok()?;
-                let metadata = executable.metadata().ok()?;
-                (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-                    .then_some((invocation, executable, metadata))
-            })
-            .ok_or_else(|| "Executable not found on PATH or at the given path".into())
-    }
-
     pub(crate) fn plan(&self) -> ActionPlan {
         let working_directory = if self.fetch.is_some() {
             "private scratch".to_owned()
@@ -500,11 +458,19 @@ impl PreparedCommand {
             "argv = {}\nWorking directory = {working_directory}\n",
             json!(self.argv)
         );
-        if self.invocation != self.executable && self.invocation.to_str() != Some(&self.argv[0]) {
-            preview.push_str(&format!("Invocation path = {:?}\n", self.invocation));
+        if self.executable.invocation != self.executable.path
+            && self.executable.invocation.to_str() != Some(&self.argv[0])
+        {
+            preview.push_str(&format!(
+                "Invocation path = {:?}\n",
+                self.executable.invocation
+            ));
         }
-        if self.executable.to_str() != Some(&self.argv[0]) {
-            preview.push_str(&format!("Resolved executable = {:?}\n", self.executable));
+        if self.executable.path.to_str() != Some(&self.argv[0]) {
+            preview.push_str(&format!(
+                "Resolved executable = {:?}\n",
+                self.executable.path
+            ));
         }
         let restrictions = match self.policy {
             _ if self.fetch.as_ref().is_some_and(Fetch::is_exa_search) => {
@@ -556,19 +522,19 @@ impl PreparedCommand {
             kind: "command",
             path: None,
             preview,
-            evidence: json!({"executable":self.executable,"invocation":self.invocation,
+            evidence: json!({"executable":self.executable.path,"invocation":self.executable.invocation,
                 "project_root":self.root, "working_directory":if self.fetch.is_some() { json!("private scratch") } else { json!(self.root) },
                 "restrictions":restrictions,"denied_writes":self.denied_writes,"requested_network":permissions,"http_get_broker":self.broker,
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
-                "executable_identity":[self.metadata.dev(),self.metadata.ino(),self.metadata.ctime() as u64,self.metadata.ctime_nsec() as u64]}),
+                "executable_identity":[self.executable.dev,self.executable.ino,self.executable.ctime,self.executable.ctime_nsec]}),
         }
     }
 
     // Capture the path passed to Command and the file it resolved to. A
     // multi-call executable can behave differently under another name.
     pub(crate) fn invocation_identity(&self) -> Value {
-        let path: PathBuf = self.invocation.components().collect();
-        json!([path, self.metadata.dev(), self.metadata.ino()])
+        let path: PathBuf = self.executable.invocation.components().collect();
+        json!([path, self.executable.dev, self.executable.ino])
     }
 
     // The normalized key can trigger review or block a replay. It never
@@ -577,23 +543,24 @@ impl PreparedCommand {
         &self,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
-        let identify = |program: usize, executable: &Path, metadata: &fs::Metadata| {
+        let identify = |program: usize, resolved: &Executable| {
+            let executable = &resolved.path;
             let args = &self.argv[program + 1..];
             let shell = FileOperand::shell_options(executable, args);
             let simple = shell
                 .as_ref()
-                .and_then(|options| simple_shell_key(args, options))
+                .and_then(|options| simple_shell_key(&self.root, args, options))
                 .unwrap_or_else(|| command_key(executable, args));
             ReplayIdentity {
                 program,
-                file: (metadata.dev(), metadata.ino()),
+                file: (resolved.dev, resolved.ino),
                 shell,
                 simple,
                 operand: FileOperand::parse(executable, args, &resolve),
             }
         };
-        let mut identity = identify(0, &self.executable, &self.metadata);
-        let mut is_env = self.executable == Path::new("/usr/bin/env");
+        let mut identity = identify(0, &self.executable);
+        let mut is_env = self.executable.path == Path::new("/usr/bin/env");
         while is_env {
             let mut next = identity.program + 1;
             if self.argv.get(next).is_some_and(|arg| arg == "--") {
@@ -606,12 +573,11 @@ impl PreparedCommand {
             if program.starts_with('-') || program.contains('=') {
                 break;
             }
-            let Ok((_, path, metadata)) = Self::resolve(&self.root, self.policy, program, false)
-            else {
+            let Ok(resolved) = resolve_executable(&self.root, program) else {
                 break;
             };
-            identity = identify(next, &path, &metadata);
-            is_env = path == Path::new("/usr/bin/env");
+            identity = identify(next, &resolved);
+            is_env = resolved.path == Path::new("/usr/bin/env");
         }
         identity
     }
@@ -696,8 +662,11 @@ impl PreparedCommand {
             .shell
             .as_ref()
             .and_then(|shell| self.argv.get(identity.program + 1 + shell.command?));
-        self.review_required = sensitive_command(identity.simple.iter().map(String::as_str))
-            || script.is_some_and(|s| sensitive_command(s.split_ascii_whitespace()));
+        // A PATH shim can have a different name from the command it implements.
+        self.review_required =
+            sensitive_command(self.argv[identity.program..].iter().map(String::as_str))
+                || sensitive_command(identity.simple.iter().map(String::as_str))
+                || script.is_some_and(|s| sensitive_command(s.split_ascii_whitespace()));
     }
 
     fn low_risk(&self) -> bool {
@@ -706,23 +675,16 @@ impl PreparedCommand {
         !self.broker
             && self.loopback.is_none()
             && self.local_dev.is_none()
-            && (matches!((self.executable.to_str(), self.argv.as_slice()),
+            && (matches!((self.executable.path.to_str(), self.argv.as_slice()),
             (Some("/bin/ls"), [name]) if name == "ls" || name == "/bin/ls")
-                || matches!((self.executable.to_str(), self.argv.as_slice()),
+                || matches!((self.executable.path.to_str(), self.argv.as_slice()),
             (Some("/bin/pwd"), [name]) if name == "pwd" || name == "/bin/pwd"))
     }
 
     fn check_executable(&self) -> Result<(), String> {
         let changed = "Command executable changed after preview; command not run";
-        let (invocation, resolved, current) =
-            Self::resolve(&self.root, self.policy, &self.argv[0], self.fetch.is_some())
-                .map_err(|_| changed)?;
-        if invocation != self.invocation
-            || resolved != self.executable
-            || current.dev() != self.metadata.dev()
-            || current.ino() != self.metadata.ino()
-            || current.ctime() != self.metadata.ctime()
-            || current.ctime_nsec() != self.metadata.ctime_nsec()
+        if resolve_command(&self.root, &self.argv[0], self.fetch.as_ref()).map_err(|_| changed)?
+            != self.executable
         {
             return Err(changed.into());
         }
@@ -1237,7 +1199,6 @@ fn private_scratch(root: &Path) -> Result<(tempfile::TempDir, PathBuf), String> 
 fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), String> {
     let scratch_str = scratch.to_str().ok_or("Non-UTF8 scratch")?;
     command.env_clear().envs([
-        ("PATH", COMMAND_PATH),
         ("HOME", scratch_str),
         ("TMPDIR", scratch_str),
         ("TMP", scratch_str),
@@ -1251,6 +1212,9 @@ fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), Stri
         // Each fresh HOME would otherwise prompt npm to check for updates.
         ("npm_config_update_notifier", "false"),
     ]);
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     Ok(())
 }
 
@@ -1261,7 +1225,7 @@ pub(crate) fn start_download(
 ) -> Result<(Child, tempfile::TempDir), String> {
     let fetch = prepared.fetch.as_ref().ok_or("Missing approved download")?;
     let (temp, scratch) = private_scratch(&prepared.root)?;
-    let mut command = Command::new(&prepared.invocation);
+    let mut command = Command::new(&prepared.executable.invocation);
     sandbox_environment(&mut command, &scratch)?;
     command
         .current_dir(scratch)
@@ -1307,7 +1271,7 @@ fn capture(
     let direct: Option<String> = None;
     let mut temporary = None;
     let mut sandbox = None;
-    let mut command = Command::new(&prepared.invocation);
+    let mut command = Command::new(&prepared.executable.invocation);
     command.current_dir(root).stdin(Stdio::null());
     if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
         let (temp, scratch) = private_scratch(root)?;
@@ -1337,6 +1301,7 @@ fn capture(
             validation?;
             let mut argv = prepared.argv.clone();
             argv[0] = prepared
+                .executable
                 .invocation
                 .to_str()
                 .ok_or("Non-UTF8 command path")?

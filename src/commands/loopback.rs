@@ -63,7 +63,6 @@ impl std::str::FromStr for LoopbackPolicy {
             _ => return Err("Loopback operation must be listen, connect or both".into()),
         };
         let argv = schema::argv(&rule.argv)?;
-        super::resolve_executable(&argv[0])?;
         if Fetch::from_argv(&argv)?.is_some() {
             return Err("A brokered GET cannot use a loopback grant".into());
         }
@@ -77,6 +76,10 @@ impl std::str::FromStr for LoopbackPolicy {
 }
 
 impl LoopbackPolicy {
+    pub(crate) fn program(&self) -> &str {
+        &self.argv[0]
+    }
+
     pub(crate) fn matches(&self, argv: &[String]) -> bool {
         self.argv == argv
     }

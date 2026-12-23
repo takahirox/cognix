@@ -414,6 +414,75 @@ fn command_task_server(argv: Value, http_get: bool) -> Server {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn sandbox_uses_project_tools_and_user_path_for_commands_and_children() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let home = std::env::var_os("HOME").unwrap();
+    let bin = tempfile::Builder::new()
+        .prefix(".cognix-test-")
+        .tempdir_in(home)
+        .unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.path().display());
+    let local = "./node_modules/.bin/check";
+    fs::create_dir_all(project.path().join("node_modules/.bin")).unwrap();
+    for (file, script) in [
+        (bin.path().join("ls"), "printf 'user tool %s\\n' \"$PATH\""),
+        (project.path().join(local), "ls && printf 'project tool\\n'"),
+    ] {
+        fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Set PATH only in the CLI subprocess. Its cwd differs from --root.
+    for (mode, program) in [
+        ("workspace-write", local),
+        ("workspace-write", "ls"),
+        ("read-only", "ls"),
+    ] {
+        let argv = json!([program]);
+        let server = command_task_server(argv.clone(), false);
+        let out = run(
+            command(project.path(), &server.url)
+                .env("PATH", &path)
+                .args([
+                    "--sandbox-mode",
+                    mode,
+                    "--allow-command",
+                    &argv.to_string(),
+                    "--task",
+                    "verify",
+                ]),
+            "y\n",
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{mode} {program}: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("Approve this action?"), "{stdout}");
+        let requests = server.requests.lock().unwrap();
+        let messages = requests.last().unwrap()["body"]["messages"]
+            .as_array()
+            .unwrap();
+        let result: Value =
+            serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
+        let suffix = if program == local {
+            "project tool\n"
+        } else {
+            ""
+        };
+        assert_eq!(
+            result["output"],
+            format!("user tool {path}\n{suffix}"),
+            "{result}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn default_workspace_profile_builds_and_tests_a_ruby_gem() {
     let project = tempfile::tempdir().unwrap();
     for (path, content) in [
