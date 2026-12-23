@@ -987,7 +987,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
     assert_eq!(result["status"], "limit_reached", "{result}");
     assert_eq!(result["network_requests"][0]["status"], "limit_reached");
     assert!(!was_refused(&result));
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(fixture.requests.lock().unwrap().is_empty());
 
     rt.begin_task(false);
@@ -1043,7 +1043,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
     let message = event["error"].as_str().unwrap();
     assert!(message.contains("Automatic approval review failed") && message.contains("HTTP 429"));
     assert!(rt.outbound.lookups.lock().unwrap().is_empty());
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4); // Parent and three attempts.
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3); // Three destination attempts.
 
     limited.store(false, Ordering::SeqCst);
     rt.begin_task(false);
@@ -1052,7 +1052,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
         .await;
     assert_eq!(recovered["output"], "200", "{recovered}");
     assert_eq!(recovered["network_requests"][0]["status"], "approved");
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 6);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 
     let denied = rt
@@ -1072,8 +1072,65 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
         .await;
     assert!(was_refused(&blocked), "{blocked}");
     assert_eq!(blocked["output"], "403");
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 9); // Only the parent was reviewed again.
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 5); // No repeat review after denial.
     assert_eq!(rt.outbound.lookups.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn session_local_dev_skips_routine_and_server_reviews_but_reviews_rm() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index.html");
+    std::fs::write(&file, "Orbit").unwrap();
+    let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("deny")));
+    rt.local_dev = Some("session".parse().unwrap());
+    rt.begin_task(false);
+
+    let listing = rt
+        .execute_with_history("run_command", json!({"argv":["ls","-la"]}), &[])
+        .await;
+    assert_eq!(listing["status"], "passed", "{listing}");
+    assert_eq!(listing["local_dev"]["rule"]["mode"], "test");
+    assert!(listing.get("automatic_review").is_none());
+
+    let server = rt
+        .execute_with_history(
+            "run_command",
+            json!({
+                "argv":["/opt/homebrew/bin/python3","-m","http.server","0","--bind","127.0.0.1"],
+                "local_http":{"path":"/","expect":"Orbit"}
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(server["status"], "passed", "{server}");
+    assert_eq!(server["http_status"], 200);
+    assert_eq!(server["server_stopped"], true);
+    assert!(server.get("automatic_review").is_none());
+    assert!(reviewer.requests.lock().unwrap().is_empty());
+
+    let removal = rt
+        .execute_with_history("run_command", json!({"argv":["rm","index.html"]}), &[])
+        .await;
+    assert_eq!(removal["automatic_review"]["decision"], "deny", "{removal}");
+    assert_eq!(removal["executed"], false);
+    assert!(file.exists());
+    let requests = reviewer.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let review: Value = serde_json::from_str(
+        requests[0]["body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let action = &review["prepared_action"];
+    assert_eq!(
+        action["validated_arguments"]["argv"],
+        json!(["rm", "index.html"])
+    );
+    assert_eq!(
+        action["effective_policy"]["additional_network_permission"],
+        listing["local_dev"]
+    );
 }
 
 #[tokio::test]
@@ -1105,14 +1162,16 @@ http.createServer(async (_, res) => {
     https.get(url, reply => {
         assert.equal(reply.socket.authorized, true);
         assert.equal(reply.statusCode, 200);
+        // Finish the tunnel before the local response triggers job cleanup.
+        reply.socket.once('close', () => res.end('Orbit'));
         reply.resume();
-        res.end('Orbit');
     });
 }).listen(0, '127.0.0.1');
 "#;
     std::fs::write(root.join("app.mjs"), app).unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
     rt.local_dev = Some("session".parse().unwrap());
+    rt.begin_task(false);
     rt.timeout = Duration::from_secs(8);
     for host in ["registry.test:443", "wrong.test:443"] {
         route(&mut rt, host, &addr);
@@ -1142,15 +1201,9 @@ http.createServer(async (_, res) => {
         assert_eq!(event["scope"]["duration"], "this command and children only");
     }
     let requests = reviewer.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    let command: Value = serde_json::from_str(
-        requests[0]["body"]["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let scope = &command["prepared_action"]["effective_policy"]["additional_network_permission"];
-    assert_eq!(scope, &result["local_dev"]);
+    assert!(result.get("automatic_review").is_none());
+    assert_eq!(requests.len(), 2);
+    let scope = &result["local_dev"];
     assert!(
         scope["client"]
             .as_str()
@@ -1158,7 +1211,7 @@ http.createServer(async (_, res) => {
             .contains("existing local services")
     );
     let review: Value = serde_json::from_str(
-        requests[1]["body"]["messages"][1]["content"]
+        requests[0]["body"]["messages"][1]["content"]
             .as_str()
             .unwrap(),
     )

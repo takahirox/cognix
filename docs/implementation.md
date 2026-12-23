@@ -357,9 +357,11 @@ and their children can change or delete project files. The exact argv
 restriction applies to the submitted command. Seatbelt enforces the same
 filesystem, process and network restrictions on its descendants.
 
-Patches, search, single GETs, access to the private broker, new proxy
-destinations and local TCP grants still require approval. Each broker GET
-has its own decision.
+In auto mode a [session local TCP grant](#direct-local-tcp) adds no
+command review, including when the command requests `local_http`.
+Fixed local TCP rules, loopback relays, search, single GETs, access to the
+private broker and new proxy destinations still require approval. Each
+broker GET has its own decision.
 Auto mode also reviews a narrow set of sensitive commands such as `rm`,
 `chmod` and `git reset`. These checks can recognize simple invocations.
 They cannot predict what scripts or build systems will do. Hard restrictions,
@@ -429,7 +431,9 @@ services cannot use this interface.
 
 The [local development policy](../src/commands/local_dev.rs) accepts a
 [session grant](../README.md#run-an-unchanged-local-server-or-http-test-on-macos)
-or a legacy fixed command rule. Before each review Cognix excludes port
+or a legacy fixed command rule. The bare `--allow-local-dev` flag and
+`allow_local_dev = true` in the user configuration grant the same session
+access. During command preparation Cognix excludes port
 11434, the configured Ollama port and the effective ports of denied
 origins, including implicit 80 and 443. Session access also excludes the
 ports of refused GETs. Raw TCP cannot distinguish hostnames, schemes or

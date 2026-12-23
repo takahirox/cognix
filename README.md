@@ -93,6 +93,7 @@ model_timeout = 120
 command_timeout = 30
 approval_mode = "manual"
 sandbox_mode = "workspace-write"
+allow_local_dev = false
 output_limit = 16384
 
 [download]
@@ -329,8 +330,9 @@ run in the selected sandbox without a separate model review. This includes
 shells, interpreters, package managers and build and test scripts. **These
 can change or delete live project files in workspace-write mode.** Use manual
 approval to inspect each proposed script, or read-only mode to prevent command
-writes to the project. Auto mode still reviews new network destinations
-and selected sensitive commands such as `rm`.
+writes to the project. [Session local development](#run-an-unchanged-local-server-or-http-test-on-macos)
+adds no per-command review in auto mode. Cognix still reviews new public
+destinations, brokered GETs and selected sensitive commands such as `rm`.
 
 With `auto` and `workspace-write`, Cognix applies valid project patches without
 calling the reviewer or prompting you. It still validates the entire patch,
@@ -527,12 +529,19 @@ before cleanup still counts as a failure.
 
 ### Run an unchanged local server or HTTP test on macOS
 
-Use `--allow-local-dev` in `workspace-write` for a trusted project.
-**Reviewed commands and their children can exchange raw TCP data with
+Use `--allow-local-dev` for a trusted project. To enable it for every
+session, set `allow_local_dev = true` above `[download]` in
+`~/.cognix/config.toml`. The default is `false`. Both forms require
+`workspace-write` with manual or auto approval and conflict with
+`--allow-loopback`. An explicit `--allow-local-dev` flag takes precedence
+over the saved setting, including when you pass a narrower JSON rule.
+
+**Workspace commands and their children can exchange raw TCP data with
 existing local services on this Mac.** Other programs on the Mac can reach
-the listeners. This permission is off by default. It lasts for the session
-and leaves command approval, any `--allow-command` restrictions and public
-destination approvals in place.
+the listeners. In auto mode ordinary commands, including server checks,
+run without a separate review for this session permission. Manual mode
+still prompts for each command with local TCP access. Fixed JSON grants,
+`--allow-command` restrictions and public destination approvals are unchanged.
 
 For example, run a test suite and then check a foreground server in the
 same session. Neither command nor port needs to be declared in advance.
