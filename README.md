@@ -322,7 +322,7 @@ Authentication errors and invalid requests skip retries. If review fails,
 including for an invalid verdict or oversized evidence, Cognix blocks the
 pending operation and reports **Automatic approval review failed** with the
 reason. You can request review again once the problem clears. A failed review
-leaves no refusal on record and does not trigger `Stop on denial.`
+leaves no refusal on record.
 
 Manual mode exempts only fixed no-argument system `ls` and `pwd` without
 extra permissions. In auto mode, [ordinary commands](docs/implementation.md#routine-commands-in-auto-mode)
@@ -354,10 +354,9 @@ After a refusal, Cognix instructs the model to avoid workarounds, continue
 independent work and ask for guidance if unsure. The runtime enforces
 permission limits and checks for repeats of refused actions. It cannot determine
 whether arbitrary programs have the same effect. Three consecutive blocked
-batches without progress end an auto task. Include the sentence
-`Stop on denial.` in your request to stop at the first refusal. Ctrl-C
-cancels the session. A later success does not clear a failure or refusal
-from the report or the `--task` exit code.
+batches without progress end an auto task. Ctrl-C cancels the session.
+A later success does not clear a failure or refusal from the report or
+the `--task` exit code.
 
 **Both `workspace-write` and `read-only` commands can read files outside the
 project**, including files in your home directory that macOS lets them read.
@@ -594,9 +593,8 @@ The command deadline covers startup, approvals and verification.
 The [outbound proxy](#install-dependencies-and-fetch-public-resources-on-macos),
 `network_scope` and optional `tcp_relay` still apply to public destinations.
 Check `network_requests` separately. A server can handle a refusal and
-still return the expected page. Include “Stop on denial.” in the task to
-stop the job on refusal. Fixed GETs and commands with `http_get` use their
-own broker without direct local access.
+still return the expected page. Fixed GETs and commands with `http_get`
+use their own broker without direct local access.
 
 Raw TCP cannot filter HTTP requests. Ports used by `deny_network` origins,
 previously refused GETs, the configured Ollama service and port 11434 are

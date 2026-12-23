@@ -1484,7 +1484,7 @@ mod execution {
         let path = t.path().join("file");
         fs::write(&path, "").unwrap();
         let mut r = runtime(t.path());
-        r.begin_task(false);
+        r.begin_task();
         let args = |text| json!({"version":2,"changes":[replace("file",&hash(b""),text)]});
         assert_eq!(
             r.execute("apply_patch", args("new"))["reason"],
@@ -1568,7 +1568,7 @@ mod execution {
             let root = t.path();
             write(root, "source", "original");
             let mut r = session(root);
-            r.begin_task(false);
+            r.begin_task();
             let digest = observe(&mut r, "source");
             let before = snapshot(root);
             let moved = json!({"version":2,"changes":[
@@ -1624,7 +1624,7 @@ mod execution {
         let root = t.path();
         write(root, "file", "x a c");
         let mut r = session(root);
-        r.begin_task(false);
+        r.begin_task();
         let addition = add("dir/item", "text");
         let batch = |op| json!({"version":2,"changes":[op, addition]});
         let original = read(&mut r, "file");
@@ -1654,7 +1654,7 @@ mod execution {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let mut r = session(root);
-        r.begin_task(false);
+        r.begin_task();
         let mut previews = [true, false].into_iter();
         r.approve = Box::new(move |_, preview| {
             assert_eq!(preview.contains("mkdir "), previews.next().unwrap());
@@ -1774,7 +1774,7 @@ mod execution {
             let root = t.path();
             write(root, "source", "original");
             let mut r = session(root);
-            r.begin_task(false);
+            r.begin_task();
             let digest = observe(&mut r, "source");
             r.fail_patch_step = step;
             let result = r.execute(
@@ -1872,7 +1872,7 @@ mod execution {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let mut r = session(root);
-        r.begin_task(false);
+        r.begin_task();
         write(root, "file", "one two");
         let digest = observe(&mut r, "file");
         let change = |edits| update("file", digest.as_str().unwrap(), edits);
@@ -2059,7 +2059,7 @@ mod execution {
             let root = t.path().to_owned();
             write(&root, "a", "original");
             let mut r = session(&root);
-            r.begin_task(false);
+            r.begin_task();
             let digest = observe(&mut r, "a");
             let args = json!({"version":2,"changes":[{"op":"move","path":"a","to":"new/dir/b","sha256":digest},add("later","later")]});
             let cancel = r.cancel.clone();
