@@ -60,7 +60,9 @@ Every session advertises the following tools, subject to search availability.
 
 | Tool | Required arguments | Behavior |
 | --- | --- | --- |
-| `run_command` | `argv` | Inspect, search, or verify from the project root with literal arguments, approval, and bounded sandboxed output. |
+| `run_command` | `argv` | Run literal arguments under the session policy. Optional `yield_time_ms` controls the initial wait. A running result includes a `process_id`. |
+| `wait_command` | `process_id` | Return new output and, on completion, the normal command result and exit code. Accepts optional `yield_time_ms`. |
+| `stop_command` | `process_id` | Stop the command through process-group cleanup and return remaining output and exit evidence. |
 | `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
 | `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
@@ -326,10 +328,14 @@ Cognix neither decrypts traffic nor records paths, headers or bodies in
 proxy diagnostics. Command previews, submitted arguments and captured
 output remain visible. Each listener allows 128 concurrent connections.
 The proxy bounds connection setup to 15 seconds after approval and reports
-up to 32 distinct network events per command, retaining refusal evidence.
+up to 32 distinct network events per response, retaining refusal evidence.
 When the report omits events, the command result and terminal flag the
 truncation and list all session TCP grants approved or reused by that command.
-The ordinary command deadline, output ceiling and cancellation apply.
+The command keeps its proxy and command-scoped grants between waits.
+Known grants remain usable while new destinations queue for the next wait.
+The runtime checks session decisions before prompting and applies the same
+review policy and original parent command. A destination approval can
+extend the requested wait and is subject to `--command-timeout`.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
@@ -419,11 +425,11 @@ can reach another service.
 One worker handles up to 64 concurrent forwarding streams across both
 directions. A probe before the server is listening or a peer disconnect
 closes only that connection. Invalid socket paths, outbound TCP connection
-failures and other relay errors still stop the command. Normal command time
-and output ceilings apply. On exit, cancellation, failure or a limit,
+failures and other relay errors still stop the command. The relay remains active
+between waits. On exit, cancellation, failure or stop,
 Cognix stops the worker, closes pending streams and the listener, and uses
 process-group cleanup for project processes. The private paths
-are removed on return. A failed setup never selects another port or full
+are removed during cleanup. A failed setup never selects another port or full
 access. Applications that require direct TCP binds, UDP, IPv6 or persistent
 services cannot use this interface.
 
@@ -523,8 +529,10 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Provider JSON response | 1 MiB; larger response rejected. |
 | File size / patch result / new-file content | 64 KiB of UTF-8 bytes; oversized files rejected, not silently shortened. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
-| Command time | 30 seconds; `--command-timeout` (maximum 86,400 seconds). |
-| Combined stdout/stderr | 16,384 bytes; `--output-limit`; excess kills execution and records `limit_reached`. |
+| Command wait | 10,000 ms by default. Clamp `yield_time_ms` to 250–30,000 ms at launch and 5,000–30,000 ms on subsequent waits. |
+| Managed commands | Up to 64 per runtime, including completed commands awaiting collection. |
+| Foreground time | `--command-timeout` defaults to 30 seconds (maximum 86,400). Applies to launch checks, individual proxy approvals, server verification, GETs, private GET broker workflows, downloads and searches. |
+| Combined stdout/stderr | `--output-limit` defaults to 16,384 bytes per response. Ordinary commands continue with head and tail output, `truncated` and `omitted_bytes`. Foreground operations retain their existing limits. |
 
 Each interactive task and each `--task` starts with a fresh budget. Each working
 model request counts once, including retries and the final response. Tool calls
@@ -702,9 +710,19 @@ Approval and the execution ledger retain the submitted arguments.
 Ctrl-C cancels prompts/model waits, kills running command execution and prevents
 subsequent actions. HTTP cancellation closes the socket; the Ollama server may
 finish internal inference after disconnect, but Cognix accepts no further work.
-Command time/output limits terminate execution, including a command that
-closes its output pipes then keeps running. Captured output
-is returned to the model as data.
+The [process manager](../src/process.rs) tracks ordinary commands by
+session-local IDs, independent of OS PIDs. The same worker keeps the sandbox,
+scratch directory, local development permission and network resources across
+waits, even when a command closes both output pipes. Each response advances
+a byte cursor over the combined stream. The worker retains the complete raw
+output in an anonymous temporary file until final collection or cleanup.
+Temporary disk use grows with output. A wait can collect a completed process
+once. Unknown and collected IDs fail without launching or signaling anything.
+
+A `running` result is intermediate and does not count as a failed check.
+Task end and session shutdown stop outstanding workers and reap their
+process groups. Task reports include uncollected results and stops.
+The model receives captured output as data.
 Terminal control and invisible Unicode formatting characters are escaped in
 tool output, paths and diffs.
 
@@ -725,5 +743,5 @@ and blocker explanations are visible. A separate recorded execution evidence
 section reports verification status from the ledger; model claims are not
 verification evidence. The core retains the prose as `model_reply` and in its
 conversation. A normal no-tool answer ends the turn, even if no files changed or
-no check ran. Evidence remains explicit. All session history and evidence are in
-memory, not written to disk by the product.
+no check ran. Evidence remains explicit. The transcript and ledger remain in
+memory. Command output uses the temporary storage described above.

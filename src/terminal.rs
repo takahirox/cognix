@@ -116,10 +116,24 @@ pub fn render(report: &Value) -> String {
     }
     for event in checks {
         let r = &event["result"];
-        out.push_str(&format!(
-            "Command argv: {}\n  {}; executed={}; exit={}\n",
-            event["arguments"]["argv"], r["status"], r["executed"], r["exit_code"]
-        ));
+        if let Some(argv) = event["arguments"].get("argv") {
+            writeln!(out, "Command argv: {argv}").unwrap();
+        }
+        if let Some(id) = r
+            .get("process_id")
+            .or_else(|| event["arguments"].get("process_id"))
+        {
+            writeln!(out, "  {} process {id}", event["tool"]).unwrap();
+        }
+        writeln!(
+            out,
+            "  {}; executed={}; exit={}",
+            r["status"], r["executed"], r["exit_code"]
+        )
+        .unwrap();
+        if let Some(omitted) = r.get("omitted_bytes") {
+            writeln!(out, "  Output truncated. Omitted {omitted} bytes.").unwrap();
+        }
         if let Some(limits) = r.get("download_limits") {
             let maximum = limits["max_size_bytes"]
                 .as_u64()
@@ -217,7 +231,10 @@ pub fn render(report: &Value) -> String {
         }
     }
     for e in report["events"].as_array().unwrap() {
-        if e["tool"] == "run_command" {
+        if matches!(
+            e["tool"].as_str(),
+            Some("run_command" | "wait_command" | "stop_command")
+        ) {
             continue;
         }
         let result = &e["result"];

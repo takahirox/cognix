@@ -331,8 +331,8 @@ assert s.makefile("rb").read().endswith(b'"ok"')
             ("pass", "passed"),
             ("fail", "failed"),
             ("cancel", "canceled"),
-            ("timeout", "limit_reached"),
-            ("overflow", "limit_reached"),
+            ("stop", "stopped"),
+            ("overflow", "passed"),
         ] {
             let project = tempfile::tempdir().unwrap();
             let port = port();
@@ -342,7 +342,7 @@ assert s.makefile("rb").read().endswith(b'"ok"')
                 Cancellation::default(),
             )
             .unwrap();
-            rt.timeout = Duration::from_secs(if mode == "timeout" { 1 } else { 5 });
+            rt.timeout = Duration::from_secs(5);
             rt.output_limit = 512;
             let argv = json!([
                 PYTHON,
@@ -361,7 +361,7 @@ with open("ready","w") as f:
 if sys.argv[1]=="cancel":
     connection,_=s.accept()
     connection.sendall(b"ready")
-if sys.argv[1] in ("cancel","timeout"): time.sleep(15)
+if sys.argv[1] in ("cancel","stop"): time.sleep(15)
 if sys.argv[1]=="overflow": print("x"*2048, flush=True)
 sys.exit(17 if sys.argv[1]=="fail" else 0)
 "#,
@@ -395,7 +395,13 @@ sys.exit(17 if sys.argv[1]=="fail" else 0)
                     }
                 })
             });
-            let result = rt.execute("run_command", json!({"argv":argv}));
+            let result = if mode == "stop" {
+                let running = rt.execute("run_command", json!({"argv":argv,"yield_time_ms":500}));
+                assert_eq!(running["status"], "running", "{running}");
+                rt.execute("stop_command", json!({"process_id":running["process_id"]}))
+            } else {
+                rt.execute("run_command", json!({"argv":argv}))
+            };
             if let Some(worker) = worker {
                 worker.join().unwrap();
             }

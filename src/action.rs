@@ -34,6 +34,7 @@ pub(crate) fn patch_diff(from: &str, to: &str, before: &str, after: &str) -> Str
 /// An immutable preview built only after the backend's side-effect-free checks.
 /// The terminal callback still sanitizes the complete display and reads explicit
 /// default-No consent. Consuming a plan never authorizes a later action.
+#[derive(Clone)]
 pub(crate) struct ActionPlan {
     pub preview: String,
     pub kind: &'static str,

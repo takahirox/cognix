@@ -27,6 +27,10 @@ use std::{
 #[path = "runtime_tests.rs"]
 mod tests;
 
+#[path = "process.rs"]
+mod process;
+pub(crate) use process::Transcript;
+
 #[path = "download.rs"]
 mod download;
 #[cfg(target_os = "macos")]
@@ -69,6 +73,8 @@ pub struct Runtime {
     brave_fixture_endpoint: Option<String>,
     human_decisions: Vec<Value>,
     task_history: Option<TaskHistory>,
+    processes: HashMap<u64, process::Process>,
+    next_process_id: u64,
     denied_requests: HashMap<String, u16>,
     #[cfg(target_os = "macos")]
     outbound: outbound::Permissions,
@@ -540,6 +546,8 @@ impl Runtime {
             brave_fixture_endpoint: None,
             human_decisions: vec![],
             task_history: None,
+            processes: HashMap::new(),
+            next_process_id: 0,
             denied_requests: HashMap::new(),
             #[cfg(target_os = "macos")]
             outbound: outbound::Permissions::default(),
@@ -1364,7 +1372,7 @@ impl Runtime {
         json!({"tool":name,"description":definition,"validated_arguments":args,
             "project_root":self.root,"prepared":plan.evidence,
             "effective_policy":{"approval_mode":self.approval_mode,"command_sandbox":self.sandbox_mode,
-                "exact_argv_restricted":!self.allowed_commands.is_empty(),"command_timeout_ms":self.timeout.as_millis(),
+                "exact_argv_restricted":!self.allowed_commands.is_empty(),"command_timeout_ms":(plan.evidence["resumable"] != true && plan.evidence["parent"]["resumable"] != true).then_some(self.timeout.as_millis()),
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
             "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
@@ -1473,7 +1481,7 @@ impl Runtime {
         // Both GET paths share the canonical URL. Exa requests also bind the query body.
         if let Some(fetch) = fetch {
             #[cfg(target_os = "macos")]
-            self.outbound.block_tunnels(fetch);
+            self.block_tunnels(fetch);
             self.denied_requests
                 .insert(fetch.request_id(), fetch.port());
         } else if self.approval_mode == ApprovalMode::Auto {
@@ -1662,6 +1670,7 @@ impl Runtime {
     }
 
     pub(crate) fn end_task(&mut self) {
+        self.stop_processes();
         self.task_history = None;
     }
 
@@ -1685,10 +1694,27 @@ impl Runtime {
             return None;
         }
         for (index, event) in self.events.iter().enumerate().skip(task.start).rev() {
-            if event["tool"] != name {
-                continue;
-            }
             let result = &event["result"];
+            // A destination refusal during a wait belongs to the launch
+            // that supplied the approved argv and replay identity.
+            let (index, event) = if event["tool"] == name {
+                (index, event)
+            } else if command.is_some() && result["process_id"].is_u64() && was_refused(result) {
+                let Some(launch) = self.events[..index]
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| {
+                        e["tool"] == "run_command"
+                            && e["result"]["process_id"] == result["process_id"]
+                    })
+                else {
+                    continue;
+                };
+                launch
+            } else {
+                continue;
+            };
             let reason = if result["status"] == "denied" {
                 "This action was already denied in this task"
             } else if command.is_some()
@@ -1829,9 +1855,9 @@ impl Runtime {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
             }
-            #[cfg(target_os = "macos")]
-            PreparedAction::Command(command) if command.proxy_conflict().is_none() => {
-                self.serve_proxy(command, plan, args, history).await
+            PreparedAction::Command(command) if command.fetch.is_none() => {
+                let job = self.start_process(command, plan, args)?;
+                self.wait_reviewed(job, args, history).await
             }
             _ => self.commit(action),
         }?;
@@ -1845,6 +1871,13 @@ impl Runtime {
     }
 
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
+        if matches!(name, "wait_command" | "stop_command") {
+            let result = match self.resume(name, args) {
+                Ok(job) => self.wait_reviewed(job, args, history).await,
+                Err(error) => Err(error),
+            };
+            return finish_result(name, result, &self.cancel);
+        }
         let (action, plan) = match self.prepare(name, args) {
             Ok(prepared) => prepared,
             Err(error) => return error.result(name, &self.cancel),
@@ -1883,7 +1916,7 @@ impl Runtime {
         let incomplete = result["truncated"] == true
             || matches!(
                 result["status"].as_str(),
-                Some("limit_reached" | "canceled" | "cleanup_failed")
+                Some("running" | "stopped" | "limit_reached" | "canceled" | "cleanup_failed")
             );
         let Some(Value::String(output)) = result.get_mut("output") else {
             return;
@@ -1937,7 +1970,7 @@ impl Runtime {
         }
         // Preparation can reject a credential-bearing relay before parsing it.
         // Only retain validated destinations in the ledger and agent report.
-        if name == "run_command" {
+        if matches!(name, "run_command" | "wait_command" | "stop_command") {
             if let Some(relay) = args.get_mut("tcp_relay") {
                 #[cfg(target_os = "macos")]
                 let valid = relay
@@ -1988,6 +2021,9 @@ impl Runtime {
     fn manual_attempt(&mut self, name: &str, args: &Value) -> Value {
         let result = if self.cancel.is_canceled() {
             Ok(unexecuted("canceled"))
+        } else if matches!(name, "wait_command" | "stop_command") {
+            self.resume(name, args)
+                .and_then(|job| self.wait_sync(job, args))
         } else {
             let (action, plan) = match self.prepare(name, args) {
                 Ok(prepared) => prepared,
@@ -2023,12 +2059,12 @@ impl Runtime {
             }
         }
         match action {
-            #[cfg(target_os = "macos")]
-            PreparedAction::Command(command) if command.proxy_conflict().is_none() => {
-                self.serve_proxy_sync(command, &plan, args)
-            }
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker_sync(command, &plan, args)
+            }
+            PreparedAction::Command(command) if command.fetch.is_none() => {
+                let job = self.start_process(command, &plan, args)?;
+                self.wait_sync(job, args)
             }
             _ => self.commit(action),
         }

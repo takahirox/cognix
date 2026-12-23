@@ -1,0 +1,442 @@
+//! A worker owns the child, sandbox and relays until cleanup. Only the runtime
+//! can answer new destination requests or consume a process's output cursor.
+use super::*;
+use std::{os::unix::fs::FileExt, sync::Mutex};
+
+const MAX_PROCESSES: usize = 64;
+const POLL: Duration = Duration::from_millis(5);
+
+fn wait_time(args: &Value) -> Duration {
+    let min = if args.get("process_id").is_some() {
+        5000
+    } else {
+        250
+    };
+    Duration::from_millis(
+        args["yield_time_ms"]
+            .as_u64()
+            .unwrap_or(10_000)
+            .clamp(min, 30_000),
+    )
+}
+
+// Anonymous, append-only scratch keeps the complete stream off the heap and
+// outside the project. Positional reads never move the worker's write offset.
+pub(crate) struct Transcript {
+    pub(crate) file: File,
+    pub(crate) started: OnceLock<Value>,
+    approval: Mutex<Option<Instant>>,
+}
+
+impl Transcript {
+    pub(crate) fn approval_expired(&self, timeout: Duration) -> bool {
+        self.approval
+            .lock()
+            .unwrap()
+            .is_some_and(|start| start.elapsed() >= timeout)
+    }
+
+    fn read(&self, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(bytes)
+    }
+
+    // A previous response can end inside a search credential. The runtime
+    // masks its prefix there. Check the raw overlap before exposing the rest,
+    // including credentials spanning more than two responses.
+    fn mask_continuation(
+        &self,
+        start: u64,
+        bytes: &mut [u8],
+        keys: [Option<&str>; 4],
+    ) -> std::io::Result<()> {
+        if start == 0 || bytes.is_empty() {
+            return Ok(());
+        }
+        for key in keys.into_iter().flatten() {
+            let len = key.len().saturating_sub(1).min(start as usize);
+            let before = self.read(start - len as u64, len)?;
+            for n in 1..=len {
+                let rest = (key.len() - n).min(bytes.len());
+                if before.ends_with(&key.as_bytes()[..n])
+                    && bytes.starts_with(&key.as_bytes()[n..n + rest])
+                {
+                    bytes[..rest].fill(b'*');
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(
+        &self,
+        cursor: &mut u64,
+        limit: usize,
+        result: &mut Value,
+        keys: [Option<&str>; 4],
+    ) -> std::io::Result<()> {
+        let mut end = self.file.metadata()?.len();
+        // A pipe read can split a UTF-8 code point. Leave its partial bytes
+        // for the next wait, but always flush them on exit.
+        if result["status"] == "running" {
+            let len = (end - *cursor).min(3) as usize;
+            let last = self.read(end - len as u64, len)?;
+            if let Some(i) = last.iter().rposition(|b| b & 0xc0 != 0x80) {
+                if std::str::from_utf8(&last[i..]).is_err_and(|e| e.error_len().is_none()) {
+                    end -= (len - i) as u64;
+                }
+            }
+        }
+        let size = (end - *cursor) as usize;
+        let mut bytes = self.read(*cursor, size.min(limit))?;
+        self.mask_continuation(*cursor, &mut bytes, keys)?;
+        let text = String::from_utf8_lossy(&bytes);
+        if size <= limit && text.len() <= limit {
+            result["output"] = json!(text);
+        } else {
+            // Decode the two ends separately. Invalid bytes can expand into
+            // replacement characters, which must also fit the display budget.
+            let marker = if limit >= 7 { "\n…\n" } else { "" };
+            let budget = limit - marker.len();
+            let left = budget.div_ceil(2).min(size.div_ceil(2));
+            let right = (budget / 2).min(size / 2);
+            let mut tail = self.read(end - right as u64, right)?;
+            self.mask_continuation(end - right as u64, &mut tail, keys)?;
+            let (mut head_text, left) = bounded(&bytes[..left], budget.div_ceil(2), true);
+            let (tail_text, right) = bounded(&tail, budget / 2, false);
+            // Do not expose pieces of credentials at either cut.
+            for key in keys.into_iter().flatten() {
+                if let Some((n, _)) = key
+                    .char_indices()
+                    .rev()
+                    .find(|&(n, _)| n > 0 && head_text.ends_with(&key[..n]))
+                {
+                    head_text.truncate(head_text.len() - n);
+                    head_text.push('*');
+                }
+            }
+            result["output"] = json!(format!("{}{marker}{}", head_text, tail_text));
+            result["truncated"] = json!(true);
+            result["omitted_bytes"] = json!(size - left - right);
+        }
+        *cursor = end;
+        Ok(())
+    }
+}
+
+fn bounded(bytes: &[u8], limit: usize, head: bool) -> (String, usize) {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= limit {
+        return (text.into_owned(), bytes.len());
+    }
+    // Find the largest fitting raw prefix/suffix, including lossy decoding.
+    let slice = |n| {
+        if head {
+            &bytes[..n]
+        } else {
+            &bytes[bytes.len() - n..]
+        }
+    };
+    let (mut lo, mut hi) = (0, bytes.len());
+    while lo + 1 < hi {
+        let n = (lo + hi) / 2;
+        if String::from_utf8_lossy(slice(n)).len() <= limit {
+            lo = n;
+        } else {
+            hi = n;
+        }
+    }
+    (String::from_utf8_lossy(slice(lo)).into_owned(), lo)
+}
+
+pub(super) struct Process {
+    id: Option<u64>,
+    cancel: Cancellation,
+    worker: Option<JoinHandle<Result<Value, String>>>,
+    transcript: Option<Arc<Transcript>>,
+    cursor: u64,
+    #[cfg(target_os = "macos")]
+    proxy: Option<outbound::Proxy>,
+    #[cfg(target_os = "macos")]
+    parent: ActionPlan,
+    #[cfg(target_os = "macos")]
+    args: Value,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancel.cancel();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Process {
+    fn finished(&self) -> bool {
+        self.worker.as_ref().unwrap().is_finished()
+    }
+
+    fn ready(&self, until: Instant) -> bool {
+        self.finished()
+            || (!self.cancel.is_canceled()
+                && Instant::now() >= until
+                && self
+                    .transcript
+                    .as_ref()
+                    .is_some_and(|log| log.started.get().is_some()))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reviewing(&self, active: bool) {
+        if let Some(log) = &self.transcript {
+            *log.approval.lock().unwrap() = active.then(Instant::now);
+        }
+    }
+}
+
+impl Runtime {
+    #[cfg(target_os = "macos")]
+    pub(super) fn block_running_proxies(&self, dest: &commands::proxy::Destination) {
+        for proxy in self.processes.values().filter_map(|p| p.proxy.as_ref()) {
+            proxy.block(dest);
+        }
+    }
+
+    pub(super) fn start_process(
+        &mut self,
+        mut command: PreparedCommand,
+        plan: &ActionPlan,
+        args: &Value,
+    ) -> Result<Process, String> {
+        self.check_command_root()?;
+        if self.processes.len() >= MAX_PROCESSES {
+            return Err(
+                "Process limit reached (64). Wait for or stop an existing process first.".into(),
+            );
+        }
+        let cancel = self.cancel.child();
+        #[cfg(target_os = "macos")]
+        let proxy = if command.proxy_conflict().is_none() {
+            Some(self.start_proxy(&mut command, args, &cancel)?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (plan, args);
+        if command.resumable() {
+            command.transcript = Some(Arc::new(Transcript {
+                file: tempfile::tempfile().map_err(err)?,
+                started: OnceLock::new(),
+                approval: Mutex::new(None),
+            }));
+        }
+        let transcript = command.transcript.clone();
+        let process = cancel.clone();
+        let session = self.cancel.clone();
+        let timeout = self.timeout;
+        let limit = self.output_limit;
+        #[cfg(test)]
+        let interrupt = commands::INTERRUPT_AT.take();
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                #[cfg(test)]
+                commands::INTERRUPT_AT.set(interrupt);
+                let result = commands::run_prepared(command, &process, timeout, limit);
+                // A failed group cleanup must stop the session even if the
+                // model has not yet polled this process.
+                if matches!(&result, Ok(r) if r["status"] == "cleanup_failed") {
+                    session.cancel();
+                }
+                result
+            })
+            .map_err(err)?;
+        Ok(Process {
+            id: None,
+            cancel,
+            worker: Some(worker),
+            transcript,
+            cursor: 0,
+            #[cfg(target_os = "macos")]
+            proxy,
+            #[cfg(target_os = "macos")]
+            parent: plan.clone(),
+            #[cfg(target_os = "macos")]
+            args: args.clone(),
+        })
+    }
+
+    pub(super) fn resume(&mut self, name: &str, args: &Value) -> Result<Process, String> {
+        schema::validate(name, args)?;
+        let id = args["process_id"].as_u64().unwrap();
+        if name == "stop_command" && self.processes.get(&id).is_some_and(Process::finished) {
+            return Err(format!(
+                "Process {id} has already exited. Use wait_command to collect its result."
+            ));
+        }
+        let job = self
+            .processes
+            .remove(&id)
+            .ok_or_else(|| format!("Unknown or finished process ID {id}"))?;
+        if name == "stop_command" {
+            job.cancel.cancel();
+        }
+        Ok(job)
+    }
+
+    pub(super) fn wait_sync(&mut self, job: Process, args: &Value) -> Result<Value, String> {
+        #[cfg(target_os = "macos")]
+        let mut job = job;
+        let until = Instant::now() + wait_time(args);
+        while !job.ready(until) {
+            #[cfg(target_os = "macos")]
+            if job.proxy.as_ref().is_some_and(outbound::Proxy::pending) {
+                job.reviewing(true);
+                self.poll_proxy_sync(job.proxy.as_mut().unwrap(), &job.parent, &job.args);
+                job.reviewing(false);
+                continue;
+            }
+            thread::sleep(POLL);
+        }
+        self.collect(job)
+    }
+
+    pub(super) async fn wait_reviewed(
+        &mut self,
+        job: Process,
+        args: &Value,
+        _history: &[Value],
+    ) -> Result<Value, String> {
+        #[cfg(target_os = "macos")]
+        let mut job = job;
+        let until = Instant::now() + wait_time(args);
+        while !job.ready(until) {
+            #[cfg(target_os = "macos")]
+            if job.proxy.as_ref().is_some_and(outbound::Proxy::pending) {
+                job.reviewing(true);
+                self.poll_proxy(
+                    job.proxy.as_mut().unwrap(),
+                    &job.parent,
+                    &job.args,
+                    _history,
+                    &job.cancel,
+                )
+                .await;
+                job.reviewing(false);
+                continue;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        self.collect(job)
+    }
+
+    fn collect(&mut self, mut job: Process) -> Result<Value, String> {
+        let running = !job.finished() && !job.cancel.is_canceled();
+        let mut result = if running {
+            job.id.get_or_insert_with(|| {
+                self.next_process_id += 1;
+                self.next_process_id
+            });
+            job.transcript
+                .as_ref()
+                .unwrap()
+                .started
+                .get()
+                .unwrap()
+                .clone()
+        } else {
+            let mut result = job
+                .worker
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| "Command worker failed")??;
+            if job.id.is_some() && result["status"] == "canceled" && !self.cancel.is_canceled() {
+                result["status"] = json!("stopped");
+            }
+            if let Some(reason) = self.review_limit() {
+                result["status"] = json!("limit_reached");
+                result["limit"] = json!(reason);
+            }
+            result
+        };
+        if let Some(id) = job.id {
+            result["process_id"] = json!(id);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = &job.proxy {
+            proxy.report(&mut result);
+        }
+        if let Some(log) = &job.transcript {
+            if result["executed"] == true {
+                if let Err(error) = log.collect(
+                    &mut job.cursor,
+                    self.output_limit,
+                    &mut result,
+                    self.search_keys(),
+                ) {
+                    result["error"] = json!(format!("Cannot read command output: {error}"));
+                }
+            }
+        }
+        if running {
+            self.processes.insert(job.id.unwrap(), job);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn stop_processes(&mut self) {
+        for job in self.processes.values() {
+            job.cancel.cancel();
+        }
+        for (id, job) in std::mem::take(&mut self.processes) {
+            let result = finish_result("stop_command", self.collect(job), &self.cancel);
+            self.record_result("stop_command", json!({"process_id":id}), result);
+        }
+    }
+}
+
+#[test]
+fn wait_bounds_apply_to_start_and_poll() {
+    assert_eq!(wait_time(&json!({})), Duration::from_secs(10));
+    assert_eq!(
+        wait_time(&json!({"yield_time_ms":1})),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        wait_time(&json!({"yield_time_ms":0,"process_id":1})),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        wait_time(&json!({"yield_time_ms":u64::MAX})),
+        Duration::from_secs(30)
+    );
+}
+
+#[test]
+fn transcript_preserves_raw_bytes_across_response_boundaries() {
+    use std::io::Write;
+    let log = Transcript {
+        file: tempfile::tempfile().unwrap(),
+        started: OnceLock::new(),
+        approval: Mutex::new(None),
+    };
+    let keys = [Some("test-secret"), None, None, None];
+    let mut cursor = 0;
+    let mut result = json!({"status":"running"});
+    (&log.file).write_all(b"test-").unwrap();
+    log.collect(&mut cursor, 32, &mut result, keys).unwrap();
+    (&log.file).write_all(b"secret \xe2\x82").unwrap();
+    log.collect(&mut cursor, 32, &mut result, keys).unwrap();
+    assert_eq!(result["output"], "****** ");
+    (&log.file).write_all(b"\xac").unwrap();
+    log.collect(&mut cursor, 32, &mut result, keys).unwrap();
+    assert_eq!(result["output"], "€");
+    (&log.file).write_all(&[0xff; 12]).unwrap();
+    log.collect(&mut cursor, 16, &mut result, keys).unwrap();
+    assert!(result["output"].as_str().unwrap().len() <= 16);
+    assert!(result["omitted_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(log.read(0, 15).unwrap(), "test-secret €".as_bytes());
+}

@@ -1399,3 +1399,81 @@ http.createServer(async (_, res) => {
         assert_proxy_closed(&rt);
     }
 }
+
+#[tokio::test]
+async fn command_grant_and_local_dev_survive_yield_until_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let reviewer = Server::new(|_, _| verdict("allow"));
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.local_dev = Some("session".parse().unwrap());
+    rt.begin_task(false);
+    for dest in ["one.test:80", "two.test:80"] {
+        route(&mut rt, dest, fixture.url.trim_start_matches("http://"));
+    }
+    let script = r#"
+        curl -fsS http://one.test/first
+        printf '%s' "$HOME" > scratch
+        while [ ! -e release ]; do sleep 0.02; done
+        test "$HOME" = "$(cat scratch)"
+        curl -fsS http://one.test/second
+        curl -fsS http://two.test/third
+    "#;
+    let args = json!({"argv":["sh","-ec",script],"yield_time_ms":1000});
+    let first = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(first["status"], "running", "{first}");
+    assert_eq!(first["output"], r#""ok""#);
+    assert_eq!(first["network_requests"][0]["status"], "approved");
+    assert_eq!(first["local_dev"]["transport"], "direct");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    let scratch = std::fs::read_to_string(dir.path().join("scratch")).unwrap();
+    assert!(Path::new(&scratch).exists());
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":first["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["output"], r#""ok""ok""#);
+    assert_eq!(last["network_requests"][0]["scope"]["host"], "two.test");
+    assert_eq!(last["local_dev"], first["local_dev"]);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 3);
+    assert!(!Path::new(&scratch).exists());
+    assert_proxy_closed(&rt);
+}
+
+#[tokio::test]
+async fn refusal_during_wait_blocks_replaying_the_original_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let reviewer = Server::new(|_, _| verdict("deny"));
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    route(&mut rt, "refused.test:80", "127.0.0.1:1");
+    rt.begin_task(false);
+    let mut args = json!({"argv":["sh","-c","while [ ! -e go ]; do sleep 0.02; done; curl -fsS http://refused.test/ || true"],"yield_time_ms":250});
+    let started = rt
+        .execute_with_history("run_command", args.clone(), &[])
+        .await;
+    assert_eq!(started["status"], "running", "{started}");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    let result = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":started["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(
+        result["network_requests"][0]["status"], "denied",
+        "{result}"
+    );
+    args["yield_time_ms"] = json!(500);
+    let replay = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(replay["executed"], false, "{replay}");
+    assert_eq!(replay["policy_refusal"], true, "{replay}");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+}

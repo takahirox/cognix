@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     ffi::CString,
     fs,
-    io::Read,
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
@@ -347,6 +347,7 @@ pub(crate) struct PreparedCommand {
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
+    pub(crate) transcript: Option<Arc<crate::runtime::Transcript>>,
     #[cfg(target_os = "macos")]
     pub proxy: Option<proxy::Session>,
     review_required: bool,
@@ -390,6 +391,7 @@ impl PreparedCommand {
             developer_dir,
             fetch,
             broker: false,
+            transcript: None,
             #[cfg(target_os = "macos")]
             proxy: None,
             review_required: true,
@@ -397,6 +399,30 @@ impl PreparedCommand {
             loopback: None,
             local_dev: None,
         })
+    }
+
+    pub(crate) fn resumable(&self) -> bool {
+        self.fetch.is_none()
+            && !self.broker
+            && !self
+                .local_dev
+                .as_ref()
+                .is_some_and(|(rule, _)| rule.serving())
+    }
+
+    fn execution_scope(&self, result: &mut Value) {
+        if let Some((rule, timeout)) = &self.local_dev {
+            result["local_dev"] = rule.scope(*timeout);
+        }
+        if let Some(policy) = &self.loopback {
+            result["loopback"] = policy.scope();
+        }
+        if self.fetch.is_none()
+            && self.policy != ExecutionPolicy::Sandbox(SandboxMode::ReadOnly)
+            && !self.low_risk()
+        {
+            result["workspace_mutations_possible"] = json!(true);
+        }
     }
 
     pub(crate) fn download_path(&self) -> Option<&str> {
@@ -522,6 +548,9 @@ impl PreparedCommand {
             }
         };
         preview.push_str(restrictions);
+        if self.resumable() {
+            preview.push_str("\nThe command and its grants may continue between calls until exit, stop or task end.");
+        }
         if !self.denied_writes.is_empty() {
             preview.push_str(&format!(
                 "\nCommand writes blocked at {:?}",
@@ -555,7 +584,7 @@ impl PreparedCommand {
             preview,
             evidence: json!({"executable":self.executable.path,"invocation":self.executable.invocation,
                 "project_root":self.root, "working_directory":if self.fetch.is_some() { json!("private scratch") } else { json!(self.root) },
-                "restrictions":restrictions,"denied_writes":self.denied_writes,"requested_network":permissions,"http_get_broker":self.broker,
+                "resumable":self.resumable(),"restrictions":restrictions,"denied_writes":self.denied_writes,"requested_network":permissions,"http_get_broker":self.broker,
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.executable.dev,self.executable.ino,self.executable.ctime,self.executable.ctime_nsec]}),
         }
@@ -1138,12 +1167,13 @@ pub(crate) fn run_command(
         }
         other => other?,
     };
-    if let Some((rule, _)) = &prepared.local_dev {
-        result["local_dev"] = rule.scope(timeout);
-    }
-    if result["executed"] == true {
-        if let Some(policy) = &prepared.loopback {
-            result["loopback"] = policy.scope();
+    if result["executed"] != true {
+        if let Some((rule, _)) = &prepared.local_dev {
+            result["local_dev"] = rule.scope(timeout);
+        }
+    } else {
+        if prepared.transcript.is_some() {
+            return Ok(result);
         }
         if let Some(fetch) = &prepared.fetch {
             result["source_url"] = json!(fetch.url());
@@ -1482,6 +1512,12 @@ fn capture(
             proxy.attach(proxy::Owner { group, pid });
         }
     }
+    let transcript = prepared.transcript.as_deref();
+    if let Some(log) = transcript {
+        let mut started = json!({"status":"running","executed":true,"pid":pid,"exit_code":null});
+        prepared.execution_scope(&mut started);
+        let _ = log.started.set(started);
+    }
     let fd = reader.as_raw_fd();
     // SAFETY: fd belongs to reader and remains open throughout the loop.
     let nonblocking = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
@@ -1515,7 +1551,10 @@ fn capture(
             state = Some("canceled");
             break;
         }
-        if Instant::now() >= deadline {
+        if transcript.map_or_else(
+            || Instant::now() >= deadline,
+            |log| log.approval_expired(timeout),
+        ) {
             state = Some("limit_reached");
             break;
         }
@@ -1541,6 +1580,12 @@ fn capture(
         let mut buf = [0u8; 4096];
         match reader.read(&mut buf) {
             Ok(0) => eof = true,
+            Ok(n) if transcript.is_some() => {
+                if let Err(error) = (&transcript.unwrap().file).write_all(&buf[..n]) {
+                    io_error = Some(format!("Cannot save command output: {error}"));
+                    break;
+                }
+            }
             Ok(n) => {
                 let remaining = capture_limit.saturating_sub(output.len());
                 let received = output.len().saturating_add(n);
@@ -1613,7 +1658,7 @@ fn capture(
                     drain_after_cleanup = !eof;
                     break;
                 }
-                if eof {
+                if eof || transcript.is_some() {
                     break;
                 }
             }
@@ -1690,9 +1735,21 @@ fn capture(
         let _ = prepared.sandbox.set(env);
     }
     // Drain buffered output without waiting for EOF. A detached descendant
-    // may still have the pipe open. Keep the combined output cap.
+    // may still have the pipe open. Bound the drain even for a continuous writer.
+    if let Some(log) = transcript {
+        if !eof && nonblocking >= 0 && cleanup_error.is_none() {
+            if let Err(error) = std::io::copy(
+                &mut Read::by_ref(&mut reader).take(1024 * 1024),
+                &mut &log.file,
+            ) {
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    io_error = Some(error.to_string());
+                }
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
-    if drain_after_cleanup && cleanup_error.is_none() {
+    if transcript.is_none() && drain_after_cleanup && cleanup_error.is_none() {
         let remaining = limit - output.len();
         match reader
             .take(remaining.saturating_add(1) as u64)
@@ -1757,11 +1814,9 @@ fn capture(
             }
         }
     }
-    if prepared.fetch.is_none()
-        && prepared.policy != ExecutionPolicy::Sandbox(SandboxMode::ReadOnly)
-        && !prepared.low_risk()
-    {
-        result["workspace_mutations_possible"] = json!(true);
+    prepared.execution_scope(&mut result);
+    if transcript.is_some() && state == Some("limit_reached") {
+        result["limit"] = json!("destination approval time");
     }
     if let Some(error) = io_error {
         result["error"] = json!(error);
