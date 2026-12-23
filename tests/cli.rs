@@ -415,7 +415,7 @@ fn command_task_server(argv: Value, http_get: bool) -> Server {
 #[cfg(target_os = "macos")]
 #[test]
 fn sandbox_uses_project_tools_and_user_path_for_commands_and_children() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let project = tempfile::tempdir().unwrap();
     let home = std::env::var_os("HOME").unwrap();
@@ -423,7 +423,21 @@ fn sandbox_uses_project_tools_and_user_path_for_commands_and_children() {
         .prefix(".cognix-test-")
         .tempdir_in(home)
         .unwrap();
-    let path = format!("{}:/usr/bin:/bin", bin.path().display());
+    // Group execute permission doesn't let the owner run this earlier candidate.
+    let first = tempfile::tempdir().unwrap();
+    let blocked = first.path().join("ls");
+    fs::write(&blocked, "#!/bin/sh\nexit 1\n").unwrap();
+    let mode = if blocked.metadata().unwrap().uid() == 0 {
+        0o644
+    } else {
+        0o654
+    };
+    fs::set_permissions(blocked, fs::Permissions::from_mode(mode)).unwrap();
+    let path = format!(
+        "{}:{}:/usr/bin:/bin",
+        first.path().display(),
+        bin.path().display()
+    );
     let local = "./node_modules/.bin/check";
     fs::create_dir_all(project.path().join("node_modules/.bin")).unwrap();
     for (file, script) in [

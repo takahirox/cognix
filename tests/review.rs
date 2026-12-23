@@ -2278,6 +2278,40 @@ async fn only_explicit_risks_and_extra_permissions_require_command_review() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn env_alias_preserves_refusals_for_the_original_executable_and_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/bin/echo", root.path().join("env")).unwrap();
+    let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
+    let request = |program: &str, arg: &str| {
+        call("run_command", json!({"argv":[program,arg],"http_get":true}))
+    };
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            request("/bin/echo", "true"),
+            request("./env", "true"),
+            request("./env", "false"),
+            request("/bin/echo", "false"),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Check echo").await;
+    for (i, status) in ["denied", "not_run", "denied", "not_run"]
+        .iter()
+        .enumerate()
+    {
+        let result = &report["checks"][i]["result"];
+        assert_eq!(result["status"], *status, "{report}");
+        assert_eq!(result["executed"], false);
+        if *status == "not_run" {
+            assert_eq!(result["policy_refusal"], true);
+        }
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
