@@ -374,7 +374,7 @@ code. Hard command restrictions and repeated refusals return `not_run` with
 with the failure reason. A process exit alone does not establish which
 sandbox rule, if any, caused the failure.
 A missing or non-executable command returns `not_run` with a lookup error
-and does not trigger `Stop on denial.`
+and does not count as a refusal.
 A network probe that starts inside the sandbox and exits unsuccessfully
 records `failed`, `executed=true` and the actual exit code.
 
@@ -671,9 +671,9 @@ operation, explain the blocker and ask the user for guidance. For example,
 a refused registry GET leaves offline setup, editing, building and testing
 available. This guidance complements the enforced permission and replay
 checks. Cognix cannot recognize all programs with equivalent effects.
-Auto mode stops after three consecutive blocked batches without progress.
-The standalone user instruction `Stop on denial.` also stops pending calls
-in the current batch.
+After a refusal, remaining calls in the batch still go through their usual
+policy and approval checks. Auto mode stops after three consecutive blocked
+batches without progress.
 
 Command refusal checks recognize argument defaults and aliases for the same
 executable with the same arguments. They also recognize commands wrapped

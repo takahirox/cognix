@@ -278,7 +278,7 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
         )
         .unwrap(),
     ));
-    rt.begin_task(false);
+    rt.begin_task();
     route(
         &mut rt,
         "other.test:80",
@@ -547,7 +547,7 @@ async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
     )
     .unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
-    rt.begin_task(false);
+    rt.begin_task();
     for target in ["registry.test:443", "cdn.test:443"] {
         route(&mut rt, target, &addr);
     }
@@ -979,7 +979,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
         "quota.test:80",
         fixture.url.trim_start_matches("http://"),
     );
-    rt.begin_task(true);
+    rt.begin_task();
     let args = json!({"argv":["curl","-fsS","http://quota.test/"],"network_scope":"session"});
     let result = rt
         .execute_with_history("run_command", args.clone(), &[])
@@ -990,7 +990,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(fixture.requests.lock().unwrap().is_empty());
 
-    rt.begin_task(false);
+    rt.begin_task();
     let next = rt.execute_with_history("run_command", args, &[]).await;
     assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -1028,7 +1028,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
     );
     let args = |host| json!({"argv":["curl","-sS","-o","/dev/null","-w","%{http_code}",format!("http://{host}/")],"network_scope":"session"});
 
-    rt.begin_task(true);
+    rt.begin_task();
     let failed = rt
         .execute_with_history("run_command", args("retry.test"), &[])
         .await;
@@ -1046,7 +1046,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
     assert_eq!(reviewer.requests.lock().unwrap().len(), 3); // Three destination attempts.
 
     limited.store(false, Ordering::SeqCst);
-    rt.begin_task(false);
+    rt.begin_task();
     let recovered = rt
         .execute_with_history("run_command", args("retry.test"), &[])
         .await;
@@ -1066,7 +1066,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
         denied["network_requests"][0]["automatic_review"]["decision"],
         "deny"
     );
-    rt.begin_task(false);
+    rt.begin_task();
     let blocked = rt
         .execute_with_history("run_command", args("deny.test"), &[])
         .await;
@@ -1083,7 +1083,7 @@ async fn session_local_dev_skips_routine_and_server_reviews_but_reviews_rm() {
     std::fs::write(&file, "Orbit").unwrap();
     let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("deny")));
     rt.local_dev = Some("session".parse().unwrap());
-    rt.begin_task(false);
+    rt.begin_task();
 
     let listing = rt
         .execute_with_history("run_command", json!({"argv":["ls","-la"]}), &[])
@@ -1171,7 +1171,7 @@ http.createServer(async (_, res) => {
     std::fs::write(root.join("app.mjs"), app).unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
     rt.local_dev = Some("session".parse().unwrap());
-    rt.begin_task(false);
+    rt.begin_task();
     rt.timeout = Duration::from_secs(8);
     for host in ["registry.test:443", "wrong.test:443"] {
         route(&mut rt, host, &addr);
@@ -1312,7 +1312,7 @@ if (process.env.COGNIX_TCP_PORT) {
 
 #[test]
 fn local_dev_pending_review_allows_startup_and_probe_then_denies_or_cancels() {
-    for (stop, interrupt) in [(false, false), (true, false), (false, true)] {
+    for interrupt in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
         let port = http_fixture::local_dev_port();
@@ -1363,7 +1363,7 @@ http.createServer(async (_, res) => {
             cancel,
         )
         .unwrap();
-        rt.begin_task(stop);
+        rt.begin_task();
         rt.timeout = Duration::from_secs(8);
         rt.denied_network_origins.push("http://blocked.test".into());
         rt.local_dev = Some(rule.to_string().parse().unwrap());
@@ -1383,7 +1383,7 @@ http.createServer(async (_, res) => {
             "once"
         );
         assert!(rt.outbound.lookups.lock().unwrap().is_empty());
-        if stop || interrupt {
+        if interrupt {
             assert_eq!(result["status"], "canceled", "{result}");
         } else {
             assert_eq!(result["status"], "passed", "{result}");

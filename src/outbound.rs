@@ -99,7 +99,6 @@ pub(crate) struct Connections {
     pub(crate) blocked: HashSet<Destination>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     reviewing: Option<(Destination, Transport)>,
-    stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
     report_truncated: bool,
 }
@@ -195,11 +194,6 @@ impl Connections {
     }
 
     fn record(&mut self, event: Value) {
-        if was_refused(&event) {
-            if let Some(cancel) = &self.stop_on_refusal {
-                cancel.cancel();
-            }
-        }
         // A proxy refusal must survive even when the report is already full
         // and contains a relay refusal, or changing the relay could allow replay.
         fn priority(event: &Value) -> u8 {
@@ -372,11 +366,6 @@ impl Runtime {
         let connections = Arc::new(Mutex::new(Connections {
             session: self.outbound.session.clone(),
             blocked,
-            stop_on_refusal: self
-                .task_history
-                .as_ref()
-                .filter(|t| t.stop_on_denial)
-                .map(|_| cancel.clone()),
             ..Connections::default()
         }));
         let policy = Policy {
