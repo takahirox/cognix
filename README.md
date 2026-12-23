@@ -144,8 +144,8 @@ separate 256-token limit.
 Cognix shows the effective allowance before each request and Ollama counts
 when available. It accounts for tool schemas and history, shortening older
 tool data when necessary while keeping the original execution records.
-After a length stop, complete independent patches can still go through normal
-review. Cognix discards the uncertain final call and asks for only unfinished
+After a length stop, complete independent patches still follow the session's
+approval policy. Cognix discards the uncertain final call and asks for only unfinished
 work in smaller steps. A short success keeps this guidance in place until
 the task ends.
 
@@ -231,7 +231,7 @@ with a configured local tool-calling model, try this in an empty project.
 
 ```sh
 project="$(mktemp -d)"
-cognix --root "$project" \
+cognix --root "$project" --approval-mode manual \
   --task 'In one approved patch, add src/main.ts importing "./util" and src/util.ts exporting a greeting. Use no commands.'
 ls "$project/src"
 ```
@@ -254,9 +254,9 @@ the interactive prompt. The model supplies the following argument shape.
 For one file, use a single entry in `changes`. Paths must be project-relative
 and cannot contain empty components, `.`, `..`, Git metadata or symlinks.
 The preview lists every path with bounded diffs. Use `--full-patch-plan` to
-inspect all source and result text before confirmation. Every patch requires
-approval. Full access still requires manual confirmation. Auto mode uses
-the [configured reviewer](#approval-and-permissions).
+inspect all source and result text before confirmation. Manual and full-access
+modes require confirmation for each patch. In [auto mode](#approval-and-permissions),
+only the `read-only` sandbox requires patch review.
 
 A batch can contain up to eight additions, edits, replacements, deletions
 and unchanged moves. Cognix can add missing parents for additions and moves. The agent
@@ -306,6 +306,12 @@ fresh patch for the remaining work. There is no automatic rollback.
   The patch tool retains its project-relative contract. Full access is never
   selected by a reviewer or a fallback.
 
+Automatic review uses `num_ctx` up to the review model's reported capacity.
+Cognix estimates one token per four bytes and reserves space for the reviewer
+instructions and a 256-token verdict. It drops conversation excerpts first.
+If the exact action and authorization still exceed the budget, review fails
+before execution.
+
 If an automatic review encounters a temporary error such as HTTP 429,
 Cognix retries within the review timeout. If Ollama's top-level `error` string
 contains “usage limit” (case-insensitive), Cognix immediately stops the task
@@ -323,8 +329,13 @@ run in the selected sandbox without a separate model review. This includes
 shells, interpreters, package managers and build and test scripts. **These
 can change or delete live project files in workspace-write mode.** Use manual
 approval to inspect each proposed script, or read-only mode to prevent command
-writes to the project. Auto mode still reviews patches, new network
-destinations and selected sensitive commands such as `rm`.
+writes to the project. Auto mode still reviews new network destinations
+and selected sensitive commands such as `rm`.
+
+With `auto` and `workspace-write`, Cognix applies valid project patches without
+calling the reviewer or prompting you. It still validates the entire patch,
+prepares the preview, rechecks files before publication and records each
+change. With `auto` and `read-only`, the reviewer checks each patch.
 
 The agent can request another build, test, inspection or server launch after
 success or failure, even without an edit or after history compaction. Each

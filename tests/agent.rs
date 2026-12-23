@@ -2423,6 +2423,7 @@ async fn checkpoint_review_limit_stops_pending_reviews_and_working_model_recover
         let (root, a) = setup(vec![]);
         let mut agent = Agent::new(ollama(&server), a.runtime);
         agent.runtime.approval_mode = ApprovalMode::Auto;
+        agent.runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
         agent.runtime.reviewer = Some(Reviewer::new(ollama(&server)));
         agent.runtime.approve = Box::new(|_, _| panic!("unexpected manual approval after limit"));
         let report = agent.run("Create the files").await;
@@ -2615,6 +2616,7 @@ async fn auto_refusal_survives_compaction_length_and_an_alternate_writer() {
     proposal["thinking"] = json!("large history".repeat(2000));
     agent.context_budget = 8192;
     agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+    agent.runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
     let mut decisions = [false, false, true].into_iter();
     agent.runtime.approve = Box::new(move |kind, _| {
         assert_eq!(kind, "patch");
@@ -2668,6 +2670,7 @@ async fn stop_on_denial_and_repeated_refusals_end_without_more_calls() {
                 "message":answer(r#"{"decision":"deny","reason":"Outside scope"}"#)}))
         });
         agent.runtime.approval_mode = cognix::runtime::ApprovalMode::Auto;
+        agent.runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
         agent.runtime.reviewer = Some(cognix::review::Reviewer::new(ollama(&reviewer)));
         agent.runtime.approve = Box::new(|_, _| panic!("unexpected fallback"));
         let report = agent

@@ -5,7 +5,7 @@ use cognix::{
     agent::Agent,
     provider::{Ollama, Provider},
     review::Reviewer,
-    runtime::{ApprovalMode, Runtime},
+    runtime::{ApprovalMode, Runtime, SandboxMode},
 };
 #[cfg(target_os = "macos")]
 use common::raw_get;
@@ -48,6 +48,10 @@ fn setup_review(agent: &mut Agent<Script>, server: &Server, timeout: Duration) {
     agent.runtime.reviewer = Some(Reviewer::new(
         Ollama::new("reviewer:local", &server.url, timeout, 8192).unwrap(),
     ));
+}
+fn setup_patch_review(agent: &mut Agent<Script>, server: &Server, timeout: Duration) {
+    setup_review(agent, server, timeout);
+    agent.runtime.sandbox_mode = SandboxMode::ReadOnly;
 }
 fn response(content: &str) -> Reply {
     Reply::json(json!({"done":true,"message":{"role":"assistant","content":content}}))
@@ -96,7 +100,7 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     let reviewer = Server::new(|_, _| response(ALLOW));
     let timeout = Duration::from_secs(3);
     let mut fixture = task(root.path(), vec![]);
-    setup_review(&mut fixture, &reviewer, timeout);
+    setup_patch_review(&mut fixture, &reviewer, timeout);
     let mut agent = Agent::new(
         Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
         fixture.runtime,
@@ -258,7 +262,7 @@ async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
         let reviewer = Server::new(|_, _| response(ALLOW));
         let timeout = Duration::from_secs(3);
         let mut fixture = task(root.path(), vec![]);
-        setup_review(&mut fixture, &reviewer, timeout);
+        setup_patch_review(&mut fixture, &reviewer, timeout);
         let mut agent = Agent::new(
             Ollama::new("worker", &model.url, timeout, 8192).unwrap(),
             fixture.runtime,
@@ -301,7 +305,7 @@ async fn reviewed_markdown_can_discuss_legacy_markers_verbatim() {
             json!({"version":2,"changes":[{"op":"add","path":"guide.md","content":text}]}),
         )])],
     );
-    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Document the legacy markers").await;
     let result = &report["events"][0]["result"];
     assert_eq!(result["automatic_review"]["decision"], "allow");
@@ -477,6 +481,122 @@ fn ordinary_get_retains_non_html_output_and_its_original_limit() {
     );
 }
 
+fn large_patch() -> Value {
+    json!({"version":2,"changes":[
+        {"op":"add","path":"first","content":"a".repeat(38 * 1024)},
+        {"op":"add","path":"second","content":"b".repeat(38 * 1024)}
+    ]})
+}
+
+#[tokio::test]
+async fn auto_workspace_patch_publishes_both_files_without_review() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, _| panic!("unexpected review"));
+    let patch = large_patch();
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![call("apply_patch", patch.clone())])],
+    );
+    setup_review(&mut agent, &server, Duration::from_secs(3));
+    let report = agent.run("Create both files").await;
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(report["modified_files"], json!(["first", "second"]));
+    let result = &report["events"][0]["result"];
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["executed"], true);
+    assert!(result.get("automatic_review").is_none());
+    for (i, path) in ["first", "second"].iter().enumerate() {
+        assert_eq!(
+            result["changes"][i]["committed_substeps"],
+            json!(["destination_published"])
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(path)).unwrap(),
+            patch["changes"][i]["content"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_only_review_drops_excerpts_to_fit_the_complete_large_patch() {
+    // The arguments and prepared plan each carry 76 KiB of file contents.
+    // Together they need more than 32K tokens and leave room for some history.
+    const NUM_CTX: usize = 40_960;
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, _| response(ALLOW));
+    let patch = large_patch();
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![call("apply_patch", patch.clone())])],
+    );
+    agent.runtime.approval_mode = ApprovalMode::Auto;
+    agent.runtime.sandbox_mode = SandboxMode::ReadOnly;
+    agent.runtime.reviewer = Some(Reviewer::new(
+        Ollama::new(
+            "reviewer:local",
+            &server.url,
+            Duration::from_secs(3),
+            NUM_CTX,
+        )
+        .unwrap(),
+    ));
+    for _ in 0..8 {
+        agent
+            .messages
+            .push(json!({"role":"assistant","content":"x".repeat(1200)}));
+    }
+    let report = agent.run("Create both files").await;
+    let result = &report["events"][0]["result"];
+    assert_eq!(result["automatic_review"]["decision"], "allow", "{result}");
+    assert_eq!(result["status"], "ok");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let messages = &requests[0]["body"]["messages"];
+    let content = messages[1]["content"].as_str().unwrap();
+    let instructions = messages[0]["content"].as_str().unwrap();
+    assert!(content.len().div_ceil(4) > 32_768);
+    assert!(content.len().div_ceil(4) + instructions.len().div_ceil(4) + 256 <= NUM_CTX);
+    let evidence: Value = serde_json::from_str(content).unwrap();
+    let recent = evidence["untrusted_recent_conversation"]
+        .as_array()
+        .unwrap();
+    assert!((1..8).contains(&recent.len()));
+    assert_eq!(
+        evidence["trusted_user_instructions"],
+        json!(["Create both files"])
+    );
+    let action = &evidence["prepared_action"];
+    assert_eq!(action["validated_arguments"], patch);
+    for i in 0..2 {
+        assert_eq!(
+            action["prepared"]["plan"]["operations"][i]["after"],
+            patch["changes"][i]["content"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_read_only_patch_fails_before_review_or_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, _| panic!("oversized evidence sent for review"));
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![call("apply_patch", large_patch())])],
+    );
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
+    let report = agent.run("Create both files").await;
+    let result = &report["events"][0]["result"];
+    assert_review_failed(
+        result,
+        "Exact action and authorization exceed the review budget",
+    );
+    for i in 0..2 {
+        assert_eq!(result["changes"][i]["status"], "not_run");
+    }
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
     let root = tempfile::tempdir().unwrap();
@@ -549,7 +669,7 @@ async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
         .messages
         .push(json!({"role":"tool","tool_name":"run_command","content":result.to_string()}));
     agent.context_budget = 8192;
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     agent
         .runtime
         .execute("read_patch_source", json!({"path":"file"}));
@@ -586,7 +706,7 @@ async fn reviewer_allow_is_bound_to_pre_edit_state() {
             update("file", "before", "before", "after"),
         )])],
     );
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     agent
         .runtime
         .execute("read_patch_source", json!({"path":"file"}));
@@ -707,7 +827,7 @@ async fn reviewer_retries_429_with_the_same_evidence_before_committing() {
     let root = tempfile::tempdir().unwrap();
     let server = reviewer_error_then_allow(429, json!({"error":"invalid request"}).to_string());
     let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new").await;
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
@@ -801,7 +921,7 @@ async fn nested_errors_and_flags_allow_retry_and_the_next_review() {
     });
     let server = reviewer_error_then_allow(429, body.to_string());
     let mut agent = task(root.path(), vec![create_two_files()]);
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create new and next").await;
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
@@ -880,7 +1000,7 @@ async fn exhausted_allowance_stops_the_task_after_one_reviewer_request() {
         let root = tempfile::tempdir().unwrap();
         let server = reviewer_error_then_allow(status, body.clone());
         let mut agent = task(root.path(), vec![create_two_files()]);
-        setup_review(&mut agent, &server, Duration::from_secs(3));
+        setup_patch_review(&mut agent, &server, Duration::from_secs(3));
         let report = agent.run("Create new and next").await;
         assert_eq!(server.requests.lock().unwrap().len(), 1, "{status} {body}");
         assert_eq!(report["status"], "limit_reached");
@@ -914,7 +1034,7 @@ async fn terminal_review_errors_are_not_retried_or_recorded_as_refusals() {
             reply
         });
         let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
-        setup_review(&mut agent, &server, Duration::from_secs(3));
+        setup_patch_review(&mut agent, &server, Duration::from_secs(3));
         let report = agent.run("Create new").await;
         let result = &report["events"][0]["result"];
         assert_review_failed(result, reason);
@@ -948,7 +1068,7 @@ async fn only_an_explicit_ask_user_verdict_requests_confirmation() {
             reply
         });
         let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
-        setup_review(
+        setup_patch_review(
             &mut agent,
             &server,
             Duration::from_millis(if timeout { 40 } else { 1500 }),
@@ -987,7 +1107,7 @@ async fn unsuccessful_completion_cannot_authorize_a_valid_allow() {
                 "message":{"role":"assistant","content":ALLOW}}))
         });
         let mut agent = task(root.path(), vec![propose(vec![add_file()])]);
-        setup_review(&mut agent, &server, Duration::from_secs(3));
+        setup_patch_review(&mut agent, &server, Duration::from_secs(3));
         let report = agent.run("Create a file").await;
         assert_review_failed(
             &report["events"][0]["result"],
@@ -1012,7 +1132,7 @@ async fn cancellation_during_review_never_falls_through_to_manual_or_execution()
         cancellation.cancel();
         response(ALLOW)
     });
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Create a file").await;
     assert_eq!(report["status"], "canceled");
     assert_eq!(report["events"][0]["result"]["executed"], false);
@@ -1037,6 +1157,11 @@ fn cli_uses_effective_model_and_falls_back_when_reviewer_is_missing() {
                 reply.status = 404;
                 return reply;
             }
+            if path == "/api/show" {
+                return Reply::json(
+                    json!({"capabilities":["completion","tools"],"model_info":{"fixture.context_length":65536}}),
+                );
+            }
             if path != "/api/chat" {
                 return ready(path, request);
             }
@@ -1046,9 +1171,12 @@ fn cli_uses_effective_model_and_falls_back_when_reviewer_is_missing() {
                     request["model"],
                     configured_reviewer.unwrap_or("working:override")
                 );
-                if configured_reviewer.is_some() {
-                    assert_eq!(request["options"]["num_ctx"], 8192);
-                }
+                let expected = if configured_reviewer.is_some() {
+                    8192
+                } else {
+                    65536
+                };
+                assert_eq!(request["options"]["num_ctx"], expected);
                 return response(ALLOW);
             }
             assert_eq!(request["model"], "working:override");
@@ -1084,6 +1212,10 @@ fn cli_uses_effective_model_and_falls_back_when_reviewer_is_missing() {
                 home.path().to_str().unwrap(),
                 "--model",
                 "working:override",
+                "--sandbox-mode",
+                "read-only",
+                "--num-ctx",
+                "65536",
                 "--num-predict",
                 "4096",
                 "--ollama-url",
@@ -1750,7 +1882,7 @@ async fn confirmed_fallback_is_recorded_separately_for_the_next_review() {
             ),
         ])],
     );
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     agent.runtime.approve = Box::new(|_, preview| {
         assert!(preview.contains("first"));
         true
@@ -1922,7 +2054,7 @@ async fn local_dev_reviews_each_npm_start_after_same_task_repair() {
         assert_eq!(result["local_dev"]["rule"], rule);
         assert_eq!(result["server_stopped"], true);
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
     common::assert_port_reusable(port);
 }
 
@@ -2065,13 +2197,6 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
         let evidence: Value =
             serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
         let action = &evidence["prepared_action"];
-        if action["tool"] == "apply_patch" {
-            assert_eq!(
-                action["prepared"]["plan"]["operations"][0]["path"],
-                "src/index.js"
-            );
-            return response(ALLOW);
-        }
         assert_eq!(action["prepared"]["requested_network"]["method"], "GET");
         response(r#"{"decision":"deny","reason":"Registry probe is unnecessary for offline work"}"#)
     });
@@ -2126,7 +2251,7 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
     for phrase in ["Registry probe", "independent", "workaround"] {
         assert!(feedback.contains(phrase));
     }
-    assert_eq!(events[2]["result"]["automatic_review"]["decision"], "allow");
+    assert!(events[2]["result"].get("automatic_review").is_none());
     assert_eq!(events[4]["result"]["policy_refusal"], true);
     assert_eq!(events[5]["result"]["executed"], true);
     assert_eq!(
@@ -2135,7 +2260,7 @@ async fn orbit_refusal_allows_independent_setup_edit_build_and_inspection() {
     );
     assert_ne!(events[5]["result"]["exit_code"].as_i64().unwrap(), 0);
     assert_eq!(events[7]["result"]["output"], "42\n");
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -2735,7 +2860,7 @@ async fn fresh_build_after_repair_reviews_only_requested_broker_access() {
     assert!(checks[2]["result"].get("automatic_review").is_none());
     assert_eq!(checks[2]["result"]["status"], "passed", "{report}");
     assert_eq!(checks[2]["result"]["exit_code"], 0);
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(target_os = "macos")]
@@ -2770,7 +2895,7 @@ async fn routine_checks_can_repeat_before_and_after_an_edit() {
             "{report}"
         );
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]
@@ -2837,7 +2962,7 @@ async fn reviewer_sees_exact_plan_and_hard_denial_stops_later_batches() {
         ])],
     );
     let server = Server::new(|_, _| response(ALLOW));
-    setup_review(&mut agent, &server, Duration::from_secs(3));
+    setup_patch_review(&mut agent, &server, Duration::from_secs(3));
     let report = agent.run("Add files. Stop on denial.").await;
     let events = &report["events"];
     assert_eq!(events[0]["result"]["status"], "ok", "{report}");
