@@ -15,6 +15,23 @@ fn setup() -> (tempfile::TempDir, Runtime) {
 }
 
 #[test]
+fn complete_key_at_truncation_cut_is_hidden_even_when_it_ends_in_its_own_prefix() {
+    let (project, mut runtime) = setup();
+    runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    runtime.set_brave_api_keys(Some("sample123s".into()), None);
+    fs::write(
+        project.path().join("keys"),
+        format!("sample123s{}", ".".repeat(50)),
+    )
+    .unwrap();
+    runtime.output_limit = 25;
+    let result = runtime.execute("run_command", json!({"argv":["/bin/cat","keys"]}));
+    assert_eq!(result["output"], "[REDACTED]\n…\n..........");
+    assert_eq!(result["omitted_bytes"], 40);
+    assert_eq!(runtime.events[0]["result"], result);
+}
+
+#[test]
 fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
     let (project, mut runtime) = setup();
     runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;

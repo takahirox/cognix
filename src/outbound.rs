@@ -88,7 +88,7 @@ pub(crate) struct Connections {
     pub(crate) blocked: HashSet<Destination>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     reviewing: Option<(Destination, Transport)>,
-    stop_on_refusal: Option<(Cancellation, Cancellation)>,
+    stop_on_refusal: Option<Cancellation>,
     report: Vec<Value>,
     report_truncated: bool,
 }
@@ -175,9 +175,8 @@ impl Connections {
 
     fn record(&mut self, event: Value) {
         if was_refused(&event) {
-            if let Some((task, worker)) = &self.stop_on_refusal {
+            if let Some(task) = &self.stop_on_refusal {
                 task.cancel();
-                worker.cancel();
             }
         }
         // A proxy refusal must survive even when the report is already full
@@ -371,9 +370,7 @@ impl Runtime {
         let connections = Arc::new(Mutex::new(Connections {
             session: self.outbound.session.clone(),
             blocked,
-            stop_on_refusal: self
-                .denial_signal()
-                .map(|task| (task.clone(), cancel.clone())),
+            stop_on_refusal: self.denial_signal().cloned(),
             ..Connections::default()
         }));
         let policy = Policy {

@@ -45,14 +45,14 @@ impl Transcript {
     // A previous response can end inside a search credential. The runtime
     // masks its prefix there. Check the raw overlap before exposing the rest,
     // including credentials spanning more than two responses.
-    fn mask_continuation(
+    fn continuation_len(
         &self,
         start: u64,
-        bytes: &mut [u8],
+        bytes: &[u8],
         keys: [Option<&str>; 4],
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<usize> {
         if start == 0 || bytes.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         // A shorter credential can be a prefix of another. Match all of
         // them against the original bytes before masking the longest span.
@@ -70,8 +70,7 @@ impl Transcript {
                 }
             }
         }
-        bytes[..longest].fill(b'*');
-        Ok(())
+        Ok(longest)
     }
 
     fn collect(
@@ -94,37 +93,32 @@ impl Transcript {
             }
         }
         let size = (end - *cursor) as usize;
-        let mut bytes = self.read(*cursor, size.min(limit))?;
-        self.mask_continuation(*cursor, &mut bytes, keys)?;
-        let text = String::from_utf8_lossy(&bytes);
-        if size <= limit && text.len() <= limit {
-            result["output"] = json!(text);
+        let bytes = self.read(*cursor, size.min(limit))?;
+        if size <= limit && String::from_utf8_lossy(&bytes).len() <= limit {
+            let continued = self.continuation_len(*cursor, &bytes, keys)?;
+            result["output"] = Value::String(redact_output(
+                &bytes,
+                keys,
+                continued,
+                incomplete_output(result),
+            ));
         } else {
             // Decode the two ends separately. Invalid bytes can expand into
             // replacement characters, which must also fit the display budget.
             let marker = if limit >= 7 { "\n…\n" } else { "" };
             let budget = limit - marker.len();
             let left = bounded_len(&bytes, budget.div_ceil(2), true);
-            let mut head_text = String::from_utf8_lossy(&bytes[..left]).into_owned();
+            let head = &bytes[..left];
+            let continued = self.continuation_len(*cursor, head, keys)?;
+            let head_text = redact_output(head, keys, continued, true);
             // Include up to three preceding bytes to decode a character
             // crossing the suffix boundary before choosing the cut.
             let window = (budget / 2 + 3).min(size);
-            let mut tail = self.read(end - window as u64, window)?;
+            let tail = self.read(end - window as u64, window)?;
             let right = bounded_len(&tail, budget / 2, false);
-            let tail = &mut tail[window - right..];
-            self.mask_continuation(end - right as u64, tail, keys)?;
-            let tail_text = String::from_utf8_lossy(tail);
-            // Do not expose pieces of credentials at either cut.
-            for key in keys.into_iter().flatten() {
-                if let Some((n, _)) = key
-                    .char_indices()
-                    .rev()
-                    .find(|&(n, _)| n > 0 && head_text.ends_with(&key[..n]))
-                {
-                    head_text.truncate(head_text.len() - n);
-                    head_text.push('*');
-                }
-            }
+            let tail = &tail[window - right..];
+            let continued = self.continuation_len(end - right as u64, tail, keys)?;
+            let tail_text = redact_output(tail, keys, continued, true);
             result["output"] = json!(format!("{}{marker}{}", head_text, tail_text));
             result["truncated"] = json!(true);
             result["omitted_bytes"] = json!(size - left - right);
@@ -132,6 +126,51 @@ impl Transcript {
         *cursor = end;
         Ok(())
     }
+}
+
+pub(super) fn incomplete_output(result: &Value) -> bool {
+    result["truncated"] == true
+        || matches!(
+            result["status"].as_str(),
+            Some("running" | "stopped" | "limit_reached" | "canceled" | "cleanup_failed")
+        )
+}
+
+// Always match the original bytes, even inside a previously matched span.
+// A complete key can end in its own prefix or overlap another credential.
+pub(super) fn redact_output(
+    bytes: &[u8],
+    keys: [Option<&str>; 4],
+    continued: usize,
+    incomplete: bool,
+) -> String {
+    const MASK: &str = "[REDACTED]";
+    if keys.iter().all(Option::is_none) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let mut output = "*".repeat(continued);
+    let mut covered = continued;
+    for start in 0..bytes.len() {
+        let rest = &bytes[start..];
+        let mut len = 0;
+        for key in keys.into_iter().flatten().map(str::as_bytes) {
+            if rest.starts_with(key) {
+                len = len.max(key.len());
+            } else if incomplete && key.starts_with(rest) {
+                len = rest.len();
+            }
+        }
+        if len == 0 {
+            continue;
+        }
+        if start >= covered {
+            output.push_str(&String::from_utf8_lossy(&bytes[covered..start]));
+            output.push_str(if len >= MASK.len() { MASK } else { "*" });
+        }
+        covered = covered.max(start + len);
+    }
+    output.push_str(&String::from_utf8_lossy(&bytes[covered..]));
+    output
 }
 
 // Keep a fitting prefix or discard enough leading text for a fitting suffix.
@@ -241,7 +280,7 @@ impl Runtime {
                 "Process limit reached (64). Wait for or stop an existing process first.".into(),
             );
         }
-        let cancel = self.cancel.child();
+        let cancel = self.task_cancel().child();
         #[cfg(target_os = "macos")]
         let proxy = if command.proxy_conflict().is_none() {
             Some(self.start_proxy(&mut command, args, &cancel)?)
