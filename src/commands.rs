@@ -151,6 +151,32 @@ struct ShellOptions {
     command: Option<usize>,
 }
 
+#[derive(PartialEq, Eq)]
+enum Wrapper {
+    Shell,
+    Env,
+}
+
+impl Executable {
+    // For review and refusal checks only. PATH shims may have a different
+    // target name, and an alias must not hide a sensitive executable.
+    fn wrapper(&self, args: &[String]) -> Option<Wrapper> {
+        let classify = |path: &Path| match path.file_name()?.to_str()? {
+            "sh" | "bash" | "zsh" => Some(Wrapper::Shell),
+            "env" => Some(Wrapper::Env),
+            _ => None,
+        };
+        let wrapper = classify(&self.path).or_else(|| classify(&self.invocation))?;
+        for path in [&self.invocation, &self.path] {
+            let words = std::iter::once(path.to_str()?).chain(args.iter().map(String::as_str));
+            if sensitive_command(words) {
+                return None;
+            }
+        }
+        Some(wrapper)
+    }
+}
+
 // A single literal shell command can share a replay key with direct argv.
 // Leave compound scripts, substitutions and positional arguments opaque.
 fn simple_shell_key(root: &Path, args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
@@ -219,13 +245,7 @@ impl FileOperand {
 
     // Independent switches commute. Stable sorting preserves the order of
     // opposing signs on the same switch, e.g. -e +e versus +e -e.
-    fn shell_options(executable: &Path, args: &[String]) -> Option<ShellOptions> {
-        if !matches!(
-            executable.to_str(),
-            Some("/bin/sh" | "/bin/bash" | "/bin/zsh")
-        ) {
-            return None;
-        }
+    fn shell_options(args: &[String]) -> ShellOptions {
         let n = Self::short_options(args, &['-', '+'], b"ceflnuvx");
         let mut flags: Vec<_> = args[..n]
             .iter()
@@ -237,7 +257,7 @@ impl FileOperand {
         let command = flags
             .contains(&(b'-', b'c'))
             .then_some(n + usize::from(terminated));
-        Some(ShellOptions { flags, command })
+        ShellOptions { flags, command }
     }
 
     // Homebrew's python3 symlink resolves to a versioned binary.
@@ -252,12 +272,13 @@ impl FileOperand {
     // the first operand, never among arguments passed to a script.
     fn parse(
         executable: &Path,
+        is_shell: bool,
         args: &[String],
         resolve: &impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> Option<Self> {
         let name = executable.file_name()?.to_str()?;
         let (command, options) = match executable.to_str()? {
-            "/bin/sh" | "/bin/bash" | "/bin/zsh" => (
+            _ if is_shell => (
                 FileCommand::Script,
                 Self::short_options(args, &['-', '+'], b"efnuvx"),
             ),
@@ -543,43 +564,44 @@ impl PreparedCommand {
         &self,
         resolve: impl Fn(&str) -> Option<ResolvedOperand>,
     ) -> ReplayIdentity {
-        let identify = |program: usize, resolved: &Executable| {
-            let executable = &resolved.path;
-            let args = &self.argv[program + 1..];
-            let shell = FileOperand::shell_options(executable, args);
-            let simple = shell
-                .as_ref()
-                .and_then(|options| simple_shell_key(&self.root, args, options))
-                .unwrap_or_else(|| command_key(executable, args));
-            ReplayIdentity {
-                program,
-                file: (resolved.dev, resolved.ino),
-                shell,
-                simple,
-                operand: FileOperand::parse(executable, args, &resolve),
-            }
-        };
-        let mut identity = identify(0, &self.executable);
-        let mut is_env = self.executable.path == Path::new("/usr/bin/env");
-        while is_env {
-            let mut next = identity.program + 1;
+        let mut program = 0;
+        let mut resolved = &self.executable;
+        let mut inner;
+        let mut wrapper = resolved.wrapper(&self.argv[1..]);
+        while wrapper == Some(Wrapper::Env) {
+            let mut next = program + 1;
             if self.argv.get(next).is_some_and(|arg| arg == "--") {
                 next += 1;
             }
-            let Some(program) = self.argv.get(next) else {
+            let Some(name) = self.argv.get(next) else {
                 break;
             };
             // Options and variable assignments can change what runs.
-            if program.starts_with('-') || program.contains('=') {
+            if name.starts_with('-') || name.contains('=') {
                 break;
             }
-            let Ok(resolved) = resolve_executable(&self.root, program) else {
+            let Ok(executable) = resolve_executable(&self.root, name) else {
                 break;
             };
-            identity = identify(next, &resolved);
-            is_env = resolved.path == Path::new("/usr/bin/env");
+            program = next;
+            inner = executable;
+            resolved = &inner;
+            wrapper = resolved.wrapper(&self.argv[program + 1..]);
         }
-        identity
+        let args = &self.argv[program + 1..];
+        let is_shell = wrapper == Some(Wrapper::Shell);
+        let shell = is_shell.then(|| FileOperand::shell_options(args));
+        let simple = shell
+            .as_ref()
+            .and_then(|options| simple_shell_key(&self.root, args, options))
+            .unwrap_or_else(|| command_key(&resolved.path, args));
+        ReplayIdentity {
+            program,
+            file: (resolved.dev, resolved.ino),
+            shell,
+            simple,
+            operand: FileOperand::parse(&resolved.path, is_shell, args, &resolve),
+        }
     }
 
     pub(crate) fn matches_replay(
@@ -1711,9 +1733,7 @@ fn capture(
 fn replay_preserves_opposing_shell_switches() {
     let flags = |args: &[&str]| {
         let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
-        FileOperand::shell_options(Path::new("/bin/sh"), &args)
-            .unwrap()
-            .flags
+        FileOperand::shell_options(&args).flags
     };
     assert_eq!(flags(&["-eu", "+e", "-c"]), flags(&["-ce", "+e", "-u"]));
     assert_eq!(flags(&["-eu", "-e", "-c"]), flags(&["-ce", "-u"]));
@@ -1726,7 +1746,7 @@ fn replay_recognizes_only_interpreter_script_paths() {
     // Exercise the parser even on hosts without either interpreter installed.
     let operand = |program: &str, argv: &[&str]| {
         let args: Vec<_> = argv.iter().map(|s| s.to_string()).collect();
-        FileOperand::parse(Path::new(program), &args, &|_| None)
+        FileOperand::parse(Path::new(program), false, &args, &|_| None)
             .map(|file| (file.options, args[file.index].clone()))
     };
     assert_eq!(

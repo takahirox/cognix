@@ -2278,6 +2278,82 @@ async fn only_explicit_risks_and_extra_permissions_require_command_review() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // Change PATH only in an isolated copy of this test.
+    let Some(bin) = std::env::var_os("COGNIX_TEST_PATH_WRAPPERS") else {
+        let bin = tempfile::tempdir().unwrap();
+        for (name, target) in [("shell-wrapper", "/bin/sh"), ("env", "/usr/bin/env")] {
+            let file = bin.path().join(name);
+            fs::write(&file, format!("#!/bin/sh\nexec {target} \"$@\"\n")).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink("shell-wrapper", bin.path().join("sh")).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+            .env("COGNIX_TEST_PATH_WRAPPERS", bin.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    // An alias called env must not hide rm, even when its operand is on PATH.
+    symlink("/bin/rm", root.path().join("env")).unwrap();
+    for name in ["first", "second", "true"] {
+        fs::write(root.path().join(name), "keep").unwrap();
+    }
+    let reviewer = Server::new(move |_, request| {
+        let evidence: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let action = &evidence["prepared_action"];
+        let name = action["validated_arguments"]["argv"][0].as_str().unwrap();
+        if name == "./env" {
+            assert_eq!(action["prepared"]["executable"], "/bin/rm");
+        } else {
+            let invocation = Path::new(&bin).join(name);
+            assert_eq!(action["prepared"]["invocation"], json!(invocation));
+            assert_eq!(
+                action["prepared"]["executable"],
+                json!(invocation.canonicalize().unwrap())
+            );
+        }
+        response(r#"{"decision":"deny","reason":"Outside scope"}"#)
+    });
+    let mut agent = task(
+        root.path(),
+        vec![propose(vec![
+            command(json!(["sh", "-c", "/bin/rm ./first"])),
+            command(json!(["env", "--", "/bin/rm", "first"])),
+            command(json!(["env", "--", "/bin/rm", "second"])),
+            command(json!(["sh", "-c", "/bin/rm ./second"])),
+            command(json!(["./env", "--", "true"])),
+        ])],
+    );
+    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
+    let report = agent.run("Inspect both files").await;
+    for (i, status) in ["denied", "not_run", "denied", "not_run", "denied"]
+        .iter()
+        .enumerate()
+    {
+        let result = &report["checks"][i]["result"];
+        assert_eq!(result["status"], *status, "{report}");
+        assert_eq!(result["executed"], false);
+        if *status == "not_run" {
+            assert_eq!(result["policy_refusal"], true);
+        }
+    }
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    for name in ["first", "second", "true"] {
+        assert!(root.path().join(name).is_file());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn refused_get_cannot_be_replayed_by_raw_relay() {
     let target = Server::new(|_, _| panic!("unexpected GET"));
     let port = target
