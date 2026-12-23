@@ -97,7 +97,8 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    stop_on_denial: bool,
+    // Shared with proxies so a refusal between waits stops this task only.
+    stop_on_denial: Option<Cancellation>,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, TaskCommand>,
@@ -1157,10 +1158,7 @@ impl Runtime {
             })
             .map_err(err)?;
         Ok(BrokerJob {
-            stop_on_denial: self
-                .task_history
-                .as_ref()
-                .is_some_and(|task| task.stop_on_denial),
+            stop_on_denial: self.denial_signal().is_some(),
             broker,
             worker: Some(worker),
             cancel,
@@ -1664,9 +1662,17 @@ impl Runtime {
     pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
-            stop_on_denial,
+            stop_on_denial: stop_on_denial.then(Cancellation::default),
             ..TaskHistory::default()
         });
+    }
+
+    fn denial_signal(&self) -> Option<&Cancellation> {
+        self.task_history.as_ref()?.stop_on_denial.as_ref()
+    }
+
+    pub(crate) fn stopped_on_denial(&self) -> bool {
+        self.denial_signal().is_some_and(Cancellation::is_canceled)
     }
 
     pub(crate) fn end_task(&mut self) {
@@ -1851,6 +1857,9 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
+        if self.stopped_on_denial() {
+            return Ok(plan.stopped("not_run"));
+        }
         let mut result = match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
@@ -1952,6 +1961,11 @@ impl Runtime {
     ) -> Value {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
+        }
+        if let Some(stop) = self.denial_signal() {
+            if was_refused(&result) {
+                stop.cancel();
+            }
         }
         if self.approval_mode == ApprovalMode::Auto
             && result["status"] == "denied"
@@ -2057,6 +2071,9 @@ impl Runtime {
             if !allowed {
                 return Ok(plan.stopped("denied"));
             }
+        }
+        if self.stopped_on_denial() {
+            return Ok(plan.stopped("not_run"));
         }
         match action {
             PreparedAction::Command(command) if command.broker => {

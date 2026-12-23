@@ -366,6 +366,9 @@ impl Context {
 
 fn history_record(name: &Value, result: &Value) -> Value {
     let mut record = json!({"tool":name,"status":result["status"]});
+    if let Some(id) = result.get("process_id") {
+        record["process_id"] = id.clone();
+    }
     if let Some(changes) = result["changes"].as_array() {
         record["changes"] = Value::Array(
             changes
@@ -388,6 +391,24 @@ fn history_record(name: &Value, result: &Value) -> Value {
         record["error"] = json!(error);
     }
     record
+}
+
+#[test]
+fn folded_command_keeps_the_running_process_id() {
+    let mut context = Context::new(&json!([]), 8192, 1024);
+    let history = [
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"launch",
+            "function":{"name":"run_command","arguments":{"argv":["sh","-c","x".repeat(1025)]}}}]}),
+        json!({"role":"tool","tool_call_id":"launch","content":
+            json!({"status":"running","process_id":42,"pid":1234}).to_string()}),
+    ];
+    context.begin_turn(&history, &json!([]), 8192, 1024, "omitted");
+    context.prepare(&history, 0).unwrap();
+    assert!(context.compact_after_rejection());
+    let note: Value =
+        serde_json::from_str(context.messages[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(note["history"][0]["status"], "running");
+    assert_eq!(note["history"][0]["process_id"], 42);
 }
 
 fn output_parts(text: &str) -> Option<(&str, &str)> {

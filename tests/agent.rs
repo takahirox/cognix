@@ -2816,6 +2816,65 @@ async fn malformed_patch_and_stale_observations_are_recoverable() {
     assert_eq!(fs::read(root.path().join("file")).unwrap(), b"user edited");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn proxy_refusal_between_waits_stops_the_next_command_but_not_the_session() {
+    use std::time::{Duration, Instant};
+
+    struct ReleaseOnYield(std::path::PathBuf);
+    impl Provider for ReleaseOnYield {
+        async fn chat(
+            &mut self,
+            messages: &[Value],
+            _: &Value,
+            _: &Cancellation,
+        ) -> Result<Value, Error> {
+            let last = messages.last().unwrap();
+            if last["role"] == "user" {
+                let script = "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
+                return Ok(calls(vec![call(
+                    "run_command",
+                    json!({"argv":["sh","-c",script],"yield_time_ms":250}),
+                )]));
+            }
+            let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["status"], "running", "{result}");
+            let pid = result["pid"].as_i64().unwrap() as i32;
+            fs::write(self.0.join("go"), "").unwrap();
+            // Hold the next proposal until the worker has reaped the refused command.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok(calls(vec![call(
+                "run_command",
+                json!({"argv":["touch","unexpected"]}),
+            )]))
+        }
+    }
+
+    let (dir, a) = setup(vec![]);
+    let mut agent = Agent::new(ReleaseOnYield(dir.path().to_owned()), a.runtime);
+    agent.max_steps = Some(2);
+    let report = agent.run("Inspect. Stop on denial.").await;
+    assert!(!dir.path().join("unexpected").exists());
+    assert_eq!(
+        report["model_reply"], "Stopped on denial as requested.",
+        "{report}"
+    );
+    assert_eq!(report["events"][1]["result"]["status"], "not_run");
+    let cleanup = &report["events"][2]["result"];
+    assert_eq!(
+        cleanup["process_id"],
+        report["events"][0]["result"]["process_id"]
+    );
+    let refusal = &cleanup["network_requests"][0];
+    assert_eq!(refusal["policy_refusal"], true, "{cleanup}");
+    assert_eq!(refusal["scope"]["port"], 11434);
+    assert!(!agent.cancellation().is_canceled());
+}
+
 #[tokio::test]
 async fn task_end_stops_uncollected_process_and_expires_its_id() {
     let (_dir, mut agent) = setup(vec![
