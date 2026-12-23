@@ -39,7 +39,10 @@ impl Progress {
             let same = previous.filter(|&i| same_outcome(runtime, i, index));
             let attempt_failed = failed_search_attempt(result).is_some();
             let success = !refused
-                && matches!(result["status"].as_str(), Some("ok" | "passed"))
+                && matches!(
+                    result["status"].as_str(),
+                    Some("ok" | "passed" | "running" | "stopped")
+                )
                 && fixed_get_error(result).is_none()
                 && failed_request(result).is_none()
                 && !attempt_failed;
@@ -91,6 +94,9 @@ impl Progress {
 fn comparison_args(runtime: &Runtime, index: usize) -> Value {
     let event = &runtime.events[index];
     let mut args = event["arguments"].clone();
+    if let Some(fields) = args.as_object_mut() {
+        fields.remove("yield_time_ms");
+    }
     if event["tool"] != "run_command" {
         return args;
     }
@@ -527,7 +533,11 @@ pub(super) fn outstanding(events: &[Value]) -> &'static str {
         if event["tool"] == "apply_patch" && result["executed"] == true {
             return "No command ran after the last patch. Verify the changes and complete the final response.";
         }
-        if event["tool"] == "run_command" && result["executed"] == true {
+        if matches!(
+            event["tool"].as_str(),
+            Some("run_command" | "wait_command" | "stop_command")
+        ) && result["executed"] == true
+        {
             return "Review the recorded command results against the request and complete the final response.";
         }
     }
@@ -576,6 +586,19 @@ mod tests {
                     _ => outcome.unwrap(),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn repeated_quiet_waits_are_not_failures() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        for i in 0..=MAX_FAILURES {
+            runtime.events.push(json!({
+                "tool":"wait_command", "arguments":{"process_id":1},
+                "result":{"status":"running","process_id":1,"executed":true,"output":""}
+            }));
+            progress.observe(&runtime, i).unwrap();
         }
     }
 

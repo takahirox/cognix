@@ -1538,7 +1538,7 @@ fn sigint_during_input_and_model_wait() {
 #[cfg(target_os = "macos")]
 #[test]
 fn sigint_after_patch_and_during_command_preserves_evidence() {
-    for command_running in [false, true] {
+    for (command_running, yielded) in [(false, false), (true, false), (true, true)] {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("file"), "before").unwrap();
         let argv = json!([
@@ -1561,7 +1561,8 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
                     "apply_patch",
                     json!({"version":2,"changes":[{"op":"update","path":"file","sha256":cognix::runtime::hash(b"before"),"edits":[{"old_text":"before","new_text":"after"}]}]}),
                 ),
-                _ if command_running => tool("run_command", json!({"argv":allow})),
+                2 if yielded => tool("run_command", json!({"argv":allow,"yield_time_ms":250})),
+                2 if command_running => tool("run_command", json!({"argv":allow})),
                 _ => {
                     let mut r = final_answer();
                     r.delay = Duration::from_millis(400);
@@ -1578,13 +1579,13 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         child.stdin.as_mut().unwrap().write_all(b"y\ny\n").unwrap();
         let end = Instant::now() + Duration::from_secs(4);
         loop {
-            if *stage.lock().unwrap() >= 3 {
+            if *stage.lock().unwrap() >= if yielded { 4 } else { 3 } {
                 break;
             }
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         }
-        if command_running {
+        if command_running && !yielded {
             std::thread::sleep(Duration::from_millis(150));
         }
         unsafe {
@@ -1600,6 +1601,12 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
             .unwrap();
         assert_eq!(fs::read_to_string(t.path().join("file")).unwrap(), "after");
         assert!(output.contains("Modified files: [\"file\"]"), "{output}");
+        if yielded {
+            assert!(
+                output.contains("\"running\"") && output.contains("stop_command"),
+                "{output}"
+            );
+        }
         if command_running {
             assert!(output.contains("executed=true"), "{output}");
             assert!(output.contains("canceled"));

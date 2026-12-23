@@ -173,10 +173,14 @@ impl LocalDevPolicy {
         Ok(rule)
     }
 
+    pub(super) fn serving(&self) -> bool {
+        matches!(self.mode, Mode::Serve(_))
+    }
+
     pub(super) fn scope(&self, timeout: Duration) -> Value {
         let mut scope = json!({
             "protocol":"tcp", "transport":"direct", "rule":self,
-            "duration":"this command and descendants only", "timeout_ms":timeout.as_millis(),
+            "duration":"this command and descendants only", "timeout_ms":self.serving().then_some(timeout.as_millis()),
             "listener":"Python and Node may listen on 127.0.0.1 and ::1. All other local programs can connect. The sandbox denies native binds.",
             "client": if self.is_session() {
                 "Raw TCP to existing local services on this Mac on any non-excluded port. No HTTP filtering."

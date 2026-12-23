@@ -233,8 +233,10 @@ pub struct Args {
     pub num_predict: Option<usize>,
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
+    /// Seconds for foreground operations, launch checks and destination approvals. Ordinary commands keep running between waits.
     #[arg(long, default_value = "30", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub command_timeout: usize,
+    /// Combined command output bytes per response. Long ordinary output keeps both ends.
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub output_limit: usize,
 }

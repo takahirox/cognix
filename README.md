@@ -81,7 +81,7 @@ download. Normal inference stays local.
 
 Save settings in `~/.cognix/config.toml`. Each top-level key is optional. This
 example lists the built-in defaults. Both timeouts are in seconds, and
-`output_limit` caps combined command output in bytes.
+`output_limit` caps combined command output per response in bytes.
 
 ```toml
 model = "qwen3-coder:30b"
@@ -224,6 +224,32 @@ so use an absolute path in place of `~/...`.
 Both sandbox profiles pass your `PATH` to commands and their permitted
 children. A tool earlier on `PATH` can take precedence over a system tool.
 Cognix still sets a private `HOME` and temporary directory.
+
+### Long-running commands
+
+Run builds, installs and tests directly. For example, the model can call
+`run_command` with `{"argv":["npm","install"],"yield_time_ms":1000}`.
+If the install is still running after one second, Cognix returns
+`status: "running"`, the output so far and a session-local `process_id`.
+The model can do other work, then call `wait_command` with
+`{"process_id":1}` (using the returned ID) for new output and eventually
+the exit status. It can also call `stop_command` with that ID.
+Keep the command in the foreground. Interactive input and TTYs are unsupported.
+
+Each wait defaults to 10 seconds. Cognix clamps `yield_time_ms` to
+250–30,000 ms on launch and 5,000–30,000 ms on later waits. The same
+process keeps its working directory, sandbox, environment and grants.
+Cognix tracks up to 64 processes including completed ones awaiting collection.
+Task completion, Ctrl-C and session shutdown stop outstanding commands.
+
+For ordinary commands, `--output-limit` defaults to 16,384 bytes of new
+stdout and stderr combined per response. Longer output keeps both ends and
+reports `omitted_bytes`. Cognix holds the full stream in an anonymous temporary
+file until collection or cleanup, so verbose jobs need temporary disk space.
+`--command-timeout` still bounds launch checks, destination approvals and
+foreground operations such as `local_http` server checks, fixed GETs,
+`http_get` workflows and downloads. These foreground operations retain
+their existing output limits.
 
 ### Try multi-file patches
 
@@ -374,7 +400,7 @@ Apple Make and system Ruby.
 Cognix starts each workspace command directly so it inherits the terminal's
 macOS privacy grants. For a project in Documents, Desktop or Downloads,
 the terminal needs access to that folder. Cognix stops the command's process
-group on exit, cancellation or a limit. Children that start a separate
+group on exit, stop, cancellation or task completion. Children that start a separate
 group or session through `posix_spawn` can keep running and writing to the
 project. They retain the sandbox and cannot use the command's proxy, TCP
 relay or listener handoff.
@@ -415,7 +441,10 @@ arbitrary TCP traffic, including multiple requests and uploads through
 CONNECT.** Any code running in the command can send data it can read.
 Cognix cannot inspect encrypted paths, restrict methods or identify
 services behind a shared endpoint. Redirects to another host or port
-require a matching grant. Approvals share the command timeout.
+require a matching grant. Requests for new destinations between waits queue until the next
+`wait_command`. Each destination approval for an ordinary command has its
+own `--command-timeout` budget. Approval can extend a tool call beyond its
+requested wait.
 
 A grant covers one command tree by default. Ask for session reuse only
 when appropriate. For example, this tool call requests each new grant

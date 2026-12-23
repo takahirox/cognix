@@ -259,7 +259,7 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
 fn single_task_exit_code(events: &[Value]) -> i32 {
     let failed = events.iter().any(|event| {
         let result = &event["result"];
-        !matches!(result["status"].as_str(), Some("ok" | "passed"))
+        !matches!(result["status"].as_str(), Some("ok" | "passed" | "running"))
             || result["attempts"]
                 .as_array()
                 .is_some_and(|attempts| attempts.iter().any(|attempt| attempt["status"] != "ok"))
@@ -303,6 +303,10 @@ fn single_task_exit_code_keeps_teardown_separate_from_command_and_network_failur
 
     let build = json!({"tool":"run_command","result":{"status":"passed","exit_code":0}});
     assert_eq!(single_task_exit_code(std::slice::from_ref(&build)), 0);
+    let started = json!({"tool":"run_command","result":{"status":"running","process_id":1}});
+    let done =
+        json!({"tool":"wait_command","result":{"status":"passed","process_id":1,"exit_code":0}});
+    assert_eq!(single_task_exit_code(&[started, done]), 0);
     let mut event = build.clone();
     for requests in [
         json!([{"status":"stopped"}]),
