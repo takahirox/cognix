@@ -2254,12 +2254,13 @@ async fn only_explicit_risks_and_extra_permissions_require_command_review() {
             call("run_command", json!({"argv":["ls"],"http_get":true})),
             command(json!(["sh", "-c", "cat notes && echo inspected"])),
             command(json!(["./git", "reset"])),
+            command(json!(["sh", "-c", "./git 'clean'"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect notes").await;
     for (index, status) in [
-        "denied", "not_run", "denied", "denied", "denied", "passed", "denied",
+        "denied", "not_run", "denied", "denied", "denied", "passed", "denied", "denied",
     ]
     .iter()
     .enumerate()
@@ -2269,7 +2270,7 @@ async fn only_explicit_risks_and_extra_permissions_require_command_review() {
             "{report}"
         );
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 6);
     assert_eq!(
         fs::read_to_string(root.path().join("notes")).unwrap(),
         "keep"
@@ -2326,6 +2327,7 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         }
         symlink("shell-wrapper", bin.path().join("sh")).unwrap();
+        symlink("/usr/bin/true", bin.path().join("chmod")).unwrap();
         fs::copy(bin.path().join("env"), bin.path().join("env-wrapper")).unwrap();
         fs::create_dir(bin.path().join("shim")).unwrap();
         symlink("../env-wrapper", bin.path().join("shim/env")).unwrap();
@@ -2372,13 +2374,17 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             command(json!(["sh", "-c", "/bin/rm ./second"])),
             command(json!(["./env", "--", "true"])),
             command(json!([shim, "/bin/chmod", "600", "first"])),
+            command(json!(["/bin/sh", "-c", "'chmod' 600 first"])),
+            command(json!(["/usr/bin/true", "600", "first"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect both files").await;
-    for (i, status) in ["denied", "not_run", "denied", "not_run", "denied", "denied"]
-        .iter()
-        .enumerate()
+    for (i, status) in [
+        "denied", "not_run", "denied", "not_run", "denied", "denied", "denied", "not_run",
+    ]
+    .iter()
+    .enumerate()
     {
         let result = &report["checks"][i]["result"];
         assert_eq!(result["status"], *status, "{report}");
@@ -2387,7 +2393,7 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             assert_eq!(result["policy_refusal"], true);
         }
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
     for name in ["first", "second", "true"] {
         assert!(root.path().join(name).is_file());
     }
