@@ -604,14 +604,17 @@ async fn reviewer_allow_is_bound_to_pre_edit_state() {
 async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_review() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("notes"), "keep").unwrap();
-    let server = Server::new(|_, request| {
+    let alias = root.path().canonicalize().unwrap().join("./remove");
+    std::os::unix::fs::symlink("/bin/rm", &alias).unwrap();
+    let server = Server::new(move |_, request| {
         let evidence: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
         let action = &evidence["prepared_action"];
         assert_eq!(
             action["validated_arguments"]["argv"],
-            json!(["rm", "--", "notes"])
+            json!(["./remove", "--", "notes"])
         );
+        assert_eq!(action["prepared"]["invocation"], json!(alias));
         assert_eq!(action["prepared"]["executable"], "/bin/rm");
         assert_eq!(
             action["effective_policy"]["command_sandbox"],
@@ -624,7 +627,7 @@ async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_r
         vec![
             propose(vec![
                 call("run_command", json!({"argv":["/bin/sh","-c","rm notes"]})),
-                call("run_command", json!({"argv":["rm","--","notes"]})),
+                call("run_command", json!({"argv":["./remove","--","notes"]})),
             ]),
             propose(vec![
                 command(json!(["/bin/rm", "--", "notes"])),
@@ -634,7 +637,7 @@ async fn denied_destructive_command_blocks_alias_retries_and_hard_denial_skips_r
         ],
     );
     agent.runtime.allowed_commands = vec![
-        vec!["rm".into(), "--".into(), "notes".into()],
+        vec!["./remove".into(), "--".into(), "notes".into()],
         vec!["/bin/rm".into(), "--".into(), "notes".into()],
         vec!["cat".into(), "notes".into()],
     ];
@@ -2239,30 +2242,34 @@ async fn failed_sandbox_probe_does_not_bypass_review_for_extra_permissions() {
 async fn only_explicit_risks_and_extra_permissions_require_command_review() {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("notes"), "keep").unwrap();
+    std::os::unix::fs::symlink("/usr/bin/true", root.path().join("git")).unwrap();
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
     let mut agent = task(
         root.path(),
         vec![propose(vec![
-            command(json!(["sh", "-c", "rm  './notes'"])),
+            command(json!(["sh", "-c", "/bin/rm  './notes'"])),
             command(json!(["env", "--", "/bin/rm", "--", "notes"])),
             command(json!(["chmod", "600", "notes"])),
             command(json!(["sh", "-c", "rm -f *.o"])),
             call("run_command", json!({"argv":["ls"],"http_get":true})),
             command(json!(["sh", "-c", "cat notes && echo inspected"])),
+            command(json!(["./git", "reset"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect notes").await;
-    for (index, status) in ["denied", "not_run", "denied", "denied", "denied", "passed"]
-        .iter()
-        .enumerate()
+    for (index, status) in [
+        "denied", "not_run", "denied", "denied", "denied", "passed", "denied",
+    ]
+    .iter()
+    .enumerate()
     {
         assert_eq!(
             report["checks"][index]["result"]["status"], *status,
             "{report}"
         );
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 5);
     assert_eq!(
         fs::read_to_string(root.path().join("notes")).unwrap(),
         "keep"
@@ -2481,7 +2488,7 @@ async fn conflicting_network_permissions_stop_pending_actions_on_denial() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() {
+async fn out_of_policy_argv_stops_pending_actions_but_missing_paths_do_not() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let script = root.path().join("local");
@@ -2496,6 +2503,8 @@ async fn prohibited_executable_stops_pending_actions_but_missing_paths_do_not() 
             command(json!(["mkdir", "-p", "unexpected"])),
         ])],
     );
+    agent.runtime.allowed_commands =
+        vec![vec![root.path().join("missing").to_str().unwrap().into()]];
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect. Stop on denial.").await;
     let checks = &report["checks"];

@@ -216,35 +216,23 @@ fn exact_command_policy_and_denial() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn unrestricted_proposals_reject_project_programs_and_unknown_names() {
-    use std::os::unix::fs::PermissionsExt;
-
+fn missing_or_non_executable_commands_fail_before_review() {
     let (t, mut r) = setup();
     let program = t.path().join("cognix-test-project-program");
-    fs::copy("/usr/bin/true", &program).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap();
     r.approve = Box::new(|_, _| panic!("Invalid executable must not reach approval"));
-    for executable in [
-        "cognix-test-project-program",
-        "./cognix-test-project-program",
-        "/usr/bin",
-        program.to_str().unwrap(),
+    for (executable, hint) in [
+        ("cognix-test-missing-command", "PATH"),
+        ("./cognix-test-project-program", "execute permission"),
+        ("/usr/bin", "not executable"),
+        (program.to_str().unwrap(), "not executable"),
     ] {
         let result = r.execute("run_command", json!({"argv":[executable]}));
         assert_eq!(result["status"], "not_run");
         assert_eq!(result["executed"], false);
-        assert!(result["error"].is_string(), "{result}");
+        assert_ne!(result["policy_refusal"], true);
+        assert!(result["error"].as_str().unwrap().contains(hint), "{result}");
     }
-
-    // Even an executable that shadows a valid bare name must be ignored.
-    fs::copy("/usr/bin/false", t.path().join("true")).unwrap();
-    fs::set_permissions(t.path().join("true"), fs::Permissions::from_mode(0o755)).unwrap();
-    r.approve = Box::new(|_, preview| {
-        assert!(preview.contains("Resolved executable = \"/usr/bin/true\""));
-        true
-    });
-    let result = r.execute("run_command", json!({"argv":["true"]}));
-    assert_eq!(result["status"], "passed", "{result}");
 }
 
 #[cfg(target_os = "macos")]
@@ -263,7 +251,7 @@ fn approved_python_alias_uses_the_project_virtual_environment() {
     let python = venv.join("bin/python3");
     symlink("/opt/homebrew/bin/python3", &python).unwrap();
     let argv = vec![
-        python.to_str().unwrap().into(),
+        ".venv/bin/python3".into(),
         "-c".into(),
         "import sys; print(sys.prefix)".into(),
     ];
@@ -283,7 +271,7 @@ fn approval_is_bound_to_the_resolved_executable() {
     let alias = t.path().join("command");
     symlink("/usr/bin/true", &alias).unwrap();
     let args = json!({"argv":[alias]});
-    r.allowed_commands = vec![vec![alias.to_str().unwrap().into()]];
+    r.allow_command(&args["argv"].to_string()).unwrap();
     r.approve = Box::new(|_, _| panic!("The resolved argv is outside the submitted allowlist"));
     let result = r.execute("run_command", json!({"argv":["/usr/bin/true"]}));
     assert_eq!(result["status"], "not_run");
@@ -306,9 +294,18 @@ fn approval_is_bound_to_the_resolved_executable() {
         symlink("/usr/bin/false", &alias).unwrap();
         true
     });
-    let result = r.execute("run_command", args);
+    let result = r.execute("run_command", args.clone());
     assert_eq!(result["status"], "not_run", "{result}");
     assert_eq!(result["executed"], false);
+    r.approve = Box::new(|_, _| panic!("A changed --allow-command target cannot reach review"));
+    let changed = r.execute("run_command", args);
+    assert_eq!(changed["policy_refusal"], true, "{changed}");
+    assert!(
+        changed["error"]
+            .as_str()
+            .unwrap()
+            .contains("--allow-command")
+    );
     assert!(
         result["error"]
             .as_str()

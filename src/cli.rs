@@ -278,6 +278,20 @@ impl Args {
                 "--allow-loopback or --allow-local-dev requires workspace-write with manual or auto approval",
             ));
         }
+        // Fixed network rules can name a tool relative to --root.
+        if let Some(program) = args
+            .allow_loopback
+            .as_ref()
+            .map(|rule| rule.program())
+            .or_else(|| {
+                args.allow_local_dev
+                    .as_ref()
+                    .and_then(|rule| rule.program())
+            })
+        {
+            crate::commands::resolve_executable(&args.root, program)
+                .map_err(|e| clap::Error::raw(ErrorKind::ValueValidation, e))?;
+        }
         args.download = config.download;
         args.deny_network = config.deny_network.unwrap_or_default();
         if use_config("ollama_url") {

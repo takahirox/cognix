@@ -87,12 +87,6 @@ fn configure_session(
     if args.task.as_ref().is_some_and(|s| s.trim().is_empty()) {
         return Err("--task must contain a request".into());
     }
-    let allowed = args
-        .allow_command
-        .iter()
-        .filter(|_| args.approval_mode != ApprovalMode::FullAccess)
-        .map(|s| commands::parse_command(s))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut runtime = Runtime::new(&args.root, Box::new(|_, _| false), cancel.clone())?
         .with_cancellable_approval(Box::new(|kind, preview, action_cancel| {
             show(&format!("\nProposed {kind}:\n{preview}"));
@@ -102,7 +96,11 @@ fn configure_session(
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("y"))
         }));
     runtime.full_patch_plan = args.full_patch_plan;
-    runtime.allowed_commands = allowed;
+    if args.approval_mode != ApprovalMode::FullAccess {
+        for rule in &args.allow_command {
+            runtime.allow_command(rule)?;
+        }
+    }
     runtime.approval_mode = args.approval_mode;
     let key_configured = args.brave_api_key.is_some() || args.exa_api_key.is_some();
     runtime.set_brave_api_keys(
