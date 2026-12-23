@@ -529,12 +529,14 @@ fn refuses_aliases_read_only_and_destination_changes() {
 fn refused_patch_cannot_be_replaced_with_a_download() {
     let (root, mut rt) = runtime();
     rt.approval_mode = crate::runtime::ApprovalMode::Auto;
+    rt.sandbox_mode = crate::runtime::SandboxMode::ReadOnly;
     rt.approve = Box::new(|_, _| false);
     let refused = rt.execute(
         "apply_patch",
         json!({"version":2,"changes":[{"op":"add","path":"asset","content":"x"}]}),
     );
     assert_eq!(refused["status"], "denied");
+    rt.sandbox_mode = crate::runtime::SandboxMode::WorkspaceWrite;
     rt.approve = Box::new(|_, _| panic!("refused before approval"));
     let result = rt.execute("run_command", request("asset", "http://127.0.0.1:1/"));
     assert_eq!(result["policy_refusal"], true);

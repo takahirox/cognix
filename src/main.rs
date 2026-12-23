@@ -183,13 +183,8 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
     if args.approval_mode == ApprovalMode::Auto {
         let model = args.reviewer_model();
         let review_provider = async {
-            let mut reviewer = Ollama::new(
-                model,
-                provider.endpoint(),
-                model_timeout,
-                args.num_ctx.min(32768),
-            )
-            .map_err(|e| e.to_string())?;
+            let mut reviewer = Ollama::new(model, provider.endpoint(), model_timeout, args.num_ctx)
+                .map_err(|e| e.to_string())?;
             // The working model already satisfies the reviewer's requirements.
             if !provider.matches_model(model) {
                 model_provisioning::prepare(&mut reviewer, false, cancel).await?;

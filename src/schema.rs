@@ -14,7 +14,7 @@ pub fn tools() -> Value {
         ),
         (
             "apply_patch",
-            "Submit version 2 and 1-8 ordered changes for one approval. Use project-relative paths and UTF-8 text up to 64 KiB per file. add: path, content. update: path, sha256, edits of unique original old_text to new_text. replace: path, sha256, content (entire new file). delete: path, sha256. move: path, sha256, to (unchanged bytes). Copy each source hash from read_patch_source. Adds and moves create missing parents and never overwrite. Inspect partial results before continuing.",
+            "Submit version 2 and 1-8 ordered changes in one patch. Use project-relative paths and UTF-8 text up to 64 KiB per file. add: path, content. update: path, sha256, edits of unique original old_text to new_text. replace: path, sha256, content (entire new file). delete: path, sha256. move: path, sha256, to (unchanged bytes). Copy each source hash from read_patch_source. Adds and moves create missing parents and never overwrite. Inspect partial results before continuing.",
             patch_properties(),
         ),
         (

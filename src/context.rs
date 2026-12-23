@@ -14,7 +14,7 @@ const REPEATED: &str =
     " Use the smallest verifiable step, such as one short edit, or report what remains blocked.";
 
 // Estimate serialized JSON including arguments and escaping. Allow extra framing for
-// the model template. This is deliberately independent of the reviewer's byte cap.
+// the model template. This estimate is independent of the reviewer's token estimate.
 fn tokens(serialized: &str) -> usize {
     let mut ascii: usize = 0;
     let mut other = 0;
