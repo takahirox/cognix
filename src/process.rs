@@ -104,12 +104,16 @@ impl Transcript {
             // replacement characters, which must also fit the display budget.
             let marker = if limit >= 7 { "\n…\n" } else { "" };
             let budget = limit - marker.len();
-            let left = budget.div_ceil(2).min(size.div_ceil(2));
-            let right = (budget / 2).min(size / 2);
-            let mut tail = self.read(end - right as u64, right)?;
-            self.mask_continuation(end - right as u64, &mut tail, keys)?;
-            let (mut head_text, left) = bounded(&bytes[..left], budget.div_ceil(2), true);
-            let (tail_text, right) = bounded(&tail, budget / 2, false);
+            let left = bounded_len(&bytes, budget.div_ceil(2), true);
+            let mut head_text = String::from_utf8_lossy(&bytes[..left]).into_owned();
+            // Include up to three preceding bytes to decode a character
+            // crossing the suffix boundary before choosing the cut.
+            let window = (budget / 2 + 3).min(size);
+            let mut tail = self.read(end - window as u64, window)?;
+            let right = bounded_len(&tail, budget / 2, false);
+            let tail = &mut tail[window - right..];
+            self.mask_continuation(end - right as u64, tail, keys)?;
+            let tail_text = String::from_utf8_lossy(tail);
             // Do not expose pieces of credentials at either cut.
             for key in keys.into_iter().flatten() {
                 if let Some((n, _)) = key
@@ -130,29 +134,38 @@ impl Transcript {
     }
 }
 
-fn bounded(bytes: &[u8], limit: usize, head: bool) -> (String, usize) {
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= limit {
-        return (text.into_owned(), bytes.len());
-    }
-    // Find the largest fitting raw prefix/suffix, including lossy decoding.
-    let slice = |n| {
-        if head {
-            &bytes[..n]
-        } else {
-            &bytes[bytes.len() - n..]
-        }
+// Keep a fitting prefix or discard enough leading text for a fitting suffix.
+// A replacement character can represent one, two or three raw bytes.
+fn bounded_len(bytes: &[u8], limit: usize, head: bool) -> usize {
+    let mut remaining = if head {
+        limit
+    } else {
+        String::from_utf8_lossy(bytes).len().saturating_sub(limit)
     };
-    let (mut lo, mut hi) = (0, bytes.len());
-    while lo + 1 < hi {
-        let n = (lo + hi) / 2;
-        if String::from_utf8_lossy(slice(n)).len() <= limit {
-            lo = n;
-        } else {
-            hi = n;
+    let mut cut = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if remaining <= valid.len() {
+            while !valid.is_char_boundary(remaining) {
+                if head {
+                    remaining -= 1;
+                } else {
+                    remaining += 1;
+                }
+            }
+            cut += remaining;
+            break;
         }
+        cut += valid.len();
+        remaining -= valid.len();
+        let replacement = char::REPLACEMENT_CHARACTER.len_utf8();
+        if head && remaining < replacement {
+            break;
+        }
+        cut += chunk.invalid().len();
+        remaining = remaining.saturating_sub(replacement);
     }
-    (String::from_utf8_lossy(slice(lo)).into_owned(), lo)
+    if head { cut } else { bytes.len() - cut }
 }
 
 pub(super) struct Process {
@@ -179,6 +192,13 @@ impl Drop for Process {
 }
 
 impl Process {
+    #[cfg(target_os = "macos")]
+    pub(super) fn blocks_replay(&self, args: &Value) -> bool {
+        self.proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.blocks_replay(&self.args, args))
+    }
+
     fn finished(&self) -> bool {
         self.worker.as_ref().unwrap().is_finished()
     }
@@ -445,6 +465,32 @@ fn overlapping_credentials_are_masked_across_waits_and_truncated_tails() {
 }
 
 #[test]
+fn truncation_keeps_complete_multibyte_characters_and_counts_raw_bytes() {
+    use std::io::Write;
+    let log = Transcript {
+        file: tempfile::tempfile().unwrap(),
+        started: OnceLock::new(),
+        approval: Mutex::new(None),
+    };
+    let mut cursor = 0;
+    for (input, head) in [
+        ("0123456789界🚀", "01234"),
+        ("0123界56789界🚀", "0123"),
+        ("01🚀56789界🚀", "01"),
+    ] {
+        (&log.file).write_all(input.as_bytes()).unwrap();
+        let mut result = json!({"status":"running"});
+        log.collect(&mut cursor, 15, &mut result, [None; 4])
+            .unwrap();
+        assert_eq!(result["output"], format!("{head}\n…\n🚀"));
+        assert_eq!(
+            result["omitted_bytes"],
+            input.len() - head.len() - "🚀".len()
+        );
+    }
+}
+
+#[test]
 fn transcript_preserves_raw_bytes_across_response_boundaries() {
     use std::io::Write;
     let log = Transcript {
@@ -465,7 +511,7 @@ fn transcript_preserves_raw_bytes_across_response_boundaries() {
     assert_eq!(result["output"], "€");
     (&log.file).write_all(&[0xff; 12]).unwrap();
     log.collect(&mut cursor, 16, &mut result, keys).unwrap();
-    assert!(result["output"].as_str().unwrap().len() <= 16);
-    assert!(result["omitted_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(result["output"], "��\n…\n�");
+    assert_eq!(result["omitted_bytes"], 9);
     assert_eq!(log.read(0, 15).unwrap(), "test-secret €".as_bytes());
 }
