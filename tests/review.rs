@@ -2282,23 +2282,25 @@ async fn env_alias_preserves_refusals_for_the_original_executable_and_arguments(
     let root = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("/bin/echo", root.path().join("env")).unwrap();
     let reviewer = Server::new(|_, _| response(r#"{"decision":"deny","reason":"Outside scope"}"#));
-    let request = |program: &str, arg: &str| {
-        call("run_command", json!({"argv":[program,arg],"http_get":true}))
-    };
+    let request = |argv: Value| call("run_command", json!({"argv":argv,"http_get":true}));
     let mut agent = task(
         root.path(),
         vec![propose(vec![
-            request("/bin/echo", "true"),
-            request("./env", "true"),
-            request("./env", "false"),
-            request("/bin/echo", "false"),
+            request(json!(["/bin/echo", "true"])),
+            request(json!(["./env", "true"])),
+            request(json!(["/usr/bin/env", "./env", "true"])),
+            request(json!(["./env", "false"])),
+            request(json!(["/bin/echo", "false"])),
+            request(json!(["/usr/bin/false"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Check echo").await;
-    for (i, status) in ["denied", "not_run", "denied", "not_run"]
-        .iter()
-        .enumerate()
+    for (i, status) in [
+        "denied", "not_run", "not_run", "denied", "not_run", "denied",
+    ]
+    .iter()
+    .enumerate()
     {
         let result = &report["checks"][i]["result"];
         assert_eq!(result["status"], *status, "{report}");
@@ -2307,7 +2309,7 @@ async fn env_alias_preserves_refusals_for_the_original_executable_and_arguments(
             assert_eq!(result["policy_refusal"], true);
         }
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
 }
 
 #[cfg(target_os = "macos")]
@@ -2324,6 +2326,9 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
         }
         symlink("shell-wrapper", bin.path().join("sh")).unwrap();
+        fs::copy(bin.path().join("env"), bin.path().join("env-wrapper")).unwrap();
+        fs::create_dir(bin.path().join("shim")).unwrap();
+        symlink("../env-wrapper", bin.path().join("shim/env")).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
@@ -2340,6 +2345,7 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
     for name in ["first", "second", "true"] {
         fs::write(root.path().join(name), "keep").unwrap();
     }
+    let shim = Path::new(&bin).join("shim/env");
     let reviewer = Server::new(move |_, request| {
         let evidence: Value =
             serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -2365,11 +2371,12 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             command(json!(["env", "--", "/bin/rm", "second"])),
             command(json!(["sh", "-c", "/bin/rm ./second"])),
             command(json!(["./env", "--", "true"])),
+            command(json!([shim, "/bin/chmod", "600", "first"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect both files").await;
-    for (i, status) in ["denied", "not_run", "denied", "not_run", "denied"]
+    for (i, status) in ["denied", "not_run", "denied", "not_run", "denied", "denied"]
         .iter()
         .enumerate()
     {
@@ -2380,7 +2387,7 @@ async fn path_wrappers_preserve_sensitive_review_and_refusal_replay() {
             assert_eq!(result["policy_refusal"], true);
         }
     }
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 4);
     for name in ["first", "second", "true"] {
         assert!(root.path().join(name).is_file());
     }

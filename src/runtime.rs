@@ -1052,8 +1052,7 @@ impl Runtime {
                 return self.prepare_download(prepared);
             }
         } else if self.task_history.is_some() {
-            let identity = prepared.replay_identity(|path| self.resolve_command_file(path));
-            prepared.check_sensitive_command(&identity);
+            let identity = prepared.prepare_replay_identity(|path| self.resolve_command_file(path));
             if policy == ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) {
                 prepared.denied_writes = self
                     .denied_patch_paths()
