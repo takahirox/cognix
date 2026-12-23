@@ -192,7 +192,7 @@ impl Executable {
 
 // A single literal shell command can share a replay key with direct argv.
 // Leave compound scripts, substitutions and positional arguments opaque.
-fn simple_shell_key(root: &Path, args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
+fn simple_shell_words(args: &[String], shell: &ShellOptions) -> Option<Vec<String>> {
     let [script] = &args[shell.command?..] else {
         return None;
     };
@@ -201,10 +201,7 @@ fn simple_shell_key(root: &Path, args: &[String], shell: &ShellOptions) -> Optio
     ]) {
         return None;
     }
-    let words = shlex::split(script)?;
-    let (program, rest) = words.split_first()?;
-    let executable = resolve_executable(root, program).ok()?;
-    Some(command_key(&executable.path, rest))
+    shlex::split(script)
 }
 
 fn command_key(executable: &Path, args: &[String]) -> Vec<String> {
@@ -580,18 +577,28 @@ impl PreparedCommand {
         let identify = |program: usize, resolved: &Executable, is_shell: bool| {
             let args = &self.argv[program + 1..];
             let shell = is_shell.then(|| FileOperand::shell_options(args));
-            let simple = shell
+            // Review the unquoted invocation even when a symlink gives the
+            // canonical replay key a different program name.
+            let words = shell
                 .as_ref()
-                .and_then(|options| simple_shell_key(&self.root, args, options))
+                .and_then(|options| simple_shell_words(args, options))
+                .unwrap_or_default();
+            let simple = words
+                .split_first()
+                .and_then(|(name, rest)| {
+                    let executable = resolve_executable(&self.root, name).ok()?;
+                    Some(command_key(&executable.path, rest))
+                })
                 .unwrap_or_else(|| command_key(&resolved.path, args));
-            ReplayIdentity {
+            let identity = ReplayIdentity {
                 top_level_file: (self.executable.dev, self.executable.ino),
                 program,
                 file: (resolved.dev, resolved.ino),
                 shell,
                 simple,
                 operand: FileOperand::parse(&resolved.path, is_shell, args, &resolve),
-            }
+            };
+            (identity, words)
         };
         let mut alias = None;
         let mut program = 0;
@@ -617,15 +624,15 @@ impl PreparedCommand {
             // another program. Look through it for sensitive command review,
             // but only unwrap a resolved env for refusal matching.
             if !resolved.path.ends_with("env") {
-                alias.get_or_insert_with(|| identify(program, resolved, false));
+                alias.get_or_insert_with(|| identify(program, resolved, false).0);
             }
             program = next;
             inner = executable;
             resolved = &inner;
             wrapper = resolved.wrapper(&self.argv[program + 1..]);
         }
-        let identity = identify(program, resolved, wrapper == Some(Wrapper::Shell));
-        self.check_sensitive_command(&identity);
+        let (identity, words) = identify(program, resolved, wrapper == Some(Wrapper::Shell));
+        self.check_sensitive_command(&identity, &words);
         alias.unwrap_or(identity)
     }
 
@@ -707,7 +714,7 @@ impl PreparedCommand {
             || self.local_dev.is_some()
     }
 
-    fn check_sensitive_command(&mut self, identity: &ReplayIdentity) {
+    fn check_sensitive_command(&mut self, identity: &ReplayIdentity, shell_words: &[String]) {
         // A literal leading program can still require review when the script
         // is too complex for a simple replay key, e.g. "rm -f *.o".
         let script = identity
@@ -717,6 +724,7 @@ impl PreparedCommand {
         // A PATH shim can have a different name from the command it implements.
         self.review_required =
             sensitive_command(self.argv[identity.program..].iter().map(String::as_str))
+                || sensitive_command(shell_words.iter().map(String::as_str))
                 || sensitive_command(identity.simple.iter().map(String::as_str))
                 || script.is_some_and(|s| sensitive_command(s.split_ascii_whitespace()));
     }
