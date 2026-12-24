@@ -531,6 +531,68 @@ asyncio.run(main())
     }
 
     #[test]
+    fn unix_sockets_are_scoped_to_session_scratch_and_project() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let base = tempfile::tempdir_in("/private/tmp").unwrap();
+        let root = base.path().join("project");
+        let outside = base.path().join("project-other");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        // Connecting to a missing socket would fail even without the sandbox.
+        let _outside = UnixListener::bind(outside.join("live")).unwrap();
+        let _git = UnixListener::bind(root.join(".git/live")).unwrap();
+        let _inside = UnixListener::bind(root.join("live")).unwrap();
+        let script = r#"
+import os, socket, sys
+def denied(operation, path):
+    with socket.socket(socket.AF_UNIX) as sock:
+        try:
+            getattr(sock, operation)(path)
+        except PermissionError:
+            return
+        raise AssertionError((operation, path))
+
+for directory in (sys.argv[1], 'link', '.git'):
+    denied('bind', os.path.join(directory, 'new'))
+    denied('connect', os.path.join(directory, 'live'))
+
+for directory in (os.environ['TMPDIR'], os.getcwd()):
+    folder = os.path.join(directory, 'ipc')
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, 'test.pipe')
+    if sys.argv[2] == 'denied':
+        denied('bind', path)
+        continue
+    with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+        server.bind(path)
+        server.listen()
+        client.connect(path)
+        with server.accept()[0] as peer:
+            peer.sendall(b'ok')
+            assert client.recv(2) == b'ok'
+    os.unlink(path)
+if sys.argv[2] == 'denied':
+    denied('connect', 'live')
+"#;
+        let mut rt = session(&root);
+        let argv = json!([PYTHON, "-c", script, outside, "allowed"]);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+
+        let argv = json!([PYTHON, "-c", script, outside, "denied"]);
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| true);
+        let result = run(&mut rt, &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+        let rule = json!({"argv":argv,"port":port(),"mode":"test"});
+        let result = run(&mut runtime(&root, &rule), &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn session_keeps_denials_and_native_listener_isolation() {
         let project = tempfile::tempdir().unwrap();
         let mut rt = session(project.path());
@@ -580,6 +642,8 @@ for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
     with socket.socket(family) as s:
         blocked(lambda: _socket.socket.listen(s))
         blocked(lambda: _socket.socket.bind(s, (host, 0)))
+    with socket.socket(family, socket.SOCK_DGRAM) as s:
+        blocked(lambda: s.bind((host, 0)))
 for host in ['0.0.0.0', '::']:
     with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as s:
         blocked(lambda: s.bind((host, 0)))

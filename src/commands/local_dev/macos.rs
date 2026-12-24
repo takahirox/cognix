@@ -110,31 +110,55 @@ impl Session {
         })
     }
 
-    pub(in crate::commands) fn profile(&self) -> String {
+    pub(in crate::commands) fn profile(
+        &self,
+        root: &Path,
+        scratch: &Path,
+    ) -> Result<String, String> {
         let dir = self.directory.path();
         // Even without bind(), listen() on a fresh socket can implicitly
-        // open a wildcard port. Only the host creates listeners.
+        // open a wildcard port. Only the host creates TCP listeners.
         let mut rules = format!(
             r#"
             (allow network-outbound (remote unix-socket (path {})))
-            (deny network-inbound network-bind)
-            (deny syscall-unix (syscall-number SYS_bind SYS_listen) (with errno EPERM))"#,
+            (deny network-inbound network-bind)"#,
             serde_json::json!(dir.join("claim")),
         );
         if self.rule.is_session() {
+            // A syscall denial would also block AF_UNIX. Narrow the network
+            // exceptions to the same two directories as workspace writes.
+            for directory in [root, scratch] {
+                let path =
+                    serde_json::to_string(directory).map_err(|_| "Sandbox paths must be UTF-8")?;
+                rules.push_str(&format!(
+                    " (allow network-bind network-inbound (local unix-socket (subpath {path}))) \
+                      (allow network-outbound (remote unix-socket (subpath {path})))"
+                ));
+            }
+            // File-write denials cover bind, but connecting to an existing
+            // socket does not require file-read access.
+            rules.push_str(&format!(
+                " (deny network-outbound (remote unix-socket {}))",
+                crate::commands::GIT_FILTER
+            ));
             rules.push_str(r#" (allow network-outbound (remote tcp "localhost:*"))"#);
             for port in &self.rule.excluded {
                 rules.push_str(&format!(
                     r#" (deny network-outbound (remote tcp "localhost:{port}"))"#
                 ));
             }
-        } else if matches!(self.rule.mode, Mode::Test {}) {
-            let port = self.rule.port().unwrap();
-            rules.push_str(&format!(
-                r#" (allow network-outbound (remote tcp "localhost:{port}"))"#
-            ));
+        } else {
+            rules.push_str(
+                " (deny syscall-unix (syscall-number SYS_bind SYS_listen) (with errno EPERM))",
+            );
+            if matches!(self.rule.mode, Mode::Test {}) {
+                let port = self.rule.port().unwrap();
+                rules.push_str(&format!(
+                    r#" (allow network-outbound (remote tcp "localhost:{port}"))"#
+                ));
+            }
         }
-        rules
+        Ok(rules)
     }
 
     pub(in crate::commands) fn configure(&self, command: &mut Command) {

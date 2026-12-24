@@ -573,7 +573,14 @@ run without a separate review for this session permission. Manual mode
 still prompts for each command with local TCP access. Fixed JSON grants,
 `--allow-command` restrictions and public destination approvals are unchanged.
 
-For example, run a test suite and then check a foreground server in the
+Session local development also lets commands and their children create,
+listen on and connect to Unix domain sockets in the project and the
+command's private scratch directory (`$TMPDIR`). This lets `tsx` create its
+IPC socket at startup and gives commands access to existing project sockets.
+The sandbox still protects `.git` and blocks sockets elsewhere except for
+Cognix's own communication channels. Fixed JSON rules do not grant this access.
+
+Run a test suite and then check a foreground server in the
 same session. Neither command nor port needs to be declared in advance.
 
 ```sh
@@ -644,9 +651,9 @@ clients and listeners only on port 3000. Alternatively use the
 support Unix sockets. Choose one of the two flags.
 
 Cognix uses Python's `sitecustomize` and Node's `--require` to supply real
-loopback sockets without project edits. The sandbox blocks native binds
+loopback TCP sockets without project edits. The sandbox blocks native TCP binds
 and listener creation, including wildcard hosting. Isolated Python, other
-runtimes and libraries that bypass these hooks cannot start listeners.
+runtimes and libraries that bypass these hooks cannot start TCP listeners.
 UDP and persistent servers are unsupported. Use Node with environment
 proxy support for public requests from the default agents and `fetch`
 (tested with Node 26). See the [implementation limits](docs/implementation.md#direct-local-tcp).
