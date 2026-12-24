@@ -79,6 +79,31 @@ fn creation_preview_content_and_evidence() {
 }
 
 #[test]
+fn patch_crosses_ten_thousand_parent_entries_during_publication() {
+    let (t, mut r) = setup();
+    // Eight additions fill the old listing limit. Staging the ninth exceeded it.
+    for i in 0..9_992 {
+        fs::File::create(t.path().join(i.to_string())).unwrap();
+    }
+    let changes: Vec<_> = (0..9)
+        .map(|i| json!({"op":"add","path":format!("new{i}"),"content":"added"}))
+        .collect();
+    let result = r.execute("apply_patch", json!({"version":2,"changes":changes}));
+    assert_eq!(result["status"], "ok", "{result}");
+    for i in 0..9 {
+        assert_eq!(
+            fs::read(t.path().join(format!("new{i}"))).unwrap(),
+            b"added"
+        );
+    }
+    no_staging_files(t.path());
+
+    let alias = create(&mut r, "NEW8", "collision");
+    assert_eq!(alias["reason"], "invalid_arguments", "{alias}");
+    assert_eq!(alias["executed"], false);
+}
+
+#[test]
 fn empty_and_large_content_and_bounded_escaped_preview() {
     let (t, mut r) = setup();
     r.approve = Box::new(|_, preview| {

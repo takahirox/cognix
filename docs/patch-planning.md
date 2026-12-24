@@ -42,7 +42,6 @@ displayed. The runtime returns bounded details and a machine-readable reason.
 | Raw serialized JSON arguments | 1 MiB |
 | Path | 4,096 UTF-8 bytes |
 | Content diff display | 8,192 escaped characters across the batch |
-| Existing directory collision scan | 10,000 names; refuse larger/undecodable listings |
 
 Patches require at least one change. Updates require at least one edit.
 The planner deduplicates new parent directories in first-use ancestor order.
@@ -82,7 +81,8 @@ recover the original text before proposing an `add`.
 The planner reuses the canonical anchored root, `openat` with `O_NOFOLLOW`, and
 descriptor-relative directory traversal. `fstatat(AT_SYMLINK_NOFOLLOW)` detects
 all existing destinations, including dangling symlinks. Existing entries are
-also enumerated through directory descriptors. Unicode normalization and full
+also enumerated through directory descriptors without a name count limit.
+Unreadable listings and non-UTF-8 names cause refusal. Unicode normalization and full
 case folding conservatively reject case/canonical aliases even on sensitive
 volumes; inode/device and parent/child namespace comparisons additionally catch
 aliases resolved by the actual volume. Ambiguous alternate spellings of shared
