@@ -278,7 +278,7 @@ async fn proxy_auto_replay_distinguishes_relays_but_preserves_command_denials() 
         )
         .unwrap(),
     ));
-    rt.begin_task(false);
+    rt.begin_task();
     route(
         &mut rt,
         "other.test:80",
@@ -547,7 +547,7 @@ async fn proxy_auto_reviews_npm_install_redirect_pip_and_git_https() {
     )
     .unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
-    rt.begin_task(false);
+    rt.begin_task();
     for target in ["registry.test:443", "cdn.test:443"] {
         route(&mut rt, target, &addr);
     }
@@ -916,138 +916,6 @@ fn proxy_rejects_incompatible_and_protected_targets() {
     assert!(!dir.path().join("side-effect").exists());
 }
 
-// Release the yielded command only once the foreground operation is pending.
-fn start_pending_refusal(rt: &mut Runtime) {
-    rt.begin_task(true);
-    let first =
-        "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
-    let started = rt.execute(
-        "run_command",
-        json!({"argv":["sh","-c",first],"yield_time_ms":250}),
-    );
-    assert_eq!(started["status"], "running", "{started}");
-}
-
-fn trigger_refusal(go: &Path, cancel: &Cancellation) {
-    std::fs::write(go, "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !cancel.is_canceled() {
-        assert!(
-            Instant::now() < deadline,
-            "refusal did not cancel pending work"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-#[test]
-fn proxy_refusal_cancels_foreground_get_and_download_before_publication() {
-    for download in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut rt =
-            Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
-        rt.download = toml::from_str("min_free_disk_gb = 0").unwrap();
-        start_pending_refusal(&mut rt);
-        let go = dir.path().join("go");
-        let stop = rt.denial_signal().unwrap().clone();
-        let fixture = Server::new(move |_, _| {
-            trigger_refusal(&go, &stop);
-            Reply::json(json!("late body"))
-        });
-        let args = if download {
-            json!({"argv":["curl","-o","asset",fixture.url]})
-        } else {
-            json!({"argv":["curl",fixture.url]})
-        };
-        let result = rt.execute("run_command", args);
-        assert_eq!(result["executed"], true, "{result}");
-        if download {
-            assert_eq!(result["download_published"], false, "{result}");
-            assert!(!dir.path().join("asset").exists());
-            assert!(rt.modified.is_empty());
-            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1); // Only go.
-        }
-        assert_eq!(result["status"], "canceled", "{result}");
-        rt.end_task();
-        assert!(!rt.cancel.is_canceled());
-    }
-}
-
-#[test]
-fn proxy_refusal_cancels_foreground_confirmation_and_discards_late_answer() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
-    start_pending_refusal(&mut rt);
-    let decisions = rt.human_decisions.len();
-    let go = dir.path().join("go");
-    rt = rt.with_cancellable_approval(Box::new(move |_, _, cancel| {
-        trigger_refusal(&go, cancel);
-        true // A late confirmation must not enter the decision history.
-    }));
-    let result = rt.execute("run_command", json!({"argv":["touch","asset"]}));
-    assert_eq!(result["status"], "canceled", "{result}");
-    assert_eq!(result["executed"], false);
-    assert_eq!(rt.human_decisions.len(), decisions);
-    assert!(!dir.path().join("asset").exists());
-    rt.end_task();
-    rt.begin_task(true);
-    let next = rt.execute("run_command", json!({"argv":["pwd"]}));
-    assert_eq!(next["status"], "passed", "{next}");
-    rt.end_task();
-}
-
-#[tokio::test]
-async fn proxy_refusal_cancels_foreground_review_without_waiting_for_a_verdict() {
-    let dir = tempfile::tempdir().unwrap();
-    let go = dir.path().join("go");
-    let (release, wait) = std::sync::mpsc::channel();
-    let reviewer = Server::new(move |_, _| {
-        std::fs::write(&go, "").unwrap();
-        // Withhold the verdict until the pending review has returned.
-        let _ = wait.recv_timeout(Duration::from_secs(5));
-        verdict("allow")
-    });
-    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
-    start_pending_refusal(&mut rt);
-    let result = rt
-        .execute_with_history("run_command", json!({"argv":["rm","go"]}), &[])
-        .await;
-    release.send(()).unwrap();
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
-    assert_eq!(result["status"], "canceled", "{result}");
-    assert_eq!(result["automatic_review"]["decision"], "canceled");
-    assert_eq!(result["executed"], false);
-    rt.end_task();
-    assert!(!rt.cancel.is_canceled());
-}
-
-#[test]
-fn proxy_refusal_invalidates_another_commands_pending_confirmation() {
-    let dir = tempfile::tempdir().unwrap();
-    let go = dir.path().join("go");
-    let mut rt = Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
-    start_pending_refusal(&mut rt);
-    let stop = rt.denial_signal().unwrap().clone();
-    rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
-        if kind == "network" {
-            trigger_refusal(&go, &stop);
-            assert!(cancel.is_canceled());
-        }
-        true // A late confirmation must not grant access.
-    }));
-    route(&mut rt, "pending.test:80", "127.0.0.1:1");
-    let args =
-        json!({"argv":["sh","-c","exec curl -fsS http://pending.test/"],"network_scope":"session"});
-    let result = rt.execute("run_command", args);
-    assert_eq!(
-        result["network_requests"][0]["status"], "stopped",
-        "{result}"
-    );
-    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
-    rt.end_task();
-    assert!(!rt.cancel.is_canceled());
-}
-
 #[test]
 fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let dir = tempfile::tempdir().unwrap();
@@ -1111,7 +979,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
         "quota.test:80",
         fixture.url.trim_start_matches("http://"),
     );
-    rt.begin_task(true);
+    rt.begin_task();
     let args = json!({"argv":["curl","-fsS","http://quota.test/"],"network_scope":"session"});
     let result = rt
         .execute_with_history("run_command", args.clone(), &[])
@@ -1122,7 +990,7 @@ async fn destination_allowance_exhaustion_stops_the_command_without_denial() {
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert!(fixture.requests.lock().unwrap().is_empty());
 
-    rt.begin_task(false);
+    rt.begin_task();
     let next = rt.execute_with_history("run_command", args, &[]).await;
     assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
@@ -1160,7 +1028,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
     );
     let args = |host| json!({"argv":["curl","-sS","-o","/dev/null","-w","%{http_code}",format!("http://{host}/")],"network_scope":"session"});
 
-    rt.begin_task(true);
+    rt.begin_task();
     let failed = rt
         .execute_with_history("run_command", args("retry.test"), &[])
         .await;
@@ -1178,7 +1046,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
     assert_eq!(reviewer.requests.lock().unwrap().len(), 3); // Three destination attempts.
 
     limited.store(false, Ordering::SeqCst);
-    rt.begin_task(false);
+    rt.begin_task();
     let recovered = rt
         .execute_with_history("run_command", args("retry.test"), &[])
         .await;
@@ -1198,7 +1066,7 @@ async fn local_dev_rechecks_a_rate_limited_destination_but_remembers_a_denial() 
         denied["network_requests"][0]["automatic_review"]["decision"],
         "deny"
     );
-    rt.begin_task(false);
+    rt.begin_task();
     let blocked = rt
         .execute_with_history("run_command", args("deny.test"), &[])
         .await;
@@ -1215,7 +1083,7 @@ async fn session_local_dev_skips_routine_and_server_reviews_but_reviews_rm() {
     std::fs::write(&file, "Orbit").unwrap();
     let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("deny")));
     rt.local_dev = Some("session".parse().unwrap());
-    rt.begin_task(false);
+    rt.begin_task();
 
     let listing = rt
         .execute_with_history("run_command", json!({"argv":["ls","-la"]}), &[])
@@ -1303,7 +1171,7 @@ http.createServer(async (_, res) => {
     std::fs::write(root.join("app.mjs"), app).unwrap();
     let (mut rt, reviewer) = auto_approving_runtime(root);
     rt.local_dev = Some("session".parse().unwrap());
-    rt.begin_task(false);
+    rt.begin_task();
     rt.timeout = Duration::from_secs(8);
     for host in ["registry.test:443", "wrong.test:443"] {
         route(&mut rt, host, &addr);
@@ -1444,7 +1312,7 @@ if (process.env.COGNIX_TCP_PORT) {
 
 #[test]
 fn local_dev_pending_review_allows_startup_and_probe_then_denies_or_cancels() {
-    for (stop, interrupt) in [(false, false), (true, false), (false, true)] {
+    for interrupt in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
         let port = http_fixture::local_dev_port();
@@ -1495,7 +1363,7 @@ http.createServer(async (_, res) => {
             cancel,
         )
         .unwrap();
-        rt.begin_task(stop);
+        rt.begin_task();
         rt.timeout = Duration::from_secs(8);
         rt.denied_network_origins.push("http://blocked.test".into());
         rt.local_dev = Some(rule.to_string().parse().unwrap());
@@ -1515,7 +1383,7 @@ http.createServer(async (_, res) => {
             "once"
         );
         assert!(rt.outbound.lookups.lock().unwrap().is_empty());
-        if stop || interrupt {
+        if interrupt {
             assert_eq!(result["status"], "canceled", "{result}");
         } else {
             assert_eq!(result["status"], "passed", "{result}");
@@ -1539,7 +1407,7 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
     let reviewer = Server::new(|_, _| verdict("allow"));
     let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
     rt.local_dev = Some("session".parse().unwrap());
-    rt.begin_task(false);
+    rt.begin_task();
     for dest in ["one.test:80", "two.test:80"] {
         route(&mut rt, dest, fixture.url.trim_start_matches("http://"));
     }
@@ -1579,7 +1447,7 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
 }
 
 #[tokio::test]
-async fn proxy_refusal_stops_concurrent_wait_before_another_destination_review() {
+async fn proxy_refusal_between_waits_allows_an_independent_destination_review() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Server::new(|_, _| Reply::json(json!("ok")));
     let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("allow")));
@@ -1588,9 +1456,8 @@ async fn proxy_refusal_stops_concurrent_wait_before_another_destination_review()
         "later.test:80",
         fixture.url.trim_start_matches("http://"),
     );
-    rt.begin_task(true);
-    let first =
-        "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://protected.test:11434/";
+    rt.begin_task();
+    let first = "while [ ! -e go ]; do sleep 0.02; done; curl -fsS http://protected.test:11434/ || touch proceed";
     let started = rt
         .execute_with_history(
             "run_command",
@@ -1600,47 +1467,35 @@ async fn proxy_refusal_stops_concurrent_wait_before_another_destination_review()
         .await;
     assert_eq!(started["status"], "running", "{started}");
 
-    // Only the second command can release the first. Hold its own request
-    // until the proxy has reported the refusal, independent of scheduling.
-    let stop = rt.denial_signal().unwrap().clone();
-    let release = async {
-        tokio::time::timeout(Duration::from_secs(5), stop.wait())
-            .await
-            .unwrap();
-        std::fs::write(dir.path().join("proceed"), "").unwrap();
-    };
+    // The second command requests its own destination after the first
+    // command has handled the refusal, before we collect its report.
     let second =
         "touch go; while [ ! -e proceed ]; do sleep 0.02; done; exec curl -fsS http://later.test/";
     let args = json!({"argv":["sh","-c",second],"network_scope":"session"});
-    let (result, ()) = tokio::join!(
-        rt.execute_with_history("run_command", args.clone(), &[]),
-        release
-    );
-    assert!(reviewer.requests.lock().unwrap().is_empty(), "{result}");
-    assert!(fixture.requests.lock().unwrap().is_empty());
-    assert_eq!(result["status"], "canceled", "{result}");
-    rt.end_task();
-    let cleanup = &rt.events.last().unwrap()["result"];
-    assert_eq!(cleanup["process_id"], started["process_id"]);
-    assert_eq!(
-        cleanup["network_requests"][0]["policy_refusal"], true,
-        "{cleanup}"
-    );
-    assert_eq!(cleanup["network_requests"][0]["scope"]["port"], 11434);
-
-    rt.begin_task(true);
-    let next = rt.execute_with_history("run_command", args, &[]).await;
-    assert_eq!(next["network_requests"][0]["status"], "approved", "{next}");
+    let result = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "approved");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
-    rt.end_task();
+
+    let collected = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":started["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(collected["status"], "passed", "{collected}");
+    let refusal = &collected["network_requests"][0];
+    assert_eq!(refusal["policy_refusal"], true, "{collected}");
+    assert_eq!(refusal["scope"]["port"], 11434);
 }
 
 #[tokio::test]
 async fn uncollected_proxy_refusal_blocks_replay_before_wait() {
     let dir = tempfile::tempdir().unwrap();
     let (mut rt, reviewer) = auto_runtime(dir.path(), Server::new(|_, _| verdict("allow")));
-    rt.begin_task(false);
+    rt.begin_task();
     let script =
         "while [ ! -e go ]; do sleep 0.02; done; curl -fsS http://protected.test:11434/ || true";
     let mut args = json!({"argv":["sh","-c",script],"yield_time_ms":250});
@@ -1685,7 +1540,7 @@ async fn refusal_during_wait_blocks_replaying_the_original_command() {
     let reviewer = Server::new(|_, _| verdict("deny"));
     let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
     route(&mut rt, "refused.test:80", "127.0.0.1:1");
-    rt.begin_task(false);
+    rt.begin_task();
     let mut args = json!({"argv":["sh","-c","while [ ! -e go ]; do sleep 0.02; done; curl -fsS http://refused.test/ || true"],"yield_time_ms":250});
     let started = rt
         .execute_with_history("run_command", args.clone(), &[])

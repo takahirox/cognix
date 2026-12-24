@@ -97,8 +97,6 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    // Shared with proxies so a refusal between waits stops this task only.
-    stop_on_denial: Option<Cancellation>,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, TaskCommand>,
@@ -274,7 +272,6 @@ impl Authorization {
 }
 
 struct BrokerJob {
-    stop_on_denial: bool,
     broker: Broker,
     worker: Option<JoinHandle<Result<Value, String>>>,
     cancel: Cancellation,
@@ -652,7 +649,7 @@ impl Runtime {
     // a refusal or policy failure during preparation never authorizes fallback.
     fn second_search(&self, name: &str, args: &Value, first: &Value) -> Option<Value> {
         if name != "web_search"
-            || self.task_cancel().is_canceled()
+            || self.cancel.is_canceled()
             || first["executed"] != true
             || !self.search_providers().contains(&"both")
         {
@@ -1139,7 +1136,7 @@ impl Runtime {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or("Command timeout is too large")?;
-        let cancel = self.task_cancel().child();
+        let cancel = self.cancel.child();
         let process_cancel = cancel.clone();
         let network_lifetime = cancel.child();
         let requests = network_lifetime.clone();
@@ -1158,7 +1155,6 @@ impl Runtime {
             })
             .map_err(err)?;
         Ok(BrokerJob {
-            stop_on_denial: self.denial_signal().is_some(),
             broker,
             worker: Some(worker),
             cancel,
@@ -1221,9 +1217,6 @@ impl Runtime {
                 event["status"] = json!("denied");
                 event["error"] =
                     json!("GET not approved for an active command. Do not retry a refusal.");
-                if job.stop_on_denial {
-                    job.cancel.cancel();
-                }
                 request.respond(
                     403,
                     b"Network request was not approved for an active action",
@@ -1279,9 +1272,6 @@ impl Runtime {
             Ok((prepared, plan)) => Some((request, prepared, plan)),
             Err(error) => {
                 let mut event = error.result("run_command", &job.cancel);
-                if job.stop_on_denial && was_refused(&event) {
-                    job.cancel.cancel();
-                }
                 event["scope"] = fetch.scope();
                 request.respond(403, event["error"].as_str().unwrap().as_bytes(), None);
                 job.requests.push(event);
@@ -1291,8 +1281,7 @@ impl Runtime {
     }
 
     fn commit(&mut self, action: PreparedAction) -> Result<Value, String> {
-        let cancel = self.task_cancel();
-        if cancel.is_canceled() {
+        if self.cancel.is_canceled() {
             return Ok(unexecuted("canceled"));
         }
         match action {
@@ -1305,7 +1294,7 @@ impl Runtime {
             }
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                commands::run_prepared(command, cancel, self.timeout, self.output_limit)
+                commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
             }
             PreparedAction::Search(engine, command) => {
                 self.check_command_root()?;
@@ -1314,14 +1303,14 @@ impl Runtime {
                     Some(self.search_key(engine)?),
                 )?;
                 let (mut outcome, reply) =
-                    commands::capture_response(command, cancel, self.timeout, Some(header))?;
+                    commands::capture_response(command, &self.cancel, self.timeout, Some(header))?;
                 if let Some(reply) = reply {
-                    if cancel.is_canceled() {
+                    if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
                     let result = engine.result(reply, &self.search_keys());
-                    if cancel.is_canceled() {
+                    if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
@@ -1660,26 +1649,11 @@ impl Runtime {
         job.finish()
     }
 
-    pub(crate) fn begin_task(&mut self, stop_on_denial: bool) {
+    pub(crate) fn begin_task(&mut self) {
         self.task_history = Some(TaskHistory {
             start: self.events.len(),
-            stop_on_denial: stop_on_denial.then(|| self.cancel.child()),
             ..TaskHistory::default()
         });
-    }
-
-    fn denial_signal(&self) -> Option<&Cancellation> {
-        self.task_history.as_ref()?.stop_on_denial.as_ref()
-    }
-
-    // A refusal interrupts workers, foreground requests and pending approvals.
-    // Canceling one worker must never stop its siblings or the session.
-    fn task_cancel(&self) -> &Cancellation {
-        self.denial_signal().unwrap_or(&self.cancel)
-    }
-
-    pub(crate) fn stopped_on_denial(&self) -> bool {
-        !self.cancel.is_canceled() && self.denial_signal().is_some_and(Cancellation::is_canceled)
     }
 
     pub(crate) fn end_task(&mut self) {
@@ -1874,9 +1848,6 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
-        if self.stopped_on_denial() {
-            return Ok(plan.stopped("not_run"));
-        }
         let mut result = match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
@@ -1912,7 +1883,7 @@ impl Runtime {
             let result = self.commit_reviewed(action, &plan, args, history).await;
             return finish_result(name, result, &self.cancel);
         }
-        let cancel = self.task_cancel().clone();
+        let cancel = self.cancel.clone();
         let evidence = self.action_evidence(name, args, &plan);
         let (authorization, audit) = self
             .authorize(&plan, evidence, history, action.fetch(), &cancel)
@@ -1957,11 +1928,6 @@ impl Runtime {
     ) -> Value {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
-        }
-        if let Some(stop) = self.denial_signal() {
-            if was_refused(&result) {
-                stop.cancel();
-            }
         }
         if self.approval_mode == ApprovalMode::Auto
             && result["status"] == "denied"
@@ -2009,7 +1975,7 @@ impl Runtime {
     /// Synchronous entry point for manual callers. Automatic inference runs through Agent.
     pub fn execute(&mut self, name: &str, args: Value) -> Value {
         if self.approval_mode == ApprovalMode::Auto && self.task_history.is_none() {
-            self.begin_task(false);
+            self.begin_task();
         }
         if !self.cancel.is_canceled() {
             if let Some(reason) = self.replay_blocker(name, &args, None) {
@@ -2059,7 +2025,7 @@ impl Runtime {
             );
             let fallback =
                 (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-            let cancel = self.task_cancel().clone();
+            let cancel = self.cancel.clone();
             let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
             if cancel.is_canceled() {
                 return Ok(plan.stopped("canceled"));
@@ -2067,9 +2033,6 @@ impl Runtime {
             if !allowed {
                 return Ok(plan.stopped("denied"));
             }
-        }
-        if self.stopped_on_denial() {
-            return Ok(plan.stopped("not_run"));
         }
         match action {
             PreparedAction::Command(command) if command.broker => {

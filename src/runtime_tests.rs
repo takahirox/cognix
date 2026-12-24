@@ -855,7 +855,7 @@ fn command_refusals_compare_only_supported_file_operands() {
     std::fs::write(runtime.root.join("task.sh"), "printf 'done\\n'").unwrap();
     let script = runtime.root.join("task.sh");
     let file = runtime.root.join("file");
-    runtime.begin_task(false);
+    runtime.begin_task();
     for argv in [
         json!(["sh", "task.sh", "arg"]),
         json!(["sh", "-ec", "--", "exit 1", "arg"]),
