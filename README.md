@@ -404,10 +404,9 @@ Apple Make and system Ruby.
 Cognix starts each workspace command directly so it inherits the terminal's
 macOS privacy grants. For a project in Documents, Desktop or Downloads,
 the terminal needs access to that folder. Cognix stops the command's process
-group on exit, stop, cancellation or task completion. Children that start a separate
-group or session through `posix_spawn` can keep running and writing to the
-project. They retain the sandbox and cannot use the command's proxy, TCP
-relay or listener handoff.
+group on exit, stop, cancellation or task completion. Children that start a
+separate group or session can keep running and writing to the project.
+They retain the sandbox and cannot use the command's proxy or TCP relay.
 
 Apple developer tool shims use the standalone Command Line Tools when
 installed. Workspace commands require identity-based process signaling.
@@ -592,7 +591,13 @@ cognix --allow-local-dev \
 ```
 
 Python and Node.js can start several servers at once, close them and reuse
-ports. Bind to `127.0.0.1` or `::1` with a fixed port or port zero. Read the
+ports. While the command runs, this also works for Node children started
+with `detached: true` and Python children started with `start_new_session=True`.
+Stop these children in your script because they are outside the command's
+process group. Keep servers for `local_http` in that group so Cognix can
+verify the connection.
+
+Bind to `127.0.0.1` or `::1` with a fixed port or port zero. Read the
 OS-assigned port from `server.address().port` in Node or
 `sock.getsockname()[1]` in Python. For instance, an existing Node HTTP test
 can use the following pattern.

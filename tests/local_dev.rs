@@ -130,6 +130,148 @@ except ConnectionRefusedError:
     }
 
     #[test]
+    fn detached_node_child_serves_loopback() {
+        let project = tempfile::tempdir().unwrap();
+        let script = r#"
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+const child = spawn(process.execPath, ['-e', `
+    const server = require('node:http').createServer((req, res) => {
+        res.end('detached');
+        server.close();
+    });
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+`], {detached: true, stdio: ['ignore', 'pipe', 'inherit'], timeout: 4000});
+const exit = once(child, 'exit');
+try {
+    const lines = createInterface({input: child.stdout});
+    const {value: port} = await lines[Symbol.asyncIterator]().next();
+    assert.ok(port);
+    const response = await fetch('http://127.0.0.1:' + port, {headers: {connection: 'close'}});
+    assert.equal(await response.text(), 'detached');
+    assert.deepEqual(await exit, [0, null]);
+} finally {
+    child.kill();
+}
+"#;
+        fs::write(project.path().join("parent.mjs"), script).unwrap();
+        let result = run(&mut session(project.path()), &json!(["node", "parent.mjs"]));
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn detached_python_child_serves_loopback() {
+        let project = tempfile::tempdir().unwrap();
+        let script = r#"
+import socket, subprocess, sys
+server = """
+import os, socket
+assert os.getpgrp() == os.getpid()
+with socket.create_server(('127.0.0.1', 0)) as listener:
+    listener.settimeout(3)
+    print(listener.getsockname()[1], flush=True)
+    with listener.accept()[0] as client:
+        client.sendall(b'detached')
+"""
+with subprocess.Popen([sys.executable, '-c', server], start_new_session=True,
+                      stdout=subprocess.PIPE) as child:
+    port = int(child.stdout.readline())
+    with socket.create_connection(('127.0.0.1', port), timeout=2) as client:
+        assert client.makefile('rb').read() == b'detached'
+    assert child.wait(timeout=2) == 0
+"#;
+        let result = run(&mut session(project.path()), &json!([PYTHON, "-c", script]));
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn detached_listener_cannot_answer_local_http() {
+        let project = tempfile::tempdir().unwrap();
+        let script = r#"
+import subprocess, sys
+subprocess.run([sys.executable, '-c', """
+import socket
+with socket.create_server(('127.0.0.1', 0)) as server:
+    server.settimeout(4)
+    with server.accept()[0] as peer:
+        peer.settimeout(4)
+        assert peer.recv(1) == b''
+"""], start_new_session=True, check=True)
+"#;
+        let result = session(project.path()).execute(
+            "run_command",
+            json!({"argv":[PYTHON, "-c", script], "local_http":{"path":"/","expect":"ok"}}),
+        );
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .contains("belongs to the launched job"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn setpgid_stays_denied_in_session_and_setsid_in_fixed_grants() {
+        let project = tempfile::tempdir().unwrap();
+        let script = r#"
+import errno, subprocess, sys
+flags = {'process_group': 0} if sys.argv[1] == 'session' else {'start_new_session': True}
+try:
+    subprocess.run(['/usr/bin/true'], **flags)
+except PermissionError as e:
+    assert e.errno == errno.EPERM
+else:
+    raise AssertionError(flags)
+"#;
+        let fixed = json!([PYTHON, "-c", script, "fixed"]);
+        let rule = json!({"argv":fixed, "port":port(), "mode":"test"});
+        let result = run(&mut runtime(project.path(), &rule), &fixed);
+        assert_eq!(result["status"], "passed", "{result}");
+        let argv = json!([PYTHON, "-c", script, "session"]);
+        let result = run(&mut session(project.path()), &argv);
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
+    fn full_handoff_queue_reports_emfile_and_recovers() {
+        let project = tempfile::tempdir().unwrap();
+        let script = r#"
+import errno, socket, subprocess
+from unittest.mock import patch
+pending = [socket.socket() for _ in range(64)]
+for sock in pending:
+    sock.bind(('127.0.0.1', 0))
+# Force the ordering where the full broker closes before the request write.
+with patch.object(socket.socket, 'sendall', side_effect=BrokenPipeError(errno.EPIPE, 'closed')):
+    with socket.socket() as extra:
+        try:
+            extra.bind(('127.0.0.1', 0))
+        except OSError as e:
+            assert e.errno == errno.EMFILE, e
+        else:
+            raise AssertionError('accepted a 65th handoff')
+subprocess.run(['node', '-e', """
+const server = require('node:net').createServer();
+server.once('error', error => {
+    require('node:assert/strict').equal(error.code, 'EMFILE');
+    process.exitCode = 0;
+});
+process.exitCode = 1;
+server.listen(0, '127.0.0.1', () => server.close());
+"""], check=True)
+pending.pop().close()
+with socket.create_server(('127.0.0.1', 0)):
+    pass
+"#;
+        let result = run(&mut session(project.path()), &json!([PYTHON, "-c", script]));
+        assert_eq!(result["status"], "passed", "{result}");
+    }
+
+    #[test]
     fn session_runs_node_tests_then_verifies_a_different_start_command() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();

@@ -125,6 +125,9 @@ impl Session {
             serde_json::json!(dir.join("claim")),
         );
         if self.rule.is_session() {
+            // Python's start_new_session uses setsid after fork. posix_spawn
+            // already supports creating a new session without this syscall.
+            rules.push_str(" (allow syscall-unix (syscall-number SYS_setsid))");
             // A syscall denial would also block AF_UNIX. Narrow the network
             // exceptions to the same two directories as workspace writes.
             for directory in [root, scratch] {
@@ -208,23 +211,25 @@ impl Session {
         Some(format!("http://{}{}", self.endpoint?, check.path))
     }
 
-    fn poll_handoffs(&mut self, group: Group) -> Result<(), String> {
+    fn poll_handoffs(&mut self) -> Result<(), String> {
+        // Seatbelt allows this private broker path across process groups.
         match self.listener.accept() {
             Ok((mut channel, _)) => {
-                if group.owns_peer(&channel) {
-                    channel.set_nonblocking(true).map_err(|e| e.to_string())?;
-                    if self.pending.len() < 64 {
-                        self.pending.push(Handoff {
-                            request: [0; 3],
-                            received: 0,
-                            socket: None,
-                            channel,
-                        });
-                    } else {
-                        // A bound socket can wait indefinitely for listen().
-                        // Refuse excess handoffs instead of blocking bind().
-                        let _ = channel.write(&[libc::EMFILE as u8]);
-                    }
+                if let Err(e) = channel.set_nonblocking(true) {
+                    reply_error(&mut channel, &e);
+                    return Err(e.to_string());
+                }
+                if self.pending.len() < 64 {
+                    self.pending.push(Handoff {
+                        request: [0; 3],
+                        received: 0,
+                        socket: None,
+                        channel,
+                    });
+                } else {
+                    // A bound socket can wait indefinitely for listen().
+                    // Refuse excess handoffs instead of blocking bind().
+                    reply_error(&mut channel, &io::Error::from_raw_os_error(libc::EMFILE));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -246,12 +251,11 @@ impl Session {
                     continue;
                 }
                 Err(e) => {
+                    // Reply even when a fixed grant must also fail the job.
+                    reply_error(&mut handoff.channel, &e);
                     if !self.rule.is_session() && e.kind() == io::ErrorKind::AddrInUse {
                         return Err(format!("Cannot reserve local TCP port: {e}"));
                     }
-                    // Report bind errors to the application for normal fallback.
-                    let errno = e.raw_os_error().unwrap_or(libc::EIO);
-                    let _ = handoff.channel.write(&[errno as u8]);
                 }
             }
             self.pending.swap_remove(index);
@@ -265,7 +269,7 @@ impl Session {
     ) -> Result<Option<Response>, String> {
         let group = self.group.ok_or("Direct TCP requires a workspace job")?;
         if !leader_exited {
-            self.poll_handoffs(group)?;
+            self.poll_handoffs()?;
         }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {
@@ -310,6 +314,12 @@ impl Session {
     }
 }
 
+fn reply_error(channel: &mut UnixStream, error: &io::Error) {
+    // The peer may have disconnected. Never wait for a stalled receiver.
+    let errno = error.raw_os_error().unwrap_or(libc::EIO);
+    let _ = channel.write_all(&[errno as u8]);
+}
+
 impl Handoff {
     fn advance(&mut self, rule: &LocalDevPolicy) -> io::Result<Poll<Option<SocketAddr>>> {
         let mut ack = [0];
@@ -326,7 +336,7 @@ impl Handoff {
         };
         if let Some(socket) = &self.socket {
             if ack != [1] {
-                return Err(io::ErrorKind::InvalidData.into());
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
             // Only the receiver knows whether a bound socket will serve.
             // Listen on our original descriptor, never a client-supplied fd.
@@ -360,7 +370,7 @@ impl Handoff {
             self.socket = Some(socket);
             return Ok(Poll::Pending);
         }
-        Err(io::ErrorKind::AddrNotAvailable.into())
+        Err(io::Error::from_raw_os_error(libc::EADDRNOTAVAIL))
     }
 }
 
