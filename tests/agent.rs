@@ -101,6 +101,41 @@ async fn model_requested_creation_in_multistep_task_is_reported() {
         "content"
     );
 }
+
+#[tokio::test]
+async fn empty_reply_prompts_for_continuation_and_tool_calls_reset_the_retry() {
+    let responses = std::cell::RefCell::new(VecDeque::from([
+        answer(""),
+        calls(vec![read_source("file")]),
+        json!({"role":"assistant","content":" \n","thinking":"still working","tool_calls":[]}),
+        answer("Read the file."),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(
+            json!({"done":true,"message":responses.borrow_mut().pop_front().unwrap()}),
+        )
+    });
+    let (_t, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    let report = agent.run("Inspect file").await;
+    assert_eq!(report["status"], "final_answer", "{report}");
+    assert_eq!(report["model_reply"], "Read the file.");
+    assert_eq!(report["steps"], 4);
+    assert_eq!(report["events"][0]["result"]["content"], "content");
+    assert_eq!(agent.messages.len(), 5);
+    let requests = server.requests.lock().unwrap();
+    for i in [1, 3] {
+        let messages = requests[i]["body"]["messages"].as_array().unwrap();
+        let (prompt, history) = messages.split_last().unwrap();
+        assert_eq!(
+            history,
+            requests[i - 1]["body"]["messages"].as_array().unwrap()
+        );
+        assert_eq!(prompt["role"], "user");
+        assert!(prompt["content"].as_str().unwrap().contains("Continue"));
+    }
+}
+
 #[tokio::test]
 async fn ordering_ids_history_and_final_prose() {
     let mut explicit = call(
@@ -1187,7 +1222,10 @@ async fn compaction_preserves_user_turns_completion_records_and_denials() {
     let view = &requests[2]["body"]["messages"];
     assert_eq!(view[1]["content"], task);
     assert_eq!(view[3], agent.messages[3]);
-    assert_eq!(view.as_array().unwrap().len(), 5);
+    assert_eq!(view.as_array().unwrap().len(), 6);
+    assert_eq!(view[4]["role"], "assistant");
+    assert_eq!(view[5]["role"], "user");
+    assert!(!view[5]["content"].as_str().unwrap().trim().is_empty());
     assert_eq!(view[4]["tool_calls"], json!([]));
     let (plan, note) = view[4]["content"]
         .as_str()
@@ -1393,8 +1431,12 @@ async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
     assert!(view[2].get("thinking").is_none());
     assert!(agent.messages[2].get("thinking").is_some());
     assert_eq!(view[2]["tool_calls"], json!([]));
-    assert_eq!(view.as_array().unwrap().len(), 3);
-    let retained = view[2].to_string().len().div_ceil(3) + 8;
+    assert_eq!(view.as_array().unwrap().len(), 4);
+    assert_eq!(view[3]["role"], "user");
+    let retained = view.as_array().unwrap()[2..]
+        .iter()
+        .map(|message| message.to_string().len().div_ceil(3) + 8)
+        .sum::<usize>();
     assert!(report["diagnostics"].to_string().contains(&format!(
         "History compacted: estimated prompt usage {} tokens",
         5800 + retained
