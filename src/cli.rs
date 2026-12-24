@@ -219,7 +219,7 @@ pub struct Args {
     /// Review a workspace TCP relay for one exact argv, address 127.0.0.1, port and operation (listen/connect/both).
     #[arg(long, value_name = "JSON")]
     pub allow_loopback: Option<crate::commands::LoopbackPolicy>,
-    /// Allow workspace commands to listen on loopback and access existing local services via raw TCP. In auto mode this session grant needs no per-command review. Public destinations still need approval. Optional JSON restricts access to one reviewed command and port.
+    /// Allow workspace commands to listen on loopback, access existing local services via raw TCP and use Unix sockets in the project and private scratch directory. In auto mode this session grant needs no per-command review. Public destinations still need approval. Optional JSON restricts access to one reviewed command and TCP port.
     #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
     /// Cap working model requests per task (positive integer). No cap by default.

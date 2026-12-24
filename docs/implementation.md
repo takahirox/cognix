@@ -468,10 +468,20 @@ environment to avoid a registry check on local-only launches.
 
 Seatbelt's `localhost` filter also matches wildcard and assigned LAN
 addresses on the tested Mac. An unbound socket can acquire a wildcard
-address through `listen`. The sandbox denies native bind and listen calls
-and inbound network permission. The [host](../src/commands/local_dev/macos.rs)
-alone creates listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
+address through `listen`. The sandbox denies native TCP binds and inbound
+TCP access. The [host](../src/commands/local_dev/macos.rs) alone creates
+TCP listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
 can connect to services on this Mac on non-excluded TCP ports.
+
+Only a session grant allows Unix domain sockets under the canonical project
+root and the command's private scratch directory (`$TMPDIR`). Workspace write
+rules already allow socket files there. Seatbelt limits bind and inbound
+access to local Unix socket paths under those directories and applies the
+same limits to remote paths for outbound connections. The `.git` write
+denial prevents socket creation there. A separate outbound denial blocks
+connections to existing sockets in `.git`. Fixed rules retain the blanket
+`bind` and `listen` syscall denial, which would also block Unix sockets.
+Unix listeners do not participate in the TCP handoff or HTTP check.
 
 A private Unix socket outside the project accepts repeated requests from
 members of the command’s process group. Each request carries an IP version and a
@@ -491,8 +501,8 @@ server. If a Node client sets only a source port, the preload selects
 loopback for the connection's IP family. Both hooks resolve `localhost`
 for clients locally and wait for channel EOF so the host drops its copy
 before connecting or serving.
-The regular libuv listener would call the
-denied `listen` syscall again. The preload passes accepted sockets to
+The regular libuv TCP listener would call `listen` again inside the sandbox.
+The preload passes accepted sockets to
 Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
 26. The host selects the backlog. Custom pre-bind socket options and
 runtimes that bypass the hooks are unsupported.
