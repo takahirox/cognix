@@ -2824,6 +2824,7 @@ async fn task_end_stops_uncollected_process_and_expires_its_id() {
     let stop = &report["checks"][1]["result"];
     assert_eq!(start["status"], "running", "{report}");
     assert_eq!(stop["status"], "stopped", "{report}");
+    assert_eq!(stop["task_cleanup"], true);
     assert_eq!(stop["pid"], start["pid"]);
     assert_eq!(stop["exit_code"], -libc::SIGKILL);
     assert_eq!(

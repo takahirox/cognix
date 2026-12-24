@@ -412,6 +412,41 @@ fn command_task_server(argv: Value, http_get: bool) -> Server {
     })
 }
 
+#[test]
+fn single_task_succeeds_after_explicitly_stopping_a_running_command() {
+    let project = tempfile::tempdir().unwrap();
+    let server = Server::new(|path, body| {
+        let Some(messages) = body["messages"].as_array().filter(|m| m.len() > 1) else {
+            return ready(path, body);
+        };
+        let last = messages.last().unwrap();
+        match last["tool_name"].as_str() {
+            None => tool(
+                "run_command",
+                json!({"argv":["/bin/sleep","60"],"yield_time_ms":250}),
+            ),
+            Some("run_command") => {
+                let result: Value =
+                    serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                tool("stop_command", json!({"process_id":result["process_id"]}))
+            }
+            _ => final_answer(),
+        }
+    });
+    let out = run(
+        command(project.path(), &server.url).args([
+            "--approval-mode",
+            "full-access",
+            "--task",
+            "Start and stop sleep",
+        ]),
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Result: \"stopped\""), "{stdout}");
+    assert!(out.status.success(), "{stdout}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn sandbox_uses_project_tools_and_user_path_for_commands_and_children() {

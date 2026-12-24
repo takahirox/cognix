@@ -259,7 +259,16 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
 fn single_task_exit_code(events: &[Value]) -> i32 {
     let failed = events.iter().any(|event| {
         let result = &event["result"];
-        !matches!(result["status"].as_str(), Some("ok" | "passed" | "running"))
+        let success = match result["status"].as_str() {
+            Some("ok" | "passed" | "running") => true,
+            Some("stopped") => {
+                event["tool"] == "stop_command"
+                    && result["task_cleanup"] != true
+                    && result["error"].is_null()
+            }
+            _ => false,
+        };
+        !success
             || result["attempts"]
                 .as_array()
                 .is_some_and(|attempts| attempts.iter().any(|attempt| attempt["status"] != "ok"))
@@ -327,6 +336,29 @@ fn single_task_exit_code_keeps_teardown_separate_from_command_and_network_failur
     event["result"] =
         json!({"status":"failed","exit_code":1,"network_requests":[{"status":"stopped"}]});
     assert_eq!(single_task_exit_code(&[event]), 1);
+}
+
+#[test]
+fn single_task_exit_code_only_accepts_successful_explicit_stops() {
+    use serde_json::json;
+
+    let stop = json!({"tool":"stop_command","result":{"status":"stopped","exit_code":-9}});
+    for status in ["denied", "not_run", "failed"] {
+        let mut event = stop.clone();
+        event["result"]["network_requests"] = json!([{"status":status}]);
+        assert_eq!(single_task_exit_code(&[event]), 1, "{status}");
+    }
+    for result in [
+        json!({"status":"failed","executed":false,"error":"Unknown or finished process ID 1"}),
+        json!({"status":"cleanup_failed"}),
+        json!({"status":"stopped","error":"Cannot read command output"}),
+        json!({"status":"stopped","task_cleanup":true}),
+    ] {
+        assert_eq!(
+            single_task_exit_code(&[json!({"tool":"stop_command","result":result})]),
+            1
+        );
+    }
 }
 
 #[test]

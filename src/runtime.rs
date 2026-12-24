@@ -1611,7 +1611,8 @@ impl Runtime {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        job.finish()
+        let result = job.finish()?;
+        Ok(self.reviewed_command_result(result))
     }
 
     fn serve_broker_sync(
@@ -1848,7 +1849,7 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
-        let mut result = match action {
+        match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
             }
@@ -1857,14 +1858,20 @@ impl Runtime {
                 self.wait_reviewed(job, args, history).await
             }
             _ => self.commit(action),
-        }?;
-        // The command's child cancellation reports "canceled". Preserve
-        // the actual cause so the agent keeps the session usable.
+        }
+    }
+
+    // Only the command awaiting destination review can have been stopped
+    // by that review. Task cleanup collects other workers independently.
+    fn reviewed_command_result(&self, mut result: Value) -> Value {
+        if !matches!(result["status"].as_str(), Some("canceled" | "stopped")) {
+            return result;
+        }
         if let Some(reason) = self.review_limit() {
             result["status"] = json!("limit_reached");
             result["limit"] = json!(reason);
         }
-        Ok(result)
+        result
     }
 
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
