@@ -46,8 +46,6 @@ pub(in crate::commands) struct Session {
     rule: LocalDevPolicy,
     group: Option<Group>,
     cancel: Cancellation,
-    // Retain both the requested address (possibly port zero) and actual port.
-    listeners: Vec<(SocketAddr, u16)>,
     probe_client: Arc<OnceLock<u16>>,
     probe: Option<Probe>,
 }
@@ -104,7 +102,6 @@ impl Session {
             rule: rule.clone(),
             group: None,
             cancel: cancel.child(),
-            listeners: Vec::new(),
             probe_client: Arc::default(),
             probe: None,
         })
@@ -190,20 +187,6 @@ impl Session {
         self.probe_client.get().is_some()
     }
 
-    pub(in crate::commands) fn record_ports(&self, env: &mut crate::commands::SandboxEnvironment) {
-        for (index, &(requested, actual)) in self.listeners.iter().enumerate() {
-            env.listener_requests.push(requested);
-            if requested.port() == 0 {
-                env.assignments
-                    .push((format!("listener-{index}"), actual.to_string()));
-            }
-        }
-        if let Some(port) = self.probe_client.get() {
-            env.assignments
-                .push(("probe-client".into(), port.to_string()));
-        }
-    }
-
     pub(in crate::commands) fn http_endpoint(&self) -> Option<String> {
         let Mode::Serve(check) = &self.rule.mode else {
             return None;
@@ -241,9 +224,6 @@ impl Session {
             match handoff.advance(&self.rule) {
                 Ok(Poll::Ready(Some(address))) => {
                     self.endpoint.get_or_insert(address);
-                    let [_, hi, lo] = handoff.request;
-                    let requested = SocketAddr::new(address.ip(), u16::from_be_bytes([hi, lo]));
-                    self.listeners.push((requested, address.port()));
                 }
                 Ok(Poll::Ready(None)) => {}
                 Ok(Poll::Pending) => {

@@ -129,12 +129,7 @@ each task to 40 working model requests, set `max_steps = 40` above `[download]`
 or run `cognix --max-steps 40`. Both take positive integers. Omit the setting
 and flag to remove the cap. Retries and the final answer each use a request.
 If the last request calls tools, Cognix reports their results and outstanding
-work without asking the model for another response.
-
-Cognix stops when the same action fails the same way in four responses
-without progress. A new observation or committed edit allows further attempts.
-Check the reported action and execution evidence before continuing. Ctrl-C
-still cancels the session.
+work without asking the model for another response. Ctrl-C cancels the session.
 
 With `--num-ctx 32768`, Cognix initially allows up to 8,192 response tokens.
 After a length stop it can use up to 16,384 for the rest of the task when
@@ -385,8 +380,7 @@ including filesystem and network restrictions.
 After a refusal, Cognix instructs the model to avoid workarounds, continue
 independent work and ask for guidance if unsure. The runtime enforces
 permission limits and checks for repeats of refused actions. It cannot determine
-whether arbitrary programs have the same effect. Three consecutive blocked
-batches without progress end an auto task. Ctrl-C cancels the session.
+whether arbitrary programs have the same effect.
 A later success does not clear a failure or refusal from the report or
 the `--task` exit code.
 

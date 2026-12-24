@@ -562,24 +562,6 @@ identifies outstanding work and shows the task's model notes in order, labeled
 as unverified. Earlier notes can mention pending work omitted from later updates.
 The reported step count remains cumulative across the session.
 
-The [progress check](../src/agent/progress.rs) tracks failures per task across
-model responses, including after history compaction. Four equivalent failures
-without progress return `limit_reached` with the blocking action and its result.
-One response counts at most once per action. Comparison uses the tool and
-arguments, treating omitted `http_get` as false. For prepared commands it uses
-the resolved invocation path and executable identity. Fixed GETs use the
-normalized request URL and retain any download destination. The ledger keeps
-the original arguments. A failed search attempt counts even when the fallback
-succeeds. New or changed nonempty results count as progress.
-Comparison ignores call IDs, process IDs
-and model narration. A command's own process ID also counts as incidental when
-it appears as a standalone number in output. The ledger retains the original
-output. Changed failure evidence such as a different exit code,
-output or HTTP status starts a new count for that action. A committed patch or
-a new or changed successful observation clears prior failure counts. Repeating
-an unchanged successful read does not clear them. These comparisons grant no
-permissions and leave the refusal checks in force.
-
 Working requests initially target a quarter of the context window. After a
 length stop the target rises to the response ceiling for the remaining task.
 The actual `num_predict` sent to Ollama always fits the estimated space left
@@ -702,8 +684,7 @@ a refused registry GET leaves offline setup, editing, building and testing
 available. This guidance complements the enforced permission and replay
 checks. Cognix cannot recognize all programs with equivalent effects.
 After a refusal, remaining calls in the batch still go through their usual
-policy and approval checks. Auto mode stops after three consecutive blocked
-batches without progress.
+policy and approval checks.
 
 Command refusal checks recognize argument defaults and aliases for the same
 executable with the same arguments. They also recognize commands wrapped

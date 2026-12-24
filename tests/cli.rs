@@ -81,6 +81,48 @@ fn final_answer() -> Reply {
 }
 
 #[test]
+fn task_reaches_a_final_answer_after_repeated_failures_but_exits_unsuccessfully() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("result");
+    let step = std::cell::Cell::new(0);
+    let server = Server::new(move |endpoint, body| {
+        let Some(messages) = body["messages"].as_array().filter(|m| m.len() > 1) else {
+            return ready(endpoint, body);
+        };
+        let attempt = step.replace(step.get() + 1);
+        if attempt > 0 {
+            let last = messages.last().unwrap();
+            assert_eq!(last["role"], "tool");
+            let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+            if attempt == 6 {
+                assert_eq!(result["status"], "passed");
+                assert_eq!(result["output"], "ready");
+                return final_answer();
+            }
+            assert_eq!(result["status"], "failed");
+            assert_eq!(result["exit_code"], 1);
+            if attempt == 5 {
+                fs::write(&path, "ready").unwrap();
+            }
+        }
+        tool("run_command", json!({"argv":["/bin/cat","result"]}))
+    });
+    let out = run(
+        command(project.path(), &server.url).args([
+            "--approval-mode",
+            "full-access",
+            "--task",
+            "Read the result",
+        ]),
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Session: final_answer"), "{stdout}");
+    assert!(!stdout.contains("limit_reached"), "{stdout}");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn task_and_interactive_steps_are_uncapped_unless_configured() {
     let project = tempfile::tempdir().unwrap();
     fs::create_dir(project.path().join(".cognix")).unwrap();

@@ -131,7 +131,6 @@ impl<P: Provider> Agent<P> {
 
     async fn loop_task(&mut self) -> Result<String, Error> {
         const MAX_RETRIES: usize = 2;
-        let mut progress = progress::Progress::default();
         let task_start = self.runtime.events.len();
         let tools = schema::session_tools(self.runtime.search_providers());
         let capacity = self
@@ -210,7 +209,7 @@ impl<P: Provider> Agent<P> {
                         // Only the retained calls enter history. The measured
                         // generation also includes the discarded suffix.
                         if let Some(reply) = self
-                            .process_message(message, None, &mut progress, &mut retrying_empty)
+                            .process_message(message, None, &mut retrying_empty)
                             .await?
                         {
                             return Ok(reply);
@@ -247,12 +246,7 @@ impl<P: Provider> Agent<P> {
                     }
                     retries = 0;
                     if let Some(reply) = self
-                        .process_message(
-                            message,
-                            usage.generated,
-                            &mut progress,
-                            &mut retrying_empty,
-                        )
+                        .process_message(message, usage.generated, &mut retrying_empty)
                         .await?
                     {
                         return Ok(reply);
@@ -267,7 +261,6 @@ impl<P: Provider> Agent<P> {
         &mut self,
         message: Value,
         generated: Option<usize>,
-        progress: &mut progress::Progress,
         retrying_empty: &mut bool,
     ) -> Result<Option<String>, Error> {
         let mut message = normalize(message)?;
@@ -319,7 +312,6 @@ impl<P: Provider> Agent<P> {
         if calls.is_empty() {
             return Ok(Some(message["content"].as_str().unwrap().into()));
         }
-        let batch_start = self.runtime.events.len();
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap();
             let arguments = call["function"]["arguments"].clone();
@@ -349,7 +341,6 @@ impl<P: Provider> Agent<P> {
         if let Some(reason) = self.runtime.review_limit() {
             return Err(Error::Limit(reason.to_owned()));
         }
-        progress.observe(&self.runtime, batch_start)?;
         Ok(None)
     }
     pub fn cancellation(&self) -> Cancellation {
