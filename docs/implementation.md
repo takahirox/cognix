@@ -283,11 +283,12 @@ Only when the exited leader is the sole member does Cognix reap it and drain
 buffered output without waiting for EOF. If it cannot confirm cleanup within
 the deadline, Cognix reports `cleanup_failed` and cancels the session.
 
-Seatbelt denies the `setsid` and `setpgid` syscalls. A descendant can still
-leave the group using `posix_spawn` with `POSIX_SPAWN_SETSID` or
+Seatbelt denies `setpgid` and normally denies `setsid`. Session local
+development allows `setsid` for Python's `start_new_session=True`. A descendant
+can also leave the group using `posix_spawn` with `POSIX_SPAWN_SETSID` or
 `POSIX_SPAWN_SETPGROUP`. Such processes can outlive cleanup and retain the
 sandbox, including project writes. They fail the group checks for new proxy
-and relay connections, listener handoffs and HTTP verification. Full-access
+and relay connections and HTTP verification. Full-access
 commands can also detach. Seatbelt provides no total CPU, memory, disk or
 process quota.
 
@@ -485,13 +486,16 @@ connections to existing sockets in `.git`. Fixed rules retain the blanket
 `bind` and `listen` syscall denial, which would also block Unix sockets.
 Unix listeners do not participate in the TCP handoff or HTTP check.
 
-A private Unix socket outside the project accepts repeated requests from
-members of the command’s process group. Each request carries an IP version and a
-two-byte port. The host reserves the wildcard address without listening,
+Seatbelt grants each command access to its own private broker socket outside
+the project. While the command runs, the host accepts handoff requests from
+any peer that connects to that socket, including detached descendants.
+Each request carries an IP version and a two-byte port. The host reserves
+the wildcard address without listening,
 reads back the assigned port for port zero, binds loopback on that port
 and releases the reservation. It checks the actual port before sending
-the bound socket via `SCM_RIGHTS`. Up to 64 handoffs can be pending.
-A busy port returns an error to the caller.
+the bound socket via `SCM_RIGHTS`. The host replies to a refused handoff
+with an errno, including `EMFILE` when 64 handoffs are already pending
+and `EADDRINUSE` for a busy port.
 
 A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
 the descriptor at bind time. Only `listen()` asks the host to start

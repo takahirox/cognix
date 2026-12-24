@@ -87,7 +87,12 @@ def _loopback_bind(sock, address):
     channel = socket.socket(socket.AF_UNIX)
     try:
         channel.connect(os.path.join(_directory, "claim"))
-        channel.sendall(bytes([family]) + address[1].to_bytes(2, "big"))
+        try:
+            channel.sendall(bytes([family]) + address[1].to_bytes(2, "big"))
+        except BrokenPipeError:
+            # A full broker can send EMFILE and close before our write.
+            if not channel.recv(1, socket.MSG_PEEK):
+                raise
         reply, fds, _, _ = socket.recv_fds(channel, 1, 1)
         if not fds:
             if reply:

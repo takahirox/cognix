@@ -77,9 +77,12 @@ static napi_value claim(napi_env env, napi_callback_info info) {
     int fd = -EIO;
     int channel = socket(AF_UNIX, SOCK_STREAM, 0);
     if (channel >= 0) {
-        if (!connect(channel, (struct sockaddr *)&address, sizeof(address)) &&
-            send(channel, request, sizeof(request), MSG_NOSIGNAL) == sizeof(request))
-            fd = receive_fd(channel, listener);
+        if (!connect(channel, (struct sockaddr *)&address, sizeof(address))) {
+            ssize_t sent = send(channel, request, sizeof(request), MSG_NOSIGNAL);
+            // A full broker can send EMFILE and close before our write.
+            if (sent == sizeof(request) || (sent < 0 && errno == EPIPE))
+                fd = receive_fd(channel, listener);
+        }
         close(channel);
     }
     return adopt(env, fd);
