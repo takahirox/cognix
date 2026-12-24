@@ -68,11 +68,9 @@ outputs including errors, and resample until the model finishes or a stop
 condition is reached. The model chooses the next action; the harness enforces
 constraints.
 
-Allow productive work to continue without a fixed step cap by default. Honor
-an explicit positive step budget per task. Stop on interruption, exhausted
-limits, unrecoverable errors or repeated equivalent failures without progress.
-Allow retries after changed conditions or corrective work. Report the blocking
-action, recorded results and outstanding work within the budget.
+Tasks have no fixed step cap by default. Honor an explicit positive step budget
+per task. Stop on interruption, exhausted limits or unrecoverable errors.
+When the budget runs out, report recorded results and outstanding work.
 
 ### F4 — Minimal tools
 
