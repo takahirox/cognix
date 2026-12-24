@@ -223,7 +223,6 @@ pub struct Args {
     #[arg(long, num_args = 0..=1, default_missing_value = "session", value_name = "JSON", conflicts_with = "allow_loopback")]
     pub allow_local_dev: Option<crate::commands::LocalDevPolicy>,
     /// Cap working model requests per task (positive integer). No cap by default.
-    /// Repeated failures without progress stop the task even without a cap.
     #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]

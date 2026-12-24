@@ -24,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -330,20 +330,11 @@ impl FileOperand {
     }
 }
 
-// The worker assigns these values after approval. Keep them in task history
-// for output comparison without adding them to model-visible results.
-pub(crate) struct SandboxEnvironment {
-    pub scratch: PathBuf,
-    pub assignments: Vec<(String, String)>,
-    pub listener_requests: Vec<std::net::SocketAddr>,
-}
-
 pub(crate) struct PreparedCommand {
     argv: Vec<String>,
     pub(crate) executable: Executable,
     root: PathBuf,
     policy: ExecutionPolicy,
-    pub(crate) sandbox: Arc<OnceLock<SandboxEnvironment>>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -387,7 +378,6 @@ impl PreparedCommand {
             executable,
             root: root.to_owned(),
             policy,
-            sandbox: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -588,13 +578,6 @@ impl PreparedCommand {
                 "effective_argv":self.fetch.as_ref().map(Fetch::args),"developer_dir":self.developer_dir,
                 "executable_identity":[self.executable.dev,self.executable.ino,self.executable.ctime,self.executable.ctime_nsec]}),
         }
-    }
-
-    // Capture the path passed to Command and the file it resolved to. A
-    // multi-call executable can behave differently under another name.
-    pub(crate) fn invocation_identity(&self) -> Value {
-        let path: PathBuf = self.executable.invocation.components().collect();
-        json!([path, self.executable.dev, self.executable.ino])
     }
 
     // The normalized key can trigger review or block a replay. It never
@@ -1312,7 +1295,6 @@ fn capture(
         .map(|(rule, _)| local_dev::Session::prepare(rule, root, cancel))
         .transpose()?;
     let mut temporary = None;
-    let mut sandbox = None;
     let mut command = Command::new(&prepared.executable.invocation);
     command.current_dir(root).stdin(Stdio::null());
     if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
@@ -1382,30 +1364,6 @@ fn capture(
         if let Some(paths) = &paths {
             paths.configure(&mut command);
         }
-        // PYTHONPATH holds the local-dev helper directory shared with Node.
-        // All proxy aliases carry the same URL, so one of them suffices.
-        let assignments = command
-            .get_envs()
-            .filter_map(|(key, value)| {
-                let name = key.to_str()?;
-                match name {
-                    "HTTPS_PROXY"
-                    | "PYTHONPATH"
-                    | "COGNIX_HTTP_SOCKET"
-                    | "COGNIX_TCP_PORT"
-                    | "COGNIX_LOOPBACK_LISTEN"
-                    | "COGNIX_LOOPBACK_CONNECT" => {
-                        Some((name.to_owned(), value?.to_str()?.to_owned()))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        sandbox = Some(SandboxEnvironment {
-            scratch,
-            assignments,
-            listener_requests: Vec::new(),
-        });
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
@@ -1650,9 +1608,6 @@ fn capture(
         RunningCommand::Workspace(job) => {
             if let Some(session) = &mut local_dev {
                 session.stop_probe();
-                if let Some(env) = &mut sandbox {
-                    session.record_ports(env);
-                }
                 if session.serving() && verification.is_none() && io_error.is_none() {
                     io_error = Some(
                         if state.is_some() {
@@ -1673,9 +1628,6 @@ fn capture(
             }
         }
     };
-    if let Some(env) = sandbox {
-        let _ = prepared.sandbox.set(env);
-    }
     // Drain buffered output without waiting for EOF. A detached descendant
     // may still have the pipe open. Bound the drain even for a continuous writer.
     if let Some(log) = transcript {

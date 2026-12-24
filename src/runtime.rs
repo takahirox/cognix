@@ -98,17 +98,10 @@ struct TaskHistory {
     start: usize,
     review_limit: Option<String>,
     // Keep the identity at preparation time even if an alias is later retargeted.
-    commands: HashMap<usize, TaskCommand>,
+    commands: HashMap<usize, commands::ReplayIdentity>,
     committed_directories: Vec<String>,
     // Indices into the original ledger, independent of the model's context.
     local_refusals: Vec<usize>,
-}
-
-pub(crate) struct TaskCommand {
-    identity: commands::ReplayIdentity,
-    pub invocation: Value,
-    pub proxy_enabled: bool,
-    pub sandbox: Arc<OnceLock<commands::SandboxEnvironment>>,
 }
 
 pub fn hash(bytes: &[u8]) -> String {
@@ -1020,15 +1013,7 @@ impl Runtime {
                 return Err(PrepareError::Refused(reason.into()));
             }
             if let Some(task) = &mut self.task_history {
-                task.commands.insert(
-                    self.events.len(),
-                    TaskCommand {
-                        identity,
-                        invocation: prepared.invocation_identity(),
-                        proxy_enabled: prepared.proxy_conflict().is_none(),
-                        sandbox: prepared.sandbox.clone(),
-                    },
-                );
+                task.commands.insert(self.events.len(), identity);
             }
         }
         let mut plan = prepared.plan();
@@ -1609,10 +1594,6 @@ impl Runtime {
         self.task_history = None;
     }
 
-    pub(crate) fn task_command(&self, index: usize) -> Option<&TaskCommand> {
-        self.task_history.as_ref()?.commands.get(&index)
-    }
-
     // The agent rejects duplicate call IDs before dispatch. For fresh commands
     // only refusals carry over, regardless of exit status or context compaction.
     fn replay_blocker(
@@ -1681,7 +1662,7 @@ impl Runtime {
                 Some((command, identity)) => command.matches_replay(
                     identity,
                     previous,
-                    task.commands.get(&index).map(|command| &command.identity),
+                    task.commands.get(&index),
                     |left, right| self.same_project_file(left, right) == Some(true),
                 ),
                 None => self.same_action(name, previous, args),

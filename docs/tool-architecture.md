@@ -53,11 +53,11 @@ unsandboxed retry. See the
 [command profiles](implementation.md#verification-policy-and-isolation).
 
 [agent.rs](../src/agent.rs) executes at most eight calls per response in order.
-The [loop safeguards](implementation.md#limits-cancellation-and-reporting)
-stop repeated failures without progress and enforce an optional step cap. Malformed
-envelopes/duplicate call IDs stop a batch before effects; ordinary argument/tool
-errors return to the model. Closed arguments are bounded to 1 MiB; all history
-and schemas count against the context budget without silent truncation. Every
+The [step cap](implementation.md#limits-cancellation-and-reporting) is optional.
+Malformed envelopes or duplicate call IDs stop a batch before any calls run.
+The model receives ordinary argument and tool errors.
+Closed arguments are bounded to 1 MiB. All history and schemas count
+against the context budget without silent truncation. Every
 tool event records arguments and result. Modified files and command checks come
 from the runtime ledger; sanitized model prose is displayed separately and
 cannot turn an unrun check into a pass. Tool output is untrusted data. Denial is
