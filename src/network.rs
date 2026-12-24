@@ -193,9 +193,10 @@ impl Fetch {
         if !official {
             return Err("Refusing to POST outside the Exa search endpoint".into());
         }
-        let body = json!({"query":query, "type":"lite", "numResults":5,
+        let body =
+            json!({"query":query, "type":"lite", "numResults":crate::web_search::MAX_RESULTS,
             "contents":{"highlights":true}})
-        .to_string();
+            .to_string();
         if body.len() > 2048 {
             return Err("Exa search body exceeds 2 KiB".into());
         }

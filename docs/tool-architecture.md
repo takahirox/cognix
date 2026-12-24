@@ -145,12 +145,9 @@ The ordinary startup check exercises general tool calling only.
   ancestor-first order when first needed. Later operations accept only the
   recorded identity of that plan-owned directory, not an externally substituted
   directory. Associate its effect with the first operation that created it.
-- Initial limits: eight changes, sixteen edits per update source, 64 KiB per source
-  or resulting file, 256 KiB total resulting file content (including unchanged move
-  destinations), and 1 MiB serialized arguments, with at most 32 components per
-  path and 32 new directories per plan.
-  Contents are UTF-8 without NULs. These are safety ceilings, not a
-  promise the model/context budget can produce that much. Reject over-limit,
+- Serialized arguments must fit in 1 MiB. Contents are UTF-8 without NULs.
+  The model and context budgets can further constrain how much the model can
+  submit in a single call. Reject over-limit,
   unknown-version, missing/extra-field, wrong-type and malformed
   input before approval or mutation; never truncate, repair or apply a prefix.
 

@@ -251,7 +251,7 @@ fn strict_parser_rejects_malformed_closed_contracts() {
 }
 
 #[test]
-fn parser_limits_paths_text_and_edits() {
+fn parser_checks_paths_text_edits_and_argument_size() {
     let parse = |changes| {
         PatchIntent::parse(
             json!({"version":2,"changes":changes})
@@ -281,38 +281,6 @@ fn parser_limits_paths_text_and_edits() {
             .reason,
         Reason::Limit
     );
-    assert!(parse(json!([add(&vec!["a"; 32].join("/"), "")])).is_ok());
-    assert_eq!(
-        parse(json!([add(&vec!["a"; 33].join("/"), "")]))
-            .unwrap_err()
-            .reason,
-        Reason::Limit
-    );
-    assert!(
-        parse(json!(
-            (0..8)
-                .map(|i| add(&format!("f{i}"), ""))
-                .collect::<Vec<_>>()
-        ))
-        .is_ok()
-    );
-    assert_eq!(
-        parse(json!(
-            (0..9)
-                .map(|i| add(&format!("f{i}"), ""))
-                .collect::<Vec<_>>()
-        ))
-        .unwrap_err()
-        .reason,
-        Reason::Limit
-    );
-    assert!(parse(json!([add("a", &"é".repeat(FILE_BYTES / 2))])).is_ok());
-    assert_eq!(
-        parse(json!([add("a", &"é".repeat(FILE_BYTES / 2 + 1))]))
-            .unwrap_err()
-            .reason,
-        Reason::Limit
-    );
     assert_eq!(
         parse(json!([add("a", "a\0b")])).unwrap_err().reason,
         Reason::Text
@@ -326,10 +294,6 @@ fn parser_limits_paths_text_and_edits() {
     ] {
         assert!(parse(json!([update("a", edits)])).is_err());
     }
-    for n in [16, 17] {
-        let edits: Vec<_> = (0..n).map(|i| edit(&format!("x{i}"), "y")).collect();
-        assert_eq!(parse(json!([update("a", json!(edits))])).is_ok(), n == 16);
-    }
     let mut raw = json!({"version":2,"changes":[add("a", "")]})
         .to_string()
         .into_bytes();
@@ -337,18 +301,6 @@ fn parser_limits_paths_text_and_edits() {
     assert!(PatchIntent::parse(&raw).is_ok());
     raw.push(b' ');
     assert_eq!(PatchIntent::parse(&raw).unwrap_err().reason, Reason::Limit);
-    for n in [4, 5] {
-        let changes: Vec<_> = (0..n)
-            .map(|i| {
-                if i == 0 {
-                    replace("existing", &"x".repeat(FILE_BYTES))
-                } else {
-                    add(&format!("a{i}"), &"x".repeat(FILE_BYTES))
-                }
-            })
-            .collect();
-        assert_eq!(parse(json!(changes)).is_ok(), n == 4);
-    }
 }
 
 #[test]
@@ -381,19 +333,6 @@ fn exact_original_bytes_handle_overlaps_ambiguity_and_noops() {
     ] {
         assert_eq!(apply(before, es).unwrap_err().reason, Reason::Edit);
     }
-    assert_eq!(
-        apply("a", json!([edit("a", &"x".repeat(FILE_BYTES))]))
-            .unwrap()
-            .len(),
-        FILE_BYTES
-    );
-    // Individually legal replacements can exceed the resulting-file limit.
-    assert_eq!(
-        apply("ab", json!([edit("a", &"x".repeat(FILE_BYTES))]))
-            .unwrap_err()
-            .reason,
-        Reason::Limit
-    );
 }
 
 #[test]
@@ -538,7 +477,7 @@ fn preview_has_all_paths_and_directories_when_content_is_truncated() {
     let weird = "esc\x1b[31m\n\u{202e}file";
     let p = r
         .prepare_patch(&intent(json!([
-            add("nested/big", &"x\n".repeat(FILE_BYTES / 2)),
+            add("nested/big", &"x\n".repeat(PREVIEW_CHARS)),
             add(weird, "\x1b\r\t\u{202e}"),
             {"op":"move","path":"old","to":"nested/moved"}
         ])))
@@ -638,7 +577,7 @@ fn conflicts_dependencies_cycles_prefixes_and_aliases_are_rejected() {
     for changes in [
         json!([add("a", ""), add("a", "")]),
         json!([add("a", ""), add("A", "")]),
-        json!([add("a", ""), add("a/b", "")]),
+        json!([add("a", ""), add("a.txt", ""), add("a/b", "")]),
         json!([add("a/b", ""), add("A", "")]),
         json!([add("é", ""), add("e\u{301}", "")]),
         json!([{"op":"move","path":"a","to":"b"},{"op":"move","path":"b","to":"a"}]),
@@ -826,7 +765,7 @@ fn changed_state_between_inspections_never_becomes_a_plan() {
 }
 
 #[test]
-fn all_planning_limits_and_shared_parent_order_are_enforced() {
+fn planning_tracks_new_parent_order_and_unchanged_move_sizes() {
     let t = tempfile::tempdir().unwrap();
     let r = runtime(t.path());
     let long = vec!["d"; 31].join("/") + "/f";
@@ -838,16 +777,6 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
         32
     );
     assert_eq!(plan.inspect()["new_directories"][31]["first_change"], 1);
-    assert_eq!(
-        r.prepare_patch(&intent(json!([
-            add(&long, ""),
-            add("z/f", ""),
-            add("w/f", "")
-        ])))
-        .unwrap_err()
-        .reason,
-        Reason::Limit
-    );
     assert!(
         r.prepare_patch(&intent(json!([add(
             &format!("missing/{}", "x".repeat(256)),
@@ -866,22 +795,17 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
     let mut changes = Vec::new();
     for i in 0..5 {
         let path = format!("f{i}");
-        write(t.path(), &path, &"x".repeat(FILE_BYTES));
+        write(t.path(), &path, &"x".repeat(65536));
         changes.push(json!({"op":"move","path":path,"to":format!("dest{i}")}));
     }
     let before = snapshot(t.path());
-    let plan = r.prepare_patch(&intent(json!(changes[..4]))).unwrap();
-    assert_eq!(plan.total_result_bytes, TOTAL_BYTES);
+    let plan = r.prepare_patch(&intent(json!(changes))).unwrap();
+    assert_eq!(plan.total_result_bytes, 5 * 65536);
     assert!(
         plan.operations
             .iter()
             .all(|op| op.after_sha256.as_ref() == op.before.as_ref().map(|b| &b.sha256))
     );
-    assert_eq!(
-        r.prepare_patch(&intent(json!(changes))).unwrap_err().reason,
-        Reason::Limit
-    );
-    eprintln!("PASS native unchanged-move aggregate boundary: 256 KiB accepted; 320 KiB refused");
     assert_eq!(snapshot(t.path()), before);
 }
 
@@ -904,11 +828,7 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
             .contains("safely preserve source mode")
     );
     assert_eq!(snapshot(t.path()), before);
-    for (path, bytes) in [
-        ("binary", vec![0xff]),
-        ("nul", vec![0]),
-        ("oversize", vec![b'x'; FILE_BYTES + 1]),
-    ] {
+    for (path, bytes) in [("binary", vec![0xff]), ("nul", vec![0])] {
         fs::write(t.path().join(path), &bytes).unwrap();
         assert!(
             r.prepare_patch(&intent(json!([{"op":"delete","path":path}])))
@@ -1209,6 +1129,40 @@ mod execution {
         let mut r = runtime(root);
         r.approve = Box::new(|_, _| true);
         r
+    }
+
+    #[test]
+    fn large_scaffold_and_edits_apply_in_one_patch() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let mut r = session(root);
+        let large = "é".repeat(70_000);
+        let anchors: Vec<_> = (0..17).map(|i| format!("[{i}]")).collect();
+        write(root, "existing", &format!("{large}{}", anchors.concat()));
+        write(root, "rewrite", "original");
+        let edits: Vec<_> = anchors.iter().map(|anchor| edit(anchor, "+")).collect();
+        let nested = format!("{}/file", vec!["dir"; 33].join("/"));
+        let mut changes = vec![
+            update("existing", json!(edits)),
+            replace("rewrite", &large),
+            add(&nested, &large),
+        ];
+        changes.extend((0..6).map(|i| add(&format!("file{i}"), "new")));
+        let result = r.execute("apply_patch", json!({"version":2,"changes":changes}));
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["changes"].as_array().unwrap().len(), 9);
+        assert_eq!(
+            fs::read_to_string(root.join("existing")).unwrap(),
+            format!("{large}{}", "+".repeat(17))
+        );
+        assert_eq!(fs::read_to_string(root.join("rewrite")).unwrap(), large);
+        assert_eq!(fs::read_to_string(root.join(nested)).unwrap(), large);
+        for i in 0..6 {
+            assert_eq!(
+                fs::read_to_string(root.join(format!("file{i}"))).unwrap(),
+                "new"
+            );
+        }
     }
 
     #[test]
@@ -2076,9 +2030,10 @@ mod execution {
     #[test]
     fn replace_restores_a_single_editor_save_at_exchange() {
         for (rename, saved) in [
+            (false, "modified".to_owned()),
             (false, "editor save\r\n".to_owned()),
             (true, "editor save\r\n".to_owned()),
-            (true, "x".repeat(FILE_BYTES + 1)),
+            (true, "x".repeat(65537)),
         ] {
             let t = tempfile::tempdir().unwrap();
             let root = t.path();

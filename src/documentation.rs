@@ -1,8 +1,6 @@
 //! Render static HTML as a bounded reference excerpt without loading resources.
 use scraper::{ElementRef, Html};
 
-// Leave room in the default session context for the preceding search and a reply.
-const MAX_SERIALIZED_TEXT_BYTES: usize = 3072;
 const MAX_DEPTH: usize = 128;
 
 pub(crate) fn extract(body: &[u8], output_limit: usize) -> (String, bool) {
@@ -11,8 +9,7 @@ pub(crate) fn extract(body: &[u8], output_limit: usize) -> (String, bool) {
     let content = content_root(document.root_element());
     let mut output = Text {
         text: String::new(),
-        limit: output_limit,
-        serialized_remaining: MAX_SERIALIZED_TEXT_BYTES,
+        serialized_remaining: output_limit,
         full: false,
         omitted_deep_content: false,
         space: false,
@@ -71,7 +68,6 @@ fn is_omitted(element: ElementRef<'_>) -> bool {
 
 struct Text {
     text: String,
-    limit: usize,
     serialized_remaining: usize,
     full: bool,
     omitted_deep_content: bool,
@@ -84,16 +80,14 @@ impl Text {
             return;
         }
         for ch in text.chars() {
-            let bytes = ch.len_utf8();
             // The result JSON is itself encoded as a string in the model history.
             // Text rendering filters out controls other than newline and tab.
             let serialized_bytes = match ch {
                 '"' | '\\' => 4,
                 '\n' | '\t' => 3,
-                _ => bytes,
+                _ => ch.len_utf8(),
             };
-            if self.text.len() + bytes > self.limit || serialized_bytes > self.serialized_remaining
-            {
+            if serialized_bytes > self.serialized_remaining {
                 self.full = true;
                 return;
             }
@@ -251,11 +245,11 @@ mod tests {
     }
 
     #[test]
-    fn obeys_both_output_caps_at_utf8_boundaries() {
-        let html = format!("<p>{}</p>", "文".repeat(MAX_SERIALIZED_TEXT_BYTES));
-        for (limit, expected_len) in [(14, 12), (10_000, MAX_SERIALIZED_TEXT_BYTES / 3 * 3)] {
+    fn respects_configured_output_limit_at_utf8_boundaries() {
+        let html = format!("<main>{}</main>", "文".repeat(8000));
+        for limit in [14, 20_000] {
             let (text, truncated) = extract(html.as_bytes(), limit);
-            assert_eq!(text.len(), expected_len);
+            assert_eq!(text.len(), limit / 3 * 3);
             assert!(truncated);
         }
     }
@@ -263,9 +257,13 @@ mod tests {
     #[test]
     fn counts_json_escaping_of_code_against_the_excerpt_limit() {
         let html = format!("<pre>{}</pre>", "\tread(&quot;\\file&quot;)\n".repeat(300));
-        let (text, truncated) = extract(html.as_bytes(), 10_000);
+        let limit = 4096;
+        let (text, truncated) = extract(html.as_bytes(), limit);
         let encoded = serde_json::to_string(&serde_json::to_string(&text).unwrap()).unwrap();
-        assert!(encoded.len() - 4 <= MAX_SERIALIZED_TEXT_BYTES);
+        // Exclude the two layers of enclosing quotes. Trimming can also
+        // remove a trailing newline and tab from the excerpt.
+        let bytes = encoded.len() - 6;
+        assert!((limit - 9..=limit).contains(&bytes), "{bytes}");
         assert!(truncated);
     }
 }

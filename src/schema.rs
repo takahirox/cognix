@@ -1,4 +1,4 @@
-use crate::runtime::patch::{FILE_BYTES, PatchIntent};
+use crate::runtime::patch::PatchIntent;
 use serde_json::{Value, json};
 
 const SEARCH_QUERY_CHARS: usize = 256;
@@ -14,7 +14,7 @@ pub fn tools() -> Value {
         ),
         (
             "apply_patch",
-            "Submit version 2 and 1-8 ordered changes in one patch. Use project-relative paths and UTF-8 text up to 64 KiB per file. add: path, content. update: path, edits matching each old_text exactly once in the current file and replacing it with new_text. replace: path, content (entire new file). delete: path. move: path, to (unchanged bytes). Adds and moves create missing parents and never overwrite. Inspect partial results before continuing.",
+            "Submit version 2 and one or more ordered changes in one patch. Use project-relative paths and UTF-8 text. add: path, content. update: path, edits matching each old_text exactly once in the current file and replacing it with new_text. replace: path, content (entire new file). delete: path. move: path, to (unchanged bytes). Adds and moves create missing parents and never overwrite. Inspect partial results before continuing.",
             patch_properties(),
         ),
         (
@@ -47,13 +47,11 @@ fn closed(properties: Value) -> Value {
 
 fn patch_properties() -> Value {
     let path = json!({"type":"string","minLength":1,"maxLength":4096});
-    let text = json!({"type":"string","maxLength":FILE_BYTES});
-    let edit = closed(
-        json!({"old_text":{"type":"string","minLength":1,"maxLength":FILE_BYTES},"new_text":text}),
-    );
-    let changes = json!({"type":"array","minItems":1,"maxItems":8,"items":{"oneOf":[
+    let text = json!({"type":"string"});
+    let edit = closed(json!({"old_text":{"type":"string","minLength":1},"new_text":text}));
+    let changes = json!({"type":"array","minItems":1,"items":{"oneOf":[
         closed(json!({"op":{"type":"string","enum":["add"]},"path":path,"content":text})),
-        closed(json!({"op":{"type":"string","enum":["update"]},"path":path,"edits":{"type":"array","minItems":1,"maxItems":16,"items":edit}})),
+        closed(json!({"op":{"type":"string","enum":["update"]},"path":path,"edits":{"type":"array","minItems":1,"items":edit}})),
         closed(json!({"op":{"type":"string","enum":["delete"]},"path":path})),
         closed(json!({"op":{"type":"string","enum":["move"]},"path":path,"to":path})),
         closed(json!({"op":{"type":"string","enum":["replace"]},"path":path,"content":text}))

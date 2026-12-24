@@ -410,7 +410,7 @@ async fn known_documentation_get_still_requires_approval_without_a_search_key() 
     let root = tempfile::tempdir().unwrap();
     let page = Server::html(|_, _| Reply {
         status: 200,
-        body: "<main><pre>widget.open()</pre></main>".into(),
+        body: format!("<main>{}</main>", "widget.open() ".repeat(730)),
         delay: Duration::ZERO,
     });
     let url = format!("{}/reference", page.url);
@@ -430,7 +430,8 @@ async fn known_documentation_get_still_requires_approval_without_a_search_key() 
     assert_eq!(result["status"], "passed");
     assert_eq!(result["content_format"], "readable_html");
     assert_eq!(result["untrusted"], true);
-    assert!(result["output"].as_str().unwrap().contains("widget.open()"));
+    assert_eq!(result["truncated"], false);
+    assert_eq!(result["output"], "widget.open() ".repeat(730).trim_end());
     assert_eq!(page.requests.lock().unwrap().len(), 1);
 }
 
@@ -2699,7 +2700,7 @@ async fn out_of_policy_argv_is_a_refusal_but_a_missing_path_is_not() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn hard_links_block_commands_before_review() {
+async fn project_hard_links_allow_ordinary_commands() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("sample");
     fs::write(&file, "data").unwrap();
@@ -2709,9 +2710,9 @@ async fn hard_links_block_commands_before_review() {
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Inspect.").await;
     let listing = &report["events"][0]["result"];
-    assert_eq!(listing["status"], "not_run");
-    assert_eq!(listing["executed"], false);
-    assert_eq!(listing["policy_refusal"], true, "{report}");
+    assert_eq!(listing["status"], "passed", "{report}");
+    assert_eq!(listing["executed"], true);
+    assert!(listing["output"].as_str().unwrap().contains("alias"));
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
