@@ -392,7 +392,8 @@ impl Runtime {
             }
             tokio::time::sleep(POLL).await;
         }
-        self.collect(job)
+        let result = self.collect(job)?;
+        Ok(self.reviewed_command_result(result))
     }
 
     fn collect(&mut self, mut job: Process) -> Result<Value, String> {
@@ -418,10 +419,6 @@ impl Runtime {
                 .map_err(|_| "Command worker failed")??;
             if job.id.is_some() && result["status"] == "canceled" && !self.cancel.is_canceled() {
                 result["status"] = json!("stopped");
-            }
-            if let Some(reason) = self.review_limit() {
-                result["status"] = json!("limit_reached");
-                result["limit"] = json!(reason);
             }
             result
         };
@@ -455,7 +452,10 @@ impl Runtime {
             job.cancel.cancel();
         }
         for (id, job) in std::mem::take(&mut self.processes) {
-            let result = finish_result("stop_command", self.collect(job), &self.cancel);
+            let mut result = finish_result("stop_command", self.collect(job), &self.cancel);
+            if result["status"] == "stopped" {
+                result["task_cleanup"] = json!(true);
+            }
             self.record_result("stop_command", json!({"process_id":id}), result);
         }
     }
@@ -476,6 +476,54 @@ fn wait_bounds_apply_to_start_and_poll() {
         wait_time(&json!({"yield_time_ms":u64::MAX})),
         Duration::from_secs(30)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn unrelated_review_limit_preserves_an_uncollected_command_result() {
+    use super::tests::http_fixture::{FRAMEWORK_PYTHON, Reply, Server};
+    use crate::provider::Ollama;
+
+    let root = tempfile::tempdir().unwrap();
+    let server = Server::new(|_, _| Reply::json(json!({"error":"usage limit reached"})));
+    let mut runtime =
+        Runtime::new(root.path(), Box::new(|_, _| false), Cancellation::default()).unwrap();
+    runtime.approval_mode = ApprovalMode::Auto;
+    runtime.sandbox_mode = SandboxMode::ReadOnly;
+    runtime.reviewer = Some(Reviewer::new(
+        Ollama::new("reviewer:local", &server.url, Duration::from_secs(3), 8192).unwrap(),
+    ));
+    runtime.begin_task();
+    let script =
+        "import os, time\nwhile not os.path.exists('release'): time.sleep(.02)\nprint('done')";
+    let start = runtime
+        .execute_with_history(
+            "run_command",
+            json!({"argv":[FRAMEWORK_PYTHON,"-c",script],"yield_time_ms":250}),
+            &[],
+        )
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    let id = start["process_id"].as_u64().unwrap();
+    std::fs::write(root.path().join("release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !runtime.processes[&id].finished() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(POLL).await;
+    }
+
+    let patch = json!({"version":2,"changes":[{"op":"add","path":"file","content":"text"}]});
+    let limited = runtime
+        .execute_with_history("apply_patch", patch, &[])
+        .await;
+    assert_eq!(limited["status"], "limit_reached", "{limited}");
+    runtime.end_task();
+    let result = &runtime.events.last().unwrap()["result"];
+    assert_eq!(result["process_id"], id);
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["output"], "done\n");
+    assert!(result["limit"].is_null());
 }
 
 #[test]
