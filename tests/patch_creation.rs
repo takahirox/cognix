@@ -79,7 +79,7 @@ fn creation_preview_content_and_evidence() {
 }
 
 #[test]
-fn empty_and_maximum_content_and_bounded_escaped_preview() {
+fn empty_and_large_content_and_bounded_escaped_preview() {
     let (t, mut r) = setup();
     r.approve = Box::new(|_, preview| {
         assert!(preview.contains("add \"empty\" (0 -> 0 bytes)"));
@@ -94,13 +94,9 @@ fn empty_and_maximum_content_and_bounded_escaped_preview() {
         assert!(preview.contains("+\\u{1b}"));
         true
     });
-    // The byte limit is inclusive and measured before terminal escaping.
-    let content = "\u{1b}".repeat(65536);
-    assert_eq!(create(&mut r, "maximum", &content)["status"], "ok");
-    assert_eq!(
-        fs::read_to_string(t.path().join("maximum")).unwrap(),
-        content
-    );
+    let content = "\u{1b}".repeat(70_000);
+    assert_eq!(create(&mut r, "large", &content)["status"], "ok");
+    assert_eq!(fs::read_to_string(t.path().join("large")).unwrap(), content);
     no_staging_files(t.path());
 }
 
@@ -119,6 +115,15 @@ fn schema_and_content_reject_before_approval() {
         def["function"]["parameters"]["required"],
         json!(["changes", "version"])
     );
+    assert!(!def.to_string().contains("maxItems"));
+    for shape in def["function"]["parameters"]["properties"]["changes"]["items"]["oneOf"]
+        .as_array()
+        .unwrap()
+    {
+        let fields = &shape["properties"];
+        assert!(fields["content"].get("maxLength").is_none());
+        assert!(!fields["edits"].to_string().contains("maxLength"));
+    }
     r.approve = Box::new(|_, _| panic!("Invalid call must not ask for approval"));
     let valid = json!({"version":2,"changes":[{"op":"add","path":"new","content":"hello"}]});
     assert!(schema::validate("apply_patch", &valid).is_ok());
@@ -127,7 +132,6 @@ fn schema_and_content_reject_before_approval() {
         json!({"path":"new","content":"hello"}),
         json!({"version":2,"changes":[{"op":"add","path":"new","content":null}]}),
         json!({"version":2,"changes":[{"op":"add","path":"new","content":"x","extra":true}]}),
-        json!({"version":2,"changes":[{"op":"add","path":"new","content":"é".repeat(32769)}]}),
         json!({"version":2,"changes":[{"op":"add","path":"new","content":"x\0y"}]}),
     ] {
         assert!(schema::validate("apply_patch", &args).is_err());
@@ -140,6 +144,22 @@ fn schema_and_content_reject_before_approval() {
         assert!(result["error"].is_string());
         assert_eq!(r.events.last().unwrap()["result"], result);
     }
+    let mut changes: Vec<_> = (0..9)
+        .map(|i| json!({"op":"add","path":format!("file{i}"),"content":"new"}))
+        .collect();
+    changes[8]["content"] = json!("a".repeat(1024 * 1024));
+    let result = r.execute("apply_patch", json!({"version":2,"changes":changes}));
+    assert_eq!(result["status"], "limit_reached");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("Arguments exceed 1 MiB")
+    );
+    assert_eq!(result["executed"], false);
+    let reports = result["changes"].as_array().unwrap();
+    assert_eq!(reports.len(), 9);
+    assert!(reports.iter().all(|change| change["status"] == "not_run"));
     assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0);
     assert!(r.modified.is_empty());
 }

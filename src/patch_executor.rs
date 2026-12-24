@@ -42,7 +42,6 @@ pub(in crate::runtime) fn complete_report(args: &Value, result: &mut Value) {
         .as_array()
         .into_iter()
         .flatten()
-        .take(8)
         .map(|c| {
             json!({"op":operation_name(&c["op"]),"path":field(&c["path"]),"to":field(&c["to"]),
             "status":"not_run","executed":false,"created_directories":[],"committed_substeps":[],

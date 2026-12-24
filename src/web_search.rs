@@ -6,10 +6,7 @@ use std::{
     io::{PipeReader, Write},
 };
 
-const MAX_RESULTS: usize = 5;
-const MAX_URL_BYTES: usize = 1024;
-// Leave room in the default session context for the selected page and a reply.
-const MAX_SERIALIZED_RESULTS_BYTES: usize = 2560;
+pub(crate) const MAX_RESULTS: usize = 10;
 
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 pub(crate) const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
@@ -93,11 +90,16 @@ impl Engine {
         Ok(reader)
     }
 
-    pub(crate) fn result(self, reply: BrokerResponse, keys: &[Option<&str>]) -> Value {
+    pub(crate) fn result(
+        self,
+        reply: BrokerResponse,
+        keys: &[Option<&str>],
+        output_limit: usize,
+    ) -> Value {
         if let Some(denied) = refusal(reply.status.into()) {
             return denied;
         }
-        match self.parse_response(&reply, keys) {
+        match self.parse_response(&reply, keys, output_limit) {
             Ok(results) => json!({"executed":true,"untrusted":true,"http_status":reply.status,
                 "results":results}),
             Err(error) => {
@@ -110,6 +112,7 @@ impl Engine {
         self,
         reply: &BrokerResponse,
         keys: &[Option<&str>],
+        output_limit: usize,
     ) -> Result<Vec<Value>, &'static str> {
         match reply.status {
             200..=299 => (),
@@ -141,7 +144,7 @@ impl Engine {
                 .ok_or("Exa Search response is missing results")?,
         };
         let entries = items.iter().filter_map(|item| self.normalize(item, keys));
-        Ok(bounded(entries))
+        Ok(bounded(entries, output_limit))
     }
 
     fn normalize(self, item: &Value, keys: &[Option<&str>]) -> Option<Value> {
@@ -164,19 +167,16 @@ impl Engine {
                 .flatten()
                 .any(|key| fields.iter().any(|s| s.contains(key)))
         };
-        // Discard reflected credentials before truncating or canonicalizing any field.
-        if raw_url.len() > MAX_URL_BYTES || contains_key([title, raw_url, snippet]) {
+        // Discard reflected credentials before normalizing any field.
+        if contains_key([title, raw_url, snippet]) {
             return None;
         }
         // Fragments are local to browsers and the GET broker rejects them.
         let url = raw_url.split_once('#').map_or(raw_url, |(url, _)| url);
         let fetch = Fetch::parse(url).ok()?;
         let url = fetch.url();
-        if url.len() > MAX_URL_BYTES {
-            return None;
-        }
-        let title = excerpt(title, 160);
-        let snippet = excerpt(snippet, 320);
+        let title = normalize_text(title);
+        let snippet = normalize_text(snippet);
         // Hostname folding and control removal can reconstruct a key.
         if contains_key([&title, url, &snippet]) {
             return None;
@@ -185,7 +185,7 @@ impl Engine {
     }
 }
 
-fn bounded(entries: impl Iterator<Item = Value>) -> Vec<Value> {
+fn bounded(entries: impl Iterator<Item = Value>, output_limit: usize) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     let mut serialized_bytes = 2; // Array brackets.
@@ -197,7 +197,7 @@ fn bounded(entries: impl Iterator<Item = Value>) -> Vec<Value> {
         // Tool results are serialized as JSON strings within the message history.
         let encoded = serde_json::to_string(&entry.to_string()).unwrap();
         let entry_bytes = encoded.len() - 2 + usize::from(!results.is_empty());
-        if serialized_bytes + entry_bytes > MAX_SERIALIZED_RESULTS_BYTES {
+        if serialized_bytes + entry_bytes > output_limit {
             continue;
         }
         serialized_bytes += entry_bytes;
@@ -211,7 +211,12 @@ fn bounded(entries: impl Iterator<Item = Value>) -> Vec<Value> {
 }
 
 // Retain both decisions and HTTP outcomes, but only one shared result budget.
-pub(crate) fn combine(mut first: Value, mut second: Value, both: bool) -> Value {
+pub(crate) fn combine(
+    mut first: Value,
+    mut second: Value,
+    both: bool,
+    output_limit: usize,
+) -> Value {
     first["provider"] = json!("Exa");
     second["provider"] = json!("Brave");
     let left = first
@@ -237,24 +242,16 @@ pub(crate) fn combine(mut first: Value, mut second: Value, both: bool) -> Value 
         &second["status"]
     };
     json!({"provider":if both {"Exa + Brave"} else {"Brave"}, "executed":true,
-        "status":status, "untrusted":true, "results":bounded(merged), "attempts":[first,second]})
+        "status":status, "untrusted":true, "results":bounded(merged, output_limit), "attempts":[first,second]})
 }
 
-fn excerpt(text: &str, limit: usize) -> String {
+fn normalize_text(text: &str) -> String {
     let mut result = String::new();
     for word in text.split_whitespace() {
         if !result.is_empty() {
             result.push(' ');
         }
-        for ch in word.chars().filter(|&ch| !ch.is_control()) {
-            if result.len() + ch.len_utf8() > limit {
-                return result.trim_end().to_owned();
-            }
-            result.push(ch);
-        }
-        if result.len() == limit {
-            break;
-        }
+        result.extend(word.chars().filter(|ch| !ch.is_control()));
     }
     result.trim_end().to_owned()
 }
@@ -263,7 +260,7 @@ fn excerpt(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
-    fn response(status: u16, body: &str) -> Value {
+    fn response(status: u16, body: &str, limit: usize) -> Value {
         Engine::Brave.result(
             BrokerResponse {
                 status,
@@ -271,6 +268,7 @@ mod tests {
                 location: None,
             },
             &[Some("fixture-key")],
+            limit,
         )
     }
 
@@ -328,6 +326,7 @@ mod tests {
                     Some("brave-secret"),
                     Some("saved-secret"),
                 ],
+                16_384,
             )
         };
         let result = parse(
@@ -344,7 +343,7 @@ mod tests {
             ]}),
         );
         assert_eq!(result["results"].as_array().unwrap().len(), 2);
-        assert_eq!(result["results"][0]["snippet"], "文".repeat(106));
+        assert_eq!(result["results"][0]["snippet"], "文".repeat(150));
         assert_eq!(result["results"][1]["snippet"], "backup text");
         assert!(!result.to_string().contains("secret"));
         for code in [200, 302, 401, 429, 503] {
@@ -366,26 +365,41 @@ mod tests {
             })
             .collect();
         let body = json!({"web":{"results":items}}).to_string();
-        let result = response(200, &body);
+        let limit = 3000;
+        let result = response(200, &body, limit);
         let results = result["results"].as_array().unwrap();
         // Escaping these titles and snippets twice leaves room for one entry.
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0]["title"].as_str().unwrap().len(), 160);
-        assert_eq!(results[0]["snippet"].as_str().unwrap().len(), 320);
+        assert_eq!(results[0]["title"].as_str().unwrap().len(), 200);
+        assert_eq!(results[0]["snippet"].as_str().unwrap().len(), 400);
         assert!(
             serde_json::to_string(&result["results"].to_string())
                 .unwrap()
                 .len()
                 - 2
-                <= MAX_SERIALIZED_RESULTS_BYTES
+                <= limit
         );
+    }
+
+    #[test]
+    fn combined_results_share_one_serialized_budget() {
+        let first = json!({"status":"ok","results":[{"url":"https://docs.test/one"}]});
+        let second = json!({"status":"ok","results":[{"url":"https://docs.test/two"}]});
+        let both = json!([first["results"][0], second["results"][0]]);
+        let bytes = serde_json::to_string(&both.to_string()).unwrap().len() - 2;
+        assert_eq!(
+            combine(first.clone(), second.clone(), true, bytes)["results"],
+            both
+        );
+        let limited = combine(first.clone(), second, true, bytes - 1);
+        assert_eq!(limited["results"], first["results"]);
     }
 
     #[test]
     fn search_skips_oversized_entries_and_keeps_a_shorter_result_for_the_same_url() {
         let prefix = "https://docs.example.invalid/";
         let fragment = "#guide";
-        let path = "x".repeat(MAX_URL_BYTES - prefix.len() - fragment.len() - 1);
+        let path = "x".repeat(1200);
         let mut items: Vec<_> = (0..MAX_RESULTS)
             .map(|n| {
                 json!({
@@ -398,7 +412,7 @@ mod tests {
         let url = format!("{prefix}0{path}");
         items.push(json!({"url":format!("{url}{fragment}"),"title":"Widget guide"}));
         let body = json!({"web":{"results":items}}).to_string();
-        let result = response(200, &body);
+        let result = response(200, &body, 2000);
         assert_eq!(
             result["results"],
             json!([{"provider":"Brave","title":"Widget guide","url":url,"snippet":""}])
@@ -428,7 +442,6 @@ mod tests {
             json!({"url":"https://docs.test/","description":"fixture-key"}),
             json!({"url":"file:///etc/hosts","title":"bad"}),
             json!({"url":"https://secret@docs.test/","title":"bad"}),
-            json!({"url":"https://docs.test/".to_owned() + &"x".repeat(MAX_URL_BYTES),"title":"bad"}),
             json!({"url":"https://docs.test/#method","title":"Official docs","description":"Read\n the API","auto_approved":true}),
             json!({"url":"https://docs.test/#another","title":"Duplicate"}),
         ];
@@ -437,22 +450,23 @@ mod tests {
                    "title":"é".repeat(200),"description":"文".repeat(200)})
         }));
         let body = json!({"web":{"results":items}}).to_string();
-        let res = response(200, &body);
+        let limit = 16_384;
+        let res = response(200, &body, limit);
         let results = res["results"].as_array().unwrap();
-        assert_eq!(results.len(), MAX_RESULTS);
+        assert_eq!(results.len(), 10);
         assert_eq!(
             results[0],
             json!({"provider":"Brave","title":"Official docs","url":"https://docs.test/","snippet":"Read the API"})
         );
-        assert_eq!(results[1]["title"].as_str().unwrap().len(), 160);
-        assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 318);
+        assert_eq!(results[1]["title"].as_str().unwrap().len(), 400);
+        assert_eq!(results[1]["snippet"].as_str().unwrap().len(), 600);
         assert_eq!(res["untrusted"], true);
         assert!(
             serde_json::to_string(&res["results"].to_string())
                 .unwrap()
                 .len()
                 - 2
-                <= MAX_SERIALIZED_RESULTS_BYTES
+                <= limit
         );
     }
 
@@ -481,6 +495,7 @@ mod tests {
                     location: Some(Fetch::parse("https://docs.test/secret").unwrap()),
                 },
                 &[Some("fixture-key")],
+                16_384,
             );
             let expected = match status {
                 403 | 451 => "denied",

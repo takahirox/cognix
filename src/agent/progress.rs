@@ -1015,6 +1015,7 @@ not ok 1 - check
             json!({"status":"failed","executed":true,"http_status":503,"error":"Unavailable"}),
             json!({"status":"ok","executed":true,"http_status":200,"results":results}),
             false,
+            16_384,
         );
         json!({"tool":"web_search","arguments":{"query":"docs"},"result":result})
     }
@@ -1077,6 +1078,7 @@ not ok 1 - check
                 failure(100 + i, if i == 0 { 6 } else { 7 }),
                 failure(200 + i, 7),
                 true,
+                runtime.output_limit,
             );
             runtime.events.push(json!({
                 "tool":"web_search", "arguments":{"query":"example"}, "result":result

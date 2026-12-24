@@ -18,9 +18,7 @@ use std::{
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const FILE_BYTES: usize = 65536;
 const ARG_BYTES: usize = 1024 * 1024;
-const TOTAL_BYTES: usize = 256 * 1024;
 const PREVIEW_CHARS: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,12 +210,8 @@ fn folded(path: &str) -> String {
         .collect()
 }
 fn validate_path(path: &str) -> Result<()> {
-    if path.len() > 4096 || path.split('/').count() > 32 {
-        return Err(error(
-            Reason::Limit,
-            path,
-            "Path exceeds 4096 bytes or 32 components",
-        ));
+    if path.len() > 4096 {
+        return Err(error(Reason::Limit, path, "Path exceeds 4096 bytes"));
     }
     if path.contains('\0')
         || path
@@ -233,9 +227,6 @@ fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 fn validate_text(text: &str, location: &str) -> Result<()> {
-    if text.len() > FILE_BYTES {
-        return Err(error(Reason::Limit, location, "Text exceeds 64 KiB"));
-    }
     if text.contains('\0') {
         return Err(error(Reason::Text, location, "NUL text is unsupported"));
     }
@@ -266,11 +257,14 @@ impl PatchIntent {
                 "Only version 2 is supported",
             ));
         }
-        if raw.changes.is_empty() || raw.changes.len() > 8 {
-            return Err(error(Reason::Limit, "changes", "Expected 1–8 changes"));
+        if raw.changes.is_empty() {
+            return Err(error(
+                Reason::Limit,
+                "changes",
+                "Expected at least one change",
+            ));
         }
         let mut paths = Vec::new();
-        let mut total = 0;
         for (i, change) in raw.changes.iter().enumerate() {
             let location = format!("changes[{i}]");
             validate_path(change.path())?;
@@ -281,14 +275,13 @@ impl PatchIntent {
             }
             if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
-                total += content.len();
             }
             let edits = change.edits();
-            if edits.len() > 16 || (matches!(change, Change::Update { .. }) && edits.is_empty()) {
+            if matches!(change, Change::Update { .. }) && edits.is_empty() {
                 return Err(error(
                     Reason::Limit,
                     &location,
-                    "Expected 1–16 update edits",
+                    "Expected at least one update edit",
                 ));
             }
             for (j, edit) in edits.iter().enumerate() {
@@ -304,27 +297,23 @@ impl PatchIntent {
                 }
             }
         }
-        if total > TOTAL_BYTES {
-            return Err(error(
-                Reason::Limit,
-                "changes",
-                "Total resulting content exceeds 256 KiB",
-            ));
-        }
         // Conservative case/canonical-equivalence policy on every volume. Actual
         // descriptor identities below additionally catch filesystem-specific aliases.
-        for (i, path) in paths.iter().enumerate() {
-            let a = folded(path);
-            for other in &paths[..i] {
-                let b = folded(other);
-                if a == b || a.starts_with(&(b.clone() + "/")) || b.starts_with(&(a.clone() + "/"))
-                {
-                    return Err(error(
-                        Reason::Conflict,
-                        path,
-                        format!("Path conflicts with {other:?}"),
-                    ));
-                }
+        // A trailing slash makes ancestors sort immediately before their subtree.
+        let mut paths: Vec<_> = paths
+            .into_iter()
+            .map(|path| (folded(path) + "/", path))
+            .collect();
+        paths.sort_unstable();
+        for pair in paths.windows(2) {
+            let (prefix, other) = &pair[0];
+            let (name, path) = &pair[1];
+            if name.starts_with(prefix) {
+                return Err(error(
+                    Reason::Conflict,
+                    path,
+                    format!("Path conflicts with {other:?}"),
+                ));
             }
         }
         Ok(Self {
@@ -362,13 +351,10 @@ fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
             "Original-byte edit ranges overlap",
         ));
     }
-    let size = ranges.iter().fold(before.len() as i64, |n, (a, b, s)| {
-        n - (b - a) as i64 + s.len() as i64
-    });
-    if size > FILE_BYTES as i64 {
-        return Err(error(Reason::Limit, location, "Result exceeds 64 KiB"));
-    }
-    let mut out = String::with_capacity(size as usize);
+    let size = ranges
+        .iter()
+        .fold(before.len(), |n, (a, b, s)| n - (b - a) + s.len());
+    let mut out = String::with_capacity(size);
     let mut end = 0;
     for (a, b, replacement) in ranges {
         out.push_str(&before[end..a]);
@@ -523,6 +509,10 @@ impl PatchPlan {
             if op.op == "move" {
                 continue;
             }
+            if budget == 0 {
+                truncated = true;
+                break;
+            }
             let before = op.before.as_ref().map(|s| s.content.as_str()).unwrap_or("");
             let after = op.after.as_deref().unwrap_or("");
             let from = if op.before.is_none() {
@@ -537,8 +527,10 @@ impl PatchPlan {
             };
             // A newline in a path must not manufacture extra diff headers.
             let diff = crate::action::patch_diff(&escape(from), &escape(to), before, after);
+            // One extra character is enough to detect truncation after escaping.
             let display: String = diff
                 .chars()
+                .take(budget + 1)
                 .map(|c| {
                     if c == '\n' {
                         "\n".into()
@@ -652,9 +644,6 @@ impl<'a> Inspection<'a> {
                 missing = true;
             }
             if !self.missing.iter().any(|(path, _)| *path == prefix) {
-                if self.missing.len() == 32 {
-                    return Err(error(Reason::Limit, path, "More than 32 new directories"));
-                }
                 self.missing.push((prefix.clone(), change));
             }
         }
@@ -706,13 +695,11 @@ impl<'a> Inspection<'a> {
         }
         let mut bytes = Vec::new();
         (&file)
-            .take((FILE_BYTES + 1) as u64)
+            .take(m.len() + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| io(path, e))?;
-        if bytes.len() > FILE_BYTES {
-            return Err(error(Reason::Limit, path, "Source exceeds 64 KiB"));
-        }
-        if inspect_metadata(&file, &file.metadata().map_err(|e| io(path, e))?) != metadata
+        if bytes.len() as u64 != m.len()
+            || inspect_metadata(&file, &file.metadata().map_err(|e| io(path, e))?) != metadata
             || Fingerprint::new(&file.metadata().map_err(|e| io(path, e))?) != state
         {
             return Err(error(
@@ -890,13 +877,6 @@ impl Runtime {
             }
             let operation = plan_operation(change, before, umask)?;
             total += operation.after_bytes;
-            if total > TOTAL_BYTES {
-                return Err(error(
-                    Reason::Limit,
-                    "changes",
-                    "Total resulting content exceeds 256 KiB",
-                ));
-            }
             operations.push(operation);
         }
         between_inspections();
