@@ -280,7 +280,7 @@ impl Runtime {
                 "Process limit reached (64). Wait for or stop an existing process first.".into(),
             );
         }
-        let cancel = self.task_cancel().child();
+        let cancel = self.cancel.child();
         #[cfg(target_os = "macos")]
         let proxy = if command.proxy_conflict().is_none() {
             Some(self.start_proxy(&mut command, args, &cancel)?)

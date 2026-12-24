@@ -1703,7 +1703,7 @@ async fn failed_broker_review_leaves_the_same_get_available_within_the_command()
         json!({"argv":["sh","-c",script,"get",format!("{}/file",destination.url)],"http_get":true});
     let mut agent = task(root.path(), vec![propose(vec![call("run_command", args)])]);
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Fetch the file. Stop on denial.").await;
+    let report = agent.run("Fetch the file.").await;
     let result = &report["checks"][0]["result"];
     assert_eq!(result["output"], "503200", "{result}");
     assert_review_failed(&result["network_requests"][0], "HTTP 401");
@@ -2570,7 +2570,7 @@ async fn refused_get_cannot_be_replayed_by_raw_relay() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn stop_on_denial_preserves_parent_exit_when_get_confirmation_expires() {
+async fn expired_get_confirmation_preserves_parent_exit() {
     let destination = Server::new(|_, _| panic!("expired GET was sent"));
     let root = tempfile::tempdir().unwrap();
     let script = r#"/usr/bin/curl --disable --silent --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/ &
@@ -2603,7 +2603,7 @@ async fn stop_on_denial_preserves_parent_exit_when_get_confirmation_expires() {
             }
             true
         }));
-    let report = agent.run("Get files. Stop on denial.").await;
+    let report = agent.run("Get files.").await;
     let parent = &report["checks"][0]["result"];
     let request = &parent["network_requests"][0];
     assert_eq!(request["status"], "stopped", "{report}");
@@ -2613,47 +2613,6 @@ async fn stop_on_denial_preserves_parent_exit_when_get_confirmation_expires() {
     assert_eq!(report["checks"][1]["result"]["status"], "passed");
     assert_eq!(report["status"], "final_answer");
     assert!(destination.requests.lock().unwrap().is_empty());
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn stop_on_denial_ends_the_broker_and_skips_pending_actions() {
-    let destination = Server::new(|_, _| panic!("denied or subsequent GET was sent"));
-    let root = tempfile::tempdir().unwrap();
-    let script = r#"for path in first second; do
-        /usr/bin/curl --disable --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1/$path" http://localhost/
-    done"#;
-    let mut agent = task(
-        root.path(),
-        vec![propose(vec![
-            call(
-                "run_command",
-                json!({"argv":["bash","-c",script,"get",destination.url],"http_get":true}),
-            ),
-            command(json!(["mkdir", "-p", "unexpected"])),
-        ])],
-    );
-    let reviewer = Server::new(|_, body| {
-        let evidence: Value =
-            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-        if evidence["prepared_action"]["prepared"]["http_get_broker"] == true {
-            response(ALLOW)
-        } else {
-            response(r#"{"decision":"deny","reason":"Outside scope"}"#)
-        }
-    });
-    setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Get files. Stop on denial.").await;
-    assert_eq!(report["steps"], 1, "{report}");
-    let requests = report["checks"][0]["result"]["network_requests"]
-        .as_array()
-        .unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["status"], "denied");
-    assert_eq!(report["checks"][1]["result"]["status"], "not_run");
-    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
-    assert!(destination.requests.lock().unwrap().is_empty());
-    assert!(!root.path().join("unexpected").exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -2703,7 +2662,7 @@ async fn denied_broker_get_prevents_repeating_a_successful_parent() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn conflicting_network_permissions_stop_pending_actions_on_denial() {
+async fn conflicting_network_permissions_are_refused_before_review() {
     let root = tempfile::tempdir().unwrap();
     let reviewer = Server::new(|_, _| panic!("unexpected review"));
     let relay = r#"{"argv":["pwd"],"operation":"connect","port":8080,"address":"127.0.0.1"}"#;
@@ -2715,29 +2674,26 @@ async fn conflicting_network_permissions_stop_pending_actions_on_denial() {
     ] {
         let mut agent = task(
             root.path(),
-            vec![propose(vec![
-                call("run_command", json!({"argv":argv,"http_get":true})),
-                command(json!(["mkdir", "unexpected"])),
-            ])],
+            vec![propose(vec![call(
+                "run_command",
+                json!({"argv":argv,"http_get":true}),
+            )])],
         );
         agent.runtime.loopback = loopback;
         agent.runtime.local_dev = local_dev;
         setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-        let report = agent.run("Inspect. Stop on denial.").await;
+        let report = agent.run("Inspect.").await;
         let checks = &report["checks"];
         assert_eq!(checks[0]["result"]["status"], "not_run");
         assert_eq!(checks[0]["result"]["policy_refusal"], true, "{report}");
         assert_eq!(checks[0]["result"]["executed"], false);
-        assert_eq!(checks[1]["result"]["executed"], false);
-        assert_eq!(report["model_reply"], "Stopped on denial as requested.");
-        assert!(!root.path().join("unexpected").exists());
     }
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn out_of_policy_argv_stops_pending_actions_but_missing_paths_do_not() {
+async fn out_of_policy_argv_is_a_refusal_but_a_missing_path_is_not() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let script = root.path().join("local");
@@ -2749,58 +2705,41 @@ async fn out_of_policy_argv_stops_pending_actions_but_missing_paths_do_not() {
         vec![propose(vec![
             command(json!([root.path().join("missing")])),
             command(json!([script])),
-            command(json!(["mkdir", "-p", "unexpected"])),
         ])],
     );
     agent.runtime.allowed_commands =
         vec![vec![root.path().join("missing").to_str().unwrap().into()]];
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Inspect. Stop on denial.").await;
+    let report = agent.run("Inspect.").await;
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "not_run");
+    assert_ne!(checks[0]["result"]["policy_refusal"], true);
     assert_eq!(checks[1]["result"]["policy_refusal"], true, "{report}");
     assert_eq!(checks[1]["result"]["executed"], false);
-    assert_eq!(checks[2]["result"]["status"], "not_run");
-    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
-    assert!(!root.path().join("unexpected").exists());
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn hard_link_boundary_refusal_stops_pending_patch() {
+async fn hard_links_block_commands_before_review() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("sample");
     fs::write(&file, "data").unwrap();
     fs::hard_link(file, root.path().join("alias")).unwrap();
     let reviewer = Server::new(|_, _| response(ALLOW));
-    let mut agent = task(
-        root.path(),
-        vec![propose(vec![
-            command(json!(["ls"])),
-            call(
-                "apply_patch",
-                json!({"version":2,"changes":[{"op":"add","path":"unexpected","content":"data"}]}),
-            ),
-        ])],
-    );
+    let mut agent = task(root.path(), vec![propose(vec![command(json!(["ls"]))])]);
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Inspect. Stop on denial.").await;
-    let events = &report["events"];
-    let listing = &events[0]["result"];
+    let report = agent.run("Inspect.").await;
+    let listing = &report["events"][0]["result"];
     assert_eq!(listing["status"], "not_run");
     assert_eq!(listing["executed"], false);
     assert_eq!(listing["policy_refusal"], true, "{report}");
-    assert_eq!(events[1]["result"]["status"], "not_run");
-    assert_eq!(events[1]["result"]["executed"], false);
-    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
-    assert!(!root.path().join("unexpected").exists());
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn hard_patch_denial_stops_pending_actions_but_missing_files_do_not() {
+async fn protected_patch_paths_are_refusals_but_missing_files_are_not() {
     let root = tempfile::tempdir().unwrap();
     let reviewer = Server::new(|_, _| panic!("unexpected review"));
     let mut agent = task(
@@ -2811,18 +2750,15 @@ async fn hard_patch_denial_stops_pending_actions_but_missing_files_do_not() {
                 "apply_patch",
                 json!({"version":2,"changes":[{"op":"add","path":".git/notes","content":"secret"}]}),
             ),
-            command(json!(["mkdir", "-p", "unexpected"])),
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Edit the project. Stop on denial.").await;
+    let report = agent.run("Edit the project.").await;
     let events = &report["events"];
     assert_eq!(events[0]["result"]["status"], "failed");
+    assert_ne!(events[0]["result"]["policy_refusal"], true);
     assert_eq!(events[1]["result"]["policy_refusal"], true, "{report}");
     assert_eq!(events[1]["result"]["executed"], false);
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
-    assert!(!root.path().join("unexpected").exists());
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
@@ -2901,51 +2837,28 @@ async fn routine_checks_can_repeat_before_and_after_an_edit() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn preparation_errors_do_not_trigger_denial_stops_or_limits() {
+async fn preparation_errors_do_not_count_toward_the_blocked_batch_limit() {
     let root = tempfile::tempdir().unwrap();
     let reviewer = Server::new(|_, _| panic!("unexpected review"));
     let missing = command(json!(["cognix-missing-executable"]));
-    for explicit in [true, false] {
-        let mut script = vec![propose(vec![missing.clone()]); if explicit { 0 } else { 3 }];
-        script.push(propose(vec![missing.clone(), command(json!(["ls"]))]));
-        let mut agent = task(root.path(), script);
-        setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-        let report = agent
-            .run(if explicit {
-                "Inspect. Stop on denial."
-            } else {
-                "Inspect."
-            })
-            .await;
-        let checks = report["checks"].as_array().unwrap();
-        assert_eq!(checks[0]["result"]["status"], "not_run", "{report}");
-        assert_eq!(
-            checks.last().unwrap()["result"]["status"],
-            "passed",
-            "{report}"
-        );
-        assert_eq!(report["status"], "final_answer");
-    }
-    // The same not_run status from an explicit policy still stops the batch.
-    let mut agent = task(
-        root.path(),
-        vec![propose(vec![
-            command(json!(["pwd"])),
-            command(json!(["ls"])),
-        ])],
-    );
-    agent.runtime.allowed_commands = vec![vec!["ls".into()]];
+    let mut script = vec![propose(vec![missing]); 3];
+    script.push(propose(vec![command(json!(["ls"]))]));
+    let mut agent = task(root.path(), script);
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
-    let report = agent.run("Inspect. Stop on denial.").await;
-    assert_eq!(report["checks"][0]["result"]["status"], "not_run");
-    assert_eq!(report["checks"][1]["result"]["executed"], false);
-    assert_eq!(report["model_reply"], "Stopped on denial as requested.");
+    let report = agent.run("Inspect.").await;
+    let checks = &report["checks"];
+    for i in 0..3 {
+        assert_eq!(checks[i]["result"]["status"], "not_run", "{report}");
+        assert_ne!(checks[i]["result"]["policy_refusal"], true);
+    }
+    assert_eq!(checks[3]["result"]["status"], "passed", "{report}");
+    assert_eq!(report["status"], "final_answer");
     assert!(reviewer.requests.lock().unwrap().is_empty());
 }
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn reviewer_sees_exact_plan_and_hard_denial_stops_later_batches() {
+async fn reviewer_sees_exact_plans_for_independent_patches_around_a_refusal() {
     use cognix::runtime::hash;
     let root = tempfile::tempdir().unwrap();
     let add = |path: &str| {
@@ -2964,26 +2877,30 @@ async fn reviewer_sees_exact_plan_and_hard_denial_stops_later_batches() {
     );
     let server = Server::new(|_, _| response(ALLOW));
     setup_patch_review(&mut agent, &server, Duration::from_secs(3));
-    let report = agent.run("Add files. Stop on denial.").await;
+    let report = agent.run("Add files.").await;
     let events = &report["events"];
     assert_eq!(events[0]["result"]["status"], "ok", "{report}");
     assert_eq!(events[1]["result"]["policy_refusal"], true);
-    assert_eq!(events[2]["result"]["status"], "not_run");
-    assert!(!root.path().join("later").exists());
+    assert_eq!(events[2]["result"]["status"], "ok");
+    assert_eq!(fs::read(root.path().join("later")).unwrap(), b"bytes");
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    let evidence: Value = serde_json::from_str(
-        requests[0]["body"]["messages"][1]["content"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let prepared = &evidence["prepared_action"]["prepared"];
-    assert_eq!(prepared["plan"]["new_directories"][0]["path"], "new");
-    assert_eq!(prepared["plan"]["operations"][0]["after"], "bytes");
-    assert_eq!(
-        prepared["plan_sha256"],
-        hash(prepared["plan"].to_string().as_bytes())
-    );
-    assert_eq!(prepared["plan_sha256"], events[0]["result"]["plan_sha256"]);
+    assert_eq!(requests.len(), 2);
+    for (request, index) in requests.iter().zip([0, 2]) {
+        let evidence: Value =
+            serde_json::from_str(request["body"]["messages"][1]["content"].as_str().unwrap())
+                .unwrap();
+        let prepared = &evidence["prepared_action"]["prepared"];
+        if index == 0 {
+            assert_eq!(prepared["plan"]["new_directories"][0]["path"], "new");
+        }
+        assert_eq!(prepared["plan"]["operations"][0]["after"], "bytes");
+        assert_eq!(
+            prepared["plan_sha256"],
+            hash(prepared["plan"].to_string().as_bytes())
+        );
+        assert_eq!(
+            prepared["plan_sha256"],
+            events[index]["result"]["plan_sha256"]
+        );
+    }
 }
