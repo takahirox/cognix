@@ -588,12 +588,16 @@ Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
-On compaction, Cognix removes earlier `apply_patch` calls and their paired
+On compaction, Cognix removes `apply_patch` calls and their paired
 results from the working model's view. It also removes calls with oversized
 command arguments. A labeled note alongside the assistant's original prose
 records each outcome. Edit records include paths, operations, per-change
 status, committed substeps and the resulting SHA-256 when available.
 Remaining calls keep their original arguments, IDs and corresponding results.
+If folding removes the last tool result, the note and any assistant prose
+stay in the assistant message. Cognix appends a short user-role prompt to
+continue so the request ends with input for the model. This prompt counts
+toward the context budget and stays out of the approval transcript.
 The view preserves user instructions and corrections. A copied session notice
 in a call's arguments triggers compaction before the next model request.
 
@@ -745,6 +749,13 @@ sanitized final model prose in a labeled response section so inspection answers
 and blocker explanations are visible. A separate recorded execution evidence
 section reports verification status from the ledger; model claims are not
 verification evidence. The core retains the prose as `model_reply` and in its
-conversation. A normal no-tool answer ends the turn, even if no files changed or
-no check ran. Evidence remains explicit. The transcript and ledger remain in
-memory. Command output uses the temporary storage described above.
+conversation. A reply with nonblank text and no tool calls ends the turn,
+even if no files changed or no check ran.
+
+If a completed reply has neither nonblank text nor tool calls, Cognix
+discards it and asks the model once to continue. The retry counts toward
+the step limit. A tool call resets the retry. Two consecutive empty replies
+end the task with an error and `--task` exits with code 1. Completed edits
+remain on disk and the report includes the recorded execution evidence.
+The transcript and ledger remain in memory. Command output uses the
+temporary storage described above.

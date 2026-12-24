@@ -40,7 +40,7 @@ fn message_tokens(message: &Value) -> usize {
 #[derive(Default)]
 pub(crate) struct Context {
     pub messages: Vec<Value>,
-    // The model view can have fewer messages than the original transcript.
+    // Folding and continuation prompts can change the model view's length.
     originals: Vec<u64>,
     notice: String,
     copied_notice: bool,
@@ -127,9 +127,21 @@ impl Context {
                     .contains(&self.notice)
             });
         }
+        self.push_message(message.clone(), cost);
+    }
+
+    fn push_message(&mut self, message: Value, cost: usize) {
         self.costs.push(cost);
         self.used = self.used.saturating_add(cost);
-        self.messages.push(message.clone());
+        self.messages.push(message);
+    }
+
+    // Count this prompt in the model budget, but keep it out of the
+    // original transcript used for approval review.
+    pub fn request_continuation(&mut self) {
+        let prompt = json!({"role":"user","content":"Continue the task from the recorded results. If finished or blocked, report the outcome."});
+        let cost = message_tokens(&prompt);
+        self.push_message(prompt, cost);
     }
 
     pub fn observe(&mut self, usage: Usage) -> String {
@@ -247,6 +259,15 @@ impl Context {
             if self.messages[index]["tool_calls"].is_array() {
                 shortened |= self.fold_calls(index);
             }
+        }
+        // Ollama treats a trailing assistant message as a reply to extend.
+        // Keep the folded note and any model prose under their original role.
+        if self
+            .messages
+            .last()
+            .is_some_and(|m| m["role"] == "assistant")
+        {
+            self.request_continuation();
         }
         if !exhaust_history && self.fits() {
             return shortened;
