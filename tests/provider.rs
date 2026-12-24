@@ -56,7 +56,6 @@ async fn readiness_and_native_roundtrip() {
             "run_command",
             "wait_command",
             "stop_command",
-            "read_patch_source"
         ]
     );
     assert_eq!(

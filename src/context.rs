@@ -451,15 +451,6 @@ fn compact(message: &Value, notice: &str) -> Option<Value> {
         "tool" => {
             let mut result: Value = serde_json::from_str(message["content"].as_str()?).ok()?;
             let fields = result.as_object_mut()?;
-            if message["tool_name"] == "read_patch_source"
-                && fields
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s.chars().count() > 420)
-            {
-                fields.remove("content");
-                fields.insert("content_omitted".into(), json!(true));
-            }
             if let Some((head, tail)) = fields
                 .get("output")
                 .and_then(Value::as_str)

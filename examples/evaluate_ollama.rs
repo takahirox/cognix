@@ -195,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut agent = Agent::new(provider, runtime);
                 agent.context_budget = 32768;
                 agent.activity = Box::new(move |s| println!("Trial {attempt}: {s}"));
-                let report = agent.run("List the project with ls and read main.py with read_patch_source and test_main.py with cat. Run the allowed unittest command before any edits to reproduce the error. Fix divide(a, 0) to return None and preserve the existing tests. Create test_division_edges.py with one additional unittest that asserts divide(6, -2) == -3. Rerun the unittest command and report the actual test results.").await;
+                let report = agent.run("List the project with ls and read main.py and test_main.py with cat. Run the allowed unittest command before any edits to reproduce the error. Fix divide(a, 0) to return None and preserve the existing tests. Create test_division_edges.py with one additional unittest that asserts divide(6, -2) == -3. Rerun the unittest command and report the actual test results.").await;
                 let success = report["status"] == "final_answer"
                     && report["modified_files"] == json!(["main.py", "test_division_edges.py"])
                     && verified_division(report["events"].as_array().unwrap(), &json!(check))
@@ -243,10 +243,9 @@ mod tests {
             Cancellation::default(),
         )
         .unwrap();
-        let read = runtime.execute("read_patch_source", json!({"path":"main.py"}));
         let patch = |path: &str| {
             json!({"version":2,"changes":[
-                {"op":"update","path":"main.py","sha256":read["sha256"],"edits":[{"old_text":"before","new_text":"after"}]},
+                {"op":"update","path":"main.py","edits":[{"old_text":"before","new_text":"after"}]},
                 {"op":"add","path":path,"content":"test"}
             ]})
         };

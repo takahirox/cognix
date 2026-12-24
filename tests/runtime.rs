@@ -53,15 +53,34 @@ fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
     assert_eq!(runtime.events[0]["result"], result);
 }
 
-fn update(r: &mut Runtime, path: &str, old: &str, new: &str) -> Value {
-    let source = r.execute("read_patch_source", json!({"path":path}));
-    json!({"version":2,"changes":[{"op":"update","path":path,"sha256":source["sha256"],"edits":[{"old_text":old,"new_text":new}]}]})
+fn update(path: &str, old: &str, new: &str) -> Value {
+    json!({"version":2,"changes":[{"op":"update","path":path,"edits":[{"old_text":old,"new_text":new}]}]})
 }
 
 fn edit(r: &mut Runtime) -> Value {
-    let args = update(r, "main.py", "return a / b", "return a / b if b else None");
+    let args = update("main.py", "return a / b", "return a / b if b else None");
     r.execute("apply_patch", args)
 }
+
+#[test]
+fn consecutive_updates_match_current_content_and_reject_bad_anchors() {
+    let (t, mut r) = setup();
+    let path = "main.py";
+    for (old, new) in [("return a / b", "return a + b"), ("a + b", "a + a")] {
+        let result = r.execute("apply_patch", update(path, old, new));
+        assert_eq!(result["status"], "ok", "{result}");
+    }
+    let expected = "# user note\ndef divide(a, b):\n    return a + a\n";
+    r.approve = Box::new(|_, _| panic!("Invalid anchors must fail before approval"));
+    for (old, detail) in [("a + b", "absent"), ("a", "exactly once")] {
+        let result = r.execute("apply_patch", update(path, old, "other"));
+        assert_eq!(result["reason"], "invalid_arguments", "{result}");
+        assert!(result["error"].as_str().unwrap().contains(detail));
+        assert_eq!(result["executed"], false);
+    }
+    assert_eq!(fs::read_to_string(t.path().join(path)).unwrap(), expected);
+}
+
 #[test]
 fn preview_and_unrelated_changes() {
     let (t, mut r) = setup();
@@ -121,7 +140,7 @@ fn concurrent_edit_and_parent_swap_are_preserved() {
         symlink(root.join("old"), root.join("dir")).unwrap();
         true
     });
-    let args = update(&mut r, "dir/file", "before", "after");
+    let args = update("dir/file", "before", "after");
     assert_eq!(r.execute("apply_patch", args)["status"], "failed");
     assert_eq!(
         fs::read_to_string(t.path().join("old/file")).unwrap(),
@@ -157,7 +176,7 @@ fn root_symlink_hardlink_and_git_boundaries() {
         ".GIT/config",
         "nested/.GiT",
     ] {
-        let result = r.execute("read_patch_source", json!({"path":p}));
+        let result = r.execute("apply_patch", update(p, "x", "y"));
         assert_eq!(result["status"], "failed", "{p}: {result}");
         assert_eq!(result["policy_refusal"], true, "{p}: {result}");
     }
@@ -183,12 +202,19 @@ fn invalid_schema_and_file_types() {
     }
     for (name, data, detail) in [
         ("large", vec![b'x'; 65537], "exceeds 64 KiB"),
-        ("binary", vec![0], "Binary files"),
+        ("binary", vec![0], "NUL text"),
         ("bad_utf8", vec![255], "invalid utf-8"),
     ] {
         fs::write(t.path().join(name), data).unwrap();
-        let result = r.execute("read_patch_source", json!({"path":name}));
-        assert_eq!(result["status"], "failed");
+        let result = r.execute("apply_patch", update(name, "x", "y"));
+        assert_eq!(
+            result["status"],
+            if name == "large" {
+                "limit_reached"
+            } else {
+                "failed"
+            }
+        );
         assert!(
             result["error"].as_str().unwrap().contains(detail),
             "{result}"
@@ -198,19 +224,19 @@ fn invalid_schema_and_file_types() {
     unsafe {
         assert_eq!(libc::mkfifo(fifo.as_ptr(), 0o600), 0);
     }
-    let result = r.execute("read_patch_source", json!({"path":"fifo"}));
+    let result = r.execute("apply_patch", update("fifo", "x", "y"));
     assert_eq!(result["status"], "failed");
     assert!(
         result["error"]
             .as_str()
             .unwrap()
-            .contains("Only regular files")
+            .contains("regular single-link source")
     );
     assert!(
-        r.execute("read_patch_source", json!({"path":"missing"}))["error"]
+        r.execute("apply_patch", update("missing", "x", "y"))["error"]
             .as_str()
             .unwrap()
-            .contains("No such file")
+            .contains("Source file is absent")
     );
 }
 #[test]
@@ -356,7 +382,7 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             );
             let (args, expected_kind, expected_preview) = match tool {
                 "update" => (
-                    update(&mut r, "file", "before", "after"),
+                    update("file", "before", "after"),
                     "patch",
                     "-before\n+after\n",
                 ),
@@ -410,7 +436,7 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             assert_eq!(*count.borrow(), 1);
             assert!(r.modified.is_empty());
             assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
-            assert_eq!(r.events.len(), if tool == "update" { 2 } else { 1 });
+            assert_eq!(r.events.len(), 1);
             assert_eq!(
                 r.events.last().unwrap(),
                 &json!({"tool":name,"arguments":args,"result":result})
