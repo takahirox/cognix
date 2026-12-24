@@ -1796,7 +1796,9 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
     assert!(preview.contains("Local development enabled for this session"));
     for part in [preview, report] {
         assert!(
-            part.contains("existing local services") && part.contains("excluded_ports"),
+            part.contains("existing local services")
+                && part.contains("excluded_ports")
+                && part.contains("unix_sockets"),
             "{stdout}"
         );
     }

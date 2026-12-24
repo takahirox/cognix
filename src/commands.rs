@@ -823,6 +823,8 @@ fn config_read_denial(path: &Path) -> Result<String, String> {
     Ok(format!("(deny file-read* (literal {}))", quote(&target)))
 }
 
+const GIT_FILTER: &str = r#"(regex #"/[.][gG][iI][tT](/|$)")"#;
+
 fn sandbox_profile(
     root: &Path,
     scratch: &Path,
@@ -855,7 +857,7 @@ fn sandbox_profile(
            (allow file-write* (subpath {}) (literal "/dev/null")) {workspace}
            {extensions}
            {config}
-           (deny file-read* file-write* (regex #"/[.][gG][iI][tT](/|$)"))"#,
+           (deny file-read* file-write* {GIT_FILTER})"#,
         quote(scratch)
     ))
 }
@@ -1358,10 +1360,6 @@ fn capture(
         .as_ref()
         .map(|(rule, _)| local_dev::Session::prepare(rule, root, cancel))
         .transpose()?;
-    #[cfg(target_os = "macos")]
-    let direct = local_dev.as_ref().map(local_dev::Session::profile);
-    #[cfg(not(target_os = "macos"))]
-    let direct: Option<String> = None;
     let mut temporary = None;
     let mut sandbox = None;
     let mut command = Command::new(&prepared.executable.invocation);
@@ -1399,12 +1397,16 @@ fn capture(
                 .to_str()
                 .ok_or("Non-UTF8 command path")?
                 .into();
-            // Enforce the literal patch refusal for the entire process tree.
-            let mut restrictions = direct.unwrap_or_default();
+            let mut restrictions = String::new();
+            #[cfg(target_os = "macos")]
+            if let Some(session) = &local_dev {
+                restrictions.push_str(&session.profile(root, &scratch)?);
+            }
             #[cfg(target_os = "macos")]
             if let Some(proxy) = &prepared.proxy {
                 restrictions.push_str(&proxy.profile());
             }
+            // Enforce the literal patch refusal for the entire process tree.
             for path in &prepared.denied_writes {
                 restrictions.push_str(&format!(" (deny file-write* (literal {}))", quote(path)));
             }
