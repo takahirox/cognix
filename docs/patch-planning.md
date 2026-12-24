@@ -13,24 +13,24 @@ See the [CLI example](../README.md#try-multi-file-patches) for a two-file additi
 raw arguments before decoding UTF-8/JSON and produces private, typed intent.
 Only version 2 and the five closed operation shapes in the
 [contract](tool-architecture.md#format-choice) are accepted. A move has exactly
-`op`, `path`, `to` and `sha256`, preserves the source bytes/hash and requires an
+`op`, `path` and `to`, preserves the source bytes/hash and requires an
 absent destination. `edits` is rejected on a move even when empty; only updates
-accept the closed nested edit shape. Duplicate fields are rejected, hashes contain
-exactly 64 lowercase hex characters, and no malformed batch is repaired,
-truncated or partially accepted.
+accept the closed nested edit shape. Duplicate fields are rejected.
+No malformed batch is repaired, truncated or partially accepted.
 Unknown fields, missing fields, wrong types, invalid Unicode escapes and unknown
 operations fail deserialization. Pure validation checks text, paths, edit shapes,
 case/canonical-equivalent targets and file/directory prefix dependencies.
 
 `Runtime::prepare_patch(&PatchIntent) -> Result<PatchPlan, PatchError>` performs
 read-only filesystem inspection and exact original-byte edit matching. It takes
-`&self` and records no events or changes to source observations or modified files.
-All sessions use `read_patch_source` to capture source bytes, hash, identity and
-metadata. Failed or raced observations cannot authorize a plan.
+`&self` and records no events or modified files. It opens each existing source
+for the current patch and computes its hash internally. There is no prerequisite
+read or hash argument. The model can inspect files with `run_command` as needed.
+Each subsequent patch uses a fresh snapshot, including after a successful edit.
 
 Errors expose a `reason`, `location` (field/index or affected path) and sanitized
 `detail`. Reasons distinguish JSON syntax, closed shape/type, version, limit,
-path, hash, text, edit, conflict, read-required, stale-state, unsupported-metadata
+path, text, edit, conflict, credential, replay, stale-state, unsupported-metadata
 and filesystem failures. Deserializer errors include line/column and expected
 fields/types. Locations are structured untrusted data and must be escaped if
 displayed. The runtime returns bounded details and a machine-readable reason.
@@ -57,13 +57,14 @@ including `ENAMETOOLONG`. The reported `NAME_MAX` is not treated as a UTF-8 byte
 ceiling, which would reject valid macOS multibyte names. For missing parents,
 component validation uses the nearest existing ancestor's volume; the executor
 must revalidate against the actual parents before mutation. Text cannot contain
-NUL. Every nonempty old span must match exactly once, including overlapping
-occurrences. Matched intervals cannot overlap, and replacements use original
-bytes simultaneously, in source order. Neither newline normalization nor fuzzy
-matching occurs. Individual and combined no-ops are refused. Empty files can be
-added, deleted, replaced or moved unchanged. An update still needs an existing
-unique anchor. A `replace` change takes exactly `op`, `path`, `sha256` and
-`content`. It can fill or empty a file and rejects byte-identical results.
+NUL. Each `old_text` must be nonempty and match exactly once in the current file,
+counting overlapping occurrences. The planner rejects overlapping edits and
+applies all replacements to the original bytes in source order.
+It preserves newlines, disallows fuzzy matching and rejects individual and
+combined no-ops. Empty files can be added, deleted, replaced or moved unchanged.
+An update still needs an existing unique anchor.
+A `replace` change takes exactly `op`, `path` and `content`.
+It can fill or empty a file and rejects byte-identical results.
 
 Each session generates a unique omission notice. Compacted history and
 truncated previews label it separately from source text. The planner checks
@@ -74,8 +75,8 @@ the check after approval and before creating directories or writing files.
 The check uses no language rules. Legacy marker examples and notices from
 other sessions remain valid text.
 
-On rejection, re-read the file with `read_patch_source` and resend the full
-content using `replace` with the current SHA-256. If the file is missing,
+On rejection, inspect the file with `cat` or `sed -n` and resend the full
+content using `replace`. If the file is missing,
 recover the original text before proposing an `add`.
 
 ## Filesystem inspection and assumptions
@@ -91,9 +92,10 @@ parents are refused. Swaps, cycles, case-only moves and dependencies on any othe
 operation's file output fail before a plan is returned. Only missing add/move
 parents can be shared. No filesystem probe creates a name to test equivalence.
 
-Sources must have prior in-session evidence at the supplied hash. Inspection
-compares identity, mode, uid/gid, link count, size, mtime/ctime with nanoseconds,
-current bytes/hash and metadata observations. Sources must be regular single-link
+The planner refuses sources containing configured search credentials before
+including any source text in the preview. Inspection compares identity, mode,
+uid/gid, link count, size, mtime/ctime with nanoseconds, current bytes/hash
+and metadata observations. Sources must be regular single-link
 files. Reads use nonblocking opens to avoid FIFO hangs and bounded reads. All
 path, identity, source-type and destination-absence checks remain fail-closed.
 
@@ -112,8 +114,7 @@ Metadata inspection is bounded to 64 KiB of xattr names, 1 MiB of total xattr
 values and a 64 KiB ACL response. Exceeded bounds and failed calls become explicit
 unavailable observations, never assumed absence. Stable unavailable source
 observations allow a preview with an additional constraint blocking execution
-until safety is established. Changed observations invalidate prior read evidence
-or the first inspection rather than silently refreshing it.
+until safety is established. A change between inspections invalidates the plan.
 
 Existing publication parents retain conservative feasibility checks: special mode
 bits, ACLs, flags or unavailable metadata inspection are refused. Parent xattrs
@@ -199,7 +200,7 @@ executor reopens the anchored paths, checks the uncommitted operations
 and compares remaining absences against the approved plan. Its checks cover
 
 - The anchored root and every existing parent's identity and expected state.
-- Each source's fresh in-session evidence, inode/device, regular/single-link
+- Each source's inode/device, regular/single-link
   status, bytes, hash, ordinary/special modes, flags, ACL and xattr observations
   (including exact names/value hashes and inspection availability).
 - Metadata support **before any target write**: independently establish safe
@@ -244,7 +245,8 @@ never be adopted as an owned effect.
 
 The [patch validation record](validation.md#multi-file-patches-issue-80)
 covers execution, CLI and provider regressions. The following record documents
-the earlier read-only milestone.
+the earlier read-only milestone. Its four-field moves and prior read checks
+predate [Issue #113](https://github.com/takahirox/cognix/issues/113).
 
 ## Validation record
 

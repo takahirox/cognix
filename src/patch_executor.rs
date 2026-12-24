@@ -8,7 +8,6 @@ impl PatchError {
     pub(crate) fn report(&self) -> Value {
         let (status, reason) = match self.reason {
             Reason::StaleState => ("failed", "stale_state"),
-            Reason::ReadRequired => ("failed", "read_required"),
             Reason::UnsupportedMetadata => ("failed", "unsupported_metadata"),
             Reason::Filesystem => ("failed", "io_error"),
             Reason::Limit => ("limit_reached", "limit_reached"),
@@ -20,7 +19,7 @@ impl PatchError {
             "error":self.to_string().chars().take(1000).collect::<String>()});
         if matches!(
             self.reason,
-            Reason::Path | Reason::UnsupportedMetadata | Reason::Replay
+            Reason::Path | Reason::Credential | Reason::UnsupportedMetadata | Reason::Replay
         ) {
             result["policy_refusal"] = json!(true);
         }
@@ -82,56 +81,61 @@ impl Runtime {
     // Keep the existing protection for published destinations and removed
     // sources, even if another writer undoes a move between calls. Use only
     // recorded substeps. Updates and replacements use normal source validation.
-    fn check_committed_steps(&self, intent: &PatchIntent) -> Result<()> {
+    pub(super) fn check_committed_step(
+        &self,
+        change: &Change,
+        source: Option<&Source>,
+    ) -> Result<()> {
         let Some(task) = &self.task_history else {
             return Ok(());
         };
-        for change in &intent.changes {
-            let digest = match change {
-                Change::Update { .. } | Change::Replace { .. } => continue,
-                Change::Add { content, .. } => hash(content.as_bytes()),
-                Change::Delete { sha256, .. } | Change::Move { sha256, .. } => sha256.clone(),
+        let digest = match change {
+            Change::Update { .. } | Change::Replace { .. } => return Ok(()),
+            Change::Add { content, .. } => hash(content.as_bytes()),
+            Change::Delete { .. } | Change::Move { .. } => source.unwrap().sha256.clone(),
+        };
+        let records = self.events[task.start..]
+            .iter()
+            .filter(|event| event["tool"] == "apply_patch")
+            .filter_map(|event| event["result"]["changes"].as_array())
+            .flatten()
+            .filter(|record| record["executed"] == true);
+        for record in records {
+            let committed = |step: &str| {
+                record["committed_substeps"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|s| s == step))
             };
-            let records = self.events[task.start..]
-                .iter()
-                .filter(|event| event["tool"] == "apply_patch")
-                .filter_map(|event| event["result"]["changes"].as_array())
-                .flatten()
-                .filter(|record| record["executed"] == true);
-            for record in records {
-                let committed = |step: &str| {
-                    record["committed_substeps"]
-                        .as_array()
-                        .is_some_and(|steps| steps.iter().any(|s| s == step))
-                };
-                let same = |prior: &Value, path: &str| {
-                    prior
-                        .as_str()
-                        .is_some_and(|p| self.same_project_file(p, path) == Some(true))
-                };
-                let destination = if record["op"] == "move" {
-                    &record["to"]
-                } else {
-                    &record["path"]
-                };
-                let published = record["after_sha256"] == digest
-                    && committed("destination_published")
-                    && change.destination().is_some_and(|to| same(destination, to));
-                let removed = change.digest().is_some()
-                    && record["before_sha256"] == digest
-                    && same(&record["path"], change.path())
-                    && (committed("source_unlinked") || committed("source_displaced"));
-                // A stopped move may have created only its parent directories.
-                let started_move = matches!(change, Change::Move { path, to, .. }
-                    if record["op"] == "move" && record["before_sha256"] == digest
-                        && same(&record["path"], path) && same(&record["to"], to));
-                if published || removed || started_move {
-                    return Err(error(
-                        Reason::Replay,
-                        change.path(),
-                        "Patch step already committed. Check the recorded result",
-                    ));
-                }
+            let same = |prior: &Value, path: &str| {
+                prior
+                    .as_str()
+                    .is_some_and(|p| self.same_project_file(p, path) == Some(true))
+            };
+            let destination = if record["op"] == "move" {
+                &record["to"]
+            } else {
+                &record["path"]
+            };
+            let published = record["after_sha256"] == digest
+                && committed("destination_published")
+                && change.destination().is_some_and(|to| same(destination, to));
+            let removed = source.is_some()
+                && record["before_sha256"] == digest
+                && same(&record["path"], change.path())
+                && (committed("source_unlinked") || committed("source_displaced"));
+            // A stopped move may have created only its parent directories.
+            // Once published, an incomplete move must not restart even if
+            // an editor changed the source before unlink.
+            let started_move = matches!(change, Change::Move { path, to }
+                if record["op"] == "move"
+                    && (record["before_sha256"] == digest || record["move_incomplete"] == true)
+                    && same(&record["path"], path) && same(&record["to"], to));
+            if published || removed || started_move {
+                return Err(error(
+                    Reason::Replay,
+                    change.path(),
+                    "Patch step already committed. Check the recorded result",
+                ));
             }
         }
         Ok(())
@@ -139,7 +143,6 @@ impl Runtime {
 
     pub(in crate::runtime) fn plan_batch(&self, args: &Value) -> Result<(PatchPlan, ActionPlan)> {
         let intent = PatchIntent::parse(args.to_string().as_bytes())?;
-        self.check_committed_steps(&intent)?;
         let plan = self.prepare_patch(&intent)?;
         // We must be able to pin, inspect and populate every new parent.
         if let Some(dir) = plan
@@ -243,8 +246,6 @@ impl Runtime {
                             .iter()
                             .any(|v| v == "source_unlinked")
                     {
-                        let source = &plan.operations[i].path;
-                        batch.runtime.patch_reads.remove(source);
                         change["move_incomplete"] = json!(true);
                     }
                     let mut report = e.report();
@@ -335,9 +336,7 @@ impl Batch<'_> {
         check.root_unchanged().map_err(|_| stale("root"))?;
         for (index, op) in self.plan.operations.iter().enumerate().skip(i) {
             if let Some(source) = &op.before {
-                let current = check
-                    .source(&op.path, &source.sha256, index)
-                    .map_err(|_| stale(&op.path))?;
+                let current = check.source(&op.path, index).map_err(|_| stale(&op.path))?;
                 if current != *source {
                     return Err(stale(&op.path));
                 }

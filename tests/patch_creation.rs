@@ -122,8 +122,7 @@ fn schema_and_content_reject_before_approval() {
     r.approve = Box::new(|_, _| panic!("Invalid call must not ask for approval"));
     let valid = json!({"version":2,"changes":[{"op":"add","path":"new","content":"hello"}]});
     assert!(schema::validate("apply_patch", &valid).is_ok());
-    assert!(schema::validate("read_patch_source", &json!({"path":"new"})).is_ok());
-    assert!(schema::validate("read_patch_source", &json!({"path":"../new"})).is_err());
+    assert!(schema::validate("read_patch_source", &json!({"path":"new"})).is_err());
     for args in [
         json!({"path":"new","content":"hello"}),
         json!({"version":2,"changes":[{"op":"add","path":"new","content":null}]}),

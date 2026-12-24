@@ -288,27 +288,30 @@ modes require confirmation for each patch. In [auto mode](#approval-and-permissi
 only the `read-only` sandbox requires patch review.
 
 A batch can contain up to eight additions, edits, replacements, deletions
-and unchanged moves. Cognix can add missing parents for additions and moves. The agent
-uses `read_patch_source` to obtain the exact text and SHA-256 of each existing
-source before proposing a change. This bounded project read needs no prompt.
-Updates use one to sixteen unique spans from the original file. A move can
-include reference edits in other files. Each file is limited to 64 KiB and
-total resulting content to 256 KiB. Unsupported metadata blocks execution.
+and unchanged moves. Cognix creates missing parents for additions and moves.
+It plans each patch against the files on disk. No prior read or hash is
+required, even for consecutive edits to a file the agent just created.
+The agent can inspect files with `run_command` using `cat` or `sed -n`.
+
+Updates use one to sixteen non-overlapping edits. Each `old_text` must occur
+exactly once in the current file. A missing or ambiguous match stops the
+batch before any writes. A delete needs only the path. A move also needs
+an absent destination and can include reference edits in other files.
+Each file is limited to 64 KiB and total resulting content to 256 KiB.
+Unsupported metadata blocks execution.
 
 For a whole-file rewrite, use one `replace` change in `apply_patch`. Supply
-`path`, the current `sha256` from `read_patch_source` and the complete new
-`content`, including any final newline. Cognix previews the diff and publishes
-the approved bytes in one atomic swap. A stale source or interruption before
-the swap leaves the current file in place. Deleting and adding in separate
-calls would leave a gap if the second call failed.
+`path` and the complete new `content`, including any final newline.
+Cognix previews the diff and publishes the approved bytes in one atomic swap.
+A stale source or interruption before the swap leaves the current file in place.
+Deleting and adding in separate calls would leave a gap if the second call failed.
 
 When Cognix compacts history, it removes earlier patch calls and arguments.
 The model sees the path, operation, outcome and resulting SHA-256 when
 available. Omitted content is marked separately with a session-specific
 notice. A patch containing that exact notice anywhere in the proposed file
 is blocked even with approval. Ordinary examples discussing older markers
-are allowed. Use `read_patch_source` to read the file again and resend the
-full content.
+are allowed. Inspect the file with `cat` or `sed -n` and resend the full content.
 
 Changes commit in order. If a batch stops, check **Recorded execution evidence**
 for created directories, published files, completed removals and recovery paths.

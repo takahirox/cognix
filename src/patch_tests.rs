@@ -25,17 +25,11 @@ fn intent(changes: Value) -> PatchIntent {
 fn add(path: &str, content: &str) -> Value {
     json!({"op":"add","path":path,"content":content})
 }
-fn read(r: &mut Runtime, path: &str) -> String {
-    r.observe_patch_source(path).unwrap()["sha256"]
-        .as_str()
-        .unwrap()
-        .into()
+fn update(path: &str, edits: Value) -> Value {
+    json!({"op":"update","path":path,"edits":edits})
 }
-fn update(path: &str, digest: &str, edits: Value) -> Value {
-    json!({"op":"update","path":path,"sha256":digest,"edits":edits})
-}
-fn replace(path: &str, digest: &str, content: &str) -> Value {
-    json!({"op":"replace","path":path,"sha256":digest,"content":content})
+fn replace(path: &str, content: &str) -> Value {
+    json!({"op":"replace","path":path,"content":content})
 }
 fn edit(old: &str, new: &str) -> Value {
     json!({"old_text":old,"new_text":new})
@@ -140,13 +134,12 @@ fn snapshot(root: &Path) -> Value {
 
 #[test]
 fn strict_parser_rejects_malformed_closed_contracts() {
-    let digest = "a".repeat(64);
     let valid = [
         add("a", ""),
-        update("a", &digest, json!([edit("x", "y")])),
-        replace("a", &digest, ""),
-        json!({"op":"delete","path":"a","sha256":digest}),
-        json!({"op":"move","path":"a","to":"b","sha256":digest}),
+        update("a", json!([edit("x", "y")])),
+        replace("a", ""),
+        json!({"op":"delete","path":"a"}),
+        json!({"op":"move","path":"a","to":"b"}),
     ];
     for change in valid {
         assert!(
@@ -186,7 +179,7 @@ fn strict_parser_rejects_malformed_closed_contracts() {
             );
         }
         let mut extra = change;
-        extra["surprise"] = json!(1);
+        extra["sha256"] = json!("a".repeat(64));
         assert_eq!(
             PatchIntent::parse(
                 json!({"version":2,"changes":[extra]})
@@ -199,7 +192,7 @@ fn strict_parser_rejects_malformed_closed_contracts() {
         );
     }
     for edits in [json!([]), json!([edit("x", "y")]), Value::Null] {
-        let raw = json!({"version":2,"changes":[{"op":"move","path":"a","to":"b","sha256":digest,"edits":edits}]});
+        let raw = json!({"version":2,"changes":[{"op":"move","path":"a","to":"b","edits":edits}]});
         assert_eq!(
             PatchIntent::parse(raw.to_string().as_bytes())
                 .unwrap_err()
@@ -223,15 +216,15 @@ fn strict_parser_rejects_malformed_closed_contracts() {
             Reason::Shape,
         ),
         (
-            json!({"version":2,"changes":[update("a", &digest, json!([{"old_text":"x","new_text":"y","extra":0}]))]}),
+            json!({"version":2,"changes":[update("a", json!([{"old_text":"x","new_text":"y","extra":0}]))]}),
             Reason::Shape,
         ),
         (
-            json!({"version":2,"changes":[update("a", &digest, json!([{"old_text":"x"}]))]}),
+            json!({"version":2,"changes":[update("a", json!([{"old_text":"x"}]))]}),
             Reason::Shape,
         ),
         (
-            json!({"version":2,"changes":[update("a", &digest, json!([{"old_text":3,"new_text":"y"}]))]}),
+            json!({"version":2,"changes":[update("a", json!([{"old_text":3,"new_text":"y"}]))]}),
             Reason::Shape,
         ),
     ] {
@@ -255,21 +248,6 @@ fn strict_parser_rejects_malformed_closed_contracts() {
         PatchIntent::parse(&[0xff]).unwrap_err().reason,
         Reason::Text
     );
-    for h in [
-        "".into(),
-        "a".repeat(63),
-        "a".repeat(65),
-        "A".repeat(64),
-        "g".repeat(64),
-    ] {
-        let raw = json!({"version":2,"changes":[update("a", &h, json!([edit("x", "y")]))]});
-        assert_eq!(
-            PatchIntent::parse(raw.to_string().as_bytes())
-                .unwrap_err()
-                .reason,
-            Reason::Hash
-        );
-    }
 }
 
 #[test]
@@ -346,14 +324,11 @@ fn parser_limits_paths_text_and_edits() {
         json!([edit("x", "\0")]),
         json!([edit("\0", "x")]),
     ] {
-        assert!(parse(json!([update("a", &"0".repeat(64), edits)])).is_err());
+        assert!(parse(json!([update("a", edits)])).is_err());
     }
     for n in [16, 17] {
         let edits: Vec<_> = (0..n).map(|i| edit(&format!("x{i}"), "y")).collect();
-        assert_eq!(
-            parse(json!([update("a", &"0".repeat(64), json!(edits))])).is_ok(),
-            n == 16
-        );
+        assert_eq!(parse(json!([update("a", json!(edits))])).is_ok(), n == 16);
     }
     let mut raw = json!({"version":2,"changes":[add("a", "")]})
         .to_string()
@@ -366,7 +341,7 @@ fn parser_limits_paths_text_and_edits() {
         let changes: Vec<_> = (0..n)
             .map(|i| {
                 if i == 0 {
-                    replace("existing", &"0".repeat(64), &"x".repeat(FILE_BYTES))
+                    replace("existing", &"x".repeat(FILE_BYTES))
                 } else {
                     add(&format!("a{i}"), &"x".repeat(FILE_BYTES))
                 }
@@ -446,12 +421,7 @@ fn only_the_current_session_notice_blocks_publication() {
         .unwrap();
     let result = current.commit_batch(&plan);
     assert_eq!(result["executed"], false);
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("read_patch_source")
-    );
+    assert!(result["error"].as_str().unwrap().contains("run_command"));
     assert!(!root.path().join(path).exists());
 }
 
@@ -465,18 +435,17 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     fs::write(t.path().join(".hidden/keep"), "unchanged").unwrap();
     let dir_mode = t.path().join(".hidden").metadata().unwrap().mode() & 0o777;
     let file_mode = t.path().join(".hidden/keep").metadata().unwrap().mode() & 0o777;
-    let mut r = runtime(t.path());
-    let u = read(&mut r, "update");
-    let d = read(&mut r, "delete");
-    let m = read(&mut r, "old");
+    let r = runtime(t.path());
+    let u = hash(b"mod old;\n");
+    let d = hash(b"gone\n");
+    let m = hash(b"before\n");
     let request = intent(json!([
-        add("new/shared/add", "new\n"), update("update", &u, json!([edit("old", "moved")])),
-        {"op":"delete","path":"delete","sha256":d},
-        {"op":"move","path":"old","to":"new/shared/moved","sha256":m}
+        add("new/shared/add", "new\n"), update("update", json!([edit("old", "moved")])),
+        {"op":"delete","path":"delete"},
+        {"op":"move","path":"old","to":"new/shared/moved"}
     ]));
     let before = snapshot(t.path());
     let events = r.events.clone();
-    let reads = r.patch_reads.clone();
     let plan = r.prepare_patch(&request).unwrap();
     let second = r.prepare_patch(&request).unwrap();
     assert_eq!(plan.inspect(), second.inspect());
@@ -487,7 +456,6 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
     );
     assert_eq!(snapshot(t.path()), before);
     assert_eq!(r.events, events);
-    assert_eq!(r.patch_reads, reads);
     assert!(r.modified.is_empty());
     let mut projected = plan.inspect();
     assert_eq!(
@@ -564,15 +532,15 @@ fn mixed_plan_and_preview_are_golden_deterministic_and_read_only() {
 fn preview_has_all_paths_and_directories_when_content_is_truncated() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "old", "unchanged\n");
-    let mut r = runtime(t.path());
-    let h = read(&mut r, "old");
+    let r = runtime(t.path());
+    let h = hash(b"unchanged\n");
     let before = snapshot(t.path());
     let weird = "esc\x1b[31m\n\u{202e}file";
     let p = r
         .prepare_patch(&intent(json!([
             add("nested/big", &"x\n".repeat(FILE_BYTES / 2)),
             add(weird, "\x1b\r\t\u{202e}"),
-            {"op":"move","path":"old","to":"nested/moved","sha256":h}
+            {"op":"move","path":"old","to":"nested/moved"}
         ])))
         .unwrap();
     let preview = p.preview(&r.omission_notice);
@@ -641,15 +609,13 @@ fn successful_native_add_plan_keeps_full_tree_and_metadata_unchanged() {
 fn source_substitution_and_special_parent_modes_are_refused_without_effects() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "source", "old");
-    let mut r = runtime(t.path());
-    let h = read(&mut r, "source");
+    let r = runtime(t.path());
     fs::rename(t.path().join("source"), t.path().join("held-source")).unwrap();
     symlink("held-source", t.path().join("source")).unwrap();
     let before = snapshot(t.path());
     assert!(
         r.prepare_patch(&intent(json!([update(
             "source",
-            &h,
             json!([edit("old", "new")])
         )])))
         .is_err()
@@ -669,19 +635,18 @@ fn source_substitution_and_special_parent_modes_are_refused_without_effects() {
 
 #[test]
 fn conflicts_dependencies_cycles_prefixes_and_aliases_are_rejected() {
-    let h = "a".repeat(64);
     for changes in [
         json!([add("a", ""), add("a", "")]),
         json!([add("a", ""), add("A", "")]),
         json!([add("a", ""), add("a/b", "")]),
         json!([add("a/b", ""), add("A", "")]),
         json!([add("é", ""), add("e\u{301}", "")]),
-        json!([{"op":"move","path":"a","to":"b","sha256":h},{"op":"move","path":"b","to":"a","sha256":h}]),
-        json!([{"op":"move","path":"a","to":"A","sha256":h}]),
-        json!([{"op":"move","path":"a","to":"b","sha256":h}, update("a", &h, json!([edit("x", "y")]))]),
-        json!([{"op":"move","path":"a","to":"b","sha256":h}, update("b", &h, json!([edit("x", "y")]))]),
-        json!([add("a", ""), update("a", &h, json!([edit("x", "y")]))]),
-        json!([{"op":"delete","path":"a","sha256":h},add("a", "")]),
+        json!([{"op":"move","path":"a","to":"b"},{"op":"move","path":"b","to":"a"}]),
+        json!([{"op":"move","path":"a","to":"A"}]),
+        json!([{"op":"move","path":"a","to":"b"}, update("a", json!([edit("x", "y")]))]),
+        json!([{"op":"move","path":"a","to":"b"}, update("b", json!([edit("x", "y")]))]),
+        json!([add("a", ""), update("a", json!([edit("x", "y")]))]),
+        json!([{"op":"delete","path":"a"},add("a", "")]),
     ] {
         assert_eq!(
             PatchIntent::parse(
@@ -741,7 +706,7 @@ fn conflicts_dependencies_cycles_prefixes_and_aliases_are_rejected() {
 #[test]
 fn real_filesystem_refusals_have_no_effects() {
     let t = tempfile::tempdir().unwrap();
-    let mut r = runtime(t.path());
+    let r = runtime(t.path());
     write(t.path(), "source", "x");
     fs::create_dir(t.path().join("dir")).unwrap();
     symlink("absent", t.path().join("dangling")).unwrap();
@@ -749,12 +714,9 @@ fn real_filesystem_refusals_have_no_effects() {
     fs::hard_link(t.path().join("source"), t.path().join("hard")).unwrap();
     let c = CString::new(t.path().join("fifo").to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    let digest = hash(b"x");
-    for path in ["source", "hard", "fifo", "dir", "dangling"] {
-        assert!(r.observe_patch_source(path).is_err());
-    }
     for path in [
         "source",
+        "hard",
         "dir",
         "dangling",
         "linked/file",
@@ -766,74 +728,27 @@ fn real_filesystem_refusals_have_no_effects() {
             r.prepare_patch(&intent(json!([add(path, "x")]))).is_err(),
             "{path}"
         );
+        assert!(
+            r.prepare_patch(&intent(json!([{"op":"delete","path":path}])))
+                .is_err(),
+            "{path}"
+        );
         assert_eq!(snapshot(t.path()), before, "{path}");
     }
-    assert_eq!(
-        r.prepare_patch(&intent(json!([update(
-            "source",
-            &digest,
-            json!([edit("x", "y")])
-        )])))
-        .unwrap_err()
-        .reason,
-        Reason::ReadRequired
-    );
-    write(t.path(), "ordinary", "x");
-    let h = read(&mut r, "ordinary");
-    fs::hard_link(t.path().join("ordinary"), t.path().join("new-hard")).unwrap();
-    let before = snapshot(t.path());
-    assert!(
-        r.prepare_patch(&intent(json!([update(
-            "ordinary",
-            &h,
-            json!([edit("x", "y")])
-        )])))
-        .is_err()
-    );
-    assert_eq!(snapshot(t.path()), before);
 }
 
 #[test]
-fn stale_hash_identity_read_evidence_and_root_are_rejected() {
+fn planning_uses_current_source_but_keeps_the_anchored_root() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("root");
     fs::create_dir(&root).unwrap();
     write(&root, "a", "old");
-    let mut r = runtime(&root);
-    let digest = read(&mut r, "a");
-    let request = intent(json!([update("a", &digest, json!([edit("old", "new")]))]));
-    write(&root, "a", "changed");
-    let before = snapshot(&root);
-    assert_eq!(
-        r.prepare_patch(&request).unwrap_err().reason,
-        Reason::StaleState
-    );
-    assert_eq!(snapshot(&root), before);
-    write(&root, "a", "old");
-    read(&mut r, "a");
+    let r = runtime(&root);
+    let request = intent(json!([update("a", json!([edit("old", "new")]))]));
     fs::rename(root.join("a"), root.join("held-inode")).unwrap();
-    write(&root, "a", "old");
-    assert_eq!(
-        r.prepare_patch(&request).unwrap_err().reason,
-        Reason::StaleState
-    );
-    read(&mut r, "a");
-    r.patch_reads.remove("a");
-    assert_eq!(
-        r.prepare_patch(&request).unwrap_err().reason,
-        Reason::ReadRequired
-    );
-    write(&root, "never-read", "old");
-    assert_eq!(
-        r.prepare_patch(&intent(json!([update(
-            "never-read",
-            &hash(b"old"),
-            json!([edit("old", "new")])
-        )])))
-        .unwrap_err()
-        .reason,
-        Reason::ReadRequired
-    );
+    write(&root, "a", "current old");
+    let plan = r.prepare_patch(&request).unwrap();
+    assert_eq!(plan.operations[0].after.as_deref(), Some("current new"));
     fs::rename(&root, t.path().join("moved-root")).unwrap();
     fs::create_dir(&root).unwrap();
     assert_eq!(
@@ -860,11 +775,10 @@ fn changed_state_between_inspections_never_becomes_a_plan() {
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("dir")).unwrap();
         write(&root, "dir/source", "old");
-        let mut r = runtime(&root);
-        let h = read(&mut r, "dir/source");
+        let r = runtime(&root);
         let mut changes = vec![add("new/child", "new"), add("dir/add", "")];
         if race.starts_with("source-") || race == "metadata" {
-            changes.push(update("dir/source", &h, json!([edit("old", "new")])));
+            changes.push(update("dir/source", json!([edit("old", "new")])));
             let before = snapshot(&root);
             r.prepare_patch(&intent(json!(changes.clone()))).unwrap();
             assert_eq!(snapshot(&root), before);
@@ -948,13 +862,12 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
         )])))
         .is_err()
     );
-    let mut r = runtime(t.path());
+    let r = runtime(t.path());
     let mut changes = Vec::new();
     for i in 0..5 {
         let path = format!("f{i}");
         write(t.path(), &path, &"x".repeat(FILE_BYTES));
-        let h = read(&mut r, &path);
-        changes.push(json!({"op":"move","path":path,"to":format!("dest{i}"),"sha256":h}));
+        changes.push(json!({"op":"move","path":path,"to":format!("dest{i}")}));
     }
     let before = snapshot(t.path());
     let plan = r.prepare_patch(&intent(json!(changes[..4]))).unwrap();
@@ -975,17 +888,12 @@ fn all_planning_limits_and_shared_parent_order_are_enforced() {
 #[test]
 fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
     let t = tempfile::tempdir().unwrap();
-    let mut r = runtime(t.path());
+    let r = runtime(t.path());
     write(t.path(), "mode", "x");
     fs::set_permissions(t.path().join("mode"), fs::Permissions::from_mode(0o4644)).unwrap();
-    let h = read(&mut r, "mode");
     let before = snapshot(t.path());
     let plan = r
-        .prepare_patch(&intent(json!([update(
-            "mode",
-            &h,
-            json!([edit("x", "y")])
-        )])))
+        .prepare_patch(&intent(json!([update("mode", json!([edit("x", "y")]))])))
         .unwrap();
     assert_eq!(
         plan.inspect()["operations"][0]["before"]["metadata"]["special_mode_bits"],
@@ -1002,12 +910,9 @@ fn source_special_mode_is_observed_and_invalid_text_fails_closed() {
         ("oversize", vec![b'x'; FILE_BYTES + 1]),
     ] {
         fs::write(t.path().join(path), &bytes).unwrap();
-        assert!(r.observe_patch_source(path).is_err());
         assert!(
-            r.prepare_patch(&intent(
-                json!([{"op":"delete","path":path,"sha256":hash(&bytes)}])
-            ))
-            .is_err()
+            r.prepare_patch(&intent(json!([{"op":"delete","path":path}])))
+                .is_err()
         );
     }
 }
@@ -1029,8 +934,7 @@ fn native_multibyte_source_destination_and_parent_names_are_feasible() {
         let dir_mode = t.path().join("existing").metadata().unwrap().mode() & 0o777;
         let source = format!("existing/{name}");
         write(t.path(), &source, "source\n");
-        let mut r = runtime(t.path());
-        let digest = read(&mut r, &source);
+        let r = runtime(t.path());
         let events_before = r.events.len();
         let parent = File::open(t.path().join("existing")).unwrap();
         let reported = unsafe { libc::fpathconf(parent.as_raw_fd(), libc::_PC_NAME_MAX) };
@@ -1048,7 +952,7 @@ fn native_multibyte_source_destination_and_parent_names_are_feasible() {
             format!("{name}/new/{name}"),  // leaf below another missing parent
         ];
         let mut changes = paths.iter().map(|p| add(p, "")).collect::<Vec<_>>();
-        changes.push(json!({"op":"move","path":source,"to":"existing/moved","sha256":digest}));
+        changes.push(json!({"op":"move","path":source,"to":"existing/moved"}));
         let plan = r.prepare_patch(&intent(json!(changes))).unwrap();
         assert_eq!(
             plan.inspect()["operations"]
@@ -1114,7 +1018,7 @@ fn native_overlong_components_are_refused_even_below_planned_parents() {
 fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
     use std::process::Command;
     let t = tempfile::tempdir().unwrap();
-    let mut r = runtime(t.path());
+    let r = runtime(t.path());
     for path in ["xattr", "acl", "flags"] {
         write(t.path(), path, "x");
     }
@@ -1149,10 +1053,9 @@ fn actual_macos_xattrs_acls_flags_and_parent_feasibility() {
         0
     );
     for path in ["xattr", "acl", "flags"] {
-        let h = read(&mut r, path);
         let before = snapshot(t.path());
         let plan = r
-            .prepare_patch(&intent(json!([{"op":"delete","path":path,"sha256":h}])))
+            .prepare_patch(&intent(json!([{"op":"delete","path":path}])))
             .unwrap();
         let observed = &plan.operations[0].before.as_ref().unwrap().metadata;
         match path {
@@ -1238,9 +1141,8 @@ fn native_xattr_value_and_acl_changes_invalidate_observed_sources() {
         } else {
             set_acl("everyone allow read");
         }
-        let mut r = runtime(t.path());
-        let h = read(&mut r, "source");
-        let request = intent(json!([update("source", &h, json!([edit("old", "new")]))]));
+        let r = runtime(t.path());
+        let request = intent(json!([update("source", json!([edit("old", "new")]))]));
         let before = snapshot(t.path());
         let plan = r.prepare_patch(&request).unwrap();
         assert_eq!(snapshot(t.path()), before);
@@ -1265,14 +1167,8 @@ fn native_xattr_value_and_acl_changes_invalidate_observed_sources() {
         } else {
             assert_ne!(fresh.acl, prior.acl);
         }
-        // A later preparation must not silently refresh prior read evidence.
+        // A new plan captures the changed metadata independently.
         let before = snapshot(t.path());
-        assert_eq!(
-            r.prepare_patch(&request).unwrap_err().reason,
-            Reason::StaleState
-        );
-        assert_eq!(snapshot(t.path()), before);
-        read(&mut r, "source");
         let refreshed = r.prepare_patch(&request).unwrap();
         assert_ne!(refreshed.digest(), plan.digest());
         assert_eq!(snapshot(t.path()), before);
@@ -1287,13 +1183,8 @@ fn unavailable_metadata_is_distinct_from_presence_and_blocks_execution() {
     assert!(matches!(inspect_acl(-1), Observation::Unavailable(_)));
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "source", "old");
-    let mut r = runtime(t.path());
-    let digest = read(&mut r, "source");
-    let request = intent(json!([update(
-        "source",
-        &digest,
-        json!([edit("old", "new")])
-    )]));
+    let r = runtime(t.path());
+    let request = intent(json!([update("source", json!([edit("old", "new")]))]));
     let mut plan = r.prepare_patch(&request).unwrap();
     let mut source = plan.operations.pop().unwrap().before.unwrap();
     // Exercise the pure operation/preview builder's explicit failure handoff.
@@ -1318,16 +1209,6 @@ mod execution {
         let mut r = runtime(root);
         r.approve = Box::new(|_, _| true);
         r
-    }
-
-    fn observe(r: &mut Runtime, path: &str) -> Value {
-        let result = r.execute("read_patch_source", json!({"path":path}));
-        assert_eq!(result["status"], "ok", "{result}");
-        assert_eq!(
-            result["sha256"],
-            hash(result["content"].as_str().unwrap().as_bytes())
-        );
-        result["sha256"].clone()
     }
 
     #[test]
@@ -1388,9 +1269,9 @@ mod execution {
         }
         let args = json!({"version":2, "changes":[
             add("new/sub/file", "added"),
-            update("private", &read(&mut r, "private"), json!([edit("old","new")])),
-            update("script", &read(&mut r, "script"), json!([edit("old","new")])),
-            {"op":"move","path":"old","to":"dest/moved","sha256":read(&mut r,"old")}
+            update("private", json!([edit("old","new")])),
+            update("script", json!([edit("old","new")])),
+            {"op":"move","path":"old","to":"dest/moved"}
         ]});
         let (plan, action) = r.plan_batch(&args).unwrap();
         let project = root.to_owned();
@@ -1456,11 +1337,10 @@ mod execution {
         let (head, tail) = notice.split_at(12);
         let original = format!("// {head}gap{tail}\n");
         fs::write(&path, &original).unwrap();
-        let digest = read(&mut r, "file.ts");
         for op in [
             add("new", &notice),
-            replace("file.ts", &digest, &format!("/* {notice} */")),
-            update("file.ts", &digest, json!([edit("gap", "")])),
+            replace("file.ts", &format!("/* {notice} */")),
+            update("file.ts", json!([edit("gap", "")])),
         ] {
             let result = r.execute(
                 "apply_patch",
@@ -1468,9 +1348,7 @@ mod execution {
             );
             assert_eq!(result["executed"], false);
             let error = result["error"].as_str().unwrap();
-            assert!(
-                error.contains("read_patch_source") && error.contains("resend the full content")
-            );
+            assert!(error.contains("run_command") && error.contains("resend the full content"));
             assert_eq!(result["changes"][0]["status"], "not_run");
             assert!(r.modified.is_empty());
             assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -1479,18 +1357,13 @@ mod execution {
     }
 
     #[test]
-    fn replace_needs_a_current_read_and_previews_the_entire_edit() {
+    fn replace_previews_the_entire_current_file_and_rejects_noops() {
         let t = tempfile::tempdir().unwrap();
         let path = t.path().join("file");
         fs::write(&path, "").unwrap();
         let mut r = runtime(t.path());
         r.begin_task();
-        let args = |text| json!({"version":2,"changes":[replace("file",&hash(b""),text)]});
-        assert_eq!(
-            r.execute("apply_patch", args("new"))["reason"],
-            "read_required"
-        );
-        let digest = read(&mut r, "file");
+        let args = |text| json!({"version":2,"changes":[replace("file",text)]});
         assert_eq!(
             r.execute("apply_patch", args(""))["reason"],
             "invalid_arguments"
@@ -1504,12 +1377,8 @@ mod execution {
         });
         let result = r.execute("apply_patch", args("new\n"));
         assert_eq!(result["status"], "ok");
-        assert_eq!(result["changes"][0]["before_sha256"], digest);
+        assert_eq!(result["changes"][0]["before_sha256"], hash(b""));
         assert_eq!(fs::read(&path).unwrap(), b"new\n");
-        assert_eq!(
-            r.execute("apply_patch", args("other"))["reason"],
-            "read_required"
-        );
     }
 
     #[test]
@@ -1544,14 +1413,13 @@ mod execution {
         let root = t.path();
         write(root, "source", "old");
         let mut r = session(root);
-        let digest = observe(&mut r, "source");
         let before = snapshot(root);
         r.approve = Box::new(|_, _| panic!("Malformed patch reached approval"));
         for args in [
             json!([2, [add("new/item", "text")]]),
             json!({"version":2,"changes":[["add","new/item","text"]]}),
             json!({"version":2,"changes":[
-                update("source", digest.as_str().unwrap(), json!([["old","new"]]))
+                update("source", json!([["old","new"]]))
             ]}),
         ] {
             let result = r.execute("apply_patch", args);
@@ -1569,14 +1437,13 @@ mod execution {
             write(root, "source", "original");
             let mut r = session(root);
             r.begin_task();
-            let digest = observe(&mut r, "source");
             let before = snapshot(root);
             let moved = json!({"version":2,"changes":[
-                {"op":"move","path":"source","to":"new/target","sha256":digest}
+                {"op":"move","path":"source","to":"new/target"}
             ]});
             let split = json!({"version":2,"changes":[
                 add("new/target","original"), add("other","extra"),
-                {"op":"delete","path":"source","sha256":digest}
+                {"op":"delete","path":"source"}
             ]});
             let (first, retry) = if deny_move {
                 (moved, split)
@@ -1593,33 +1460,33 @@ mod execution {
     }
 
     #[test]
-    fn patch_reads_refuse_active_and_overridden_search_keys_without_evidence() {
+    fn planning_refuses_active_and_overridden_search_keys_before_preview() {
         let t = tempfile::tempdir().unwrap();
-        let mut r = session(t.path());
+        let mut r = runtime(t.path());
         let keys = ["active-brave", "saved-brave", "active-exa", "saved-exa"];
         r.set_brave_api_keys(Some(keys[0].into()), Some(keys[1].into()));
         r.set_exa_api_keys(Some(keys[2].into()), Some(keys[3].into()));
         for key in keys {
-            write(t.path(), "file", "clean\r\n");
-            assert_eq!(observe(&mut r, "file"), hash(b"clean\r\n"));
             write(t.path(), "file", &format!("prefix {key} suffix"));
-            let result = r.execute("read_patch_source", json!({"path":"file"}));
+            let result = r.execute(
+                "apply_patch",
+                json!({"version":2,"changes":[replace("file", "new")]}),
+            );
             assert_eq!(result["policy_refusal"], true);
             assert_eq!(result["executed"], false);
-            assert!(result.get("content").is_none() && result.get("sha256").is_none());
+            assert!(result["changes"][0]["before_sha256"].is_null());
             assert!(!result.to_string().contains(key));
             assert!(!json!(r.events).to_string().contains(key));
-            assert!(!r.patch_reads.contains_key("file"));
         }
     }
 
     #[test]
     fn partial_batch_records_completed_edit_and_reviews_the_remaining_add() {
-        check_partial_batch(|digest| update("file", digest, json!([edit("a", "ab")])));
-        check_partial_batch(|digest| replace("file", digest, "x ab c"));
+        check_partial_batch(update("file", json!([edit("a", "ab")])));
+        check_partial_batch(replace("file", "x ab c"));
     }
 
-    fn check_partial_batch(first: impl FnOnce(&str) -> Value) {
+    fn check_partial_batch(first: Value) {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         write(root, "file", "x a c");
@@ -1627,9 +1494,8 @@ mod execution {
         r.begin_task();
         let addition = add("dir/item", "text");
         let batch = |op| json!({"version":2,"changes":[op, addition]});
-        let original = read(&mut r, "file");
         r.fail_patch_step = Some("before_mkdir");
-        let partial = r.execute("apply_patch", batch(first(&original)));
+        let partial = r.execute("apply_patch", batch(first));
         assert_eq!(partial["status"], "partial", "{partial}");
         assert_eq!(
             partial["changes"][0]["committed_substeps"],
@@ -1775,12 +1641,11 @@ mod execution {
             write(root, "source", "original");
             let mut r = session(root);
             r.begin_task();
-            let digest = observe(&mut r, "source");
             r.fail_patch_step = step;
             let result = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[
-                    {"op":"move","path":"source","to":"dir/target","sha256":digest}
+                    {"op":"move","path":"source","to":"dir/target"}
                 ]}),
             );
             let completed = step.is_none();
@@ -1807,11 +1672,10 @@ mod execution {
                 "{retry}"
             );
             assert_eq!(root.join("dir/target").exists(), !published);
-            let digest = observe(&mut r, "source");
             let delete = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[
-                    {"op":"delete","path":"source","sha256":digest}
+                    {"op":"delete","path":"source"}
                 ]}),
             );
             assert_eq!(
@@ -1835,11 +1699,10 @@ mod execution {
             false
         });
         write(root, "source", "original");
-        let digest = observe(&mut r, "source");
         let result = r.execute(
             "apply_patch",
             json!({"version":2,"changes":[
-                add("asset","new"), {"op":"move","path":"source","to":"target","sha256":digest}
+                add("asset","new"), {"op":"move","path":"source","to":"target"}
             ]}),
         );
         assert_eq!(result["status"], "denied", "{result}");
@@ -1874,8 +1737,7 @@ mod execution {
         let mut r = session(root);
         r.begin_task();
         write(root, "file", "one two");
-        let digest = observe(&mut r, "file");
-        let change = |edits| update("file", digest.as_str().unwrap(), edits);
+        let change = |edits| update("file", edits);
         let a = edit("one", "1");
         let b = edit("two", "2");
         r.approve = Box::new(|_, _| false);
@@ -1892,10 +1754,7 @@ mod execution {
         for edits in [json!([b, a]), json!([edit("one two", "1 2")])] {
             assert_eq!(attempt(&mut r, change(edits))["status"], "denied");
         }
-        assert_eq!(
-            attempt(&mut r, replace("file", digest.as_str().unwrap(), "1 2"))["status"],
-            "denied"
-        );
+        assert_eq!(attempt(&mut r, replace("file", "1 2"))["status"], "denied");
         assert_eq!(r.human_decisions.len(), 4);
         assert_eq!(fs::read(root.join("file")).unwrap(), b"one two");
         r.approve = Box::new(|_, _| true);
@@ -1927,13 +1786,11 @@ mod execution {
         let moved = metadata("old");
         let updated = metadata("index");
         let mut r = session(root);
-        let m = observe(&mut r, "old");
-        let u = observe(&mut r, "index");
-        let d = observe(&mut r, "obsolete");
+        let m = hash(b"line\r\n");
         let args = json!({"version":2,"changes":[
-            {"op":"move","path":"old","to":"new/pkg/item","sha256":m},
-            update("index",u.as_str().unwrap(),json!([edit("old","new/pkg/item")])),
-            {"op":"delete","path":"obsolete","sha256":d},
+            {"op":"move","path":"old","to":"new/pkg/item"},
+            update("index",json!([edit("old","new/pkg/item")])),
+            {"op":"delete","path":"obsolete"},
             add("new/pkg/test","test"),add("new/pkg/doc","doc")
         ]});
         let before = snapshot(root);
@@ -1970,7 +1827,6 @@ mod execution {
         assert_eq!(metadata("index"), updated);
         assert!(!root.join("obsolete").exists() && !root.join("old").exists());
         assert_eq!(r.modified.len(), 6);
-        assert!(r.patch_reads.is_empty());
         assert_eq!(r.events.last().unwrap()["result"], result);
     }
 
@@ -1997,7 +1853,6 @@ mod execution {
                     0
                 );
             }
-            let digest = observe(&mut r, "src");
             let before = snapshot(&root);
             let dir = root.clone();
             r.approve = Box::new(move |_, _| {
@@ -2015,7 +1870,7 @@ mod execution {
                 }
                 true
             });
-            let result=r.execute("apply_patch",json!({"version":2,"changes":[add("new/sub/a","a"),{"op":"move","path":"src","to":"out","sha256":digest}]}));
+            let result=r.execute("apply_patch",json!({"version":2,"changes":[add("new/sub/a","a"),{"op":"move","path":"src","to":"out"}]}));
             assert_eq!(result["executed"], false, "{race} {result}");
             assert_eq!(
                 result["reason"],
@@ -2060,8 +1915,7 @@ mod execution {
             write(&root, "a", "original");
             let mut r = session(&root);
             r.begin_task();
-            let digest = observe(&mut r, "a");
-            let args = json!({"version":2,"changes":[{"op":"move","path":"a","to":"new/dir/b","sha256":digest},add("later","later")]});
+            let args = json!({"version":2,"changes":[{"op":"move","path":"a","to":"new/dir/b"},add("later","later")]});
             let cancel = r.cancel.clone();
             let dir = root.clone();
             let mut calls = 0;
@@ -2138,7 +1992,8 @@ mod execution {
             assert!(!snapshot(&root).to_string().contains(".cognix-patch-"));
             assert!(!snapshot(&root).to_string().contains(".cognix-dir-"));
             if race != "cancel" {
-                assert_eq!(r.execute("apply_patch", args)["status"], "not_run");
+                let retry = r.execute("apply_patch", args);
+                assert_eq!(retry["status"], "not_run", "{step} {race} {retry}");
             }
         }
     }
@@ -2154,12 +2009,11 @@ mod execution {
             let t = tempfile::tempdir().unwrap();
             let mut r = session(t.path());
             write(t.path(), "source", "bytes");
-            let digest = observe(&mut r, "source");
             r.fail_patch_step = Some(step);
             let result = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[
-                    {"op":"move","path":"source","to":"dir/dest","sha256":digest},
+                    {"op":"move","path":"source","to":"dir/dest"},
                     add("untouched","never")
                 ]}),
             );
@@ -2177,7 +2031,6 @@ mod execution {
             assert_eq!(t.path().join("dir/dest").exists(), prefix == 2);
             if prefix == 2 {
                 assert_eq!(result["changes"][0]["move_incomplete"], true);
-                assert!(!r.patch_reads.contains_key("source"));
             }
             assert_eq!(fs::read(t.path().join("source")).unwrap(), b"bytes");
             assert!(!snapshot(t.path()).to_string().contains(".cognix-patch-"));
@@ -2190,7 +2043,6 @@ mod execution {
         let root = t.path();
         let mut r = session(root);
         write(root, "source", "original");
-        let digest = observe(&mut r, "source");
         let dir = root.to_owned();
         r.hook = Some(Box::new(move |step| {
             if step == "after_displace" {
@@ -2203,7 +2055,7 @@ mod execution {
         let result = r.execute(
             "apply_patch",
             json!({"version":2,"changes":[
-                {"op":"move","path":"source","to":"dest","sha256":digest}
+                {"op":"move","path":"source","to":"dest"}
             ]}),
         );
         assert_eq!(result["status"], "partial", "{result}");
@@ -2233,7 +2085,6 @@ mod execution {
             let source = root.join("source");
             write(root, "source", "original");
             let mut r = session(root);
-            let digest = observe(&mut r, "source");
             let editor = root.join("save");
             let inode = if rename {
                 fs::write(&editor, &saved).unwrap();
@@ -2255,7 +2106,7 @@ mod execution {
             let result = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[
-                    replace("source", digest.as_str().unwrap(), "stale replacement"),
+                    replace("source", "stale replacement"),
                     add("later", "never")
                 ]}),
             );
@@ -2291,16 +2142,11 @@ mod execution {
             let root = t.path();
             let mut r = session(root);
             write(root, "source", "original");
-            let digest = observe(&mut r, "source");
             let op = match operation {
-                "replace" => replace("source", digest.as_str().unwrap(), "new"),
-                "move" => json!({"op":"move","path":"source","to":"dest","sha256":digest}),
-                "delete" => json!({"op":"delete","path":"source","sha256":digest}),
-                _ => update(
-                    "source",
-                    digest.as_str().unwrap(),
-                    json!([edit("original", "new")]),
-                ),
+                "replace" => replace("source", "new"),
+                "move" => json!({"op":"move","path":"source","to":"dest"}),
+                "delete" => json!({"op":"delete","path":"source"}),
+                _ => update("source", json!([edit("original", "new")])),
             };
             let late_save = save_at == "after_displace_check";
             // A byte-identical replacement must also keep its own inode.
@@ -2431,15 +2277,10 @@ mod execution {
             let path = "src/file";
             write(&root, path, "original");
             let mut r = session(&root);
-            let digest = observe(&mut r, path);
             let op = match operation {
-                "move" => json!({"op":"move","path":path,"to":"dest","sha256":digest}),
-                "delete" => json!({"op":"delete","path":path,"sha256":digest}),
-                _ => update(
-                    path,
-                    digest.as_str().unwrap(),
-                    json!([edit("original", "new")]),
-                ),
+                "move" => json!({"op":"move","path":path,"to":"dest"}),
+                "delete" => json!({"op":"delete","path":path}),
+                _ => update(path, json!([edit("original", "new")])),
             };
             let project = root.clone();
             let outside = t.path().join("outside");
@@ -2516,15 +2357,10 @@ mod execution {
             let root = t.path();
             write(root, "source", "old");
             let mut r = session(root);
-            let digest = observe(&mut r, "source");
             let op = if step == "after_displace" {
-                json!({"op":"delete","path":"source","sha256":digest})
+                json!({"op":"delete","path":"source"})
             } else {
-                update(
-                    "source",
-                    digest.as_str().unwrap(),
-                    json!([edit("old", "new")]),
-                )
+                update("source", json!([edit("old", "new")]))
             };
             let dir = root.to_owned();
             r.hook = Some(Box::new(move |phase| {
@@ -2581,7 +2417,6 @@ mod execution {
             write(root, "file", "old");
             let inode = root.join("file").metadata().unwrap().ino();
             let mut r = session(root);
-            let digest = observe(&mut r, "file");
             let cancel = r.cancel.clone();
             r.hook = Some(Box::new(move |step| {
                 if step == boundary {
@@ -2589,13 +2424,9 @@ mod execution {
                 }
             }));
             let op = if operation == "replace" {
-                replace("file", digest.as_str().unwrap(), "new")
+                replace("file", "new")
             } else {
-                update(
-                    "file",
-                    digest.as_str().unwrap(),
-                    json!([edit("old", "new")]),
-                )
+                update("file", json!([edit("old", "new")]))
             };
             let result = r.execute(
                 "apply_patch",
@@ -2632,7 +2463,6 @@ mod execution {
             write(&root, "file", "old");
             let inode = root.join("file").metadata().unwrap().ino();
             let mut r = session(&root);
-            let digest = observe(&mut r, "file");
             let dir = root.clone();
             r.hook = Some(Box::new(move |step| {
                 if step != boundary {
@@ -2651,7 +2481,7 @@ mod execution {
             let result = r.execute(
                 "apply_patch",
                 json!({"version":2,"changes":[
-                    update("file",digest.as_str().unwrap(),json!([edit("old","new")]))
+                    update("file",json!([edit("old","new")]))
                 ]}),
             );
             assert_eq!(result["reason"], "stale_state", "{result}");

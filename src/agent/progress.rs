@@ -508,7 +508,6 @@ fn same_outcome(runtime: &Runtime, prior: usize, index: usize, current: &Value) 
         "reason",
         "limit",
         "policy_refusal",
-        "sha256",
         "http_status",
         "redirect_location",
         "body_matched",
@@ -530,7 +529,6 @@ fn blocker(kind: &str, runtime: &Runtime, index: usize) -> Error {
     let tool = event["tool"].as_str().unwrap();
     let target = match tool {
         "run_command" => &args["argv"],
-        "read_patch_source" => &args["path"],
         "apply_patch" => &args["changes"][0]["path"],
         "web_search" => &result["provider"],
         _ => &Value::Null,
@@ -1052,7 +1050,7 @@ not ok 1 - check
                 "url":format!("https://docs.test/{page}")
             }])));
             runtime.events.push(json!({
-                "tool":"read_patch_source","arguments":{"path":"missing"},
+                "tool":"run_command","arguments":{"argv":["cat","missing"]},
                 "result":{"status":"failed","error":"missing file"}
             }));
             let outcome = progress.observe(&runtime, start);
@@ -1135,7 +1133,7 @@ not ok 1 - check
                     "redirect_location":format!("https://example.org/{dest}")}
             }));
             runtime.events.push(json!({
-                "tool":"read_patch_source", "arguments":{"path":"missing"},
+                "tool":"run_command","arguments":{"argv":["cat","missing"]},
                 "result":{"status":"failed","error":"missing file"}
             }));
             let outcome = progress.observe(&runtime, start);

@@ -94,19 +94,23 @@ fn task_and_interactive_steps_are_uncapped_unless_configured() {
         (true, "max_steps = 1", &["--max-steps", "2"], 2),
     ] {
         fs::write(project.path().join(".cognix/config.toml"), config).unwrap();
-        let server = Server::new(|path, request| {
-            let Some(messages) = request["messages"].as_array().filter(|m| m.len() > 1) else {
+        let step = std::cell::Cell::new(0);
+        let server = Server::new(move |path, request| {
+            if request["messages"].as_array().is_none_or(|m| m.len() <= 1) {
                 return ready(path, request);
-            };
-            let index = messages.iter().filter(|m| m["role"] == "tool").count();
+            }
+            let index = step.replace(step.get() + 1);
             if index == 41 {
                 final_answer()
             } else {
-                tool("read_patch_source", json!({"path":format!("file{index}")}))
+                tool(
+                    "run_command",
+                    json!({"argv":["/bin/cat",format!("file{index}")]}),
+                )
             }
         });
         let mut cli = command(project.path(), &server.url);
-        cli.args(flags);
+        cli.args(["--approval-mode", "full-access"]).args(flags);
         let out = if interactive {
             run(&mut cli, "inspect\n/exit\n")
         } else {
@@ -949,8 +953,7 @@ fn mixed_actions_require_separate_approval_and_preserve_committed_evidence() {
         if b["messages"].as_array().unwrap().len() == 2 {
             let calls = [
                 ("apply_patch", json!({"version":2,"changes":[{"op":"add","path":path,"content":content}]})),
-                ("read_patch_source", json!({"path":path})),
-                ("apply_patch", json!({"version":2,"changes":[{"op":"update","path":path,"sha256":cognix::runtime::hash(content.as_bytes()),"edits":[{"old_text":"before","new_text":"after"}]}]})),
+                ("apply_patch", json!({"version":2,"changes":[{"op":"update","path":path,"edits":[{"old_text":"before","new_text":"after"}]}]})),
                 ("run_command", json!({"argv":argv})),
             ].into_iter().enumerate().map(|(i, (name, arguments))| {
                 json!({"id":format!("action-{i}"),"function":{"name":name,"arguments":arguments}})
@@ -996,7 +999,7 @@ fn mixed_actions_require_separate_approval_and_preserve_committed_evidence() {
     );
     assert!(stdout.contains(&format!("Modified files: {}", json!([path]))));
     let results = results.lock().unwrap();
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 3);
     for (i, message) in results.iter().enumerate() {
         assert_eq!(message["tool_call_id"], format!("action-{i}"));
         let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
@@ -1007,8 +1010,6 @@ fn mixed_actions_require_separate_approval_and_preserve_committed_evidence() {
                 result["changes"][0]["after_sha256"],
                 cognix::runtime::hash(content.as_bytes())
             );
-        } else if i == 1 {
-            assert_eq!(result["sha256"], cognix::runtime::hash(content.as_bytes()));
         } else {
             assert_eq!(result["status"], "denied");
             assert_eq!(result["executed"], false);
@@ -1628,13 +1629,12 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
             let n = *state.lock().unwrap();
             *state.lock().unwrap() += 1;
             match n {
-                0 => tool("read_patch_source", json!({"path":"file"})),
-                1 => tool(
+                0 => tool(
                     "apply_patch",
-                    json!({"version":2,"changes":[{"op":"update","path":"file","sha256":cognix::runtime::hash(b"before"),"edits":[{"old_text":"before","new_text":"after"}]}]}),
+                    json!({"version":2,"changes":[{"op":"update","path":"file","edits":[{"old_text":"before","new_text":"after"}]}]}),
                 ),
-                2 if yielded => tool("run_command", json!({"argv":allow,"yield_time_ms":250})),
-                2 if command_running => tool("run_command", json!({"argv":allow})),
+                1 if yielded => tool("run_command", json!({"argv":allow,"yield_time_ms":250})),
+                1 if command_running => tool("run_command", json!({"argv":allow})),
                 _ => {
                     let mut r = final_answer();
                     r.delay = Duration::from_millis(400);
@@ -1651,7 +1651,7 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         child.stdin.as_mut().unwrap().write_all(b"y\ny\n").unwrap();
         let end = Instant::now() + Duration::from_secs(4);
         loop {
-            if *stage.lock().unwrap() >= if yielded { 4 } else { 3 } {
+            if *stage.lock().unwrap() >= if yielded { 3 } else { 2 } {
                 break;
             }
             assert!(Instant::now() < end);
@@ -1881,24 +1881,15 @@ mod patch {
     }
 
     #[test]
-    fn one_closed_schema_supplies_reads_for_three_existing_edits() {
+    fn one_closed_schema_edits_three_existing_files_without_reads() {
         let root = tempfile::tempdir().unwrap();
         let names = ["one", "two", "three"];
         for name in names {
             fs::write(root.path().join(name), format!("old {name}\n")).unwrap();
         }
         let server = serve(move |messages| match messages.len() {
-            2 => Reply::json(
-                json!({"done":true,"message":{"role":"assistant","tool_calls":
-                names.map(|name|json!({"id":name,"function":{"name":"read_patch_source","arguments":{"path":name}}}))}}),
-            ),
-            6 => {
-                let changes:Vec<_>=messages[3..].iter().zip(names).map(|(message,name)|{
-                    assert_eq!(message["tool_call_id"],name);
-                    let read:Value=serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
-                    assert_eq!(read["content"],format!("old {name}\n"));
-                    json!({"op":"update","path":name,"sha256":read["sha256"],"edits":[{"old_text":"old","new_text":"new"}]})
-                }).collect();
+            2 => {
+                let changes = names.map(|name| json!({"op":"update","path":name,"edits":[{"old_text":"old","new_text":"new"}]}));
                 tool("apply_patch", json!({"version":2,"changes":changes}))
             }
             _ => final_answer(),
@@ -1931,7 +1922,7 @@ mod patch {
             .iter()
             .filter(|r| r["path"] == "/api/chat")
             .collect();
-        assert_eq!(chats.len(), 4);
+        assert_eq!(chats.len(), 3);
         let schema = &chats[1]["body"]["tools"][0]["function"]["parameters"];
         let shapes = schema["properties"]["changes"]["items"]["oneOf"]
             .as_array()
@@ -1951,10 +1942,7 @@ mod patch {
         );
         assert!(shapes[3]["properties"].get("edits").is_none());
         assert_eq!(shapes[4]["properties"]["op"]["enum"], json!(["replace"]));
-        assert_eq!(
-            shapes[4]["required"],
-            json!(["content", "op", "path", "sha256"])
-        );
+        assert_eq!(shapes[4]["required"], json!(["content", "op", "path"]));
         for request in &chats[1..] {
             let tools = request["body"]["tools"].as_array().unwrap();
             let patches: Vec<_> = tools
@@ -1963,11 +1951,12 @@ mod patch {
                 .collect();
             assert_eq!(patches.len(), 1);
             assert_eq!(patches[0]["function"]["parameters"], *schema);
-            assert!(
-                tools
-                    .iter()
-                    .any(|t| t["function"]["name"] == "read_patch_source")
-            );
+            let system = &request["body"]["messages"][0];
+            assert_eq!(system["role"], "system");
+            for obsolete in ["read_patch_source", "sha256", "read_required"] {
+                assert!(!request["body"]["tools"].to_string().contains(obsolete));
+                assert!(!system.to_string().contains(obsolete));
+            }
         }
     }
 

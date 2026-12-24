@@ -14,8 +14,8 @@ at the existing tool boundary.
 ## Decision and boundaries
 
 Use `apply_patch` for project-relative filesystem changes and policy-controlled
-`run_command` for development commands. `read_patch_source` binds existing
-file edits to an observed hash and file identity. Keep inspection bounded
+`run_command` for inspection and development commands. The patch planner binds
+edits to current file contents and identity. Keep inspection bounded
 and avoid adding a separate tool for each filesystem operation. A specialized tool
 needs evidence of a reliability or security benefit that the shared tools cannot
 provide at comparable complexity.
@@ -67,38 +67,35 @@ not permission to retry an equivalent action through a different tool.
 
 ### Format choice
 
-Use a structured operation list. It binds the paths, source hashes and exact
-edits to a single review. Unified diffs are for display. The executor never
-guesses hunk offsets or applies a fuzzy match.
+Use a structured operation list. The plan binds the paths, current source
+hashes and exact edits to a single review. Unified diffs are for display.
+The executor never guesses hunk offsets or applies a fuzzy match.
 
-Advertise one `apply_patch` definition alongside `read_patch_source`.
-The envelope has exactly `version` (integer 2)
-and `changes` (a nonempty ordered array). Each record has exactly the fields of
-one of these five shapes. The `sha256` field below denotes the 64 lowercase
-hex characters returned by `read_patch_source`. Copy this value from the observed file.
+Advertise one `apply_patch` definition. The envelope has exactly `version`
+(integer 2) and `changes` (a nonempty ordered array). Each record has exactly
+the fields of one of these five shapes.
 
 ```json
 {
   "version": 2,
   "changes": [
     {"op":"add","path":"src/widget/mod.rs","content":"pub fn value() -> u32 { 1 }\n"},
-    {"op":"update","path":"src/lib.rs","sha256":"<read_patch_source sha256>","edits":[{"old_text":"mod old;","new_text":"mod widget;"}]},
-    {"op":"replace","path":"tests/widget.rs","sha256":"<read_patch_source sha256>","content":"#[test]\nfn value() { assert_eq!(widget::value(), 1); }\n"},
-    {"op":"delete","path":"tests/obsolete.rs","sha256":"<read_patch_source sha256>"},
-    {"op":"move","path":"src/old.rs","to":"src/widget/value.rs","sha256":"<read_patch_source sha256>"}
+    {"op":"update","path":"src/lib.rs","edits":[{"old_text":"mod old;","new_text":"mod widget;"}]},
+    {"op":"replace","path":"tests/widget.rs","content":"#[test]\nfn value() { assert_eq!(widget::value(), 1); }\n"},
+    {"op":"delete","path":"tests/obsolete.rs"},
+    {"op":"move","path":"src/old.rs","to":"src/widget/value.rs"}
   ]
 }
 ```
 
-The example uses hash placeholders for readability; they fail runtime validation.
 `add` takes complete content, including empty text. `update` requires one or more
-edits. `replace` supplies complete new content for an observed source in one
-operation. `delete` removes one regular file. `move` has exactly `op`, `path`, `to`
-and `sha256`: it transfers unchanged source bytes to an absent destination.
+edits. `replace` supplies complete new content for an existing source in one
+operation. `delete` removes one regular file. `move` takes `op`, `path` and `to`.
+It transfers unchanged source bytes to an absent destination.
 An `edits` field on a move is invalid, even when empty. The destination hash
 equals the source hash. Move a module and update references with one move plus
 updates to other files in the same patch. Editing the moved file needs
-a later patch after reading its destination; move-with-edit is deferred unless
+a later patch at its destination. Move-with-edit is deferred unless
 a concrete need justifies extending the contract. Adds and moves cannot overwrite
 destinations. No directory deletion/move, binary, chmod, ownership change or
 arbitrary metadata API is included.
@@ -113,9 +110,9 @@ The ordinary startup check exercises general tool calling only.
 
 ### Matching, paths and bounds
 
-- Every existing source must have been read in this session at the supplied hash.
-  Validate its current bytes and identity before preview, after approval and
-  immediately before each operation. A read hash authorizes no action by itself.
+- Plan against current file contents without a prior read or model-supplied
+  hash. Capture bytes, hash, identity and metadata during planning. Recheck
+  them before preview, after approval and immediately before each operation.
   A changed inode, even with equal contents, invalidates an approved preview.
 - Each edit's `old_text` is nonempty, occurs exactly once in the original source,
   contains no NUL and differs from `new_text`. All matches use original bytes;
@@ -154,13 +151,13 @@ The ordinary startup check exercises general tool calling only.
   path and 32 new directories per plan.
   Contents are UTF-8 without NULs. These are safety ceilings, not a
   promise the model/context budget can produce that much. Reject over-limit,
-  unknown-version, missing/extra-field, wrong-type, invalid-hash and malformed
+  unknown-version, missing/extra-field, wrong-type and malformed
   input before approval or mutation; never truncate, repair or apply a prefix.
 
 ### Read-only planning and execution metadata
 
 Planning inspects the anchored filesystem without target mutations. Keep all
-path, prior-read hash, file identity, regular-file/single-hard-link, no-symlink,
+path, source content, file identity, regular-file/single-hard-link, no-symlink,
 parent identity and destination-absence checks. A source extended attribute
 alone, including ordinary macOS `com.apple.provenance`, must not block a preview.
 Record relevant mode bits, file flags, ACL/xattr observations and execution
@@ -235,17 +232,16 @@ metadata handling. Record each new parent as a committed substep.
 If file publication fails after a parent has been created, empty
 directories may remain and must be reported. Do not automatically remove them
 or reverse successful files; cleanup removes only identity-checked owned staging
-artifacts. Undo uses a new patch against current hashes under the session
+artifacts. Undo uses a new patch against current files under the session
 policy. Never use Git reset.
 
 After any visible mutation, update in-memory evidence ownership before the next
 fallible/cancellation point. Cancellation stops new substeps, cleans owned
 staging and reports committed substeps, including a move whose source remains.
-Invalidate read hashes for touched sources/destinations; the next patch needs a
-fresh read. On process/host crash there is no durable session recovery guarantee;
-partial files/directories may remain. Do not retry a lost-response patch blindly:
-reinspect actual state and obtain any required approval. Durable journaling would be a
-separate design if later required.
+Plan each subsequent patch from current files. A process or host crash may leave
+partial files or directories. There is no durable session recovery guarantee.
+After a lost response, inspect actual state and obtain any required approval.
+Durable journaling would be a separate design if later required.
 
 Return one result per input change, in order: operation/path/destination,
 `status`, `executed`, committed substeps, before/after hashes (absent as null),
@@ -394,8 +390,7 @@ This proposal is independent of workspace-write and patch planning.
 Evolve the existing runtime rather than introducing a second agent runtime or a
 general plugin framework. Extract only repeated action preparation/approval and
 evidence ownership; retain safe operation-specific file and command backends.
-The bounded `read_patch_source` inspection requires no approval. Apply the
-following lifecycle to mutations and commands under their respective policies.
+Apply the following lifecycle to mutations and commands under their respective policies.
 
 1. Validate the closed tool-call envelope, IDs, fields, byte/count bounds and
    session cancellation before planning. Preserve sequential calls and bounded
@@ -439,12 +434,12 @@ replace ledger verification, including after errors or partial results.
 
 Structured edits repeat source text and require JSON escaping. Full-file adds
 consume output tokens. Split independent changes when necessary and preserve
-the validation limits for every call. Track malformed inputs, incorrect hashes,
+the validation limits for every call. Track malformed inputs, missing anchors,
 unintended paths and partial effects separately from model prose.
 
 Deterministic contract tests must cover each operation and mixed
 batches; multi-edit original-byte matching; malformed/unknown/oversized JSON;
-missing/stale hashes; ambiguous/overlapping spans; missing parents; path/case
+consecutive edits without a read; ambiguous/overlapping spans; missing parents; path/case
 aliases, collisions and cycles; unchanged move bytes/hashes and rejection of
 move `edits`; successful planning with ordinary OS attributes and recorded
 metadata constraints; executor metadata refusals/preservation; destination/source
@@ -457,8 +452,8 @@ paths; real-host tests, not mocks, establish isolation and descendant cleanup.
 
 For optional local trials use a disposable empty project for a nested addition
 and a second project with three existing files for a batch update. Verify
-the provider receives the closed schema and the agent copies each observed
-hash. Record the model tag, provider version, limits, exact prompts, calls,
+the provider receives the closed schema and edits apply without a prior
+read. Record the model tag, provider version, limits, exact prompts, calls,
 approvals, recovery attempts and observed files. See the
 [fixture evaluator](../README.md#check-and-build) for a repeatable edit and
 verification task. Report missing models as untested. A scripted provider
@@ -483,22 +478,23 @@ capability needs current user documentation and validation evidence.
 
 [Issue #20](https://github.com/takahirox/cognix/issues/20) and
 [PR #21](https://github.com/takahirox/cognix/pull/21) established the following
-planner requirements under the Issue #22 revision.
+planner requirements under the Issue #22 revision. The contract below reflects
+[Issue #113](https://github.com/takahirox/cognix/issues/113), which moved source
+hashing into planning and removed the prior read requirement.
 
 - **AC1 — Closed, typed patch contract:** Parse only `{version: 2, changes: [...]}`
-  with exactly the specified fields for `add`, `update`, `delete`, and `move`,
+  with the specified fields for `add`, `update`, `replace`, `delete` and `move`,
   and closed nested `{old_text,new_text}` edits for updates only. A move has
-  exactly `op`, `path`, `to`, and `sha256`, preserves source bytes and targets an
+  exactly `op`, `path` and `to`, preserves source bytes and targets an
   absent destination; reject `edits` on a move even when empty. Reject
-  missing/extra fields, wrong types, unknown ops/versions, malformed SHA-256
-  (exactly 64 lowercase hex chars), empty batches, bad edit shapes and oversized
-  JSON without mutation. Distinguish parser errors with actionable structured
-  reasons.
+  missing/extra fields, wrong types, unknown ops/versions, empty batches,
+  bad edit shapes and oversized JSON without mutation. Report actionable
+  parser errors with structured reasons.
 - **AC4 — Read-only filesystem and metadata preflight:** Use the existing
   anchored-root, descriptor-relative, no-symlink traversal and safe regular-file
-  checks for planning. Validate source identity and hash against a prior
-  in-session read, destination absence without following symlinks, existing
-  parent identities, and creation feasibility. Reject unsupported special files
+  checks for planning. Validate current source identity and content,
+  destination absence without following symlinks, existing parent identities,
+  and creation feasibility. Reject unsupported special files
   and multiple hard links; keep path, identity and destination checks fail-closed.
   A source extended attribute alone, including ordinary OS provenance, must not
   prevent building a preview. Record relevant special mode bits, ACL/xattr

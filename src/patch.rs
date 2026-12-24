@@ -30,12 +30,11 @@ pub(crate) enum Reason {
     Version,
     Limit,
     Path,
-    Hash,
     Text,
     Edit,
     Conflict,
     Replay,
-    ReadRequired,
+    Credential,
     StaleState,
     UnsupportedMetadata,
     Filesystem,
@@ -127,23 +126,19 @@ enum Change {
     },
     Update {
         path: String,
-        sha256: String,
         #[serde(deserialize_with = "object_list")]
         edits: Vec<Edit>,
     },
     Replace {
         path: String,
-        sha256: String,
         content: String,
     },
     Delete {
         path: String,
-        sha256: String,
     },
     Move {
         path: String,
         to: String,
-        sha256: String,
     },
 }
 #[derive(Debug, Deserialize, Serialize)]
@@ -174,15 +169,6 @@ impl Change {
             Self::Add { path, .. } => Some(path),
             Self::Move { to, .. } => Some(to),
             _ => None,
-        }
-    }
-    fn digest(&self) -> Option<&str> {
-        match self {
-            Self::Add { .. } => None,
-            Self::Update { sha256, .. }
-            | Self::Replace { sha256, .. }
-            | Self::Delete { sha256, .. }
-            | Self::Move { sha256, .. } => Some(sha256),
         }
     }
     fn edits(&self) -> &[Edit] {
@@ -225,16 +211,7 @@ fn folded(path: &str) -> String {
         .nfd()
         .collect()
 }
-pub(crate) fn source_path(args: &Value) -> Result<&str> {
-    let path = args["path"]
-        .as_str()
-        .filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
-        .ok_or_else(|| error(Reason::Shape, "$", "Expected only a string path"))?;
-    validate_path(path)?;
-    Ok(path)
-}
-
-pub(super) fn validate_path(path: &str) -> Result<()> {
+fn validate_path(path: &str) -> Result<()> {
     if path.len() > 4096 || path.split('/').count() > 32 {
         return Err(error(
             Reason::Limit,
@@ -302,18 +279,6 @@ impl PatchIntent {
                 validate_path(to)?;
                 paths.push(to);
             }
-            if change.digest().is_some_and(|digest| {
-                digest.len() != 64
-                    || !digest
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }) {
-                return Err(error(
-                    Reason::Hash,
-                    &location,
-                    "sha256 must be 64 lowercase hex characters",
-                ));
-            }
             if let Change::Add { content, .. } | Change::Replace { content, .. } = change {
                 validate_text(content, &location)?;
                 total += content.len();
@@ -369,12 +334,12 @@ impl PatchIntent {
 }
 fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
     let mut ranges = Vec::new();
-    for edit in edits {
+    for (index, edit) in edits.iter().enumerate() {
         let Some(start) = before.find(&edit.old_text) else {
             return Err(error(
                 Reason::Edit,
                 location,
-                "Anchor is absent from original bytes",
+                format!("edits[{index}].old_text is absent from the current file"),
             ));
         };
         // Search again one Unicode character after the first start, so overlapping
@@ -384,7 +349,7 @@ fn edited(before: &str, edits: &[Edit], location: &str) -> Result<String> {
             return Err(error(
                 Reason::Edit,
                 location,
-                "Anchor must occur exactly once in original bytes",
+                format!("edits[{index}].old_text must match exactly once in the current file"),
             ));
         }
         ranges.push((start, start + edit.old_text.len(), edit.new_text.as_str()));
@@ -459,35 +424,6 @@ impl Fingerprint {
         // The exchange itself can update inode change time.
         self.changed = before.changed;
         self == *before
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ReadEvidence {
-    state: Fingerprint,
-    sha256: String,
-    metadata: Option<MetadataObservation>,
-}
-impl ReadEvidence {
-    pub(super) fn captured(&self) -> bool {
-        self.metadata.is_some()
-    }
-    pub(super) fn new(parent: &File, name: &str, m: &Metadata, sha256: &str) -> Self {
-        // An internal observation needs both file identity and metadata.
-        // A raced or failed descriptor capture leaves read evidence unavailable.
-        let state = Fingerprint::new(m);
-        let metadata = (|| {
-            let file = openat(parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0).ok()?;
-            if Fingerprint::new(&file.metadata().ok()?) != state {
-                return None;
-            }
-            let observed = inspect_metadata(&file, m);
-            (Fingerprint::new(&file.metadata().ok()?) == state).then_some(observed)
-        })();
-        Self {
-            state,
-            sha256: sha256.into(),
-            metadata,
-        }
     }
 }
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -742,36 +678,17 @@ impl<'a> Inspection<'a> {
         }
         Ok((fd, missing))
     }
-    fn source(&mut self, path: &str, digest: &str, change: usize) -> Result<Source> {
-        let prior = self
-            .runtime
-            .patch_reads
-            .get(path)
-            .filter(|r| r.sha256 == digest)
-            .ok_or_else(|| {
-                error(
-                    Reason::ReadRequired,
-                    path,
-                    "Read this source in-session at the supplied hash",
-                )
-            })?;
+    fn source(&mut self, path: &str, change: usize) -> Result<Source> {
         let (parent, _) = self.parent(path, false, change)?;
         creation_feasible(&parent, path)?; // replacement/unlink needs writable searchable parent
         let name = path.rsplit('/').next().unwrap();
         if !entry_exists(&parent, name, path)? {
-            return Err(error(Reason::StaleState, path, "Source disappeared"));
+            return Err(error(Reason::StaleState, path, "Source file is absent"));
         }
         let file = openat(&parent, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
             .map_err(|e| traversal_error(path, e))?;
         let m = file.metadata().map_err(|e| io(path, e))?;
         let state = Fingerprint::new(&m);
-        if state != prior.state {
-            return Err(error(
-                Reason::StaleState,
-                path,
-                "Source identity or metadata changed since read",
-            ));
-        }
         if !m.is_file() || m.nlink() != 1 {
             return Err(error(
                 Reason::UnsupportedMetadata,
@@ -780,13 +697,6 @@ impl<'a> Inspection<'a> {
             ));
         }
         let metadata = inspect_metadata(&file, &m);
-        if prior.metadata.as_ref() != Some(&metadata) {
-            return Err(error(
-                Reason::StaleState,
-                path,
-                "Source metadata changed since read or read evidence unavailable",
-            ));
-        }
         if !self.sources.insert((m.dev(), m.ino())) {
             return Err(error(
                 Reason::Conflict,
@@ -802,8 +712,7 @@ impl<'a> Inspection<'a> {
         if bytes.len() > FILE_BYTES {
             return Err(error(Reason::Limit, path, "Source exceeds 64 KiB"));
         }
-        if hash(&bytes) != digest
-            || inspect_metadata(&file, &file.metadata().map_err(|e| io(path, e))?) != metadata
+        if inspect_metadata(&file, &file.metadata().map_err(|e| io(path, e))?) != metadata
             || Fingerprint::new(&file.metadata().map_err(|e| io(path, e))?) != state
         {
             return Err(error(
@@ -814,11 +723,19 @@ impl<'a> Inspection<'a> {
         }
         let content = String::from_utf8(bytes).map_err(|e| error(Reason::Text, path, e))?;
         validate_text(&content, path)?;
+        // The full source enters approval evidence, so refuse it before preview.
+        if self.runtime.contains_search_key(&content) {
+            return Err(error(
+                Reason::Credential,
+                path,
+                "Patch source contains a configured search credential",
+            ));
+        }
         Ok(Source {
             state,
             metadata,
+            sha256: hash(content.as_bytes()),
             content,
-            sha256: digest.into(),
         })
     }
     fn destination(&mut self, path: &str, change: usize) -> Result<()> {
@@ -924,7 +841,7 @@ impl Runtime {
                 return Err(error(
                     Reason::Text,
                     &op.path,
-                    "Internal omission notice in proposed content. Re-read the file with read_patch_source and resend the full content. For a missing file, recover the original source first.",
+                    "Internal omission notice in proposed content. Inspect the file with run_command (cat or sed -n) and resend the full content. For a missing file, recover the original source first.",
                 ));
             }
         }
@@ -963,10 +880,11 @@ impl Runtime {
         let mut operations = Vec::new();
         let mut total = 0;
         for (i, change) in intent.changes.iter().enumerate() {
-            let before = change
-                .digest()
-                .map(|h| inspection.source(change.path(), h, i))
-                .transpose()?;
+            let before = match change {
+                Change::Add { .. } => None,
+                _ => Some(inspection.source(change.path(), i)?),
+            };
+            self.check_committed_step(change, before.as_ref())?;
             if let Some(dest) = change.destination() {
                 inspection.destination(dest, i)?;
             }
@@ -1008,9 +926,9 @@ impl Runtime {
             targets: HashSet::new(),
         };
         for (i, change) in intent.changes.iter().enumerate() {
-            if let Some(digest) = change.digest() {
-                let fresh = recheck.source(change.path(), digest, i)?;
-                if operations[i].before.as_ref() != Some(&fresh) {
+            if let Some(source) = &operations[i].before {
+                let fresh = recheck.source(change.path(), i)?;
+                if *source != fresh {
                     return Err(error(
                         Reason::StaleState,
                         change.path(),

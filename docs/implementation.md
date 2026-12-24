@@ -63,7 +63,6 @@ Every session advertises the following tools, subject to search availability.
 | `run_command` | `argv` | Run literal arguments under the session policy. Optional `yield_time_ms` controls the initial wait. A running result includes a `process_id`. |
 | `wait_command` | `process_id` | Return new output and, on completion, the normal command result and exit code. Accepts optional `yield_time_ms`. |
 | `stop_command` | `process_id` | Stop the command through process-group cleanup and return remaining output and exit evidence. |
-| `read_patch_source` | `path` | Read up to 64 KiB of UTF-8 and record the identity and hash needed to edit an existing file. |
 | `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
@@ -78,12 +77,15 @@ spans in the original file. A replacement supplies the entire new file in
 Each source and result must be UTF-8 without NULs
 and fit in 64 KiB. The combined result limit is 256 KiB.
 
-Before updating, replacing, moving or deleting a file, call `read_patch_source(path)`
-and copy its SHA-256 into that change. This bounded no-follow project read is
-exempt from approval, returning UTF-8 content and SHA-256 while retaining
-identity and metadata evidence in memory. Command output cannot establish
-this evidence. The planner validates every change and prepares one immutable
-plan and preview. In `auto` with `workspace-write`, the runtime passes that plan
+The planner opens each source at patch time. No prior read or model-supplied
+hash is required. Use `run_command` with `cat` or `sed -n` to inspect files as
+needed under the normal command policy. An update supplies `path` and `edits`.
+Each `old_text` must match exactly once in the current file. A delete supplies
+only `path`, and a move supplies `path` and `to`. The planner captures the
+current bytes, identity, metadata and SHA-256 in one immutable plan and
+rechecks the sources before publication. Each new patch starts from disk.
+
+In `auto` with `workspace-write`, the runtime passes that plan
 directly to the executor without a review request or confirmation prompt.
 In `auto` with `read-only`, the reviewer receives the exact plan. Manual and
 full-access sessions require confirmation for each patch. `--full-patch-plan`
@@ -612,11 +614,9 @@ The view preserves user instructions and corrections. A copied session notice
 in a call's arguments triggers compaction before the next model request.
 
 Cognix then shortens other eligible messages oldest first as needed. It can
-omit thinking, search results and URLs. A shortened `read_patch_source` result
-keeps the path and hash and flags `content_omitted`. Read the file again for
-the actual source. For long command output, the `output_excerpt` object keeps
-the first and last 192 characters separately in `head` and `tail`. The
-`omission_notice` field contains a session-specific token outside any source
+omit thinking, search results and URLs. For long command output, the
+`output_excerpt` object keeps the first and last 192 characters separately
+in `head` and `tail`. The `omission_notice` field contains a session-specific token outside any source
 or tool argument. The [patch planner and executor](patch-planning.md)
 reject the exact notice anywhere in the proposed file.
 
