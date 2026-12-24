@@ -146,6 +146,7 @@ impl<P: Provider> Agent<P> {
             &self.runtime.omission_notice,
         );
         let mut retries = 0;
+        let mut retrying_empty = false;
         let mut stops = 0;
         let mut steps = 0;
         loop {
@@ -208,8 +209,9 @@ impl<P: Provider> Agent<P> {
                     if let Some(message) = checkpoint {
                         // Only the retained calls enter history. The measured
                         // generation also includes the discarded suffix.
-                        if let Some(reply) =
-                            self.process_message(message, None, &mut progress).await?
+                        if let Some(reply) = self
+                            .process_message(message, None, &mut progress, &mut retrying_empty)
+                            .await?
                         {
                             return Ok(reply);
                         }
@@ -245,7 +247,12 @@ impl<P: Provider> Agent<P> {
                     }
                     retries = 0;
                     if let Some(reply) = self
-                        .process_message(message, usage.generated, &mut progress)
+                        .process_message(
+                            message,
+                            usage.generated,
+                            &mut progress,
+                            &mut retrying_empty,
+                        )
                         .await?
                     {
                         return Ok(reply);
@@ -261,8 +268,23 @@ impl<P: Provider> Agent<P> {
         message: Value,
         generated: Option<usize>,
         progress: &mut progress::Progress,
+        retrying_empty: &mut bool,
     ) -> Result<Option<String>, Error> {
         let mut message = normalize(message)?;
+        if message["tool_calls"].as_array().is_none_or(Vec::is_empty)
+            && message["content"].as_str().unwrap().trim().is_empty()
+        {
+            if *retrying_empty {
+                return Err(Error::Provider(
+                    "Model returned two consecutive empty replies without tool calls".into(),
+                ));
+            }
+            *retrying_empty = true;
+            self.diagnostic("Empty model reply. Asking the model to continue once.".into());
+            self.context.request_continuation();
+            return Ok(None);
+        }
+        *retrying_empty = false;
         let mut batch = HashSet::new();
         if let Some(calls) = message["tool_calls"].as_array_mut() {
             for (index, call) in calls.iter_mut().enumerate() {

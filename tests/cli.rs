@@ -850,6 +850,43 @@ fn broker_prompt_stops_when_command_exits_or_times_out() {
 }
 
 #[test]
+fn two_empty_replies_fail_the_task_and_preserve_the_patch_and_evidence() {
+    let server = Server::new(|path, body| {
+        let Some(messages) = body["messages"].as_array().filter(|m| m.len() > 1) else {
+            return ready(path, body);
+        };
+        if messages.len() == 2 {
+            tool(
+                "apply_patch",
+                json!({"version":2,"changes":[{"op":"add","path":"saved","content":"done"}]}),
+            )
+        } else {
+            Reply::json(json!({"done":true,"message":{"role":"assistant","content":""}}))
+        }
+    });
+    let project = tempfile::tempdir().unwrap();
+    let out = run(
+        command(project.path(), &server.url).args(["--task", "Create saved", "--max-steps", "4"]),
+        "y\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("Session: error"), "{stdout}");
+    assert!(stdout.contains("two consecutive empty replies"), "{stdout}");
+    assert!(!stdout.contains("final_answer"), "{stdout}");
+    let requests = server.requests.lock().unwrap();
+    let steps = requests.iter().filter(|r| {
+        r["body"]["messages"]
+            .as_array()
+            .is_some_and(|m| m.len() > 1)
+    });
+    assert_eq!(steps.count(), 3);
+    assert_eq!(fs::read(project.path().join("saved")).unwrap(), b"done");
+    assert!(stdout.contains("Modified files: [\"saved\"]"), "{stdout}");
+    assert!(stdout.contains("Patch ok (executed=true)"), "{stdout}");
+}
+
+#[test]
 fn add_preview_approval_defaults_and_eof() {
     for input in ["y\n", "n\n", "\n", "", "y"] {
         let server = Server::new(|p, b| {
