@@ -5,7 +5,7 @@ use crate::{
     runtime::{ApprovalMode, Runtime},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 // Ordinary preparation errors can recover on the fourth response. Keep
 // auto-mode refusals on their existing, stricter schedule.
@@ -28,21 +28,24 @@ impl Progress {
         let mut progressed = false;
         let batch = events.iter().enumerate().skip(start);
         for (index, event) in batch.clone() {
-            let tool = event["tool"].as_str().unwrap();
-            let result = &event["result"];
-            let refused = was_refused(result);
-            if refused {
-                blocked = Some(event);
+            if was_refused(&event["result"]) {
+                blocked = Some(index);
             }
-            let args = comparison_args(runtime, index);
+            // A yield is neither a completed attempt nor progress. Still
+            // account for refusals in the batch where they were reported.
+            if event["result"]["status"] == "running" {
+                continue;
+            }
+            let (action, result) = observation(runtime, index);
+            let result = result.as_ref();
+            let tool = events[action]["tool"].as_str().unwrap();
+            let refused = was_refused(result);
+            let args = comparison_args(runtime, action);
             let previous = self.latest.insert((tool.into(), args), index);
-            let same = previous.filter(|&i| same_outcome(runtime, i, index));
+            let same = previous.filter(|&i| same_outcome(runtime, i, action, result));
             let attempt_failed = failed_search_attempt(result).is_some();
             let success = !refused
-                && matches!(
-                    result["status"].as_str(),
-                    Some("ok" | "passed" | "running" | "stopped")
-                )
+                && matches!(result["status"].as_str(), Some("ok" | "passed" | "stopped"))
                 && fixed_get_error(result).is_none()
                 && failed_request(result).is_none()
                 && !attempt_failed;
@@ -70,23 +73,60 @@ impl Progress {
         }
 
         // Keep the stricter auto-mode safeguard even for distinct refusals.
-        if let Some(event) =
+        if let Some(index) =
             blocked.filter(|_| runtime.approval_mode == ApprovalMode::Auto && !progressed)
         {
             self.blocked_batches += 1;
             if self.blocked_batches >= MAX_BLOCKED_BATCHES {
-                return Err(blocker("refusals", event));
+                return Err(blocker("refusals", runtime, index));
             }
         } else {
             self.blocked_batches = 0;
         }
-        for (i, event) in batch {
+        for (i, _) in batch {
             if self.failures.get(&i).is_some_and(|&n| n >= MAX_FAILURES) {
-                return Err(blocker("failures", event));
+                return Err(blocker("failures", runtime, i));
             }
         }
         Ok(())
     }
+}
+
+// Compare a collected command as if it completed at launch. Only a result
+// from the runtime can link a wait to a launch, never an invalid ID argument.
+fn observation(runtime: &Runtime, index: usize) -> (usize, Cow<'_, Value>) {
+    let events = &runtime.events;
+    let event = &events[index];
+    let result = &event["result"];
+    let id = &result["process_id"];
+    if event["tool"] != "wait_command" || !id.is_u64() {
+        return (index, Cow::Borrowed(result));
+    }
+    let Some(launch) = events[..index]
+        .iter()
+        .rposition(|e| e["tool"] == "run_command" && e["result"]["process_id"] == *id)
+    else {
+        return (index, Cow::Borrowed(result));
+    };
+    // Output and proxy reports are incremental. Keep the original ledger
+    // intact and ignore interleaved calls for other processes.
+    let mut output = String::new();
+    let mut requests = Vec::new();
+    for event in &events[launch..=index] {
+        let part = &event["result"];
+        if part["process_id"] == *id {
+            output.push_str(part["output"].as_str().unwrap_or_default());
+            if let Some(records) = part["network_requests"].as_array() {
+                requests.extend_from_slice(records);
+            }
+        }
+    }
+    let mut combined = result.clone();
+    combined["output"] = Value::String(output);
+    if !requests.is_empty() {
+        combined["network_requests"] = Value::Array(requests);
+    }
+    (launch, Cow::Owned(combined))
 }
 
 // Normalize only the comparison copy. Keep options, download destinations
@@ -360,9 +400,11 @@ fn sandbox(runtime: &Runtime, index: usize) -> Option<&crate::commands::SandboxE
     runtime.task_command(index)?.sandbox.get()
 }
 
-fn output_parts(runtime: &Runtime, index: usize) -> Option<impl PartialEq + '_> {
-    let event = &runtime.events[index];
-    let result = &event["result"];
+fn output_parts<'a>(
+    runtime: &'a Runtime,
+    index: usize,
+    result: &'a Value,
+) -> Option<impl PartialEq + 'a> {
     let output = result["output"].as_str()?;
     let pid = result["pid"].as_u64()?.to_string();
     let listener = probe_endpoint(result);
@@ -437,9 +479,9 @@ fn same_records(previous: &Value, current: &Value, key: &str) -> bool {
         && remaining.next().is_none()
 }
 
-fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
-    let previous = &runtime.events[prior]["result"];
-    let current = &runtime.events[index]["result"];
+fn same_outcome(runtime: &Runtime, prior: usize, index: usize, current: &Value) -> bool {
+    let (prior, previous) = observation(runtime, prior);
+    let previous = previous.as_ref();
     // A changed configured port matters even if the server logs nothing.
     // For port-zero binds compare the request, not the resulting endpoint.
     let listeners = |i| sandbox(runtime, i).map_or(&[][..], |env| env.listener_requests.as_slice());
@@ -452,7 +494,7 @@ fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
         let same = if current["source_url"].is_string() {
             matches!((fixed_get_parts(previous), fixed_get_parts(current)), (Some(a), Some(b)) if a == b)
         } else {
-            matches!((output_parts(runtime, prior), output_parts(runtime, index)), (Some(a), Some(b)) if a == b)
+            matches!((output_parts(runtime, prior, previous), output_parts(runtime, index, current)), (Some(a), Some(b)) if a == b)
         };
         if !same {
             return false;
@@ -480,9 +522,11 @@ fn same_outcome(runtime: &Runtime, prior: usize, index: usize) -> bool {
         && same_records(previous, current, "network_requests")
 }
 
-fn blocker(kind: &str, event: &Value) -> Error {
+fn blocker(kind: &str, runtime: &Runtime, index: usize) -> Error {
+    let (action, result) = observation(runtime, index);
+    let event = &runtime.events[action];
     let args = &event["arguments"];
-    let result = &event["result"];
+    let result = result.as_ref();
     let tool = event["tool"].as_str().unwrap();
     let target = match tool {
         "run_command" => &args["argv"],
@@ -603,6 +647,59 @@ mod tests {
     }
 
     #[test]
+    fn repeated_failures_count_across_yields_and_quiet_polls() {
+        let mut runtime = runtime();
+        let mut progress = Progress::default();
+        // The first diagnostic changes. The next four failures are equivalent
+        // regardless of when the output arrived or which call collected it.
+        for id in 1..=5 {
+            let pid = 100 + id;
+            let prefix = if id == 1 { "old" } else { "new" };
+            let args = json!({"argv":["check"],"yield_time_ms":250 * id});
+            let mut failure = json!({
+                "status":"failed","executed":true,"exit_code":1,"pid":pid,
+                "output":format!("{prefix} FAIL {pid}\n")
+            });
+            let event = if id == 3 {
+                json!({"tool":"run_command","arguments":args,"result":failure})
+            } else {
+                let split = id <= 2;
+                let start = runtime.events.len();
+                runtime.events.push(json!({
+                    "tool":"run_command","arguments":args,
+                    "result":{"status":"running","executed":true,"pid":pid,
+                        "process_id":id,"output":if split { prefix } else { "" }}
+                }));
+                progress.observe(&runtime, start).unwrap();
+                runtime.events.push(json!({
+                    "tool":"wait_command","arguments":{"process_id":id},
+                    "result":{"status":"running","executed":true,"pid":pid,
+                        "process_id":id,"output":""}
+                }));
+                progress.observe(&runtime, start + 1).unwrap();
+                failure["process_id"] = json!(id);
+                if split {
+                    failure["output"] = json!(format!(" FAIL {pid}\n"));
+                }
+                json!({"tool":"wait_command","arguments":{"process_id":id},"result":failure})
+            };
+            let index = runtime.events.len();
+            runtime.events.push(event.clone());
+            let outcome = progress.observe(&runtime, index);
+            if id == 5 {
+                let error = outcome.unwrap_err().to_string();
+                assert!(
+                    error.contains("run_command") && error.contains("check"),
+                    "{error}"
+                );
+            } else {
+                outcome.unwrap();
+            }
+            assert_eq!(runtime.events[index], event);
+        }
+    }
+
+    #[test]
     fn varying_stream_cleanup_does_not_reset_a_stable_command_failure() {
         for (upstream, last) in [(false, 3), (true, 4)] {
             let mut runtime = runtime();
@@ -649,7 +746,11 @@ mod tests {
             }));
             let outcome = progress.observe(&runtime, i);
             if i > 0 {
-                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 3, "{argv} at {i}");
+                assert_eq!(
+                    same_outcome(&runtime, i - 1, i, &runtime.events[i]["result"]),
+                    i >= 3,
+                    "{argv} at {i}"
+                );
             }
             if i == 5 {
                 assert!(matches!(outcome, Err(Error::Limit(_))), "{argv}");
@@ -742,7 +843,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             }));
             let outcome = progress.observe(&runtime, i);
             if i > 0 {
-                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 3);
+                assert_eq!(same_outcome(&runtime, i - 1, i, &result), i >= 3);
             }
             if i == 5 {
                 assert!(matches!(outcome, Err(Error::Limit(_))));
@@ -867,7 +968,10 @@ not ok 1 - check
                     "pid":100+i,"exit_code":22,"output":output}
             }));
             if i > 0 {
-                assert_eq!(same_outcome(&runtime, i - 1, i), i >= 4);
+                assert_eq!(
+                    same_outcome(&runtime, i - 1, i, &runtime.events[i]["result"]),
+                    i >= 4
+                );
             }
             let outcome = progress.observe(&runtime, i);
             if i == 6 {
