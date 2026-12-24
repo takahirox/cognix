@@ -470,14 +470,14 @@ impl Batch<'_> {
             self.changed_parent(path, &parent)?;
             self.before("before_mkdir_publish")?;
             self.revalidate(i, false)?;
-            if !directory_names(&fd, path)?.is_empty()
+            if find_directory_name(&fd, path, |_| true)?.is_some()
                 || Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?) != staged
                 || !owns(&staging)
             {
                 return Err(stale(path));
             }
             let info = finalize_mode(&fd, path, staged.clone(), dir.mode)?;
-            if !directory_names(&fd, path)?.is_empty() || !owns(&staging) {
+            if find_directory_name(&fd, path, |_| true)?.is_some() || !owns(&staging) {
                 return Err(stale(path));
             }
             self.check_cancel()?;

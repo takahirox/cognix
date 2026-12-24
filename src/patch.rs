@@ -960,7 +960,10 @@ impl Runtime {
 // Inspect actual names as well as the no-follow type. This catches canonical/case
 // aliases on the host volume, and conservatively refuses them on sensitive ones.
 fn entry_exists(parent: &File, name: &str, location: &str) -> Result<bool> {
-    let names = directory_names(parent, location)?;
+    let wanted = folded(name);
+    let alias = find_directory_name(parent, location, |actual| {
+        actual != name && folded(actual) == wanted
+    })?;
     let component = CString::new(name).map_err(|e| io(location, e))?;
     let exists = match super::entry_mode(parent, &component) {
         Ok(libc::S_IFLNK) => {
@@ -974,17 +977,14 @@ fn entry_exists(parent: &File, name: &str, location: &str) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(io(location, e)),
     };
-    let wanted = folded(name);
-    for actual in names {
-        if folded(&actual) == wanted && actual != name {
-            // Canonical spellings returned by HFS/APFS can differ from input.
-            // Require the exact same bytes in the plan to avoid implicit aliases.
-            return Err(error(
-                Reason::Conflict,
-                location,
-                format!("Filesystem name aliases {actual:?}"),
-            ));
-        }
+    if let Some(actual) = alias {
+        // Canonical spellings returned by HFS/APFS can differ from input.
+        // Require the exact same bytes in the plan to avoid implicit aliases.
+        return Err(error(
+            Reason::Conflict,
+            location,
+            format!("Filesystem name aliases {actual:?}"),
+        ));
     }
     Ok(exists)
 }
@@ -1074,10 +1074,17 @@ fn component_identity(parent: &File, name: &str, location: &str) -> Result<Optio
     }
 }
 pub(super) fn exact_directory_name(parent: &File, name: &str) -> bool {
-    directory_names(parent, name).is_ok_and(|names| names.iter().any(|actual| actual == name))
+    matches!(
+        find_directory_name(parent, name, |actual| actual == name),
+        Ok(Some(_))
+    )
 }
 
-fn directory_names(parent: &File, location: &str) -> Result<Vec<String>> {
+fn find_directory_name(
+    parent: &File,
+    location: &str,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<String>> {
     let fd = openat(parent, ".", libc::O_RDONLY | libc::O_DIRECTORY, 0)
         .map_err(|e| io(location, e))?
         .into_raw_fd();
@@ -1097,7 +1104,8 @@ fn directory_names(parent: &File, location: &str) -> Result<Vec<String>> {
         }
     }
     let guard = Dir(dir);
-    let mut names = Vec::new();
+    // Keep only the first match, but still reject unreadable or non-UTF-8 entries.
+    let mut found = None;
     loop {
         #[cfg(target_os = "macos")]
         unsafe {
@@ -1123,20 +1131,11 @@ fn directory_names(parent: &File, location: &str) -> Result<Vec<String>> {
                 "Cannot safely compare non-UTF8 directory entry",
             )
         })?;
-        if name != "." && name != ".." {
-            names.push(name.into());
-        }
-        // Bound untrusted directory scanning; inability to establish collision
-        // absence is a refusal, never an assumed success.
-        if names.len() > 10000 {
-            return Err(error(
-                Reason::Limit,
-                location,
-                "Parent listing exceeds 10000 names",
-            ));
+        if found.is_none() && name != "." && name != ".." && matches(name) {
+            found = Some(name.to_owned());
         }
     }
-    Ok(names)
+    Ok(found)
 }
 fn name_feasible(parent: &File, name: &str, location: &str) -> Result<()> {
     // Let the actual filesystem validate the component with a read-only lookup.
