@@ -40,14 +40,11 @@ displayed. The runtime returns bounded details and a machine-readable reason.
 | Resource | Ceiling |
 | --- | --- |
 | Raw serialized JSON arguments | 1 MiB |
-| Changes | 1–8 |
-| Edits per source | 1–16 for update only; moves reject the field |
-| Source or resulting file | 64 KiB UTF-8 bytes |
-| Total resulting content (unchanged move destinations included; deletions count zero) | 256 KiB |
-| Path | 4,096 UTF-8 bytes; 32 components |
-| New parent directories | 32, deduplicated in first-use ancestor order |
+| Path | 4,096 UTF-8 bytes |
 | Content diff display | 8,192 escaped characters across the batch |
-| Existing directory collision scan | 10,000 names; refuse larger/undecodable listings |
+
+Patches require at least one change. Updates require at least one edit.
+The planner deduplicates new parent directories in first-use ancestor order.
 
 Paths reject empty, absolute, trailing-slash, empty/`.`/`..` components, NUL and
 case-insensitive `.git`. There is no expansion. Components must also fit the
@@ -84,7 +81,8 @@ recover the original text before proposing an `add`.
 The planner reuses the canonical anchored root, `openat` with `O_NOFOLLOW`, and
 descriptor-relative directory traversal. `fstatat(AT_SYMLINK_NOFOLLOW)` detects
 all existing destinations, including dangling symlinks. Existing entries are
-also enumerated through directory descriptors. Unicode normalization and full
+also enumerated through directory descriptors without a name count limit.
+Unreadable listings and non-UTF-8 names cause refusal. Unicode normalization and full
 case folding conservatively reject case/canonical aliases even on sensitive
 volumes; inode/device and parent/child namespace comparisons additionally catch
 aliases resolved by the actual volume. Ambiguous alternate spellings of shared
@@ -96,7 +94,8 @@ The planner refuses sources containing configured search credentials before
 including any source text in the preview. Inspection compares identity, mode,
 uid/gid, link count, size, mtime/ctime with nanoseconds, current bytes/hash
 and metadata observations. Sources must be regular single-link
-files. Reads use nonblocking opens to avoid FIFO hangs and bounded reads. All
+files. Nonblocking opens avoid FIFO hangs. Reads stop after the observed
+file size plus one byte to detect growth during inspection. All
 path, identity, source-type and destination-absence checks remain fail-closed.
 
 On macOS, descriptor-based `flistxattr`/`fgetxattr` and `fgetattrlist` record source
@@ -178,8 +177,8 @@ add/update/replace/delete diffs. A truncated preview starts with a labeled
 session notice and retains all summary paths.
 Path spelling is quoted;
 controls, bidi and invisible characters are escaped, with real newlines retained
-only as diff line separators. Summary size is bounded by the path/change/directory
-ceilings separately from the content budget. `complete_escaped()` provides the
+only as diff line separators. The summary is separate from the
+content budget. `complete_escaped()` provides the
 complete deterministic escaped plan, without truncation or raw terminal controls;
 `inspect()` retains exact unescaped bytes as structured data. No file is written
 for inspection. Pass `--full-patch-plan` to include the complete plan before
@@ -246,7 +245,8 @@ never be adopted as an owned effect.
 The [patch validation record](validation.md#multi-file-patches-issue-80)
 covers execution, CLI and provider regressions. The following record documents
 the earlier read-only milestone. Its four-field moves and prior read checks
-predate [Issue #113](https://github.com/takahirox/cognix/issues/113).
+predate [Issue #113](https://github.com/takahirox/cognix/issues/113). Its
+file size and count limits were removed in [Issue #118](https://github.com/takahirox/cognix/issues/118).
 
 ## Validation record
 

@@ -104,7 +104,7 @@ async fn search_and_documentation_get_require_separate_approvals() {
                 body.len()
             ),
             Some("fixture-key"),
-            exa.then(|| json!({"query":QUERY,"type":"lite","numResults":5,"contents":{"highlights":true}})),
+            exa.then(|| json!({"query":QUERY,"type":"lite","numResults":10,"contents":{"highlights":true}})),
         );
         let search_url = format!("http://{addr}{path}");
         let approvals = Rc::new(RefCell::new(Vec::new()));
@@ -220,7 +220,7 @@ async fn search_selects_one_provider_falls_back_once_and_merges_only_on_request(
                 body: "secret".into(),
                 delay: Duration::ZERO,
             },
-            _ => Reply::json(json!({"results":(0..5).map(|i| json!({
+            _ => Reply::json(json!({"results":(0..11).map(|i| json!({
                 "url":format!("https://docs.test/{i}#fragment"), "highlights":["Exa snippet"]
             })).collect::<Vec<_>>() })),
         }
@@ -252,10 +252,15 @@ async fn search_selects_one_provider_falls_back_once_and_merges_only_on_request(
     let result = rt.execute("web_search", json!({"query":"docs"}));
     assert_eq!(result["provider"], "Exa");
     assert_eq!(result["results"][0]["snippet"], "Exa snippet");
+    assert_eq!(result["results"].as_array().unwrap().len(), 10);
     let pinned = rt.execute("web_search", json!({"query":"error","provider":"exa"}));
     assert_eq!(pinned["status"], "failed");
     assert!(brave.requests.lock().unwrap().is_empty());
+    let default_limit = rt.output_limit;
+    rt.output_limit = 140;
     let pinned = rt.execute("web_search", json!({"query":"docs","provider":"brave"}));
+    assert_eq!(pinned["results"].as_array().unwrap().len(), 1);
+    rt.output_limit = default_limit;
     assert_eq!(pinned["provider"], "Brave");
     assert_eq!(exa.requests.lock().unwrap().len(), 2);
     for (query, status, http_status) in [("empty", "ok", 200), ("error", "failed", 503)] {
@@ -294,7 +299,7 @@ async fn search_selects_one_provider_falls_back_once_and_merges_only_on_request(
         .await;
     assert_eq!(both["status"], "ok");
     let results = both["results"].as_array().unwrap();
-    assert_eq!(results.len(), 5);
+    assert_eq!(results.len(), 10);
     assert_eq!(
         results
             .iter()
@@ -395,7 +400,7 @@ fn assert_search_refusal_stops_fallback(status: u16, headers: &str, body: &str) 
         "/search",
         format!("HTTP/1.1 {status} Denied\r\n{headers}\r\n\r\n{body}"),
         Some("exa-secret"),
-        Some(json!({"query":"docs","type":"lite","numResults":5,"contents":{"highlights":true}})),
+        Some(json!({"query":"docs","type":"lite","numResults":10,"contents":{"highlights":true}})),
     );
     let brave = Server::new(|_, _| Reply::json(json!({"web":{"results":[]}})));
     let mut rt = Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
@@ -551,7 +556,7 @@ async fn search_and_redirected_documentation_reach_the_final_turn_with_the_defau
                         ));
                     }
                     assert_eq!(result["content_format"], "readable_html");
-                    assert_eq!(result["truncated"], true);
+                    assert_eq!(result["truncated"], false);
                     assert!(
                         result["output"].as_str().unwrap().starts_with(
                             "# Widget API\n\n```\nopen(widget)\n    widget.read()\n```"

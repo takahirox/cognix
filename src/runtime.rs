@@ -193,21 +193,21 @@ impl PatchSource {
     }
 }
 
-// A racing editor save may exceed the patch input limit. Pin its inode for
-// restoration without loading its contents or treating it as approved source.
+// If a racing editor save differs in size, pin its inode for restoration
+// without loading the unapproved contents.
 enum DisplacedFile {
     Source(PatchSource),
-    Oversized {
+    DifferentSize {
         _file: File,
         state: patch::Fingerprint,
     },
 }
 
 impl DisplacedFile {
-    fn open(parent: &File, name: &str) -> Result<Self, PrepareError> {
+    fn open(parent: &File, name: &str, expected_len: u64) -> Result<Self, PrepareError> {
         let (file, info) = Runtime::open_regular(parent, name)?;
-        if info.len() > patch::FILE_BYTES as u64 {
-            return Ok(Self::Oversized {
+        if info.len() != expected_len {
+            return Ok(Self::DifferentSize {
                 _file: file,
                 state: patch::Fingerprint::new(&info),
             });
@@ -221,7 +221,7 @@ impl DisplacedFile {
             Self::Source(source) => {
                 Runtime::read(parent, name).is_ok_and(|entry| entry.matches(source))
             }
-            Self::Oversized { state, .. } => {
+            Self::DifferentSize { state, .. } => {
                 Runtime::open_regular(parent, name).is_ok_and(|(_, info)| {
                     let current = patch::Fingerprint::new(&info);
                     if renamed {
@@ -710,18 +710,14 @@ impl Runtime {
         Self::read_source(file, info)
     }
     fn read_source(file: File, info: Metadata) -> Result<PatchSource, PrepareError> {
-        if info.len() > patch::FILE_BYTES as u64 {
-            return Err("File exceeds 64 KiB".into());
-        }
         let mut raw = Vec::new();
         (&file)
-            .take(patch::FILE_BYTES as u64 + 1)
+            .take(info.len() + 1)
             .read_to_end(&mut raw)
             .map_err(err)?;
-        if raw.len() > patch::FILE_BYTES {
-            return Err("File exceeds 64 KiB".into());
-        }
-        if patch::Fingerprint::new(&file.metadata().map_err(err)?) != patch::Fingerprint::new(&info)
+        if raw.len() as u64 != info.len()
+            || patch::Fingerprint::new(&file.metadata().map_err(err)?)
+                != patch::Fingerprint::new(&info)
         {
             return Err("File changed while reading".into());
         }
@@ -822,7 +818,7 @@ impl Runtime {
         })?;
         // Pin what the syscall actually displaced. An editor may have saved
         // between the last check and the exchange, even on the same inode.
-        let displaced = DisplacedFile::open(temporary.parent, staging);
+        let displaced = DisplacedFile::open(temporary.parent, staging, before.info.len());
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
             h("after_exchange");
@@ -838,7 +834,7 @@ impl Runtime {
                         .matches_after_rename(&patch::Fingerprint::new(&before.info))
                     && metadata_matches(source)
             }
-            DisplacedFile::Oversized { .. } => false,
+            DisplacedFile::DifferentSize { .. } => false,
         };
         if !staged.matches_renamed_entry(temporary.parent, target_name)
             || !displaced.matches_entry(temporary.parent, staging, false)
@@ -1261,7 +1257,7 @@ impl Runtime {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
-                    let result = engine.result(reply, &self.search_keys());
+                    let result = engine.result(reply, &self.search_keys(), self.output_limit);
                     if self.cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
@@ -1788,7 +1784,12 @@ impl Runtime {
         let mut result = self.execute_reviewed(name, &args, history).await;
         if let Some(next) = self.second_search(name, &args, &result) {
             let second = self.execute_reviewed(name, &next, history).await;
-            result = web_search::combine(result, second, args["provider"] == "both");
+            result = web_search::combine(
+                result,
+                second,
+                args["provider"] == "both",
+                self.output_limit,
+            );
         }
         self.record_result(name, args, result)
     }
@@ -1947,7 +1948,12 @@ impl Runtime {
         let mut result = self.manual_attempt(name, &args);
         if let Some(next) = self.second_search(name, &args, &result) {
             let second = self.manual_attempt(name, &next);
-            result = web_search::combine(result, second, args["provider"] == "both");
+            result = web_search::combine(
+                result,
+                second,
+                args["provider"] == "both",
+                self.output_limit,
+            );
         }
         self.record_result(name, args, result)
     }

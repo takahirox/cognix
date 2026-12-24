@@ -201,20 +201,12 @@ fn invalid_schema_and_file_types() {
         assert_ne!(r.execute(n, a)["status"], "ok");
     }
     for (name, data, detail) in [
-        ("large", vec![b'x'; 65537], "exceeds 64 KiB"),
         ("binary", vec![0], "NUL text"),
         ("bad_utf8", vec![255], "invalid utf-8"),
     ] {
         fs::write(t.path().join(name), data).unwrap();
         let result = r.execute("apply_patch", update(name, "x", "y"));
-        assert_eq!(
-            result["status"],
-            if name == "large" {
-                "limit_reached"
-            } else {
-                "failed"
-            }
-        );
+        assert_eq!(result["status"], "failed");
         assert!(
             result["error"].as_str().unwrap().contains(detail),
             "{result}"

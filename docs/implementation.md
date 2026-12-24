@@ -63,7 +63,7 @@ Every session advertises the following tools, subject to search availability.
 | `run_command` | `argv` | Run literal arguments under the session policy. Optional `yield_time_ms` controls the initial wait. A running result includes a `process_id`. |
 | `wait_command` | `process_id` | Return new output and, on completion, the normal command result and exit code. Accepts optional `yield_time_ms`. |
 | `stop_command` | `process_id` | Stop the command through process-group cleanup and return remaining output and exit evidence. |
-| `apply_patch` | `version` (integer 2), `changes` | Submit one to eight ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
+| `apply_patch` | `version` (integer 2), `changes` | Submit one or more ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
 | `web_search` | `query`, optional `provider` | Search [Exa Lite or Brave](../README.md#search-the-web-and-read-documentation) for bounded, untrusted results. Each query goes to one provider by default, with one possible fallback or an explicit request for both. Without a key, the model can still use `run_command` to request a known documentation URL. |
 
 ### File edits
@@ -71,11 +71,11 @@ Every session advertises the following tools, subject to search availability.
 The [patch contract](tool-architecture.md#format-choice) uses the same array
 for a single change and a batch. Additions supply complete content, including
 empty text. Adds and moves create missing parents and refuse to overwrite
-destinations. Each update uses one to sixteen exact, unique, non-overlapping
+destinations. Each update uses one or more exact, unique, non-overlapping
 spans in the original file. A replacement supplies the entire new file in
 `content` and uses the same atomic exchange as a span update.
-Each source and result must be UTF-8 without NULs
-and fit in 64 KiB. The combined result limit is 256 KiB.
+Each source and result must be UTF-8 without NULs. The 1 MiB argument
+limit applies to the serialized patch, excluding files read from disk.
 
 The planner opens each source at patch time. No prior read or model-supplied
 hash is required. Use `run_command` with `cat` or `sed -n` to inspect files as
@@ -131,10 +131,11 @@ the executable resolved at startup before review. The prepared action records
 the invocation path, canonical target, device, inode and change time. The
 runtime binds approval to that action and its effective scope, checks the root
 and executable identity again, and passes literal arguments with null stdin.
-A bounded project scan rejects hard-link aliases, skips `.git`, avoids
-symlink traversal and shares the command deadline.
-Inspection errors or more than 100,000 entries stop launch. Simultaneous hostile
-changes from another same-user process remain outside this boundary.
+Seatbelt enforces access by path at runtime. A workspace hard link can
+expose a file under a different path, including a file under `.git`.
+In workspace-write mode, changes through that link affect all aliases.
+Simultaneous hostile changes from another same-user process remain
+outside this boundary.
 
 Both command profiles allow filesystem reads wherever macOS permits them,
 including outside the project. Tools can load system data, libraries,
@@ -377,7 +378,7 @@ broker GET has its own decision.
 Auto mode also reviews a narrow set of sensitive commands such as `rm`,
 `chmod` and `git reset`. These checks can recognize simple invocations.
 They cannot predict what scripts or build systems will do. Hard restrictions,
-root and executable identity checks, the hard-link scan and process cleanup
+root and executable identity checks and process cleanup
 apply regardless of the reviewer decision.
 
 A pre-launch refusal records `denied`, `executed=false` and no process exit
@@ -546,7 +547,7 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Context accounting | Measured or estimated prompt including tool schemas and history, plus the effective response allowance. |
 | Generated response | `--num-predict` caps each response and defaults to half of `--num-ctx`. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
 | Provider JSON response | 1 MiB; larger response rejected. |
-| File size / patch result / new-file content | 64 KiB of UTF-8 bytes; oversized files rejected, not silently shortened. |
+| Reference output | `--output-limit` bounds readable HTML text or the combined array of up to ten web search results per response, including JSON escaping in model history. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command wait | 10,000 ms by default. Clamp `yield_time_ms` to 250–30,000 ms at launch and 5,000–30,000 ms on subsequent waits. |
 | Managed commands | Up to 64 per runtime, including completed commands awaiting collection. |

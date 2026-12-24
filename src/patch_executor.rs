@@ -42,7 +42,6 @@ pub(in crate::runtime) fn complete_report(args: &Value, result: &mut Value) {
         .as_array()
         .into_iter()
         .flatten()
-        .take(8)
         .map(|c| {
             json!({"op":operation_name(&c["op"]),"path":field(&c["path"]),"to":field(&c["to"]),
             "status":"not_run","executed":false,"created_directories":[],"committed_substeps":[],
@@ -471,14 +470,14 @@ impl Batch<'_> {
             self.changed_parent(path, &parent)?;
             self.before("before_mkdir_publish")?;
             self.revalidate(i, false)?;
-            if !directory_names(&fd, path)?.is_empty()
+            if find_directory_name(&fd, path, |_| true)?.is_some()
                 || Fingerprint::new(&fd.metadata().map_err(|e| io(path, e))?) != staged
                 || !owns(&staging)
             {
                 return Err(stale(path));
             }
             let info = finalize_mode(&fd, path, staged.clone(), dir.mode)?;
-            if !directory_names(&fd, path)?.is_empty() || !owns(&staging) {
+            if find_directory_name(&fd, path, |_| true)?.is_some() || !owns(&staging) {
                 return Err(stale(path));
             }
             self.check_cancel()?;

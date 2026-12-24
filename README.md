@@ -80,8 +80,9 @@ download. Normal inference stays local.
 ### User configuration
 
 Save settings in `~/.cognix/config.toml`. Each top-level key is optional. This
-example lists the built-in defaults. Both timeouts are in seconds, and
-`output_limit` caps combined command output per response in bytes.
+example lists the built-in defaults. Both timeouts are in seconds.
+`output_limit` sets the byte budget for each response containing combined
+command output, documentation text or web search results.
 
 ```toml
 model = "qwen3-coder:30b"
@@ -287,17 +288,17 @@ inspect all source and result text before confirmation. Manual and full-access
 modes require confirmation for each patch. In [auto mode](#approval-and-permissions),
 only the `read-only` sandbox requires patch review.
 
-A batch can contain up to eight additions, edits, replacements, deletions
-and unchanged moves. Cognix creates missing parents for additions and moves.
+A patch can combine additions, edits, replacements, deletions and unchanged
+moves. The serialized arguments must fit in 1 MiB. Cognix creates missing
+parents for additions and moves.
 It plans each patch against the files on disk. No prior read or hash is
 required, even for consecutive edits to a file the agent just created.
 The agent can inspect files with `run_command` using `cat` or `sed -n`.
 
-Updates use one to sixteen non-overlapping edits. Each `old_text` must occur
+Updates use one or more non-overlapping edits. Each `old_text` must occur
 exactly once in the current file. A missing or ambiguous match stops the
 batch before any writes. A delete needs only the path. A move also needs
 an absent destination and can include reference edits in other files.
-Each file is limited to 64 KiB and total resulting content to 256 KiB.
 Unsupported metadata blocks execution.
 
 For a whole-file rewrite, use one `replace` change in `apply_patch`. Supply
@@ -391,8 +392,11 @@ the `--task` exit code.
 
 **Both `workspace-write` and `read-only` commands can read files outside the
 project**, including files in your home directory that macOS lets them read.
-Seatbelt blocks reads of `~/.cognix/config.toml` and protects `.git`. Other
-credentials and private files can appear in command output sent to the model.
+Seatbelt blocks reads of `~/.cognix/config.toml` and protects `.git` paths.
+A hard link inside the workspace can expose a file under another name,
+including a file in `.git`. Writing through a hard link changes the file at
+every linked path. Other credentials and private files can appear in command
+output sent to the model.
 A private command `HOME` changes where tools look for settings but does not
 prevent access by path. Both profiles block direct network access by default.
 
@@ -740,7 +744,8 @@ To select a source, ask the agent to search with `provider: "exa"` or
 broaden research, ask for `provider: "both"`. This requires both keys and
 requests Exa and Brave in sequence, even if Exa returns useful results.
 Each result names its provider. Cognix interleaves the two lists, removes
-duplicate URLs and returns at most five results in total.
+duplicate URLs and returns up to ten results in total. The serialized results
+share one `--output-limit` budget across providers, including JSON escaping.
 
 Create an [Exa API key](https://dashboard.exa.ai/). The
 [Exa Starter plan](https://exa.ai/pricing/) includes $10 in monthly credits
@@ -802,8 +807,8 @@ cognix \
 ```
 
 For a successful sandboxed GET with an HTML content type, Cognix returns the
-source URL and up to 3 KiB of readable text, with JSON escaping counted toward
-the excerpt limit. `--output-limit` also caps the excerpt. The extractor favors
+source URL and readable text. The text counts toward `--output-limit`,
+including JSON escaping. The extractor favors
 visible main content and preserves headings and preformatted examples.
 It reads static HTML as UTF-8 and can miss content rendered by JavaScript,
 content behind logins, or sections beyond the excerpt. The private script
@@ -861,6 +866,10 @@ patches, and running commands. Tests
 for macOS execution are compiled only on macOS; their absence on another host is
 not evidence of isolation. See the validation record for coverage and timings.
 No CI or deployment workflow is established.
+
+The large-project regression creates and removes 100,001 entries. Run it
+separately on macOS with
+`cargo test --locked --test root_changes command_runs_in_large_project -- --ignored`.
 
 Real-model trials run separately:
 
