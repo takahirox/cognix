@@ -15,6 +15,23 @@ fn setup() -> (tempfile::TempDir, Runtime) {
 }
 
 #[test]
+fn complete_key_at_truncation_cut_is_hidden_even_when_it_ends_in_its_own_prefix() {
+    let (project, mut runtime) = setup();
+    runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    runtime.set_brave_api_keys(Some("sample123s".into()), None);
+    fs::write(
+        project.path().join("keys"),
+        format!("sample123s{}", ".".repeat(50)),
+    )
+    .unwrap();
+    runtime.output_limit = 25;
+    let result = runtime.execute("run_command", json!({"argv":["/bin/cat","keys"]}));
+    assert_eq!(result["output"], "[REDACTED]\n…\n..........");
+    assert_eq!(result["omitted_bytes"], 40);
+    assert_eq!(runtime.events[0]["result"], result);
+}
+
+#[test]
 fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
     let (project, mut runtime) = setup();
     runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
@@ -26,8 +43,13 @@ fn command_output_limit_hides_partial_brave_keys_in_results_and_events() {
     .unwrap();
     runtime.output_limit = "token token-extended token-ext".len();
     let result = runtime.execute("run_command", json!({"argv":["/bin/cat","keys"]}));
-    assert_eq!(result["status"], "limit_reached");
-    assert_eq!(result["output"], "* [REDACTED] *");
+    assert_eq!(result["status"], "passed");
+    assert_eq!(result["truncated"], true);
+    let output = result["output"].as_str().unwrap();
+    assert!(
+        output.starts_with("* *\n…\n") && output.ends_with("************"),
+        "{result}"
+    );
     assert_eq!(runtime.events[0]["result"], result);
 }
 
@@ -329,7 +351,7 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             let mut r = Runtime::new(t.path(), Box::new(|_, _| true), cancel.clone()).unwrap();
             r.allowed_commands = vec![vec!["/usr/bin/true".into()]];
             let command_preview = format!(
-                "argv = [\"/usr/bin/true\"]\nWorking directory = {:?}\nWrites to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running.\nPublic TCP requires destination approval. TLS clients can use the macOS certificate validation service.",
+                "argv = [\"/usr/bin/true\"]\nWorking directory = {:?}\nWrites to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running.\nThe command and its grants may continue between calls until exit, stop or task end.\nPublic TCP requires destination approval. TLS clients can use the macOS certificate validation service.",
                 r.root
             );
             let (args, expected_kind, expected_preview) = match tool {
@@ -395,4 +417,77 @@ fn shared_approval_preserves_previews_and_stopped_result_shapes() {
             );
         }
     }
+}
+
+#[test]
+fn wait_collects_only_new_output_and_preserves_exit_without_restarting() {
+    let (dir, mut runtime) = setup();
+    runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    runtime.timeout = std::time::Duration::from_millis(150);
+    runtime.output_limit = 32;
+    let script = r#"
+        echo $$ >> launches
+        printf 'first%0100000dlast' 0
+        while [ ! -e release ]; do sleep 0.02; done
+        printf 'second%0100000dend' 0 >&2
+        exit 23
+    "#;
+    let first = runtime.execute(
+        "run_command",
+        json!({"argv":["/bin/sh","-c",script],"yield_time_ms":500}),
+    );
+    assert_eq!(first["status"], "running", "{first}");
+    assert!(first["exit_code"].is_null());
+    let id = first["process_id"].as_u64().unwrap();
+    assert_ne!(id, first["pid"].as_u64().unwrap());
+    let check = |r: &Value, start: &str, end: &str| {
+        let text = r["output"].as_str().unwrap();
+        assert!(text.starts_with(start) && text.ends_with(end), "{r}");
+        assert_eq!(text.len(), 32);
+        assert_eq!(r["omitted_bytes"], 100_009 - 27);
+        assert_eq!(r["truncated"], true);
+    };
+    check(&first, "first", "last");
+    let args = json!({"process_id":id});
+    for invalid in [
+        json!({"process_id":id,"argv":["ls"]}),
+        json!({"process_id":id,"yield_time_ms":-1}),
+        json!({"process_id":"1"}),
+    ] {
+        assert_eq!(runtime.execute("wait_command", invalid)["executed"], false);
+    }
+    fs::write(dir.path().join("release"), "").unwrap();
+    let last = runtime.execute("wait_command", args.clone());
+    assert_eq!(last["status"], "failed", "{last}");
+    assert_eq!(last["exit_code"], 23);
+    assert_eq!(last["pid"], first["pid"]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("launches")).unwrap(),
+        format!("{}\n", first["pid"])
+    );
+    check(&last, "second", "end");
+    for name in ["wait_command", "stop_command"] {
+        let result = runtime.execute(name, args.clone());
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains("finished"));
+    }
+}
+
+#[test]
+fn stopping_reaps_only_the_selected_process_and_session_drop_reaps_the_rest() {
+    let (_dir, mut runtime) = setup();
+    runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let launch = json!({"argv":["/bin/sleep","60"],"yield_time_ms":0});
+    let a = runtime.execute("run_command", launch.clone());
+    let b = runtime.execute("run_command", launch);
+    assert_eq!(a["status"], "running", "{a}");
+    assert_eq!(b["status"], "running", "{b}");
+    let alive = |r: &Value| unsafe { libc::kill(r["pid"].as_i64().unwrap() as i32, 0) == 0 };
+    let stopped = runtime.execute("stop_command", json!({"process_id":a["process_id"]}));
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    assert_eq!(stopped["exit_code"], -libc::SIGKILL);
+    assert!(!alive(&a) && alive(&b));
+    assert!(!runtime.cancel.is_canceled());
+    drop(runtime);
+    assert!(!alive(&b));
 }

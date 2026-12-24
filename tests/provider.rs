@@ -54,6 +54,8 @@ async fn readiness_and_native_roundtrip() {
             "web_search",
             "apply_patch",
             "run_command",
+            "wait_command",
+            "stop_command",
             "read_patch_source"
         ]
     );

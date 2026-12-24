@@ -2097,7 +2097,7 @@ async fn direct_tcp_auto_review_sees_same_scope_as_execution() {
         let action = &context["prepared_action"];
         let scope = &action["effective_policy"]["additional_network_permission"];
         assert_eq!(scope["rule"], rule);
-        assert_eq!(scope["timeout_ms"], 30000);
+        assert!(scope["timeout_ms"].is_null());
         assert!(
             scope["client"]
                 .as_str()

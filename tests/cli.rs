@@ -412,6 +412,41 @@ fn command_task_server(argv: Value, http_get: bool) -> Server {
     })
 }
 
+#[test]
+fn single_task_succeeds_after_explicitly_stopping_a_running_command() {
+    let project = tempfile::tempdir().unwrap();
+    let server = Server::new(|path, body| {
+        let Some(messages) = body["messages"].as_array().filter(|m| m.len() > 1) else {
+            return ready(path, body);
+        };
+        let last = messages.last().unwrap();
+        match last["tool_name"].as_str() {
+            None => tool(
+                "run_command",
+                json!({"argv":["/bin/sleep","60"],"yield_time_ms":250}),
+            ),
+            Some("run_command") => {
+                let result: Value =
+                    serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                tool("stop_command", json!({"process_id":result["process_id"]}))
+            }
+            _ => final_answer(),
+        }
+    });
+    let out = run(
+        command(project.path(), &server.url).args([
+            "--approval-mode",
+            "full-access",
+            "--task",
+            "Start and stop sleep",
+        ]),
+        "",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Result: \"stopped\""), "{stdout}");
+    assert!(out.status.success(), "{stdout}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn sandbox_uses_project_tools_and_user_path_for_commands_and_children() {
@@ -1538,7 +1573,7 @@ fn sigint_during_input_and_model_wait() {
 #[cfg(target_os = "macos")]
 #[test]
 fn sigint_after_patch_and_during_command_preserves_evidence() {
-    for command_running in [false, true] {
+    for (command_running, yielded) in [(false, false), (true, false), (true, true)] {
         let t = tempfile::tempdir().unwrap();
         fs::write(t.path().join("file"), "before").unwrap();
         let argv = json!([
@@ -1561,7 +1596,8 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
                     "apply_patch",
                     json!({"version":2,"changes":[{"op":"update","path":"file","sha256":cognix::runtime::hash(b"before"),"edits":[{"old_text":"before","new_text":"after"}]}]}),
                 ),
-                _ if command_running => tool("run_command", json!({"argv":allow})),
+                2 if yielded => tool("run_command", json!({"argv":allow,"yield_time_ms":250})),
+                2 if command_running => tool("run_command", json!({"argv":allow})),
                 _ => {
                     let mut r = final_answer();
                     r.delay = Duration::from_millis(400);
@@ -1578,13 +1614,13 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         child.stdin.as_mut().unwrap().write_all(b"y\ny\n").unwrap();
         let end = Instant::now() + Duration::from_secs(4);
         loop {
-            if *stage.lock().unwrap() >= 3 {
+            if *stage.lock().unwrap() >= if yielded { 4 } else { 3 } {
                 break;
             }
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         }
-        if command_running {
+        if command_running && !yielded {
             std::thread::sleep(Duration::from_millis(150));
         }
         unsafe {
@@ -1600,6 +1636,12 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
             .unwrap();
         assert_eq!(fs::read_to_string(t.path().join("file")).unwrap(), "after");
         assert!(output.contains("Modified files: [\"file\"]"), "{output}");
+        if yielded {
+            assert!(
+                output.contains("\"running\"") && output.contains("stop_command"),
+                "{output}"
+            );
+        }
         if command_running {
             assert!(output.contains("executed=true"), "{output}");
             assert!(output.contains("canceled"));

@@ -88,7 +88,7 @@ impl<P: Provider> Agent<P> {
         json!({
             "status":status, "error":error, "model_reply":reply,
             "modified_files":self.runtime.modified,
-            "checks":self.runtime.events.iter().filter(|e|e["tool"]=="run_command").collect::<Vec<_>>(),
+            "checks":self.runtime.events.iter().filter(|e|matches!(e["tool"].as_str(),Some("run_command"|"wait_command"|"stop_command"))).collect::<Vec<_>>(),
             "events":self.runtime.events, "steps":self.total_steps,
             "diagnostics":self.diagnostics
         })

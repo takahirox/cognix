@@ -2530,7 +2530,9 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     ]));
     let server = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
     let (t, a) = setup(vec![]);
-    let output = "x".repeat(10_000);
+    // Leave space for the command control schemas so the provider, not
+    // local budgeting, triggers the first compaction.
+    let output = "x".repeat(8_000);
     fs::write(t.path().join("file"), &output).unwrap();
     let mut agent = Agent::new(ollama(&server), a.runtime);
     let report = agent.run("Read file and create test.ts").await;
@@ -2805,4 +2807,30 @@ async fn malformed_patch_and_stale_observations_are_recoverable() {
     assert_eq!(events[4]["result"]["changes"][0]["status"], "ok");
     assert_eq!(result["modified_files"], json!(["file"]));
     assert_eq!(fs::read(root.path().join("file")).unwrap(), b"user edited");
+}
+
+#[tokio::test]
+async fn task_end_stops_uncollected_process_and_expires_its_id() {
+    let (_dir, mut agent) = setup(vec![
+        calls(vec![call(
+            "run_command",
+            json!({"argv":["/bin/sleep","60"],"yield_time_ms":250}),
+        )]),
+        answer("Done"),
+    ]);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    let report = agent.run("Start the command").await;
+    let start = &report["checks"][0]["result"];
+    let stop = &report["checks"][1]["result"];
+    assert_eq!(start["status"], "running", "{report}");
+    assert_eq!(stop["status"], "stopped", "{report}");
+    assert_eq!(stop["task_cleanup"], true);
+    assert_eq!(stop["pid"], start["pid"]);
+    assert_eq!(stop["exit_code"], -libc::SIGKILL);
+    assert_eq!(
+        agent
+            .runtime
+            .execute("wait_command", json!({"process_id":start["process_id"]}))["executed"],
+        false
+    );
 }

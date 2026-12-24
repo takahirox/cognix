@@ -44,12 +44,6 @@ impl Permissions {
         }
     }
 
-    pub(super) fn block_tunnels(&mut self, fetch: &Fetch) {
-        if let Some(dest) = Destination::from_url(fetch.url()) {
-            self.refused_get.insert(dest);
-        }
-    }
-
     pub(super) fn denied(&self, fetch: &Fetch) -> bool {
         Destination::from_url(fetch.url()).is_some_and(|dest| self.denied.contains(&dest))
     }
@@ -57,12 +51,9 @@ impl Permissions {
 
 // A different fixed relay is independent only when the refusal was for
 // the original relay. Changing an unused relay cannot clear a proxy refusal.
-pub(super) fn changed_refused_relay(previous: &Value, args: &Value, result: &Value) -> bool {
+pub(super) fn changed_refused_relay(previous: &Value, args: &Value, events: &[Value]) -> bool {
     let relay = |args: &Value| Destination::parse(args["tcp_relay"].as_str()?, None).ok();
     let (Some(old), Some(new)) = (relay(previous), relay(args)) else {
-        return false;
-    };
-    let Some(events) = result["network_requests"].as_array() else {
         return false;
     };
     let mut refusals = events.iter().filter(|event| was_refused(event)).peekable();
@@ -75,10 +66,8 @@ pub(super) fn changed_refused_relay(previous: &Value, args: &Value, result: &Val
         })
 }
 
-struct Job {
-    cancel: Cancellation,
+pub(super) struct Proxy {
     lifetime: Cancellation,
-    worker: Option<JoinHandle<Result<Value, String>>>,
     events: mpsc::Receiver<Event>,
     connections: Arc<Mutex<Connections>>,
     session: bool,
@@ -101,16 +90,6 @@ pub(crate) struct Connections {
     reviewing: Option<(Destination, Transport)>,
     report: Vec<Value>,
     report_truncated: bool,
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.cancel.cancel();
-            self.events.close();
-            let _ = worker.join();
-        }
-    }
 }
 
 struct Review {
@@ -224,7 +203,7 @@ impl Connections {
         if !self.report.is_empty() {
             result["network_requests"] = Value::Array(std::mem::take(&mut self.report));
         }
-        if !self.report_truncated {
+        if !std::mem::take(&mut self.report_truncated) {
             return;
         }
         result["network_requests_truncated"] = json!(true);
@@ -260,8 +239,7 @@ fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destinatio
     }));
     let old = json!({"tcp_relay":"service.test:80"});
     let new = json!({"tcp_relay":"other.test:80"});
-    let can_retry =
-        |c: &Connections| changed_refused_relay(&old, &new, &json!({"network_requests":c.report}));
+    let can_retry = |c: &Connections| changed_refused_relay(&old, &new, &c.report);
     assert!(can_retry(&connections));
     connections.failure(Some(&dest), Transport::Proxy, proxy::BLOCKED, true);
     assert!(!can_retry(&connections));
@@ -284,10 +262,8 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
         let mut runtime =
             Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
         let (sender, events) = mpsc::channel(4);
-        let mut job = Job {
-            cancel: Cancellation::default(),
+        let mut job = Proxy {
             lifetime: Cancellation::default(),
-            worker: None,
             events,
             connections: Arc::default(),
             session: false,
@@ -328,22 +304,45 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
     }
 }
 
-impl Job {
-    fn finish(mut self) -> Result<Value, String> {
-        let mut result = self
-            .worker
-            .take()
+impl Proxy {
+    pub(super) fn pending(&self) -> bool {
+        !self.lifetime.is_canceled() && !self.events.is_empty()
+    }
+
+    pub(super) fn report(&self, result: &mut Value) {
+        self.connections.lock().unwrap().attach_report(result);
+    }
+
+    pub(super) fn blocks_replay(&self, previous: &Value, args: &Value) -> bool {
+        // Only collection drains the report, even after the worker exits.
+        let connections = self.connections.lock().unwrap();
+        let events = &connections.report;
+        events.iter().any(was_refused) && !changed_refused_relay(previous, args, events)
+    }
+
+    pub(super) fn block(&self, dest: &Destination) {
+        self.connections
+            .lock()
             .unwrap()
-            .join()
-            .map_err(|_| "Command worker failed")??;
-        self.connections.lock().unwrap().attach_report(&mut result);
-        Ok(result)
+            .blocked
+            .insert(dest.clone());
     }
 }
 
 impl Runtime {
-    fn start_proxy(&mut self, mut command: PreparedCommand, args: &Value) -> Result<Job, String> {
-        self.check_command_root()?;
+    pub(super) fn block_tunnels(&mut self, fetch: &Fetch) {
+        if let Some(dest) = Destination::from_url(fetch.url()) {
+            self.block_running_proxies(&dest);
+            self.outbound.refused_get.insert(dest);
+        }
+    }
+
+    pub(super) fn start_proxy(
+        &mut self,
+        command: &mut PreparedCommand,
+        args: &Value,
+        cancel: &Cancellation,
+    ) -> Result<Proxy, String> {
         let relay = args["tcp_relay"]
             .as_str()
             .map(|s| Destination::parse(s, None))
@@ -361,7 +360,6 @@ impl Runtime {
                 .chain(&self.outbound.denied)
                 .cloned(),
         );
-        let cancel = self.cancel.child();
         let lifetime = cancel.child();
         let connections = Arc::new(Mutex::new(Connections {
             session: self.outbound.session.clone(),
@@ -386,22 +384,8 @@ impl Runtime {
             self.outbound.listener = Some(session.listener());
         }
         command.proxy = Some(session);
-        let process = cancel.clone();
-        let timeout = self.timeout;
-        let limit = self.output_limit;
-        #[cfg(test)]
-        let interrupt = commands::INTERRUPT_AT.take();
-        let worker = thread::Builder::new()
-            .spawn(move || {
-                #[cfg(test)]
-                commands::INTERRUPT_AT.set(interrupt);
-                commands::run_prepared(command, &process, timeout, limit)
-            })
-            .map_err(err)?;
-        Ok(Job {
-            cancel,
+        Ok(Proxy {
             lifetime,
-            worker: Some(worker),
             events,
             connections,
             session: args["network_scope"] == "session",
@@ -410,7 +394,7 @@ impl Runtime {
 
     fn proxy_event(
         &self,
-        job: &Job,
+        job: &Proxy,
         Event(dest, transport): Event,
         parent: &ActionPlan,
     ) -> Option<Review> {
@@ -418,6 +402,15 @@ impl Runtime {
             let mut connections = job.connections.lock().unwrap();
             if job.lifetime.is_canceled() || connections.pending[&dest].receiver_count() == 0 {
                 connections.pending.remove(&dest);
+                return None;
+            }
+            // A different command may have received a decision while this
+            // process was between waits. Check current session policy first.
+            if self.outbound.session.contains(&dest) {
+                connections.session.insert(dest.clone());
+            }
+            if let Some(decision) = connections.known(&dest, transport) {
+                let _ = connections.pending.remove(&dest).unwrap().send(decision);
                 return None;
             }
             connections.reviewing = Some((dest.clone(), transport));
@@ -442,7 +435,7 @@ impl Runtime {
 
     fn decide(
         &mut self,
-        job: &Job,
+        job: &Proxy,
         review: Review,
         authorization: Authorization,
         audit: Option<Value>,
@@ -477,6 +470,7 @@ impl Runtime {
             }
             Authorization::Denied => {
                 connections.blocked.insert(dest.clone());
+                self.block_running_proxies(&dest);
                 self.outbound.denied.insert(dest);
                 event["status"] = json!("denied");
                 event["error"] =
@@ -494,25 +488,9 @@ impl Runtime {
         let _ = reply.send(decision);
     }
 
-    pub(super) fn serve_proxy_sync(
-        &mut self,
-        command: PreparedCommand,
-        parent: &ActionPlan,
-        args: &Value,
-    ) -> Result<Value, String> {
-        let mut job = self.start_proxy(command, args)?;
-        // Manual execution can also be called inside a Tokio runtime.
-        // blocking_recv would panic in that context.
-        loop {
-            let event = match job.events.try_recv() {
-                Ok(event) => event,
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => break,
-            };
-            if let Some(review) = self.proxy_event(&job, event, parent) {
+    pub(super) fn poll_proxy_sync(&mut self, job: &mut Proxy, parent: &ActionPlan, args: &Value) {
+        if let Ok(event) = job.events.try_recv() {
+            if let Some(review) = self.proxy_event(job, event, parent) {
                 let digest = hash(
                     self.action_evidence("run_command", args, &review.plan)
                         .to_string()
@@ -521,33 +499,31 @@ impl Runtime {
                 let fallback =
                     (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
                 let allowed = self.confirm(&review.plan, &digest, fallback, None, &job.lifetime);
-                self.decide(&job, review, Authorization::confirmed(allowed), None);
+                self.decide(job, review, Authorization::confirmed(allowed), None);
             }
         }
-        job.finish()
     }
 
-    pub(super) async fn serve_proxy(
+    pub(super) async fn poll_proxy(
         &mut self,
-        command: PreparedCommand,
+        job: &mut Proxy,
         parent: &ActionPlan,
         args: &Value,
         history: &[Value],
-    ) -> Result<Value, String> {
-        let mut job = self.start_proxy(command, args)?;
-        while let Some(event) = job.events.recv().await {
-            if let Some(review) = self.proxy_event(&job, event, parent) {
+        cancel: &Cancellation,
+    ) {
+        if let Ok(event) = job.events.try_recv() {
+            if let Some(review) = self.proxy_event(job, event, parent) {
                 let evidence = self.action_evidence("run_command", args, &review.plan);
                 let (authorization, audit) = self
                     .authorize(&review.plan, evidence, history, None, &job.lifetime)
                     .await;
-                if let Some(event) = self.stop_on_review_limit(&job.cancel, &review.plan, &audit) {
+                if let Some(event) = self.stop_on_review_limit(cancel, &review.plan, &audit) {
                     job.connections.lock().unwrap().record(event);
-                    break;
+                    return;
                 }
-                self.decide(&job, review, authorization, Some(audit));
+                self.decide(job, review, authorization, Some(audit));
             }
         }
-        job.finish()
     }
 }
