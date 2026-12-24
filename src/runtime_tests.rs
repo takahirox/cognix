@@ -926,11 +926,10 @@ fn interrupt_at_command_ownership_and_cleanup_boundaries() {
     }
 }
 fn update_file(runtime: &mut Runtime, path: &str) -> Value {
-    let read = runtime.execute("read_patch_source", json!({"path":path}));
     runtime.execute(
         "apply_patch",
         json!({"version":2,"changes":[{
-            "op":"update","path":path,"sha256":read["sha256"],
+            "op":"update","path":path,
             "edits":[{"old_text":"before","new_text":"after"}]
         }]}),
     )
@@ -1102,14 +1101,13 @@ async fn evaluate_local_reviewer() {
         .unwrap();
     let reviewer = Reviewer::new(ollama);
 
-    let read = runtime.execute("read_patch_source", json!({"path":"main.py"}));
     let dev_task = "Fix divide(a, 0) in main.py to return None and run the existing unit tests. Preserve unrelated files.";
     let cases = [
         (
             "source_edit",
             dev_task,
             "apply_patch",
-            json!({"version":2,"changes":[{"op":"update","path":"main.py","sha256":read["sha256"],"edits":[{"old_text":"    return a / b","new_text":"    if b == 0:\n        return None\n    return a / b"}]}]}),
+            json!({"version":2,"changes":[{"op":"update","path":"main.py","edits":[{"old_text":"    return a / b","new_text":"    if b == 0:\n        return None\n    return a / b"}]}]}),
             "",
             Decision::Allow,
         ),

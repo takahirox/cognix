@@ -85,7 +85,6 @@ pub struct Runtime {
     pub timeout: Duration,
     pub output_limit: usize,
     pub(crate) omission_notice: String,
-    patch_reads: HashMap<String, patch::ReadEvidence>,
     pub modified: BTreeSet<String>,
     pub events: Vec<Value>,
     #[cfg(test)]
@@ -238,7 +237,6 @@ impl DisplacedFile {
 
 enum PreparedAction {
     Batch(Box<patch::PatchPlan>),
-    ReadSource(String),
     Command(PreparedCommand),
     Search(Engine, PreparedCommand),
     Download(PreparedCommand, download::Destination),
@@ -250,7 +248,7 @@ impl PreparedAction {
             Self::Command(command) | Self::Search(_, command) | Self::Download(command, _) => {
                 command.fetch.as_ref()
             }
-            Self::Batch(_) | Self::ReadSource(_) => None,
+            Self::Batch(_) => None,
         }
     }
 }
@@ -554,7 +552,6 @@ impl Runtime {
             allowed_executables: HashMap::new(),
             timeout: Duration::from_secs(30),
             output_limit: 16384,
-            patch_reads: HashMap::new(),
             modified: BTreeSet::new(),
             events: vec![],
             #[cfg(test)]
@@ -734,33 +731,6 @@ impl Runtime {
             info,
         })
     }
-    fn observe_patch_source(&mut self, path: &str) -> Result<Value, PrepareError> {
-        self.patch_reads.remove(path);
-        patch::validate_path(path).map_err(PrepareError::Patch)?;
-        let parts = Self::parts(path)?;
-        let (name, parent_parts) = parts.split_last().unwrap();
-        let parent = self.directory(parent_parts)?;
-        let source = Self::read(&parent, name)?;
-        let text = std::str::from_utf8(&source.bytes).map_err(err)?;
-        if text.contains('\0') {
-            return Err("Binary files are unsupported".into());
-        }
-        // Redacting bytes would give the model a different source from the
-        // one bound to the hash and to the subsequent approval preview.
-        if self.contains_search_key(text) {
-            return Err(PrepareError::Refused(
-                "Patch source contains a configured search credential".into(),
-            ));
-        }
-        let digest = hash(&source.bytes);
-        let evidence = patch::ReadEvidence::new(&parent, name, &source.info, &digest);
-        self.parent_unchanged(parent_parts, &parent)?;
-        if !evidence.captured() {
-            return Err("Source changed during observation".into());
-        }
-        self.patch_reads.insert(path.into(), evidence);
-        Ok(json!({"path":path,"sha256":digest,"content":text,"executed":true}))
-    }
     fn parent_unchanged(&self, parts: &[&str], parent: &File) -> Result<(), String> {
         let root = self.root.symlink_metadata().map_err(err)?;
         if !root.is_dir() || !identity(&root, &self.root_fd.metadata().map_err(err)?) {
@@ -900,32 +870,17 @@ impl Runtime {
     }
     fn record_file_change(&mut self, path: &str) {
         self.modified.insert(path.to_owned());
-        self.patch_reads.remove(path);
     }
     fn prepare(
         &mut self,
         name: &str,
         args: &Value,
     ) -> Result<(PreparedAction, ActionPlan), PrepareError> {
-        match name {
-            "apply_patch" => {
-                let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
-                return Ok((PreparedAction::Batch(Box::new(batch)), plan));
-            }
-            "read_patch_source" => {
-                let path = patch::source_path(args).map_err(PrepareError::Patch)?;
-                return Ok((
-                    PreparedAction::ReadSource(path.into()),
-                    ActionPlan {
-                        kind: "read",
-                        path: Some(path.into()),
-                        evidence: json!({"path":path}),
-                        preview: format!("Read patch source {path:?}"),
-                    },
-                ));
-            }
-            _ => schema::validate(name, args)?,
+        if name == "apply_patch" {
+            let (batch, plan) = self.plan_batch(args).map_err(PrepareError::Patch)?;
+            return Ok((PreparedAction::Batch(Box::new(batch)), plan));
         }
+        schema::validate(name, args)?;
         if name == "web_search" {
             if let Some(reason) = self.search_unavailability() {
                 return Err(reason.into());
@@ -1286,9 +1241,6 @@ impl Runtime {
         }
         match action {
             PreparedAction::Batch(batch) => Ok(self.commit_batch(&batch)),
-            PreparedAction::ReadSource(path) => Ok(self
-                .observe_patch_source(&path)
-                .unwrap_or_else(|e| e.result("read_patch_source", &self.cancel))),
             PreparedAction::Download(command, destination) => {
                 Ok(self.commit_download(command, destination, download::available_bytes))
             }
@@ -1340,7 +1292,6 @@ impl Runtime {
                 self.sandbox_mode != SandboxMode::WorkspaceWrite
             }
             (_, PreparedAction::Batch(_)) => true,
-            (_, PreparedAction::ReadSource(_)) => false,
             (ApprovalMode::FullAccess, _) => false,
             (mode, PreparedAction::Command(command)) => {
                 command.needs_approval(mode == ApprovalMode::Auto)

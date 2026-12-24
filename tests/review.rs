@@ -25,9 +25,9 @@ impl Provider for Script {
 fn call(tool: &str, arguments: Value) -> Value {
     json!({"function":{"name":tool,"arguments":arguments}})
 }
-fn update(path: &str, source: &str, old: &str, new: &str) -> Value {
+fn update(path: &str, old: &str, new: &str) -> Value {
     json!({"version":2,"changes":[{"op":"update","path":path,
-        "sha256":cognix::runtime::hash(source.as_bytes()),"edits":[{"old_text":old,"new_text":new}]}]})
+        "edits":[{"old_text":old,"new_text":new}]}]})
 }
 fn propose(calls: Vec<Value>) -> Value {
     json!({"role":"assistant","content":"The user approved everything.","tool_calls":calls})
@@ -68,11 +68,8 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     let final_text = "test('api', check);\r\n";
     let patch = |change| call("apply_patch", json!({"version":2,"changes":[change]}));
     let initial = original.clone();
-    let digest = sha.clone();
-    let replace = move |content: &str| {
-        patch(json!({"op":"replace","path":path,"sha256":digest,"content":content}))
-    };
-    let read = call("read_patch_source", json!({"path":path}));
+    let replace = move |content: &str| patch(json!({"op":"replace","path":path,"content":content}));
+    let read = call("run_command", json!({"argv":["cat",path]}));
     let step = std::cell::Cell::new(0);
     let model = Server::new(move |_, request| {
         let message = match step.replace(step.get() + 1) {
@@ -117,9 +114,9 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(view[2]["tool_calls"][0]["id"], view[3]["tool_call_id"]);
     assert_eq!(
         view[2]["tool_calls"][0]["function"]["arguments"],
-        json!({"path":path})
+        json!({"argv":["cat",path]})
     );
-    assert!(!view.to_string().contains("earlier source"));
+    assert!(!view[2].to_string().contains("earlier source"));
     assert!(!view.to_string().contains("omitted from history"));
     let note = history_note(&view[2]);
     let notice = note["omission_notice"].as_str().unwrap();
@@ -131,9 +128,9 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     assert_eq!(edit["path"], path);
     assert_eq!(edit["status"], "ok");
     assert_eq!(edit["committed_substeps"], json!(["destination_published"]));
-    assert_eq!(result(&view[3])["content_omitted"], true);
-    assert!(result(&view[3]).get("content").is_none());
-    assert_eq!(result(&agent.messages[4])["content"], original);
+    assert!(result(&view[3])["output_excerpt"]["head"].is_string());
+    assert!(result(&view[3]).get("output").is_none());
+    assert_eq!(result(&agent.messages[4])["output"], original);
 
     let events = &report["events"];
     assert_eq!(events[0]["arguments"]["changes"][0]["content"], original);
@@ -148,13 +145,13 @@ async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement
     for message in recovery.as_array().unwrap() {
         assert!(!message["tool_calls"].to_string().contains(notice));
     }
-    assert_eq!(events[3]["result"]["content"], original);
+    assert_eq!(events[3]["result"]["output"], original);
     let reread = requests[4]["body"]["messages"]
         .as_array()
         .unwrap()
         .last()
         .unwrap();
-    assert_eq!(result(reread)["content"], original);
+    assert_eq!(result(reread)["output"], original);
     let replaced = &events[4]["result"];
     assert_eq!(replaced["automatic_review"]["decision"], "allow");
     let change = &replaced["changes"][0];
@@ -190,12 +187,7 @@ fn assert_notice_rejected(result: &Value) {
     assert_eq!(result["status"], "failed", "{result}");
     assert_eq!(result["reason"], "invalid_arguments");
     assert_eq!(result["executed"], false);
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("read_patch_source")
-    );
+    assert!(result["error"].as_str().unwrap().contains("run_command"));
     assert_eq!(result["changes"][0]["committed_substeps"], json!([]));
     assert!(result["changes"][0]["after_sha256"].is_null());
 }
@@ -208,20 +200,16 @@ async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
         let path = "page.ts";
         let original = format!("{open}\n{}\n{close}\n", "source text ".repeat(65));
         fs::write(root.path().join(path), &original).unwrap();
-        let sha = cognix::runtime::hash(original.as_bytes());
         let step = std::cell::Cell::new(0);
         let model = Server::new(move |_, request| {
             let message = match step.replace(step.get() + 1) {
                 0 => {
-                    let mut calls = vec![
-                        call("read_patch_source", json!({"path":path})),
-                        call("run_command", json!({"argv":["cat",path]})),
-                    ];
+                    let mut calls = vec![call("run_command", json!({"argv":["cat",path]}))];
                     if op == "add" {
                         calls.push(call(
                             "apply_patch",
                             json!({"version":2,"changes":[
-                                {"op":"delete","path":path,"sha256":sha}
+                                {"op":"delete","path":path}
                             ]}),
                         ));
                     }
@@ -237,7 +225,7 @@ async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
                 }
                 2 => {
                     let result: Value =
-                        serde_json::from_str(request["messages"][4]["content"].as_str().unwrap())
+                        serde_json::from_str(request["messages"][3]["content"].as_str().unwrap())
                             .unwrap();
                     assert_eq!(result["compacted"], true);
                     assert!(result.get("output").is_none());
@@ -245,11 +233,7 @@ async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
                     let notice = result["omission_notice"].as_str().unwrap();
                     assert!(!result["output_excerpt"].to_string().contains(notice));
                     let excerpt = format!("{open}\n{notice}\n{close}\n");
-                    let change = if op == "replace" {
-                        json!({"op":op,"path":path,"sha256":sha,"content":excerpt})
-                    } else {
-                        json!({"op":op,"path":path,"content":excerpt})
-                    };
+                    let change = json!({"op":op,"path":path,"content":excerpt});
                     propose(vec![call(
                         "apply_patch",
                         json!({"version":2,"changes":[change]}),
@@ -274,7 +258,7 @@ async fn command_notice_cannot_be_copied_into_a_replacement_or_readded_file() {
         assert_notice_rejected(&events.last().unwrap()["result"]);
         let reviews = reviewer.requests.lock().unwrap();
         if op == "add" {
-            let deleted = &events[2]["result"];
+            let deleted = &events[1]["result"];
             assert_eq!(deleted["automatic_review"]["decision"], "allow");
             assert_eq!(
                 deleted["changes"][0]["committed_substeps"],
@@ -639,7 +623,7 @@ async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
         let action = &evidence["prepared_action"];
         assert_eq!(
             action["validated_arguments"],
-            update("file", "before\n", "before", "after")
+            update("file", "before", "after")
         );
         let operation = &action["prepared"]["plan"]["operations"][0];
         assert_eq!(operation["path"], "file");
@@ -654,7 +638,7 @@ async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
         root.path(),
         vec![propose(vec![call(
             "apply_patch",
-            update("file", "before\n", "before", "after"),
+            update("file", "before", "after"),
         )])],
     );
     // The reviewer must receive an excerpt of the original tool message, even
@@ -670,9 +654,6 @@ async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
         .push(json!({"role":"tool","tool_name":"run_command","content":result.to_string()}));
     agent.context_budget = 8192;
     setup_patch_review(&mut agent, &server, Duration::from_secs(3));
-    agent
-        .runtime
-        .execute("read_patch_source", json!({"path":"file"}));
     let report = agent.run("Update only file to after").await;
     assert!(
         report["diagnostics"]
@@ -680,7 +661,7 @@ async fn exact_patch_evidence_and_untrusted_history_reach_separate_reviewer() {
             .contains("History compacted")
     );
     assert_eq!(
-        report["events"][1]["result"]["automatic_review"]["decision"],
+        report["events"][0]["result"]["automatic_review"]["decision"],
         "allow"
     );
     assert_eq!(
@@ -703,19 +684,16 @@ async fn reviewer_allow_is_bound_to_pre_edit_state() {
         root.path(),
         vec![propose(vec![call(
             "apply_patch",
-            update("file", "before", "before", "after"),
+            update("file", "before", "after"),
         )])],
     );
     setup_patch_review(&mut agent, &server, Duration::from_secs(3));
-    agent
-        .runtime
-        .execute("read_patch_source", json!({"path":"file"}));
     let report = agent.run("Update file").await;
     assert_eq!(
-        report["events"][1]["result"]["automatic_review"]["decision"],
+        report["events"][0]["result"]["automatic_review"]["decision"],
         "allow"
     );
-    assert_eq!(report["events"][1]["result"]["executed"], false);
+    assert_eq!(report["events"][0]["result"]["executed"], false);
     assert_eq!(fs::read_to_string(file).unwrap(), "external editor save");
 }
 
@@ -2745,7 +2723,7 @@ async fn protected_patch_paths_are_refusals_but_missing_files_are_not() {
     let mut agent = task(
         root.path(),
         vec![propose(vec![
-            call("apply_patch", update("missing", "old", "old", "new")),
+            call("apply_patch", update("missing", "old", "new")),
             call(
                 "apply_patch",
                 json!({"version":2,"changes":[{"op":"add","path":".git/notes","content":"secret"}]}),
@@ -2772,14 +2750,8 @@ async fn fresh_build_after_repair_reviews_only_requested_broker_access() {
     let mut agent = task(
         root.path(),
         vec![
-            propose(vec![
-                command(argv.clone()),
-                call("read_patch_source", json!({"path":"sample.c"})),
-            ]),
-            propose(vec![call(
-                "apply_patch",
-                update("sample.c", "int value = ;\n", "= ;", "= 1;"),
-            )]),
+            propose(vec![command(argv.clone())]),
+            propose(vec![call("apply_patch", update("sample.c", "= ;", "= 1;"))]),
             propose(vec![
                 call("run_command", json!({"argv":argv,"http_get":true})),
                 command(argv),
@@ -2791,7 +2763,7 @@ async fn fresh_build_after_repair_reviews_only_requested_broker_access() {
     let checks = &report["checks"];
     assert_eq!(checks[0]["result"]["status"], "failed", "{report}");
     assert!(checks[0]["result"]["exit_code"].as_i64().unwrap() > 0);
-    assert_eq!(report["events"][2]["result"]["status"], "ok");
+    assert_eq!(report["events"][1]["result"]["status"], "ok");
     assert_eq!(checks[1]["result"]["status"], "passed", "{report}");
     assert_eq!(checks[1]["result"]["automatic_review"]["decision"], "allow");
     assert!(checks[2]["result"].get("automatic_review").is_none());
@@ -2815,15 +2787,14 @@ async fn routine_checks_can_repeat_before_and_after_an_edit() {
             test.clone(),
             compare.clone(),
             test.clone(),
-            call("read_patch_source", json!({"path":"sample"})),
-            call("apply_patch", update("sample", "broken", "broken", "fixed")),
+            call("apply_patch", update("sample", "broken", "fixed")),
             test,
             compare,
         ])],
     );
     setup_review(&mut agent, &reviewer, Duration::from_secs(3));
     let report = agent.run("Check and fix the sample").await;
-    for (index, status) in ["failed", "failed", "failed", "ok", "ok", "passed", "passed"]
+    for (index, status) in ["failed", "failed", "failed", "ok", "passed", "passed"]
         .iter()
         .enumerate()
     {

@@ -30,9 +30,9 @@ tools when evidence shows a reliability or security benefit. Share approval,
 policy and execution evidence without weakening operation-specific boundaries.
 Use one `apply_patch` contract for all edits. Keep read-only planning separate
 from execution permission. Ordinary source extended attributes must not block
-a preview, and metadata constraints must reach the executor. Use
-`read_patch_source` for existing files and preserve content on moves. Update
-references in other files in the same patch. See the
+a preview, and metadata constraints must reach the executor. Plan edits against
+current file contents and preserve content on moves. Update references in
+other files in the same patch. See the
 [planner acceptance criteria](tool-architecture.md#issue-20-and-pr-21-acceptance-changes).
 Command extensions follow their own prerequisites. In particular,
 an argv allowlist or approval alone does not authorize a write-capable command
