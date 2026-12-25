@@ -227,7 +227,7 @@ pub struct Args {
     pub max_steps: Option<usize>,
     #[arg(long, default_value = "16384", value_parser = |s: &str| parse_number(s).and_then(context))]
     pub num_ctx: usize,
-    /// Maximum working response tokens (default: half of --num-ctx).
+    /// Cap each working response, including retries. By default, use all context left after the estimated prompt.
     #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub num_predict: Option<usize>,
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]

@@ -556,12 +556,28 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         diagnostics.contains("prompt 4000, generated 8192, used 12192, remaining 20576 of 32768")
     );
     assert!(diagnostics.contains("Length stops: 3. Completed changes: 3"));
-    assert!(diagnostics.contains("16384 reserved for output"));
     assert!(!report.to_string().contains("PRIVATE"));
-    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let next = agent.run("Next").await;
+    assert_eq!(next["status"], "final_answer");
     let requests = server.requests.lock().unwrap();
     let initial = &requests[0]["body"];
-    assert_eq!(initial["options"]["num_predict"], 8192);
+    let mut estimates = [&report, &next]
+        .into_iter()
+        .flat_map(|r| r["diagnostics"].as_array().unwrap())
+        .filter_map(|line| {
+            line.as_str()?
+                .strip_prefix("Context: estimated prompt usage ")
+        });
+    for request in requests.iter() {
+        let budget = request["body"]["options"]["num_predict"].as_u64().unwrap();
+        assert_eq!(
+            estimates.next().unwrap(),
+            format!(
+                "{} tokens, {budget} reserved for output, 0 remaining of 32768",
+                32768 - budget
+            )
+        );
+    }
     assert!(
         initial["messages"][0]["content"]
             .as_str()
@@ -572,7 +588,6 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         let system = request["body"]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("only unfinished work"));
         assert_eq!(system.contains("smallest verifiable"), i >= 2);
-        assert_eq!(request["body"]["options"]["num_predict"], 16384);
     }
     let messages = &requests[4]["body"]["messages"];
     assert_eq!(messages.as_array().unwrap().len(), 6);
@@ -585,7 +600,6 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     assert_eq!(result["changes"][1]["path"], "third");
     assert!(!json!(&agent.messages[2..]).to_string().contains("PRIVATE"));
     assert_eq!(requests[6]["body"]["messages"][0], agent.messages[0]);
-    assert_eq!(requests[6]["body"]["options"]["num_predict"], 8192);
 }
 
 #[tokio::test]
@@ -860,8 +874,9 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
         .iter()
         .map(|message| message.to_string().len().div_ceil(3) + 8)
         .sum::<usize>();
-    for excess in [0, 1] {
-        let measured = 8192 - 2048 - suffix + excess;
+    for (cap, excess) in [(None, 0), (None, 1), (Some(1024), 0), (Some(1024), 1)] {
+        let reserve = cap.unwrap_or(2048);
+        let measured = 8192 - reserve - suffix + excess;
         let mut reply = retained.clone();
         reply["thinking"] = json!("x".repeat(1800));
         let responses = std::cell::RefCell::new(VecDeque::from([
@@ -874,6 +889,9 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
         });
         let (_t, a) = setup(vec![]);
         let mut agent = Agent::new(ollama(&server), a.runtime);
+        if let Some(limit) = cap {
+            agent.provider.num_predict = limit;
+        }
         assert_eq!(agent.run("Start").await["status"], "final_answer");
         assert_eq!(agent.run("Next").await["status"], "final_answer");
         let report = agent.run("Continue").await;
@@ -881,6 +899,7 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
         if excess == 0 {
             assert_eq!(report["status"], "final_answer", "{}", report["error"]);
             assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2]["body"]["options"]["num_predict"], reserve);
             let messages = &requests[2]["body"]["messages"];
             assert_eq!(messages[2]["content"], prefix);
             assert_eq!(messages[4], retained);
@@ -892,7 +911,12 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
             );
         } else {
             assert_eq!(report["status"], "context_limit");
-            assert!(report["error"].as_str().unwrap().contains("6145 tokens"));
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{} tokens", 8192 - reserve + excess))
+            );
             assert_eq!(requests.len(), 2);
         }
     }
@@ -1019,7 +1043,7 @@ async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured(
         report["diagnostics"][0]
             .as_str()
             .unwrap()
-            .contains("6081 tokens, 2048 reserved for output, 63 remaining of 8192"),
+            .contains("6081 tokens, 2111 reserved for output, 0 remaining of 8192"),
         "{}",
         report["diagnostics"]
     );
@@ -1029,7 +1053,7 @@ async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured(
     assert_eq!(view[..4], agent.messages[..4]);
     assert!(view[4].get("thinking").is_none());
     assert_eq!(view[4]["content"], reply["content"]);
-    assert_eq!(requests[2]["body"]["options"]["num_predict"], 2048);
+    assert_eq!(requests[2]["body"]["options"]["num_predict"], 2111);
 }
 
 #[cfg(target_os = "macos")]
