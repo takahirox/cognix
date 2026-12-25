@@ -373,6 +373,115 @@ fn scripted(mut handler: impl FnMut(&mut TcpStream, usize) + Send + 'static) -> 
     )
 }
 
+// Retain the chat socket so the script can resume a silent stream while
+// handling a version check on a separate connection.
+fn with_version_checks(
+    mut chat: impl FnMut(&mut TcpStream, usize) + Send + 'static,
+    mut check: impl FnMut(&mut TcpStream, &mut TcpStream, usize) + Send + 'static,
+) -> Server {
+    let mut attempt = 0;
+    let mut active = None;
+    Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, path, body| match path {
+            "/api/chat" => {
+                attempt += 1;
+                active = Some(stream.try_clone().unwrap());
+                chat(stream, attempt);
+            }
+            "/api/version" => {
+                assert!(body.is_null());
+                check(stream, active.as_mut().unwrap(), attempt);
+            }
+            _ => panic!("unexpected request to {path}"),
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn version_checks_keep_a_silent_tool_call_alive_without_spending_steps() {
+    let timeout = Duration::from_millis(240);
+    let mut silence = None;
+    let server = with_version_checks(
+        |stream, attempt| {
+            if attempt == 1 {
+                writeln!(
+                    stream,
+                    "{HEADERS}{}",
+                    json!({"done":false,"message":{"role":"assistant","thinking":"plan"}})
+                )
+                .unwrap();
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"done":false,"message":{"role":"assistant","content":"writing"}})
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    stream,
+                    "{HEADERS}{}",
+                    json!({"done":true,"message":{"role":"assistant","content":"finished"}})
+                )
+                .unwrap();
+            }
+        },
+        move |probe, chat, attempt| {
+            assert_eq!(attempt, 1);
+            if silence.get_or_insert_with(Instant::now).elapsed() < 3 * timeout {
+                writeln!(probe, "{HEADERS}{}", json!({"version":"fixture-1"})).unwrap();
+                return;
+            }
+            // Finishing chat must interrupt even an unanswered check.
+            let call = json!({"function":{"name":"apply_patch","arguments":{
+                "version":2,"changes":[{"op":"add","path":"result","content":"saved"}]
+            }}});
+            writeln!(
+                chat,
+                "{}",
+                json!({"done":true,"message":{"role":"assistant","tool_calls":[call]},
+                "prompt_eval_count":900,"eval_count":45})
+            )
+            .unwrap();
+            assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    let mut client = Ollama::new("fixture", &server.url, timeout, 16384).unwrap();
+    client.num_predict = 1024;
+    let root = tempfile::tempdir().unwrap();
+    let runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let mut agent = Agent::new(client, runtime);
+    agent.max_steps = Some(2);
+    let report = agent.run("create result").await;
+    assert_eq!(report["model_reply"], "finished");
+    assert_eq!(report["steps"], 2);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result")).unwrap(),
+        "saved"
+    );
+    assert_eq!(agent.messages[2]["thinking"], "plan");
+    assert_eq!(agent.messages[2]["content"], "writing");
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("prompt 900, generated 45")
+    );
+    assert!(!report.to_string().contains("/api/version"));
+    let requests = server.requests.lock().unwrap();
+    let chats: Vec<_> = requests
+        .iter()
+        .filter(|r| r["path"] == "/api/chat")
+        .collect();
+    assert_eq!(chats.len(), 2);
+    assert!(
+        chats
+            .iter()
+            .all(|r| r["body"]["options"]["num_predict"] == 1024)
+    );
+    assert!(requests.len() > chats.len() + 1);
+}
+
 #[tokio::test]
 async fn working_stream_renews_idle_timeout_on_bytes_and_assembles_native_calls() {
     let server = scripted(|stream, attempt| {
@@ -451,29 +560,65 @@ async fn working_stream_renews_idle_timeout_on_bytes_and_assembles_native_calls(
 // Let the HTTP driver close the socket while Server::drop joins its reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn idle_before_and_after_stream_data_exhausts_retries() {
-    let server = scripted(|stream, attempt| {
-        if attempt >= 2 {
-            write!(stream, "{HEADERS}").unwrap();
-        }
-        if attempt == 2 {
-            writeln!(stream, "{PARTIAL}").unwrap();
-        }
-        // Wait for the client to abandon this attempt instead of closing it ourselves.
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
-    });
-    let client = Ollama::new("fixture", &server.url, Duration::from_millis(150), 16384).unwrap();
+    let timeout = Duration::from_millis(150);
+    let mut first_check = None;
+    let server = with_version_checks(
+        |stream, attempt| {
+            if attempt >= 2 {
+                write!(stream, "{HEADERS}").unwrap();
+            }
+            if attempt == 2 {
+                writeln!(stream, "{PARTIAL}").unwrap();
+            }
+        },
+        move |probe, chat, attempt| {
+            match attempt {
+                // Keep the first request alive before headers, then stop answering.
+                1 if first_check.is_none() => {
+                    first_check = Some(Instant::now());
+                    writeln!(probe, "{HEADERS}{}", json!({"version":"fixture-1"})).unwrap();
+                }
+                1 => {
+                    assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+                    assert_eq!(chat.read(&mut [0]).unwrap(), 0);
+                    assert!(first_check.unwrap().elapsed() >= timeout);
+                }
+                2 => writeln!(
+                    probe,
+                    "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n{}",
+                    json!({"version":"fixture-1"})
+                )
+                .unwrap(),
+                _ => writeln!(probe, "{HEADERS}{}", json!({"version":""})).unwrap(),
+            }
+        },
+    );
+    let client = Ollama::new("fixture", &server.url, timeout, 16384).unwrap();
     let root = tempfile::tempdir().unwrap();
     let runtime =
         Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
-    let report = Agent::new(client, runtime).run("try").await;
+    let start = Instant::now();
+    let report = tokio::time::timeout(
+        Duration::from_secs(2),
+        Agent::new(client, runtime).run("try"),
+    )
+    .await
+    .unwrap();
+    // At least three idle windows and 100 + 200 ms of retry backoff.
+    assert!(start.elapsed() >= 3 * timeout + Duration::from_millis(300));
     assert_eq!(report["status"], "error");
     assert!(report["error"].as_str().unwrap().contains("timed out"));
     assert_eq!(report["steps"], 3);
     assert_eq!(report["events"], json!([]));
     assert!(!root.path().join("never").exists());
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert!(requests.iter().all(|r| *r == requests[0]));
+    let chats: Vec<_> = requests
+        .iter()
+        .filter(|r| r["path"] == "/api/chat")
+        .collect();
+    assert_eq!(chats.len(), 3);
+    assert!(chats.iter().all(|r| *r == chats[0]));
+    assert!(requests.len() >= 6);
 }
 
 #[tokio::test]
@@ -516,22 +661,27 @@ async fn dropped_streams_restart_cleanly_within_the_task_step_cap() {
 async fn cancellation_closes_an_open_stream_without_retrying() {
     let cancel = Cancellation::default();
     let token = cancel.clone();
-    let server = scripted(move |stream, _| {
-        writeln!(stream, "{HEADERS}{PARTIAL}").unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        token.cancel();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
-    });
+    let server = with_version_checks(
+        |stream, _| {
+            writeln!(stream, "{HEADERS}{PARTIAL}").unwrap();
+        },
+        move |probe, chat, _| {
+            token.cancel();
+            for stream in [probe, chat] {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            }
+        },
+    );
     assert!(matches!(
         provider(&server.url)
             .chat(&[], &cognix::schema::tools(), &cancel)
             .await,
         Err(Error::Canceled)
     ));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
