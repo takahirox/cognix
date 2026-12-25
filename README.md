@@ -131,13 +131,17 @@ and flag to remove the cap. Retries and the final answer each use a request.
 If the last request calls tools, Cognix reports their results and outstanding
 work without asking the model for another response. Ctrl-C cancels the session.
 
-Cognix streams working responses from Ollama. `model_timeout` or
-`--model-timeout` sets how many seconds to wait for the first response data
-and between chunks (default 120). A response can take as long as needed while
-data keeps arriving. If the stream goes idle or the connection drops, Cognix
-discards the partial response and retries the same request up to twice within
-the step cap. No tool calls run from a failed attempt. Automatic review still
-uses one total timeout across its attempts.
+Cognix streams working responses from Ollama. During a pause, Ollama may be
+generating a large tool call. Cognix periodically checks `/api/version` on the
+same server and keeps waiting as long as it answers. These checks use no
+model steps. Press Ctrl-C to stop waiting.
+
+`model_timeout` or `--model-timeout` sets how many seconds a working request
+can go without stream data or a successful check (default 120). If that time
+elapses or the connection drops, Cognix discards the partial response and
+retries the same request up to twice within the step cap. No tool calls run
+from a failed attempt. Automatic review uses one total timeout across its
+attempts.
 
 By default, each working response can use all the context left after the
 estimated prompt. With `--num-ctx 32768` and a 3,500-token prompt, that
