@@ -21,24 +21,27 @@ async fn readiness_and_native_roundtrip() {
         }
     });
     let mut p = provider(&server.url);
+    p.num_predict = 12000;
     let c = Cancellation::default();
     p.validate(&c).await.unwrap();
     assert_eq!(p.version, "fixture-1");
-    let message = p
-        .chat(
-            &[json!({"role":"user","content":"inspect"})],
-            &cognix::schema::tools(),
-            &c,
-        )
-        .await
-        .unwrap();
+    let tools = cognix::schema::tools();
+    let mut history = vec![json!({"role":"user","content":"inspect"})];
+    let message = p.chat(&history, &tools, &c).await.unwrap();
     assert_eq!(message["tool_calls"][0]["id"], "native");
     assert_eq!(message["thinking"], "thought");
+    // A tool result can leave less room than the cap without requiring compaction.
+    history.push(message);
+    history.push(json!({"role":"tool","tool_call_id":"native","content":"x".repeat(9000)}));
+    p.chat(&history, &tools, &c).await.unwrap();
     let requests = server.requests.lock().unwrap();
-    let body = &requests.last().unwrap()["body"];
+    let follow_up = &requests.last().unwrap()["body"];
+    assert_eq!(follow_up["messages"], json!(history));
+    assert!(follow_up["options"]["num_predict"].as_u64().unwrap() < 12000);
+    let body = &requests[requests.len() - 2]["body"];
     assert_eq!(body["model"], "deepseek-local:test");
     assert_eq!(body["options"]["num_ctx"], 16384);
-    assert_eq!(body["options"]["num_predict"], 4096);
+    assert_eq!(body["options"]["num_predict"], 12000);
     assert_eq!(body["truncate"], false);
     assert_eq!(body["shift"], false);
     assert_eq!(body["stream"], false);
@@ -63,6 +66,19 @@ async fn readiness_and_native_roundtrip() {
         json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},"provider":{"type":"string","enum":["exa","brave","both"]}},
                "required":["query"],"additionalProperties":false})
     );
+}
+
+#[tokio::test]
+async fn default_prediction_uses_the_entire_remaining_context() {
+    let server = Server::new(ready);
+    let mut p = Ollama::new("fixture", &server.url, Duration::from_secs(2), 32768).unwrap();
+    // 128 template tokens + 1 for [] + 8 framing + 3,363 for the ASCII message.
+    let message = json!({"role":"user","content":"x".repeat(10061)});
+    p.chat(&[message], &json!([]), &Cancellation::default())
+        .await
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests[0]["body"]["options"]["num_predict"], 32768 - 3500);
 }
 
 #[tokio::test]

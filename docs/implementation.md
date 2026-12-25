@@ -545,7 +545,7 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
 | Context accounting | Measured or estimated prompt including tool schemas and history, plus the effective response allowance. |
-| Generated response | `--num-predict` caps each response and defaults to half of `--num-ctx`. It must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
+| Generated response | Working responses default to all context left after the estimated prompt. An optional `--num-predict` cap must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
 | Provider JSON response | 1 MiB; larger response rejected. |
 | Reference output | `--output-limit` bounds readable HTML text or the combined array of up to ten web search results per response, including JSON escaping in model history. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
@@ -562,14 +562,14 @@ identifies outstanding work and shows the task's model notes in order, labeled
 as unverified. Earlier notes can mention pending work omitted from later updates.
 The reported step count remains cumulative across the session.
 
-Working requests initially target a quarter of the context window. After a
-length stop the target rises to the response ceiling for the remaining task.
-The actual `num_predict` sent to Ollama always fits the estimated space left
-after the prompt and never exceeds the ceiling. Cognix reserves at least
-2,048 tokens or the explicit ceiling if lower. If this minimum would not fit,
-it tries compaction first. Cognix asks Ollama to disable silent truncation.
-Across interactive turns, Cognix
-keeps the working history and uses Ollama's
+For each working request, including retries, Cognix subtracts the estimated
+prompt size from `num_ctx` and sends the remainder to Ollama as `num_predict`.
+If the user sets `num_predict` in the config file or supplies `--num-predict`,
+Cognix caps the remainder at that value. If fewer than 2,048 tokens would
+remain (or fewer than the explicit cap when lower), Cognix tries compaction
+first. Cognix asks Ollama to disable silent truncation.
+
+Across interactive turns, Cognix keeps the working history and uses Ollama's
 `prompt_eval_count` for the previous prompt and `eval_count` for an accepted
 reply when available. It estimates new messages, missing counts and changed
 history from serialized JSON, counting one token per three ASCII characters

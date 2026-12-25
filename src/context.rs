@@ -117,15 +117,17 @@ impl Context {
         )
     }
 
+    fn contains_notice(&self, arguments: &Value) -> bool {
+        !self.notice.is_empty() && arguments.to_string().contains(&self.notice)
+    }
+
     pub fn append(&mut self, message: &Value, generated: Option<usize>) {
         let cost = generated.map_or_else(|| message_tokens(message), |n| n.saturating_add(8));
         self.originals.push(fingerprint(message));
         if let Some(calls) = message["tool_calls"].as_array() {
-            self.copied_notice |= calls.iter().any(|call| {
-                call["function"]["arguments"]
-                    .to_string()
-                    .contains(&self.notice)
-            });
+            self.copied_notice |= calls
+                .iter()
+                .any(|call| self.contains_notice(&call["function"]["arguments"]));
         }
         self.push_message(message.clone(), cost);
     }
@@ -322,10 +324,7 @@ impl Context {
                 argv.iter()
                     .any(|arg| arg.as_str().is_some_and(|s| s.len() > 1024))
             });
-            if function["name"] != "apply_patch"
-                && !long_argv
-                && !args.to_string().contains(&self.notice)
-            {
+            if function["name"] != "apply_patch" && !long_argv && !self.contains_notice(args) {
                 continue;
             }
             let pos = index + offset + 1;

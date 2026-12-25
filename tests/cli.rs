@@ -1274,8 +1274,7 @@ fn invalid_options_fail() {
 fn startup_configuration_precedence_from_a_project_directory() {
     let handler = |p: &str, b: &Value| {
         if p == "/api/chat" && b["messages"].as_array().unwrap().len() > 1 {
-            // Both explicit limits equal the initial target. Only recovery
-            // with ample headroom distinguishes them from the default ceiling.
+            // Exercise both the initial request and a retry with ample headroom.
             if !b["messages"][0]["content"]
                 .as_str()
                 .unwrap()
@@ -1317,7 +1316,7 @@ fn startup_configuration_precedence_from_a_project_directory() {
 model = "saved:local"
 ollama_url = "{} "
 num_ctx = 12288
-num_predict = 3072
+num_predict = 5000
 "#,
             config_server.url
         ),
@@ -1348,7 +1347,7 @@ num_predict = 3072
                 "--num-ctx",
                 "16384",
                 "--num-predict",
-                "4096",
+                "6000",
             ]);
         }
         let out = run(&mut command, "inspect\n/exit\n");
@@ -1370,10 +1369,10 @@ num_predict = 3072
         let body = &requests.last().unwrap()["body"];
         assert_eq!(body["model"], model);
         assert_eq!(body["options"]["num_ctx"], ctx);
-        assert_eq!(
-            body["options"]["num_predict"],
-            if layer == "flag" { 4096 } else { 3072 }
-        );
+        let limit = if layer == "flag" { 6000 } else { 5000 };
+        for request in &requests[requests.len() - 2..] {
+            assert_eq!(request["body"]["options"]["num_predict"], limit);
+        }
         assert_eq!(body["messages"][1]["content"], "inspect");
     }
 }
