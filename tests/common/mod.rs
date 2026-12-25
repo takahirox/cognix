@@ -54,6 +54,23 @@ impl Server {
         content_type: &'static str,
         handler: impl Fn(&str, &Value) -> Reply + Send + 'static,
     ) -> Self {
+        Self::script(listener, move |stream, path, body| {
+            let reply = handler(path, body);
+            std::thread::sleep(reply.delay);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.status,
+                reply.body.len(),
+                reply.body
+            );
+        })
+    }
+
+    pub fn script(
+        listener: TcpListener,
+        mut handler: impl FnMut(&mut TcpStream, &str, &Value) + Send + 'static,
+    ) -> Self {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -78,15 +95,7 @@ impl Server {
                         .lock()
                         .unwrap()
                         .push(json!({"path":path,"body":body}));
-                    let reply = handler(&path, &body);
-                    std::thread::sleep(reply.delay);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        reply.status,
-                        reply.body.len(),
-                        reply.body
-                    );
+                    handler(&mut stream, &path, &body);
                 }
             }
         });
