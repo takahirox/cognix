@@ -163,8 +163,7 @@ impl<P: Provider> Agent<P> {
             } else {
                 "Context"
             };
-            let target = self.provider.output_target(capacity, stops > 0);
-            let budget = self.context.allowance(target);
+            let budget = self.context.allowance(self.provider.num_predict());
             self.diagnostic(format!("{label}: {}", self.context.budget(budget)));
             (self.activity)("Waiting for model");
             if self.runtime.cancel.is_canceled() {

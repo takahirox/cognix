@@ -78,9 +78,6 @@ pub trait Provider {
     fn minimum_output(&self) -> usize {
         self.num_predict()
     }
-    fn output_target(&self, _capacity: usize, _recovering: bool) -> usize {
-        self.num_predict()
-    }
     fn last_usage(&self) -> Usage {
         Usage::default()
     }
@@ -367,7 +364,8 @@ impl Ollama {
             model: model.into(),
             version: "unknown".into(),
             num_ctx,
-            num_predict: num_ctx / 2,
+            // Context accounting subtracts the prompt before each request.
+            num_predict: num_ctx,
             usage: Usage::default(),
             url,
             client,
@@ -502,12 +500,6 @@ impl Ollama {
         let messages = [
             json!({"role":"user","content":"Call cognix_probe with value ok now. Do not answer with prose."}),
         ];
-        let mut context = crate::context::Context::new(
-            &tools,
-            self.num_ctx,
-            self.output_target(self.num_ctx, false),
-        );
-        context.prepare(&messages, 0)?;
         let message = self.chat(&messages, &tools, cancel).await?;
         if message["tool_calls"]
             .as_array()
@@ -676,13 +668,6 @@ impl Provider for Ollama {
     fn minimum_output(&self) -> usize {
         self.num_predict.min(DEFAULT_NUM_PREDICT)
     }
-    fn output_target(&self, capacity: usize, recovering: bool) -> usize {
-        if recovering {
-            self.num_predict
-        } else {
-            (capacity / 4).clamp(self.minimum_output(), self.num_predict)
-        }
-    }
     fn last_usage(&self) -> Usage {
         self.usage
     }
@@ -693,9 +678,11 @@ impl Provider for Ollama {
         tools: &Value,
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
-        let budget = self.output_target(self.num_ctx, false);
+        let mut context = crate::context::Context::new(tools, self.num_ctx, self.minimum_output());
+        context.prepare(messages, 0)?;
+        let budget = context.allowance(self.num_predict);
         match self
-            .chat_step(messages, tools, budget, &HashSet::new(), cancel)
+            .chat_step(&context.messages, tools, budget, &HashSet::new(), cancel)
             .await?
         {
             Generation::Complete(message) => Ok(message),
@@ -725,7 +712,7 @@ impl Ollama {
         cancel: &Cancellation,
     ) -> Result<(StatusCode, Value), Error> {
         self.usage = Usage::default();
-        if budget == 0 || budget > self.num_predict || self.num_predict >= self.num_ctx {
+        if budget == 0 || budget > self.num_predict || budget >= self.num_ctx {
             return Err(Error::Provider(
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));

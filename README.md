@@ -88,8 +88,8 @@ command output, documentation text or web search results.
 model = "qwen3-coder:30b"
 ollama_url = "http://127.0.0.1:11434"
 num_ctx = 16384
-# Omit to follow changes to num_ctx automatically.
-num_predict = 8192
+# Optional cap on working responses. Omit to use all remaining context.
+# num_predict = 4096
 model_timeout = 120
 command_timeout = 30
 approval_mode = "manual"
@@ -131,12 +131,12 @@ and flag to remove the cap. Retries and the final answer each use a request.
 If the last request calls tools, Cognix reports their results and outstanding
 work without asking the model for another response. Ctrl-C cancels the session.
 
-With `--num-ctx 32768`, Cognix initially allows up to 8,192 response tokens.
-After a length stop it can use up to 16,384 for the rest of the task when
-space permits. Set `--num-predict 4096` or `num_predict = 4096` to cap every
-working response at 4,096, including retries. Use a positive value below
-`num_ctx` and a context size the model supports. Automatic review keeps its
-separate 256-token limit.
+By default, each working response can use all the context left after the
+estimated prompt. With `--num-ctx 32768` and a 3,500-token prompt, that
+leaves 29,268 tokens for the response. Set `--num-predict 4096` or
+`num_predict = 4096` to cap every working response at 4,096 tokens, including
+retries. Use a positive value below `num_ctx` and a context size the model
+supports. Automatic review keeps its separate 256-token limit.
 
 Cognix shows the effective allowance before each request and Ollama counts
 when available. It accounts for tool schemas and history, shortening older
