@@ -562,17 +562,28 @@ identifies outstanding work and shows the task's model notes in order, labeled
 as unverified. Earlier notes can mention pending work omitted from later updates.
 The reported step count remains cumulative across the session.
 
-Working requests use `/api/chat` with `stream: true`. The idle timeout starts
-when Cognix sends the request and resets whenever response body bytes arrive,
-even within a single JSON record. There is no total generation deadline.
+Working requests use `/api/chat` with `stream: true`. The `model_timeout` idle
+timer starts when Cognix sends the request. Response body bytes reset it,
+even within a single JSON record. Headers alone do not reset it.
+
+Ollama can buffer a native tool call until it is complete. After one third of
+the idle timeout without data, Cognix checks `GET /api/version` on the same
+server while continuing to read the chat response. An HTTP 200 response with
+a nonempty version and no error resets the timer. Failed checks leave the
+deadline unchanged. Checks repeat during silence, including before the first
+chat record. They add no model requests, steps or transcript entries and end
+with the attempt. Ctrl-C cancels both the stream and any pending check.
+There is no total generation deadline. If the model stalls but the server
+keeps answering, Cognix waits until the user cancels.
+
 Cognix joins assistant text, thinking and native tool calls across records
 and processes the stop reason and usage counts when it receives `done: true`.
 
 On an idle timeout, connection failure or end of stream before completion,
 Cognix discards all output from that attempt. It retries the same request
 after 100 ms and then 200 ms, up to three attempts within the step cap.
-Each attempt gets a fresh idle timeout. Ctrl-C closes the stream or interrupts
-the retry delay. HTTP errors, Ollama errors and malformed records do not
+Each attempt gets a fresh idle timeout. Ctrl-C also interrupts the retry
+delay. Chat HTTP errors, Ollama errors and malformed records do not
 trigger transport retries. Explicit context rejections and length stops use
 the separate recovery rules below.
 

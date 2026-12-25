@@ -5,7 +5,7 @@ use crate::{Cancellation, Error};
 use reqwest::StatusCode;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 enum Failure {
     Retry(Error),
@@ -16,12 +16,6 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Stop(error)
     }
-}
-
-fn idle(_: tokio::time::error::Elapsed) -> Failure {
-    Failure::Retry(Error::Provider(
-        "Ollama stream timed out waiting for data. Check Ollama or increase --model-timeout".into(),
-    ))
 }
 
 fn incomplete() -> Failure {
@@ -41,7 +35,7 @@ impl Ollama {
         loop {
             let attempt = tokio::select! { biased;
                 _ = cancel.wait() => return Err(Error::Canceled),
-                result = self.chat_attempt(request) => result,
+                result = self.chat_attempt(request, cancel) => result,
             };
             let error = match attempt {
                 Ok(response) => return Ok(response),
@@ -59,12 +53,59 @@ impl Ollama {
         }
     }
 
-    async fn chat_attempt(&self, request: &Value) -> Result<(StatusCode, Value), Failure> {
+    // Ollama can buffer an entire native tool call, even before sending headers.
+    // Keep polling the same chat operation while checking the server. Dropping
+    // this wait also drops any pending check.
+    async fn wait_for_chat<T>(
+        &self,
+        deadline: &mut Instant,
+        cancel: &Cancellation,
+        operation: impl Future<Output = T>,
+    ) -> Result<T, Failure> {
+        tokio::pin!(operation);
+        let interval = self.timeout / 3;
+        let mut next_check = *deadline - self.timeout + interval;
+        loop {
+            let check = async {
+                sleep_until(next_check).await;
+                self.request_json("/api/version", None, cancel).await
+            };
+            let result = tokio::select! { biased;
+                result = &mut operation => return Ok(result),
+                _ = sleep_until(*deadline) => return Err(Failure::Retry(Error::Provider(
+                    "Ollama stream timed out waiting for data or a version response. Check Ollama or increase --model-timeout".into(),
+                ))),
+                result = check => result,
+            };
+            let now = Instant::now();
+            next_check = now + interval;
+            let Ok((StatusCode::OK, body)) = result else {
+                continue;
+            };
+            if body.get("error").is_none()
+                && body["version"]
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty())
+            {
+                *deadline = now + self.timeout;
+            }
+        }
+    }
+
+    async fn chat_attempt(
+        &self,
+        request: &Value,
+        cancel: &Cancellation,
+    ) -> Result<(StatusCode, Value), Failure> {
         // Headers alone do not restart the wait for the first body bytes.
         let mut deadline = Instant::now() + self.timeout;
-        let mut response = timeout_at(deadline, self.send_request("/api/chat", Some(request)))
-            .await
-            .map_err(idle)?
+        let mut response = self
+            .wait_for_chat(
+                &mut deadline,
+                cancel,
+                self.send_request("/api/chat", Some(request)),
+            )
+            .await?
             .map_err(|error| match error {
                 RequestError::Network(ref e) if !e.is_builder() => Failure::Retry(error.into()),
                 _ => Failure::Stop(error.into()),
@@ -89,9 +130,9 @@ impl Ollama {
         let mut stream = ChatStream::default();
         let mut line = Vec::new();
         loop {
-            let chunk = timeout_at(deadline, response.chunk())
-                .await
-                .map_err(idle)?
+            let chunk = self
+                .wait_for_chat(&mut deadline, cancel, response.chunk())
+                .await?
                 .map_err(|e| Failure::Retry(RequestError::Read(status, e).into()))?;
             let Some(chunk) = chunk else {
                 // Also accept a final JSON object without a trailing newline.
