@@ -3,6 +3,10 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{collections::HashSet, future::Future, time::Duration};
 
+mod stream;
+
+const RESPONSE_LIMIT: usize = 1024 * 1024;
+
 // Value silently keeps the last occurrence of a JSON field. Check the wire
 // representation before a duplicate can turn a malformed patch call into a valid
 // patch, including duplicates in envelopes and nested edits.
@@ -110,6 +114,19 @@ pub trait Provider {
             }
         }
     }
+
+    /// Charge each transport retry to the task's request budget before sending it.
+    fn chat_step_with_retries(
+        &mut self,
+        messages: &[Value],
+        tools: &Value,
+        budget: usize,
+        session_ids: &HashSet<String>,
+        cancel: &Cancellation,
+        _on_retry: impl FnMut(&str) -> Result<(), Error>,
+    ) -> impl Future<Output = Result<Generation, Error>> {
+        self.chat_step(messages, tools, budget, session_ids, cancel)
+    }
 }
 
 pub fn normalize(mut message: Value) -> Result<Value, Error> {
@@ -165,6 +182,29 @@ pub(crate) fn is_usage_limit(value: &Value) -> bool {
         .is_some_and(|s| s.to_lowercase().contains("usage limit"))
 }
 
+fn chat_limit() -> Error {
+    Error::Limit("Ollama usage or rate limit reached".into())
+}
+
+fn check_chat_record(raw: &[u8], value: &Value) -> Result<(), Error> {
+    if is_usage_limit(value) {
+        return Err(chat_limit());
+    }
+    if !value.is_object() {
+        return Err(Error::Provider(
+            "Ollama returned a non-object response".into(),
+        ));
+    }
+    serde_json::from_slice::<UniqueFields>(raw).map_err(|_| {
+        Error::Provider("Ambiguous JSON fields in tool response. No calls executed".into())
+    })?;
+    Ok(())
+}
+
+fn oversized_response() -> Error {
+    Error::Provider("Ollama response exceeds 1 MiB".into())
+}
+
 pub(crate) enum RequestError {
     Network(reqwest::Error),
     Read(StatusCode, reqwest::Error),
@@ -174,7 +214,7 @@ pub(crate) enum RequestError {
 impl From<RequestError> for Error {
     fn from(error: RequestError) -> Self {
         match error {
-            RequestError::Oversized(_) => Error::Provider("Ollama response exceeds 1 MiB".into()),
+            RequestError::Oversized(_) => oversized_response(),
             RequestError::Network(e) | RequestError::Read(_, e) if e.is_timeout() => Error::Provider(
                 "Ollama request timed out; increase --model-timeout or select a smaller local model".into(),
             ),
@@ -357,7 +397,6 @@ impl Ollama {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
             .build()
             .map_err(|e| Error::Provider(e.to_string()))?;
         Ok(Self {
@@ -393,7 +432,7 @@ impl Ollama {
     }
 
     // Keep status and transport errors intact for the reviewer's retry policy.
-    // Callers own the cancellation and deadline around the entire operation.
+    // Callers own cancellation and deadlines, including the working stream's idle timer.
     async fn send_request(
         &self,
         path: &str,
@@ -424,7 +463,7 @@ impl Ollama {
             .await
             .map_err(|e| RequestError::Read(status, e))?
         {
-            if raw.len() + chunk.len() > 1024 * 1024 {
+            if raw.len() + chunk.len() > RESPONSE_LIMIT {
                 return Err(RequestError::Oversized(status));
             }
             raw.extend_from_slice(&chunk);
@@ -442,35 +481,16 @@ impl Ollama {
             return Err(Error::Canceled);
         }
         let future = async {
-            let nested_patch = data
-                .as_ref()
-                .and_then(|d| d["tools"].as_array())
-                .is_some_and(|tools| {
-                    tools.iter().any(|tool| {
-                        tool["function"]["parameters"]["properties"]["changes"].is_object()
-                    })
-                });
             let response = self.send_request(path, data.as_ref()).await?;
-            // Working chats stop at the status line. Reviews need the error
-            // body to distinguish exhausted allowance from a transient 429.
-            let limit = || Error::Limit("Ollama usage or rate limit reached".into());
             if path == "/api/chat" && response.status() == StatusCode::TOO_MANY_REQUESTS {
-                return Err(limit());
+                return Err(chat_limit());
             }
             let (status, raw) = Self::read_response(response).await?;
             let value: Value = serde_json::from_slice(&raw)
                 .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
-            if path == "/api/chat" && is_usage_limit(&value) {
-                return Err(limit());
-            }
-            if nested_patch && value["message"]["tool_calls"].is_array() {
-                serde_json::from_slice::<UniqueFields>(&raw).map_err(|_| {
-                    Error::Provider(
-                        "Ambiguous JSON fields in tool response. No calls executed".into(),
-                    )
-                })?;
-            }
-            if !value.is_object() {
+            if path == "/api/chat" {
+                check_chat_record(&raw, &value)?;
+            } else if !value.is_object() {
                 return Err(Error::Provider(
                     "Ollama returned a non-object response".into(),
                 ));
@@ -698,37 +718,36 @@ impl Provider for Ollama {
         session_ids: &HashSet<String>,
         cancel: &Cancellation,
     ) -> Result<Generation, Error> {
-        let (status, response) = self.chat_request(messages, tools, budget, cancel).await?;
-        self.completed_message(status, response, session_ids)
+        self.chat_step_with_retries(messages, tools, budget, session_ids, cancel, |_| Ok(()))
+            .await
     }
-}
 
-impl Ollama {
-    async fn chat_request(
+    async fn chat_step_with_retries(
         &mut self,
         messages: &[Value],
         tools: &Value,
         budget: usize,
+        session_ids: &HashSet<String>,
         cancel: &Cancellation,
-    ) -> Result<(StatusCode, Value), Error> {
+        on_retry: impl FnMut(&str) -> Result<(), Error>,
+    ) -> Result<Generation, Error> {
         self.usage = Usage::default();
         if budget == 0 || budget > self.num_predict || budget >= self.num_ctx {
             return Err(Error::Provider(
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));
         }
-        self.request_json(
-            "/api/chat",
-            Some(json!({
-                "model":self.model, "messages":messages, "tools":tools, "stream":false,
-                "truncate":false, "shift":false,
-                "options":{"num_ctx":self.num_ctx,"num_predict":budget,"temperature":0}
-            })),
-            cancel,
-        )
-        .await
+        let request = json!({
+            "model":self.model, "messages":messages, "tools":tools, "stream":true,
+            "truncate":false, "shift":false,
+            "options":{"num_ctx":self.num_ctx,"num_predict":budget,"temperature":0}
+        });
+        let (status, response) = self.stream_chat(&request, cancel, on_retry).await?;
+        self.completed_message(status, response, session_ids)
     }
+}
 
+impl Ollama {
     fn completed_message(
         &mut self,
         status: StatusCode,
@@ -765,11 +784,6 @@ impl Ollama {
             prompt: count("prompt_eval_count").filter(|n| *n > 0),
             generated: count("eval_count"),
         };
-        if response["done"] != true {
-            return Err(Error::Provider(
-                "Incomplete non-streaming Ollama response".into(),
-            ));
-        }
         if response["done_reason"] == "length" {
             return Ok(Generation::Length {
                 reason: "Ollama stopped for length. Incomplete output discarded".into(),

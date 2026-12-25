@@ -1,0 +1,216 @@
+use super::{
+    Ollama, RESPONSE_LIMIT, RequestError, chat_limit, check_chat_record, oversized_response,
+};
+use crate::{Cancellation, Error};
+use reqwest::StatusCode;
+use serde_json::{Map, Value, json};
+use std::time::Duration;
+use tokio::time::{Instant, sleep, timeout_at};
+
+enum Failure {
+    Retry(Error),
+    Stop(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Stop(error)
+    }
+}
+
+fn idle(_: tokio::time::error::Elapsed) -> Failure {
+    Failure::Retry(Error::Provider(
+        "Ollama stream timed out waiting for data. Check Ollama or increase --model-timeout".into(),
+    ))
+}
+
+fn incomplete() -> Failure {
+    Failure::Retry(Error::Provider(
+        "Ollama stream ended before completion".into(),
+    ))
+}
+
+impl Ollama {
+    pub(super) async fn stream_chat(
+        &self,
+        request: &Value,
+        cancel: &Cancellation,
+        mut on_retry: impl FnMut(&str) -> Result<(), Error>,
+    ) -> Result<(StatusCode, Value), Error> {
+        let mut delays = [100, 200].into_iter().map(Duration::from_millis);
+        loop {
+            let attempt = tokio::select! { biased;
+                _ = cancel.wait() => return Err(Error::Canceled),
+                result = self.chat_attempt(request) => result,
+            };
+            let error = match attempt {
+                Ok(response) => return Ok(response),
+                Err(Failure::Stop(error)) => return Err(error),
+                Err(Failure::Retry(error)) => error,
+            };
+            let Some(delay) = delays.next() else {
+                return Err(error);
+            };
+            tokio::select! { biased;
+                _ = cancel.wait() => return Err(Error::Canceled),
+                _ = sleep(delay) => {}
+            }
+            on_retry(&error.to_string())?;
+        }
+    }
+
+    async fn chat_attempt(&self, request: &Value) -> Result<(StatusCode, Value), Failure> {
+        // Headers alone do not restart the wait for the first body bytes.
+        let mut deadline = Instant::now() + self.timeout;
+        let mut response = timeout_at(deadline, self.send_request("/api/chat", Some(request)))
+            .await
+            .map_err(idle)?
+            .map_err(|error| match error {
+                RequestError::Network(ref e) if !e.is_builder() => Failure::Retry(error.into()),
+                _ => Failure::Stop(error.into()),
+            })?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(chat_limit().into());
+        }
+        if !status.is_success() {
+            // An HTTP rejection has a single JSON body. Never retry the request
+            // just because the server failed to finish its error details.
+            let (_, raw) = timeout_at(deadline, Self::read_response(response))
+                .await
+                .map_err(|_| Error::Provider(format!("Ollama chat failed (HTTP {status})")))?
+                .map_err(Error::from)?;
+            let value = serde_json::from_slice(&raw)
+                .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
+            check_chat_record(&raw, &value)?;
+            return Ok((status, value));
+        }
+
+        let mut stream = ChatStream::default();
+        let mut line = Vec::new();
+        loop {
+            let chunk = timeout_at(deadline, response.chunk())
+                .await
+                .map_err(idle)?
+                .map_err(|e| Failure::Retry(RequestError::Read(status, e).into()))?;
+            let Some(chunk) = chunk else {
+                // Also accept a final JSON object without a trailing newline.
+                return Ok((status, stream.record(&line, true)?.ok_or_else(incomplete)?));
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            deadline = Instant::now() + self.timeout;
+            for part in chunk.split_inclusive(|b| *b == b'\n') {
+                if line.len() + part.len() > RESPONSE_LIMIT {
+                    return Err(oversized_response().into());
+                }
+                line.extend_from_slice(part);
+                if part.ends_with(b"\n") {
+                    if let Some(value) = stream.record(&line, false)? {
+                        return Ok((status, value));
+                    }
+                    line.clear();
+                }
+            }
+        }
+    }
+}
+
+// Only one attempt owns these fragments. Neither tool execution nor usage
+// accounting sees them until a terminal record arrives.
+#[derive(Default)]
+struct ChatStream {
+    message: Map<String, Value>,
+    malformed: Option<Error>,
+    bytes: usize,
+}
+
+impl ChatStream {
+    fn record(&mut self, raw: &[u8], eof: bool) -> Result<Option<Value>, Failure> {
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        let mut value: Value = serde_json::from_slice(raw).map_err(|error| {
+            if eof && error.is_eof() {
+                incomplete()
+            } else {
+                Failure::Stop(Error::Provider("Ollama returned invalid JSON".into()))
+            }
+        })?;
+        check_chat_record(raw, &value)?;
+        if value.get("error").is_some() {
+            return Ok(Some(value));
+        }
+        if let Some(message) = value
+            .get_mut("message")
+            .filter(|_| self.malformed.is_none())
+        {
+            self.malformed = self.append(message.take()).err();
+            if self.bytes > RESPONSE_LIMIT {
+                return Err(oversized_response().into());
+            }
+        }
+        if value["done"] == true {
+            // A length stop still gets recovery and usage accounting when
+            // the incomplete message cannot supply a safe patch checkpoint.
+            if let Some(error) = self.malformed.take() {
+                if value["done_reason"] != "length" {
+                    return Err(error.into());
+                }
+                value["message"] = Value::Null;
+                return Ok(Some(value));
+            }
+            value["message"] = Value::Object(std::mem::take(&mut self.message));
+            if value.to_string().len() > RESPONSE_LIMIT {
+                return Err(oversized_response().into());
+            }
+            return Ok(Some(value));
+        }
+        if value.get("done").is_some_and(|done| done != false) {
+            return Err(Error::Provider("Invalid Ollama stream completion flag".into()).into());
+        }
+        Ok(None)
+    }
+
+    fn append(&mut self, mut message: Value) -> Result<(), Error> {
+        if message["role"] != "assistant" {
+            return Err(Error::Provider("Malformed assistant message".into()));
+        }
+        self.message
+            .entry("role")
+            .or_insert_with(|| json!("assistant"));
+        for key in ["content", "thinking"] {
+            if let Some(part) = message.get(key) {
+                let text = part
+                    .as_str()
+                    .ok_or_else(|| Error::Provider(format!("Assistant {key} must be text")))?;
+                self.bytes += text.len();
+                if let Value::String(full) = self.message.entry(key).or_insert_with(|| json!("")) {
+                    full.push_str(text);
+                }
+            }
+        }
+        if let Some(part) = message.get_mut("tool_calls") {
+            let all = self
+                .message
+                .entry("tool_calls")
+                .or_insert_with(|| json!([]));
+            match (all, part) {
+                (Value::Array(all), Value::Array(calls)) if all.len() + calls.len() <= 8 => {
+                    self.bytes += calls
+                        .iter()
+                        .map(|call| call.to_string().len())
+                        .sum::<usize>();
+                    all.append(calls);
+                }
+                _ => {
+                    return Err(Error::Provider(
+                        "Malformed or excessive tool_calls (maximum 8)".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

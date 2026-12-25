@@ -1,11 +1,17 @@
 mod common;
 use cognix::{
     Cancellation, Error,
+    agent::Agent,
     provider::{Generation, Ollama, Provider},
+    runtime::Runtime,
 };
 use common::{Reply, Server, ready};
 use serde_json::json;
-use std::time::{Duration, Instant};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
 fn provider(url: &str) -> Ollama {
     Ollama::new("deepseek-local:test", url, Duration::from_secs(2), 16384).unwrap()
 }
@@ -44,7 +50,7 @@ async fn readiness_and_native_roundtrip() {
     assert_eq!(body["options"]["num_predict"], 12000);
     assert_eq!(body["truncate"], false);
     assert_eq!(body["shift"], false);
-    assert_eq!(body["stream"], false);
+    assert_eq!(body["stream"], true);
     let names: Vec<_> = body["tools"]
         .as_array()
         .unwrap()
@@ -93,19 +99,29 @@ async fn length_requires_a_validated_patch_and_a_separate_call_boundary() {
         .unwrap()
         .push(json!({"op":"add","path":"missing-content"}));
     let command = json!({"function":{"name":"run_command","arguments":{"argv":["ls"]}}});
+    let mut unnumbered = patch.clone();
+    unnumbered.as_object_mut().unwrap().remove("id");
     for (calls, keep) in [
         (json!([patch]), false),
         (json!([broken, patch]), false),
         (json!([patch, patch]), false),
         (json!([command, broken]), false),
+        (json!(vec![unnumbered; 9]), false),
         (json!([patch, broken]), true),
     ] {
         let server = Server::new(move |_, _| {
-            Reply::json(json!({
-                "done":true,"done_reason":"length","message":{
-                    "role":"assistant","content":"discard","thinking":"discard","tool_calls":calls
-                }
-            }))
+            let mut body = String::new();
+            for call in calls.as_array().unwrap() {
+                body.push_str(&format!("{}\n", json!({"done":false,"message":{
+                    "role":"assistant","content":"discard","thinking":"discard","tool_calls":[call]
+                }})));
+            }
+            body.push_str(r#"{"done":true,"done_reason":"length","prompt_eval_count":4000,"eval_count":4096}"#);
+            Reply {
+                status: 200,
+                body,
+                delay: Duration::ZERO,
+            }
         });
         let mut client = provider(&server.url);
         let Generation::Length { checkpoint, .. } = client
@@ -125,6 +141,8 @@ async fn length_requires_a_validated_patch_and_a_separate_call_boundary() {
             checkpoint,
             keep.then(|| json!({"role":"assistant","content":"","tool_calls":[patch]}))
         );
+        assert_eq!(client.last_usage().prompt, Some(4000));
+        assert_eq!(client.last_usage().generated, Some(4096));
     }
 }
 
@@ -205,6 +223,7 @@ async fn malformed_oversized_incomplete_and_generation_errors() {
         json!({"done":true,"message":{"role":"tool"}}).to_string(),
         json!({"error":"context overflow"}).to_string(),
     ] {
+        let attempts = if body == r#"{"done":false}"# { 3 } else { 1 };
         let server = Server::new(move |_, _| Reply {
             status: 200,
             body: body.clone(),
@@ -216,6 +235,7 @@ async fn malformed_oversized_incomplete_and_generation_errors() {
                 .await
                 .is_err()
         );
+        assert_eq!(server.requests.lock().unwrap().len(), attempts);
     }
 }
 #[tokio::test]
@@ -320,6 +340,7 @@ async fn tool_calls_propagate_cancellation_limits_and_server_errors() {
             .await,
         Err(Error::Provider(_))
     ));
+    assert_eq!(failed.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -335,4 +356,227 @@ async fn patch_rejects_duplicate_wire_fields_before_value_normalization() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("Ambiguous JSON fields"));
+}
+
+const HEADERS: &str =
+    "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n";
+const PARTIAL: &str = r#"{"done":false,"message":{"role":"assistant","content":"discard","tool_calls":[{"function":{"name":"apply_patch","arguments":{"version":2,"changes":[{"op":"add","path":"never","content":"discard"}]}}}]}}"#;
+
+fn scripted(mut handler: impl FnMut(&mut TcpStream, usize) + Send + 'static) -> Server {
+    let mut attempt = 0;
+    Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            attempt += 1;
+            handler(stream, attempt);
+        },
+    )
+}
+
+#[tokio::test]
+async fn working_stream_renews_idle_timeout_on_bytes_and_assembles_native_calls() {
+    let server = scripted(|stream, attempt| {
+        write!(stream, "{HEADERS}").unwrap();
+        if attempt > 1 {
+            writeln!(
+                stream,
+                "{}",
+                json!({"done":true,"message":{"role":"assistant","content":"finished"}})
+            )
+            .unwrap();
+            return;
+        }
+        // No complete record for longer than the idle timeout. Even the UTF-8
+        // sequence can straddle reads.
+        let first =
+            r#"{"done":false,"message":{"role":"assistant","thinking":"th","content":"海"}}"#;
+        let split = first.find('海').unwrap() + 1;
+        for bytes in first.as_bytes()[..split].chunks(12) {
+            stream.write_all(bytes).unwrap();
+            std::thread::sleep(Duration::from_millis(65));
+        }
+        stream.write_all(&first.as_bytes()[split..]).unwrap();
+        writeln!(stream).unwrap();
+        for _ in 0..6 {
+            writeln!(
+                stream,
+                "{}",
+                json!({"done":false,"message":{"role":"assistant","content":"!"}})
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(65));
+        }
+        for id in ["first", "second"] {
+            let part = json!({"done":false,"message":{"role":"assistant","thinking":"a",
+            "tool_calls":[{"id":id,"function":{"name":"apply_patch","arguments":{
+                "version":2,"changes":[{"op":"add","path":id,"content":id}]
+            }}}]}});
+            writeln!(stream, "{part}").unwrap();
+        }
+        writeln!(
+            stream,
+            "{}",
+            json!({"done":true,"done_reason":"stop",
+            "message":{"role":"assistant","content":"."},"prompt_eval_count":900,"eval_count":45})
+        )
+        .unwrap();
+    });
+    let mut client =
+        Ollama::new("fixture", &server.url, Duration::from_millis(300), 16384).unwrap();
+    client.num_predict = 1024;
+    let root = tempfile::tempdir().unwrap();
+    let runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let mut agent = Agent::new(client, runtime);
+    let report = agent.run("create two files").await;
+    assert_eq!(report["model_reply"], "finished");
+    assert_eq!(report["modified_files"], json!(["first", "second"]));
+    assert!(
+        report["diagnostics"]
+            .to_string()
+            .contains("prompt 900, generated 45")
+    );
+    let message = &agent.messages[2];
+    assert_eq!(message["content"], "海!!!!!!.");
+    assert_eq!(message["thinking"], "thaa");
+    assert_eq!(message["tool_calls"][0]["id"], "first");
+    assert_eq!(message["tool_calls"][1]["id"], "second");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["path"], "/api/chat");
+    assert_eq!(requests[0]["body"]["stream"], true);
+    assert_eq!(requests[0]["body"]["options"]["num_predict"], 1024);
+}
+
+// Let the HTTP driver close the socket while Server::drop joins its reader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn idle_before_and_after_stream_data_exhausts_retries() {
+    let server = scripted(|stream, attempt| {
+        if attempt >= 2 {
+            write!(stream, "{HEADERS}").unwrap();
+        }
+        if attempt == 2 {
+            writeln!(stream, "{PARTIAL}").unwrap();
+        }
+        // Wait for the client to abandon this attempt instead of closing it ourselves.
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    let client = Ollama::new("fixture", &server.url, Duration::from_millis(150), 16384).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let runtime =
+        Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+    let report = Agent::new(client, runtime).run("try").await;
+    assert_eq!(report["status"], "error");
+    assert!(report["error"].as_str().unwrap().contains("timed out"));
+    assert_eq!(report["steps"], 3);
+    assert_eq!(report["events"], json!([]));
+    assert!(!root.path().join("never").exists());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| *r == requests[0]));
+}
+
+#[tokio::test]
+async fn dropped_streams_restart_cleanly_within_the_task_step_cap() {
+    for cap in [2, 3] {
+        let server = scripted(|stream, attempt| match attempt {
+            1 => write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{PARTIAL}\n{{"
+            )
+            .unwrap(),
+            2 => writeln!(stream, "{HEADERS}{PARTIAL}").unwrap(),
+            _ => writeln!(
+                stream,
+                "{HEADERS}{}",
+                json!({"done":true,"message":{"role":"assistant","content":"finished"}})
+            )
+            .unwrap(),
+        });
+        let root = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+        let mut agent = Agent::new(provider(&server.url), runtime);
+        agent.max_steps = Some(cap);
+        let report = agent.run("try").await;
+        if cap == 2 {
+            assert_eq!(report["status"], "limit_reached");
+        } else {
+            assert_eq!(report["status"], "final_answer");
+            assert_eq!(report["model_reply"], "finished");
+        }
+        assert_eq!(report["steps"], cap);
+        assert_eq!(report["events"], json!([]));
+        assert!(!root.path().join("never").exists());
+        assert_eq!(server.requests.lock().unwrap().len(), cap);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cancellation_closes_an_open_stream_without_retrying() {
+    let cancel = Cancellation::default();
+    let token = cancel.clone();
+    let server = scripted(move |stream, _| {
+        writeln!(stream, "{HEADERS}{PARTIAL}").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        token.cancel();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    });
+    assert!(matches!(
+        provider(&server.url)
+            .chat(&[], &cognix::schema::tools(), &cancel)
+            .await,
+        Err(Error::Canceled)
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn in_stream_errors_stop_without_retrying_or_exposing_partial_calls() {
+    for detail in [
+        "context overflow",
+        "usage limit",
+        "context deadline exceeded",
+    ] {
+        let server = scripted(move |stream, _| {
+            writeln!(stream, "{HEADERS}{PARTIAL}\n{}", json!({"error":detail})).unwrap();
+        });
+        let error = provider(&server.url)
+            .chat(&[], &cognix::schema::tools(), &Cancellation::default())
+            .await
+            .unwrap_err();
+        match detail {
+            "context overflow" => assert!(matches!(error, Error::Context(_))),
+            "usage limit" => assert!(matches!(error, Error::Limit(_))),
+            _ => assert!(matches!(error, Error::Provider(_))),
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn stream_size_limit_bounds_assembled_output_without_counting_repeated_metadata() {
+    for content in ["x".to_owned(), "x".repeat(1024)] {
+        let oversized = content.len() > 1;
+        let server = Server::new(move |_, _| {
+            let record = json!({"model":"m".repeat(1024),"done":false,"message":{"role":"assistant","content":content}});
+            Reply {
+                status: 200,
+                delay: Duration::ZERO,
+                body: format!("{}{{\"done\":true}}\n", format!("{record}\n").repeat(1024)),
+            }
+        });
+        let result = provider(&server.url)
+            .chat(&[], &json!([]), &Cancellation::default())
+            .await;
+        if oversized {
+            assert!(result.unwrap_err().to_string().contains("1 MiB"));
+        } else {
+            assert_eq!(result.unwrap()["content"], "x".repeat(1024));
+        }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
 }

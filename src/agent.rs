@@ -173,12 +173,25 @@ impl<P: Provider> Agent<P> {
             steps += 1;
             let response = self
                 .provider
-                .chat_step(
+                .chat_step_with_retries(
                     &self.context.messages,
                     &tools,
                     budget,
                     &self.call_ids,
                     &self.runtime.cancel,
+                    |reason| {
+                        if self.max_steps == Some(steps) {
+                            return Err(Error::Limit(format!(
+                                "{reason}. Maximum model steps reached ({steps})"
+                            )));
+                        }
+                        let notice = format!("{reason}. Retrying model request");
+                        (self.activity)(&notice);
+                        self.diagnostics.push(notice);
+                        self.total_steps += 1;
+                        steps += 1;
+                        Ok(())
+                    },
                 )
                 .await;
             if self.runtime.cancel.is_canceled() {

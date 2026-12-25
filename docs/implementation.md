@@ -542,11 +542,11 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | --- | --- |
 | Model iterations | Uncapped by default. A positive `--max-steps` overrides `max_steps` in the config file. |
 | Calls per model response | 8; excess/malformed envelope stops without batch execution. |
-| Model request time | 120 seconds; `--model-timeout` (maximum 86,400 seconds); closes transport on cancellation/timeout. |
+| Model request time | `model_timeout` or `--model-timeout` defaults to 120 seconds (maximum 86,400). Working streams use an idle timeout. Automatic review keeps one total deadline. |
 | Context | 16,384 via `--num-ctx` (minimum 8,192), checked against advertised model capacity. |
 | Context accounting | Measured or estimated prompt including tool schemas and history, plus the effective response allowance. |
 | Generated response | Working responses default to all context left after the estimated prompt. An optional `--num-predict` cap must be positive and smaller than `--num-ctx`. Automatic review retains its separate 256-token limit. |
-| Provider JSON response | 1 MiB; larger response rejected. |
+| Provider JSON response | 1 MiB per stream record and per assembled response. Repeated stream metadata does not accumulate. |
 | Reference output | `--output-limit` bounds readable HTML text or the combined array of up to ten web search results per response, including JSON escaping in model history. |
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command wait | 10,000 ms by default. Clamp `yield_time_ms` to 250–30,000 ms at launch and 5,000–30,000 ms on subsequent waits. |
@@ -561,6 +561,20 @@ in the last response still run under the session policy. Exhaustion returns
 identifies outstanding work and shows the task's model notes in order, labeled
 as unverified. Earlier notes can mention pending work omitted from later updates.
 The reported step count remains cumulative across the session.
+
+Working requests use `/api/chat` with `stream: true`. The idle timeout starts
+when Cognix sends the request and resets whenever response body bytes arrive,
+even within a single JSON record. There is no total generation deadline.
+Cognix joins assistant text, thinking and native tool calls across records
+and processes the stop reason and usage counts when it receives `done: true`.
+
+On an idle timeout, connection failure or end of stream before completion,
+Cognix discards all output from that attempt. It retries the same request
+after 100 ms and then 200 ms, up to three attempts within the step cap.
+Each attempt gets a fresh idle timeout. Ctrl-C closes the stream or interrupts
+the retry delay. HTTP errors, Ollama errors and malformed records do not
+trigger transport retries. Explicit context rejections and length stops use
+the separate recovery rules below.
 
 For each working request, including retries, Cognix subtracts the estimated
 prompt size from `num_ctx` and sends the remainder to Ollama as `num_predict`.
