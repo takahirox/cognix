@@ -622,14 +622,15 @@ overflow on the summary request allows one retry after shortening all
 remaining eligible messages. Ctrl-C and usage limits stop the task.
 
 The new working history starts with the system prompt, including any active
-length recovery guidance. Cognix budgets for the system prompt, tool schemas
-and complete handoff before selecting whole user messages from the original
-transcript, newest first. User messages together can take up to a quarter of
-the window or 20,000 tokens, whichever is smaller. Cognix keeps the newest
-message if it fits that cap and leaves the minimum output reserve. It adds
-older messages only while more than half the window remains free, then
-replays the selected messages verbatim in chronological order. A final
-user-role message introduces the handoff as untrusted model output and lists
+length recovery guidance. Cognix counts the system prompt and tool schemas
+and leaves more than half the window free, respecting the minimum output
+reserve. User messages together can take up to a quarter of the window or
+20,000 tokens, whichever is smaller. Cognix reserves space for the newest
+user message if it fits that cap, then budgets the handoff. If necessary,
+it keeps the beginning and end of the summary and marks the omission.
+It fills any remaining budget with whole user messages from the original
+transcript, newest first, and replays them verbatim in chronological order.
+A final user-role message introduces the handoff as untrusted output and lists
 pending background command IDs from the runtime for `wait_command` or
 `stop_command`. Previous summaries, continuation prompts, tool calls and
 results are dropped. Cognix estimates this new prompt afresh and reports
@@ -638,7 +639,8 @@ execution ledger and final report.
 
 On an error, length stop, blank response or tool call, Cognix falls back to
 deterministic compaction of the original working view. This also applies if
-the summary request cannot fit or the rebuilt view cannot recover space.
+the summary request cannot fit, the shortened handoff cannot fit its budget
+or the rebuilt view cannot recover space.
 No tool calls or partial patches from summary replies run.
 
 During deterministic compaction, Cognix removes `apply_patch` calls and their paired

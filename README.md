@@ -155,12 +155,13 @@ Cognix shows the effective allowance before each request and Ollama counts
 when available. When history needs compaction, Cognix asks the same model
 for a short handoff without tools. It keeps the system prompt, recent user
 messages verbatim (up to a quarter of the window or 20,000 tokens, whichever
-is smaller), the handoff and any pending command IDs. After accounting for
-the newest message, handoff, system prompt and tools, Cognix keeps older
-turns only if more than half the window stays free. Diagnostics show the
-estimated usage before and after. If the summary fails, Cognix tries to fit
-the history by folding edits and shortening older tool data. Neither path
-changes approval evidence or the execution records.
+is smaller), the handoff and any pending command IDs. Cognix reserves space
+for the newest eligible message first. It shortens long handoffs and adds
+older turns only as space permits, leaving more than half the window free
+after a successful summary. Diagnostics show estimated usage before and
+after compaction. If the summary fails, Cognix tries to fit the history by
+folding edits and shortening older tool data. Neither path changes approval
+evidence or the execution records.
 After a length stop, complete independent patches still follow the session's
 approval policy. Cognix discards the uncertain final call and asks for only unfinished
 work in smaller steps. A short success keeps this guidance in place until
