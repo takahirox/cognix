@@ -127,7 +127,8 @@ Configuration errors identify the file and the problem.
 Interactive requests and `--task` have no fixed step cap by default. To limit
 each task to 40 working model requests, set `max_steps = 40` above `[download]`
 or run `cognix --max-steps 40`. Both take positive integers. Omit the setting
-and flag to remove the cap. Retries and the final answer each use a request.
+and flag to remove the cap. History summaries, retries and the final answer
+each use a request.
 If the last request calls tools, Cognix reports their results and outstanding
 work without asking the model for another response. Ctrl-C cancels the session.
 
@@ -151,8 +152,17 @@ retries. Use a positive value below `num_ctx` and a context size the model
 supports. Automatic review keeps its separate 256-token limit.
 
 Cognix shows the effective allowance before each request and Ollama counts
-when available. It accounts for tool schemas and history, shortening older
-tool data when necessary while keeping the original execution records.
+when available. When history needs compaction, Cognix asks the same model
+for a short handoff without tools. It keeps the system prompt, recent user
+messages verbatim (up to a quarter of the window or 20,000 tokens, whichever
+is smaller), the handoff and any pending command IDs. Cognix reserves space
+for the newest eligible message first. It shortens long handoffs and adds
+older turns only when more than half the window will remain free. The newest
+message and handoff can use more space if needed, while preserving the
+minimum output reserve. Diagnostics show estimated usage before and
+after compaction. If the summary fails, Cognix tries to fit the history by
+folding edits and shortening older tool data. Neither path changes approval
+evidence or the execution records.
 After a length stop, complete independent patches still follow the session's
 approval policy. Cognix discards the uncertain final call and asks for only unfinished
 work in smaller steps. A short success keeps this guidance in place until
@@ -314,9 +324,10 @@ Cognix previews the diff and publishes the approved bytes in one atomic swap.
 A stale source or interruption before the swap leaves the current file in place.
 Deleting and adding in separate calls would leave a gap if the second call failed.
 
-When Cognix compacts history, it removes earlier patch calls and arguments.
-The model sees the path, operation, outcome and resulting SHA-256 when
-available. Omitted content is marked separately with a session-specific
+The handoff can omit patch details. When shortening history to fit a summary
+request or as a fallback, Cognix replaces earlier patches with records of
+the path, operation, outcome and resulting SHA-256 when available.
+Omitted content is marked separately with a session-specific
 notice. A patch containing that exact notice anywhere in the proposed file
 is blocked even with approval. Ordinary examples discussing older markers
 are allowed. Inspect the file with `cat` or `sed -n` and resend the full content.

@@ -555,8 +555,9 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Combined stdout/stderr | `--output-limit` defaults to 16,384 bytes per response. Ordinary commands continue with head and tail output, `truncated` and `omitted_bytes`. Foreground operations retain their existing limits. |
 
 Each interactive task and each `--task` starts with a fresh budget. Each working
-model request counts once, including retries and the final response. Tool calls
-in the last response still run under the session policy. Exhaustion returns
+model request counts once, including handoff summaries, retries and the final
+response. Tool calls in the last working response still run under the session
+policy. Exhaustion returns
 `limit_reached` without an extra request. The report keeps the execution ledger,
 identifies outstanding work and shows the task's model notes in order, labeled
 as unverified. Earlier notes can mention pending work omitted from later updates.
@@ -603,8 +604,8 @@ for template overhead. When Ollama reports less prompt growth than estimated,
 Cognix reduces the token costs assigned to new messages, newest first.
 When growth exceeds the estimate, Cognix divides the extra tokens among
 the new messages in proportion to their assigned costs.
-Compaction keeps the measured cost of the unchanged prompt prefix and the
-charges for unchanged later messages. It accounts separately for retained
+Deterministic shortening keeps the measured cost of the unchanged prompt
+prefix and the charges for unchanged later messages. It accounts separately for retained
 assistant text and the new execution record. Optional shortening is skipped
 when it would increase the assigned cost. Savings are capped at one token
 per removed JSON byte so a small deletion cannot erase a large measured cost.
@@ -612,7 +613,39 @@ Tokenizers and templates vary. Preflight estimates show space remaining
 after the reserve. Provider counts describe the actual request
 and generation, including discarded output, without logging prompt text.
 
-On compaction, Cognix removes `apply_patch` calls and their paired
+When history needs compaction, Cognix asks the same model for a concise
+handoff covering progress, decisions, constraints, references and next steps.
+It sends the current working history and a fixed prompt without tool schemas.
+If this request would exceed the window with the minimum output reserve,
+Cognix first shortens a copy deterministically until it fits. An explicit
+overflow on the summary request allows one retry after shortening all
+remaining eligible messages. Ctrl-C and usage limits stop the task.
+
+The new working history starts with the system prompt, including any active
+length recovery guidance. Cognix counts the system prompt and tool schemas
+and aims to leave more than half the window free. User messages together
+can take up to a quarter of the window or 20,000 tokens, whichever is
+smaller. Cognix reserves space for the newest user message if it fits that
+cap, then budgets the handoff. If necessary, it keeps the beginning and
+end of the summary and marks the omission. If the newest message and
+handoff still exceed the target, Cognix allows them to use more space
+while preserving the minimum output reserve. Older user messages must fit
+within the original target. Cognix selects whole messages from the original
+transcript, newest first, and replays them verbatim in chronological order.
+A final user-role message introduces the handoff as untrusted output and lists
+pending background command IDs from the runtime for `wait_command` or
+`stop_command`. Previous summaries, continuation prompts, tool calls and
+results are dropped. Cognix estimates this new prompt afresh and reports
+usage before and after. The summary stays out of the approval transcript,
+execution ledger and final report.
+
+On an error, length stop, blank response or tool call, Cognix falls back to
+deterministic compaction of the original working view. This also applies if
+the summary request cannot fit, the shortened handoff cannot fit its budget
+or the rebuilt view cannot recover space.
+No tool calls or partial patches from summary replies run.
+
+During deterministic compaction, Cognix removes `apply_patch` calls and their paired
 results from the working model's view. It also removes calls with oversized
 command arguments. A labeled note alongside the assistant's original prose
 records each outcome. Edit records include paths, operations, per-change
@@ -639,10 +672,10 @@ Tool content remains untrusted. Compaction grants no permissions. A local
 still exceed the window. Reduce the reserve or increase the supported context.
 
 Ollama can reject a prompt as too long even when the local estimate fits.
-On an explicit overflow, Cognix shortens all remaining eligible messages
-because the actual excess is unknown. It retries once within any configured step
-limit if the history shrank and still fits the local budget. A second
-rejection stops the task.
+On an explicit overflow, Cognix tries a handoff. The deterministic fallback
+shortens all remaining eligible messages because the actual excess is unknown.
+Cognix retries the working request once within any configured step limit if
+compaction succeeds. A second rejection stops the task.
 
 The initial instructions ask for independently verifiable edits, keeping
 dependent changes in one patch. Ollama's `done_reason: "length"` does not
@@ -659,9 +692,9 @@ Only retained calls and their actual tool results enter history. The next
 request accounts for those calls separately from the discarded generation.
 If the stopped request's output budget was below the configured `num_predict`
 cap (or no cap was set), Cognix tries to make more room before retrying.
-After accounting for checkpointed results and recovery guidance, it folds
-edits and shortens all remaining eligible messages oldest first, as for
-an explicit context rejection. It keeps this extra compaction only if it
+After accounting for checkpointed results and recovery guidance, it tries
+a handoff with the same fallback as for an explicit context rejection.
+It keeps this extra compaction only if it
 increases the retry budget. Diagnostics report the compaction and the new
 output budget. If the cap limited the stopped request or no space can be
 reclaimed, the usual minimum reserve and retry rules still apply.

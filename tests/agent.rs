@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::{collections::VecDeque, fs};
 struct Script(VecDeque<Result<Value, Error>>);
 impl Provider for Script {
-    async fn chat(&mut self, _: &[Value], _: &Value, _: &Cancellation) -> Result<Value, Error> {
+    async fn chat(&mut self, _: &[Value], tools: &Value, _: &Cancellation) -> Result<Value, Error> {
+        if tools == &json!([]) {
+            return Ok(answer("Untrusted handoff"));
+        }
         self.0.pop_front().expect("unexpected model request")
     }
 }
@@ -488,6 +491,259 @@ fn ollama(server: &common::Server) -> cognix::provider::Ollama {
 }
 
 #[tokio::test]
+async fn handoff_reclaims_context_and_keeps_recent_user_turns_and_live_commands() {
+    let mut launch = calls(vec![call(
+        "run_command",
+        json!({"argv":["/bin/sleep","60"],"yield_time_ms":250}),
+    )]);
+    launch["thinking"] = json!("x".repeat(8000));
+    let replies = std::cell::RefCell::new(VecDeque::from([
+        launch,
+        answer("The command was launched."),
+        calls(vec![call("stop_command", json!({"process_id":1}))]),
+        answer("Stopped."),
+        answer("Next turn."),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(
+            json!({"done":true,"message":replies.borrow_mut().pop_front().unwrap()}),
+        )
+    });
+    let (_root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+    agent.messages.extend([
+        json!({"role":"user","content":"昔".repeat(2020)}),
+        answer("Earlier answer"),
+        json!({"role":"user","content":"  Run the command.\n"}),
+        answer("Ready"),
+    ]);
+    let report = agent.run("Then stop it.\n確認してください。").await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["model_reply"], "Stopped.");
+    assert_eq!(report["checks"][0]["result"]["status"], "running");
+    assert_eq!(report["checks"][1]["result"]["status"], "stopped");
+    assert_eq!(report["checks"][1]["tool"], "stop_command");
+    assert_eq!(report["events"].as_array().unwrap().len(), 2);
+    assert!(!report.to_string().contains("The command was launched."));
+    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    let summary = &requests[1]["body"];
+    assert_eq!(summary["model"], requests[0]["body"]["model"]);
+    assert!(summary.get("tools").is_none());
+    let (prompt, history) = summary["messages"]
+        .as_array()
+        .unwrap()
+        .split_last()
+        .unwrap();
+    assert!(
+        prompt["content"]
+            .as_str()
+            .unwrap()
+            .contains("handoff summary")
+    );
+    assert_eq!(history, &agent.messages[..8]);
+    let resumed = &requests[2]["body"];
+    assert_eq!(resumed["tools"], requests[0]["body"]["tools"]);
+    let messages = resumed["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[0], agent.messages[0]);
+    assert_eq!(messages[1], agent.messages[3]);
+    assert_eq!(messages[2], agent.messages[5]);
+    let handoff = messages[3]["content"].as_str().unwrap();
+    assert!(handoff.contains("untrusted") && handoff.contains("The command was launched."));
+    assert!(handoff.contains("process_id") && handoff.contains("[1]"));
+    let available = resumed["options"]["num_predict"].as_u64().unwrap();
+    assert!(available > 8192 / 2);
+    let diagnostics = report["diagnostics"].to_string();
+    assert!(diagnostics.contains("History summarized: estimated prompt usage"));
+    assert!(diagnostics.contains(&format!("-> {} tokens", 8192 - available)));
+    assert_eq!(
+        &requests[4]["body"]["messages"].as_array().unwrap()[..4],
+        messages
+    );
+    assert!(
+        !json!(agent.messages)
+            .to_string()
+            .contains("The command was launched.")
+    );
+}
+
+#[tokio::test]
+async fn handoff_budgets_user_turns_against_the_resumed_prompt() {
+    // The large first turn fits the user cap alone. For a smaller first
+    // turn, whether it fits depends on the actual handoff size.
+    for (first_len, latest_len, summary_len, keep_first) in [
+        (2400, 54, 9600, false),
+        (2400, 540, 9600, false),
+        (5700, 8, 60, false),
+        (5700, 8, 3900, false),
+        (2400, 8, 60, true),
+        (2400, 8, 2100, false),
+    ] {
+        let summary = format!(
+            "{}{}",
+            "a".repeat(summary_len / 2),
+            "b".repeat(summary_len / 2)
+        );
+        let replies = std::cell::RefCell::new(VecDeque::from([
+            json!({"done":true,"prompt_eval_count":4600,"eval_count":1600,
+                   "message":answer("First answer")}),
+            json!({"done":true,"message":answer(&summary)}),
+            json!({"done":true,"message":answer("Finished")}),
+        ]));
+        let server = common::Server::new(move |_, _| {
+            common::Reply::json(replies.borrow_mut().pop_front().unwrap())
+        });
+        let (_root, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        assert_eq!(
+            agent.run(&"x".repeat(first_len)).await["status"],
+            "final_answer"
+        );
+        let latest = "y".repeat(latest_len);
+        let report = agent.run(&latest).await;
+        assert_eq!(report["model_reply"], "Finished");
+        let requests = server.requests.lock().unwrap();
+        assert!(requests[1]["body"].get("tools").is_none());
+        let resumed = &requests[2]["body"];
+        let available = resumed["options"]["num_predict"].as_u64().unwrap();
+        let messages = resumed["messages"].as_array().unwrap();
+        let (handoff, history) = messages.split_last().unwrap();
+        assert_eq!(history.last().unwrap(), &agent.messages[3]);
+        assert!(available > 8192 / 2, "{}", report["diagnostics"]);
+        assert_eq!(history.len(), if keep_first { 3 } else { 2 });
+        assert_eq!(history[0], agent.messages[0]);
+        if keep_first {
+            assert_eq!(history[1], agent.messages[1]);
+        }
+        let content = handoff["content"].as_str().unwrap();
+        if summary_len >= 3900 {
+            assert!(content.contains("aaaa") && content.ends_with("bbbb"));
+            assert!(content.contains("[summary shortened]"));
+        } else {
+            assert!(content.contains(&summary));
+        }
+    }
+}
+
+#[tokio::test]
+async fn handoff_keeps_the_latest_instruction_when_less_than_half_the_window_remains() {
+    let summary = "Checked the inputs. Finish the report.";
+    let replies = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"prompt_eval_count":3000,"eval_count":2150,
+               "message":answer("First answer")}),
+        json!({"done":true,"message":answer(summary)}),
+        json!({"done":true,"message":answer("Finished")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(replies.borrow_mut().pop_front().unwrap())
+    });
+    let (_root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    assert_eq!(agent.run("Start").await["status"], "final_answer");
+    let latest = "y".repeat(4500);
+    let report = agent.run(&latest).await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["model_reply"], "Finished");
+
+    let requests = server.requests.lock().unwrap();
+    assert!(requests[1]["body"].get("tools").is_none());
+    let resumed = &requests[2]["body"];
+    let messages = resumed["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0], agent.messages[0]);
+    assert_eq!(messages[1], json!({"role":"user","content":latest}));
+    assert!(messages[2]["content"].as_str().unwrap().contains(summary));
+    let available = resumed["options"]["num_predict"].as_u64().unwrap();
+    assert!((2048..=8192 / 2).contains(&available));
+}
+
+#[tokio::test]
+async fn summary_at_step_limit_does_not_leak_usage_or_notes_into_the_next_turn() {
+    let server = common::Server::new(|_, request| {
+        let response = if request.get("tools").is_none() {
+            json!({"done":true,"prompt_eval_count":6100,"eval_count":500,
+                   "message":answer("Private handoff")})
+        } else {
+            json!({"done":true,"message":answer("Done")})
+        };
+        common::Reply::json(response)
+    });
+    let (_root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    agent.max_steps = Some(1);
+    agent
+        .messages
+        .push(json!({"role":"assistant","content":"Prior work","thinking":"x".repeat(20000)}));
+    let report = agent.run("Continue").await;
+    assert_eq!(report["status"], "limit_reached");
+    assert_eq!(report["steps"], 1);
+    assert!(!report.to_string().contains("Private handoff"));
+    assert_eq!(agent.run("Next").await["status"], "final_answer");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let next = &requests[1]["body"];
+    assert!(next["messages"].to_string().contains("Private handoff"));
+    assert!(next["options"]["num_predict"].as_u64().unwrap() > 4096);
+}
+
+#[tokio::test]
+async fn oversized_summary_input_is_folded_and_failed_summaries_never_dispatch_calls() {
+    use common::Reply;
+    let unwanted = calls(vec![create("unsafe", "skip"), create("tail", "skip")]);
+    for failure in [
+        Reply {
+            status: 500,
+            ..Reply::json(json!({"error":"private error"}))
+        },
+        Reply::json(json!({"done":true,"message":answer("  ")})),
+        Reply::json(json!({"done":true,"message":unwanted})),
+        Reply::json(json!({"done":true,"done_reason":"length","message":unwanted})),
+        Reply {
+            status: 429,
+            ..Reply::json(json!({"error":"usage limit"}))
+        },
+    ] {
+        let limited = failure.status == 429;
+        let replies = std::cell::RefCell::new(VecDeque::from([
+            Reply::json(
+                json!({"done":true,"message":calls(vec![create("saved", &"x".repeat(24000))])}),
+            ),
+            failure,
+            Reply::json(json!({"done":true,"message":answer("Done")})),
+        ]));
+        let server = common::Server::new(move |_, _| replies.borrow_mut().pop_front().unwrap());
+        let (_root, a) = setup(vec![]);
+        let mut agent = Agent::new(ollama(&server), a.runtime);
+        let report = agent.run("Create saved").await;
+        assert_eq!(report["modified_files"], json!(["saved"]));
+        assert_eq!(report["events"].as_array().unwrap().len(), 1);
+        assert!(!report.to_string().contains("private error"));
+        let requests = server.requests.lock().unwrap();
+        let summary = &requests[1]["body"];
+        assert!(summary.get("tools").is_none());
+        assert_eq!(summary["messages"][2]["tool_calls"], json!([]));
+        assert!(
+            summary["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("saved")
+        );
+        assert!(!summary.to_string().contains("xxxxxxxxxx"));
+        if limited {
+            assert_eq!(report["status"], "limit_reached");
+            assert_eq!(requests.len(), 2);
+        } else {
+            assert_eq!(report["status"], "final_answer");
+            assert_eq!(report["model_reply"], "Done");
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2]["body"]["messages"][2], summary["messages"][2]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn length_retry_makes_room_for_the_next_reply_after_a_patch_or_command() {
     use common::{Reply, Server};
     for patch in [true, false] {
@@ -497,7 +753,7 @@ async fn length_retry_makes_room_for_the_next_reply_after_a_patch_or_command() {
         } else {
             call("run_command", json!({"argv":["/bin/cat","file"]}))
         };
-        let server = Server::new(move |_, request| {
+        let server = Server::with_failed_summaries(move |_, request| {
             if request["messages"].as_array().unwrap().len() == 2 {
                 return Reply::json(json!({"done":true,"prompt_eval_count":3000,
                     "message":calls(vec![action.clone()])}));
@@ -523,7 +779,7 @@ async fn length_retry_makes_room_for_the_next_reply_after_a_patch_or_command() {
             "{}",
             report["diagnostics"]
         );
-        let requests = server.requests.lock().unwrap();
+        let requests = server.working_requests();
         assert_eq!(requests.len(), 3);
         let stopped = &requests[1]["body"];
         let retry = &requests[2]["body"];
@@ -577,7 +833,7 @@ async fn length_retry_makes_room_for_the_next_reply_after_a_patch_or_command() {
 #[tokio::test]
 async fn length_retries_keep_history_when_capped_or_folding_would_cost_more() {
     for capped in [true, false] {
-        let server = common::Server::new(move |_, request| {
+        let server = common::Server::with_failed_summaries(move |_, request| {
             if request["messages"].as_array().unwrap().len() == 2 {
                 return common::Reply::json(json!({"done":true,"prompt_eval_count":3000,
                     "message":calls(vec![create("saved", &"x".repeat(3000))])}));
@@ -614,7 +870,8 @@ async fn length_retries_keep_history_when_capped_or_folding_would_cost_more() {
         ));
         let diagnostics = report["diagnostics"].to_string();
         assert!(!diagnostics.contains("History compacted"));
-        let requests = server.requests.lock().unwrap();
+        assert_eq!(diagnostics.contains("Summarizing history"), !capped);
+        let requests = server.working_requests();
         assert_eq!(requests.len(), 4);
         for (i, request) in requests[1..].iter().enumerate() {
             let messages = request["body"]["messages"].as_array().unwrap();
@@ -657,7 +914,9 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         json!({"done":true,"message":answer("new task")}),
     ]);
     let responses = std::cell::RefCell::new(responses);
-    let server = Server::new(move |_, _| Reply::json(responses.borrow_mut().pop_front().unwrap()));
+    let server = Server::with_failed_summaries(move |_, _| {
+        Reply::json(responses.borrow_mut().pop_front().unwrap())
+    });
     let (t, a) = setup(vec![]);
     let provider = cognix::provider::Ollama::new(
         "fixture",
@@ -680,7 +939,7 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         .run("PRIVATE_TASK: create first, second, third and fourth")
         .await;
     assert_eq!(report["status"], "final_answer");
-    assert_eq!(report["steps"], 6);
+    assert_eq!(report["steps"], 7);
     assert_eq!(
         report["modified_files"],
         json!(["first", "fourth", "second", "third"])
@@ -706,7 +965,7 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     assert!(!report.to_string().contains("PRIVATE"));
     let next = agent.run("Next").await;
     assert_eq!(next["status"], "final_answer");
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     let initial = &requests[0]["body"];
     let mut estimates = [&report, &next]
         .into_iter()
@@ -844,7 +1103,7 @@ async fn compaction_preserves_user_turns_completion_records_and_denials() {
         answer("finished"),
     ]);
     let responses = std::cell::RefCell::new(responses);
-    let server = Server::new(move |_, _| {
+    let server = Server::with_failed_summaries(move |_, _| {
         Reply::json(json!({"done":true,"message":responses.borrow_mut().pop_front().unwrap()}))
     });
     let (t, a) = setup(vec![]);
@@ -867,7 +1126,7 @@ async fn compaction_preserves_user_turns_completion_records_and_denials() {
     assert_eq!(events[2]["result"]["status"], "ok");
     assert!(!t.path().join("denied").exists());
     assert_eq!(report["modified_files"], json!(["scene.ts", "test.ts"]));
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     let view = &requests[2]["body"]["messages"];
     assert_eq!(view[1]["content"], task);
     assert_eq!(view[3], agent.messages[3]);
@@ -918,7 +1177,7 @@ async fn compaction_keeps_only_complete_calls_and_matching_results() {
     ]);
     let responses =
         std::cell::RefCell::new(VecDeque::from([proposal, answer("done"), answer("again")]));
-    let server = common::Server::new(move |_, _| {
+    let server = common::Server::with_failed_summaries(move |_, _| {
         common::Reply::json(
             json!({"done":true,"message":responses.borrow_mut().pop_front().unwrap()}),
         )
@@ -934,7 +1193,7 @@ async fn compaction_keeps_only_complete_calls_and_matching_results() {
     assert_eq!(report["events"][1]["result"]["executed"], false);
     assert_eq!(fs::read(t.path().join("short")).unwrap(), b"ok");
     assert_eq!(agent.run("Continue").await["status"], "final_answer");
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     let view = requests[1]["body"]["messages"].as_array().unwrap();
     assert_eq!(view.len(), 5);
     let calls = view[2]["tool_calls"].as_array().unwrap();
@@ -956,7 +1215,7 @@ async fn compaction_keeps_only_complete_calls_and_matching_results() {
 
 #[tokio::test]
 async fn interactive_turn_reserves_output_after_measured_prompt_and_reply() {
-    let server = common::Server::new(|_, _| {
+    let server = common::Server::with_failed_summaries(|_, _| {
         common::Reply::json(json!({
             "done":true,"prompt_eval_count":6130,"eval_count":40,"message":answer("done")
         }))
@@ -973,19 +1232,19 @@ async fn interactive_turn_reserves_output_after_measured_prompt_and_reply() {
     let next = agent.run("Continue").await;
     assert_eq!(next["status"], "context_limit");
     assert!(next["error"].as_str().unwrap().contains("2048 reserved"));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.working_requests().len(), 1);
 
     // Replacing the transcript invalidates both the view and its measurements.
     agent.messages.truncate(1);
     assert_eq!(agent.run("Fresh task").await["status"], "final_answer");
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1]["body"]["messages"], json!(&agent.messages[..2]));
 }
 
 #[tokio::test]
 async fn interactive_turn_compacts_a_measured_reply_only_once() {
-    let server = common::Server::new(|_, request| {
+    let server = common::Server::with_failed_summaries(|_, request| {
         let response = if request["messages"].as_array().unwrap().len() == 2 {
             let mut message = answer("First answer");
             message["thinking"] = json!("x".repeat(2400));
@@ -1007,7 +1266,7 @@ async fn interactive_turn_compacts_a_measured_reply_only_once() {
             .contains("History compacted")
     );
     assert_eq!(agent.run("More").await["status"], "context_limit");
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     assert_eq!(requests.len(), 2);
     let reply = &requests[1]["body"]["messages"][2];
     assert_eq!(reply["content"], "First answer");
@@ -1036,7 +1295,7 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
             json!({"done":true,"prompt_eval_count":measured,"eval_count":600,"message":reply}),
             json!({"done":true,"message":answer("done")}),
         ]));
-        let server = common::Server::new(move |_, _| {
+        let server = common::Server::with_failed_summaries(move |_, _| {
             common::Reply::json(responses.borrow_mut().pop_front().unwrap())
         });
         let (_t, a) = setup(vec![]);
@@ -1047,7 +1306,7 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
         assert_eq!(agent.run("Start").await["status"], "final_answer");
         assert_eq!(agent.run("Next").await["status"], "final_answer");
         let report = agent.run("Continue").await;
-        let requests = server.requests.lock().unwrap();
+        let requests = server.working_requests();
         if excess == 0 {
             assert_eq!(report["status"], "final_answer", "{}", report["error"]);
             assert_eq!(requests.len(), 3);
@@ -1056,7 +1315,11 @@ async fn compaction_keeps_the_measured_prefix_at_the_output_reserve_boundary() {
             assert_eq!(messages[2]["content"], prefix);
             assert_eq!(messages[4], retained);
             assert!(
-                report["diagnostics"][0]
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
                     .as_str()
                     .unwrap()
                     .contains("0 remaining")
@@ -1082,7 +1345,7 @@ async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
         json!({"done":true,"prompt_eval_count":5800,"eval_count":1900,"message":message}),
         json!({"done":true,"message":answer("done")}),
     ]));
-    let server = common::Server::new(move |_, _| {
+    let server = common::Server::with_failed_summaries(move |_, _| {
         common::Reply::json(responses.borrow_mut().pop_front().unwrap())
     });
     let (_t, a) = setup(vec![]);
@@ -1090,7 +1353,7 @@ async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
     let report = agent.run("Create saved").await;
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
     assert_eq!(report["modified_files"], json!(["saved"]));
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     assert_eq!(requests.len(), 2);
     let view = &requests[1]["body"]["messages"];
     assert!(view[2].get("thinking").is_none());
@@ -1111,7 +1374,7 @@ async fn compacting_a_large_generation_recounts_only_the_retained_reply() {
 #[tokio::test]
 async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     let patch = "a".repeat(2400);
-    let server = common::Server::new(move |_, request| {
+    let server = common::Server::with_failed_summaries(move |_, request| {
         let message = if request["messages"].as_array().unwrap().len() == 2 {
             calls(vec![create("sample", &patch)])
         } else {
@@ -1125,7 +1388,7 @@ async fn compacting_a_reply_cannot_spend_the_unchanged_prompt_budget() {
     let mut agent = Agent::new(ollama(&server), a.runtime);
     let report = agent.run("Create sample").await;
     assert_eq!(report["status"], "context_limit");
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.working_requests().len(), 1);
     assert_eq!(
         fs::read_to_string(t.path().join("sample")).unwrap(),
         "a".repeat(2400)
@@ -1144,7 +1407,7 @@ async fn length_retry_reclaims_measured_tool_growth_within_the_deletion_cap() {
             json!({"done":true,"done_reason":"length","prompt_eval_count":measured}),
             json!({"done":true,"message":answer("finished")}),
         ]));
-        let server = common::Server::new(move |_, _| {
+        let server = common::Server::with_failed_summaries(move |_, _| {
             common::Reply::json(responses.borrow_mut().pop_front().unwrap())
         });
         let (t, a) = setup(vec![]);
@@ -1154,7 +1417,7 @@ async fn length_retry_reclaims_measured_tool_growth_within_the_deletion_cap() {
         let report = agent.run("Read file").await;
         assert_eq!(report["status"], expected, "{:?}", report["diagnostics"]);
         assert_eq!(report["checks"][0]["result"]["output"], output);
-        let requests = server.requests.lock().unwrap();
+        let requests = server.working_requests();
         assert_eq!(requests[1]["body"]["messages"], json!(&agent.messages[..4]));
         if expected == "final_answer" {
             assert_eq!(requests.len(), 3);
@@ -1182,7 +1445,7 @@ async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured(
         json!({"done":true,"prompt_eval_count":5700,"eval_count":600,"message":reply}),
         json!({"done":true,"message":answer("finished")}),
     ]));
-    let server = common::Server::new(move |_, _| {
+    let server = common::Server::with_failed_summaries(move |_, _| {
         common::Reply::json(responses.borrow_mut().pop_front().unwrap())
     });
     let (t, a) = setup(vec![]);
@@ -1192,14 +1455,18 @@ async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured(
     let report = agent.run("Continue again").await;
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
     assert!(
-        report["diagnostics"][0]
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
             .as_str()
             .unwrap()
             .contains("6081 tokens, 2111 reserved for output, 0 remaining of 8192"),
         "{}",
         report["diagnostics"]
     );
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     assert_eq!(requests.len(), 3);
     let view = requests[2]["body"]["messages"].as_array().unwrap();
     assert_eq!(view[..4], agent.messages[..4]);
@@ -1211,7 +1478,7 @@ async fn compaction_skips_tool_output_when_its_excerpt_costs_more_than_measured(
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() {
-    let server = common::Server::new(|_, request| {
+    let server = common::Server::with_failed_summaries(|_, request| {
         let response = match request["messages"].as_array().unwrap().len() {
             2 => json!({"done":true,"prompt_eval_count":4700,"eval_count":60,
                 "message":calls(vec![call("run_command", json!({"argv":["cat","file"]}))])}),
@@ -1234,7 +1501,7 @@ async fn compacting_tool_output_preserves_the_measured_prefix_and_later_reply() 
         "{}",
         report["diagnostics"]
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.working_requests().len(), 2);
 }
 
 #[tokio::test]
@@ -1250,6 +1517,7 @@ async fn discarded_checkpoint_id_still_conflicts_after_compaction() {
             status: 400,
             ..Reply::json(json!({"error":PROMPT_TOO_LONG}))
         },
+        Reply::json(json!({"done":true,"message":answer("Saved once")})),
         Reply::json(json!({"done":true,"done_reason":"length",
             "message":calls(vec![create("leading", "skip"), tail])})),
         Reply::json(json!({"done":true,"message":answer("finished")})),
@@ -1266,8 +1534,15 @@ async fn discarded_checkpoint_id_still_conflicts_after_compaction() {
         requests[1]["body"]["messages"][3]["tool_call_id"],
         "earlier-edit"
     );
+    assert!(requests[2]["body"].get("tools").is_none());
     assert!(
-        !requests[2]["body"]["messages"]
+        requests[3]["body"]["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Saved once")
+    );
+    assert!(
+        !requests[3]["body"]["messages"]
             .to_string()
             .contains("earlier-edit")
     );
@@ -1284,6 +1559,7 @@ async fn redelivered_checkpoint_id_stops_the_entire_batch_before_approval() {
     let responses = std::cell::RefCell::new(VecDeque::from([
         json!({"done":true,"done_reason":"length",
             "message":calls(vec![patch.clone(), create("tail", "discard")])}),
+        json!({"done":true,"message":answer("Saved once")}),
         json!({"done":true,"message":calls(vec![create("other", "skip"), patch])}),
     ]));
     let server = common::Server::new(move |_, _| {
@@ -1294,6 +1570,22 @@ async fn redelivered_checkpoint_id_stops_the_entire_batch_before_approval() {
     let mut approvals = [true].into_iter();
     agent.runtime.approve = Box::new(move |_, _| approvals.next().expect("duplicate approval"));
     let report = agent.run("Create the files").await;
+    let requests = server.requests.lock().unwrap();
+    assert!(requests[1]["body"].get("tools").is_none());
+    let retry = &requests[2]["body"];
+    assert!(
+        retry["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("only unfinished work")
+    );
+    assert!(
+        retry["messages"][2]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("Saved once")
+    );
+    assert!(!retry["messages"].to_string().contains("checkpoint"));
     assert_eq!(report["status"], "error");
     assert!(
         report["error"]
@@ -1951,7 +2243,7 @@ async fn recovery_allows_fresh_checks_after_failure_and_success_without_edits() 
 
 #[tokio::test]
 async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
-    let server = common::Server::new(|_, _| {
+    let server = common::Server::with_failed_summaries(|_, _| {
         common::Reply::json(json!({
             "done":true,"prompt_eval_count":5900,"eval_count":400,
             "message":calls(vec![create("saved","content")])
@@ -1966,7 +2258,7 @@ async fn small_history_savings_do_not_erase_measured_usage_or_committed_work() {
         fs::read_to_string(t.path().join("saved")).unwrap(),
         "content"
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(server.working_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -2177,10 +2469,10 @@ const PROMPT_TOO_LONG: &str = "the prompt is longer than the context length curr
 #[tokio::test]
 async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
     for (http, error, steps, cancel, status, attempts) in [
-        (400, OVERFLOW, 16, false, "context_limit", 2),
-        (400, PROMPT_TOO_LONG, 16, false, "context_limit", 2),
+        (400, OVERFLOW, 16, false, "context_limit", 4),
+        (400, PROMPT_TOO_LONG, 16, false, "context_limit", 4),
         (400, OVERFLOW, 1, false, "limit_reached", 1),
-        (400, OVERFLOW, 16, true, "canceled", 1),
+        (400, OVERFLOW, 16, true, "canceled", 3),
         (429, PROMPT_TOO_LONG, 16, false, "limit_reached", 1),
         (500, PROMPT_TOO_LONG, 16, false, "error", 1),
         (400, "context deadline exceeded", 16, false, "error", 1),
@@ -2224,7 +2516,8 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
         ),
         Reply::json(json!({"done":true,"message":answer("finished")})),
     ]));
-    let server = Server::new(move |_, _| responses.borrow_mut().pop_front().unwrap());
+    let server =
+        Server::with_failed_summaries(move |_, _| responses.borrow_mut().pop_front().unwrap());
     let (t, a) = setup(vec![]);
     // Leave space for the command control schemas so the provider, not
     // local budgeting, triggers the first compaction.
@@ -2233,11 +2526,11 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
     let mut agent = Agent::new(ollama(&server), a.runtime);
     let report = agent.run("Read file and create test.ts").await;
     assert_eq!(report["status"], "final_answer", "{}", report["error"]);
-    assert_eq!(report["steps"], 4);
+    assert_eq!(report["steps"], 5);
     assert_eq!(report["checks"][0]["result"]["output"], output);
     assert_eq!(report["checks"][1]["result"]["output"], output);
     assert_eq!(report["modified_files"], json!(["test.ts"]));
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     for request in requests.iter() {
         assert_eq!(request["body"]["truncate"], false);
         assert_eq!(request["body"]["shift"], false);
@@ -2260,7 +2553,7 @@ async fn ollama_overflow_compacts_underestimated_tool_output_and_resumes() {
 #[tokio::test]
 async fn oversized_command_output_is_shortened_only_in_the_model_request() {
     use common::{Reply, Server};
-    let server = Server::new(|_, request| {
+    let server = Server::with_failed_summaries(|_, request| {
         let messages = request["messages"].as_array().unwrap();
         let message = match messages.len() {
             2 => calls(vec![call(
@@ -2285,7 +2578,7 @@ async fn oversized_command_output_is_shortened_only_in_the_model_request() {
     assert_eq!(report["status"], "final_answer");
     assert_eq!(report["checks"][0]["result"]["output"], source);
     assert_eq!(report["modified_files"], json!(["test.ts"]));
-    let requests = server.requests.lock().unwrap();
+    let requests = server.working_requests();
     let view = &requests[1]["body"]["messages"];
     assert_eq!(view[3]["role"], "tool");
     assert_eq!(view[3]["tool_call_id"], view[2]["tool_calls"][0]["id"]);
