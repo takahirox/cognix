@@ -295,23 +295,34 @@ impl Context {
         };
         next.push_message(history[0].clone(), message_tokens(&history[0]));
         next.set_recovery(history, self.recovery);
+        // Aim to leave a majority of the window free after restoring the tools
+        // and the complete handoff. Prefer the latest instruction over that
+        // target if necessary, still respecting the user cap and output reserve.
+        let handoff_cost = message_tokens(&handoff);
+        let fixed = next.used.saturating_add(handoff_cost);
+        let available = self.capacity.saturating_sub(fixed);
+        let target = available.saturating_sub(self.capacity / 2 + 1);
+        let mut remaining = (self.capacity / 4)
+            .min(20_000)
+            .min(available.saturating_sub(self.reserve));
         // Select a suffix of real user turns, then replay it chronologically.
         // Continuation prompts and previous summaries are inference-only.
-        let mut remaining = (self.capacity / 4).min(20_000);
         let mut users = Vec::new();
         for user in history.iter().rev().filter(|m| m["role"] == "user") {
             let size = message_tokens(user);
             if size > remaining {
                 break;
             }
-            remaining -= size;
+            if users.is_empty() {
+                remaining = remaining.min(target);
+            }
+            remaining = remaining.saturating_sub(size);
             users.push((user, size));
         }
         for (user, size) in users.into_iter().rev() {
             next.push_message(user.clone(), size);
         }
-        let cost = message_tokens(&handoff);
-        next.push_message(handoff, cost);
+        next.push_message(handoff, handoff_cost);
         if !next.fits() || (next.used >= self.used && !self.copied_notice) {
             return false;
         }
