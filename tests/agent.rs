@@ -628,6 +628,38 @@ async fn handoff_budgets_user_turns_against_the_resumed_prompt() {
 }
 
 #[tokio::test]
+async fn handoff_keeps_the_latest_instruction_when_less_than_half_the_window_remains() {
+    let summary = "Checked the inputs. Finish the report.";
+    let replies = std::cell::RefCell::new(VecDeque::from([
+        json!({"done":true,"prompt_eval_count":3000,"eval_count":2150,
+               "message":answer("First answer")}),
+        json!({"done":true,"message":answer(summary)}),
+        json!({"done":true,"message":answer("Finished")}),
+    ]));
+    let server = common::Server::new(move |_, _| {
+        common::Reply::json(replies.borrow_mut().pop_front().unwrap())
+    });
+    let (_root, a) = setup(vec![]);
+    let mut agent = Agent::new(ollama(&server), a.runtime);
+    assert_eq!(agent.run("Start").await["status"], "final_answer");
+    let latest = "y".repeat(4500);
+    let report = agent.run(&latest).await;
+    assert_eq!(report["status"], "final_answer");
+    assert_eq!(report["model_reply"], "Finished");
+
+    let requests = server.requests.lock().unwrap();
+    assert!(requests[1]["body"].get("tools").is_none());
+    let resumed = &requests[2]["body"];
+    let messages = resumed["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0], agent.messages[0]);
+    assert_eq!(messages[1], json!({"role":"user","content":latest}));
+    assert!(messages[2]["content"].as_str().unwrap().contains(summary));
+    let available = resumed["options"]["num_predict"].as_u64().unwrap();
+    assert!((2048..=8192 / 2).contains(&available));
+}
+
+#[tokio::test]
 async fn summary_at_step_limit_does_not_leak_usage_or_notes_into_the_next_turn() {
     let server = common::Server::new(|_, request| {
         let response = if request.get("tools").is_none() {
