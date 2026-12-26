@@ -488,6 +488,153 @@ fn ollama(server: &common::Server) -> cognix::provider::Ollama {
 }
 
 #[tokio::test]
+async fn length_retry_makes_room_for_the_next_reply_after_a_patch_or_command() {
+    use common::{Reply, Server};
+    for patch in [true, false] {
+        let data = "x".repeat(6000);
+        let action = if patch {
+            create("saved", &data)
+        } else {
+            call("run_command", json!({"argv":["/bin/cat","file"]}))
+        };
+        let server = Server::new(move |_, request| {
+            if request["messages"].as_array().unwrap().len() == 2 {
+                return Reply::json(json!({"done":true,"prompt_eval_count":3000,
+                    "message":calls(vec![action.clone()])}));
+            }
+            let budget = request["options"]["num_predict"].as_u64().unwrap();
+            if budget < 4200 {
+                return Reply::json(json!({"done":true,"done_reason":"length",
+                    "prompt_eval_count":8192-budget,"eval_count":budget}));
+            }
+            Reply::json(json!({"done":true,"message":answer("finished")}))
+        });
+        let (root, a) = setup(vec![]);
+        fs::write(root.path().join("file"), &data).unwrap();
+        let mut provider = ollama(&server);
+        if !patch {
+            provider.num_predict = 4500;
+        }
+        let mut agent = Agent::new(provider, a.runtime);
+        agent.runtime.approval_mode = cognix::runtime::ApprovalMode::FullAccess;
+        let report = agent.run("Complete the task").await;
+        assert_eq!(
+            report["status"], "final_answer",
+            "{}",
+            report["diagnostics"]
+        );
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let stopped = &requests[1]["body"];
+        let retry = &requests[2]["body"];
+        assert!((2400..4200).contains(&stopped["options"]["num_predict"].as_u64().unwrap()));
+        let budget = retry["options"]["num_predict"].as_u64().unwrap();
+        if patch {
+            assert!(budget > 4500);
+        } else {
+            assert_eq!(budget, 4500);
+        }
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| {
+                    let line = line.as_str().unwrap();
+                    line.starts_with("History compacted:")
+                        && line.contains(&format!("{budget} reserved for output"))
+                })
+        );
+        let view = &retry["messages"];
+        assert!(
+            view[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("only unfinished work")
+        );
+        assert_eq!(stopped["messages"], json!(&agent.messages[..4]));
+        assert_eq!(report["events"].as_array().unwrap().len(), 1);
+        if patch {
+            assert_eq!(
+                report["events"][0]["arguments"]["changes"][0]["content"],
+                data
+            );
+            assert_eq!(view[2]["tool_calls"], json!([]));
+            assert!(view[2]["content"].as_str().unwrap().contains("saved"));
+            assert_eq!(view[3]["role"], "user");
+        } else {
+            assert_eq!(report["checks"][0]["result"]["output"], data);
+            assert_eq!(
+                view[3]["tool_call_id"],
+                stopped["messages"][3]["tool_call_id"]
+            );
+            let result: Value = serde_json::from_str(view[3]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(result["output_excerpt"]["head"], "x".repeat(192));
+        }
+    }
+}
+
+#[tokio::test]
+async fn length_retries_keep_history_when_capped_or_folding_would_cost_more() {
+    for capped in [true, false] {
+        let server = common::Server::new(move |_, request| {
+            if request["messages"].as_array().unwrap().len() == 2 {
+                return common::Reply::json(json!({"done":true,"prompt_eval_count":3000,
+                    "message":calls(vec![create("saved", &"x".repeat(3000))])}));
+            }
+            // Without a cap, the measured prompt assigns no cost to the edit.
+            // Replacing it with a record would consume extra tokens.
+            // With a cap, only the second retry's stronger guidance pushes
+            // the available space below the cap. The stopped request hit it.
+            let prompt = if !capped {
+                3000
+            } else if request["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("cut off")
+            {
+                5680
+            } else {
+                4500
+            };
+            common::Reply::json(
+                json!({"done":true,"done_reason":"length","prompt_eval_count":prompt}),
+            )
+        });
+        let (_root, a) = setup(vec![]);
+        let mut provider = ollama(&server);
+        if capped {
+            provider.num_predict = 2500;
+        }
+        let mut agent = Agent::new(provider, a.runtime);
+        let report = agent.run("Create saved").await;
+        assert_eq!(report["status"], "provider_length");
+        assert!(report["error"].as_str().unwrap().ends_with(
+            "Length stops: 3. Completed changes: 1. Stopped after 2 retries. Try smaller actions or adjust --num-predict and --num-ctx."
+        ));
+        let diagnostics = report["diagnostics"].to_string();
+        assert!(!diagnostics.contains("History compacted"));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (i, request) in requests[1..].iter().enumerate() {
+            let messages = request["body"]["messages"].as_array().unwrap();
+            assert_eq!(messages[1..], agent.messages[1..]);
+            let system = messages[0]["content"].as_str().unwrap();
+            assert_eq!(system.contains("only unfinished work"), i > 0);
+            assert_eq!(system.contains("smallest verifiable"), i == 2);
+            if i > 0 {
+                assert!(
+                    diagnostics.contains(&format!("Requesting only unfinished work (retry {i}/2)"))
+                );
+            }
+            if capped && i < 2 {
+                assert_eq!(request["body"]["options"]["num_predict"], 2500);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
     use common::{Reply, Server};
     let mut group = create("second", "saved together");
@@ -565,8 +712,9 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         .into_iter()
         .flat_map(|r| r["diagnostics"].as_array().unwrap())
         .filter_map(|line| {
-            line.as_str()?
-                .strip_prefix("Context: estimated prompt usage ")
+            let line = line.as_str()?;
+            line.strip_prefix("Context: estimated prompt usage ")
+                .or_else(|| line.strip_prefix("History compacted: estimated prompt usage "))
         });
     for request in requests.iter() {
         let budget = request["body"]["options"]["num_predict"].as_u64().unwrap();
@@ -589,8 +737,12 @@ async fn ollama_keeps_complete_patches_and_split_guidance_for_the_task() {
         assert!(system.contains("only unfinished work"));
         assert_eq!(system.contains("smallest verifiable"), i >= 2);
     }
-    let messages = &requests[4]["body"]["messages"];
-    assert_eq!(messages.as_array().unwrap().len(), 6);
+    let retry = &requests[4]["body"]["messages"];
+    assert_eq!(retry[3]["tool_calls"], json!([]));
+    let note: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(note["history"][0]["changes"][1]["path"], "third");
+    assert_eq!(retry[4]["role"], "user");
+    let messages = &agent.messages;
     assert_eq!(
         messages[4]["tool_calls"][0]["id"],
         messages[5]["tool_call_id"]

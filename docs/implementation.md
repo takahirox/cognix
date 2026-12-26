@@ -657,6 +657,15 @@ and cancellation checks as a single group.
 
 Only retained calls and their actual tool results enter history. The next
 request accounts for those calls separately from the discarded generation.
+If the stopped request's output budget was below the configured `num_predict`
+cap (or no cap was set), Cognix tries to make more room before retrying.
+After accounting for checkpointed results and recovery guidance, it folds
+edits and shortens all remaining eligible messages oldest first, as for
+an explicit context rejection. It keeps this extra compaction only if it
+increases the retry budget. Diagnostics report the compaction and the new
+output budget. If the cap limited the stopped request or no space can be
+reclaimed, the usual minimum reserve and retry rules still apply.
+
 Diagnostics count length stops and successfully executed changes in the task.
 The model is asked for only unfinished work, one smaller step at a time.
 The second stop strengthens that guidance for the rest of the task. A complete

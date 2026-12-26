@@ -145,6 +145,7 @@ impl<P: Provider> Agent<P> {
             &self.runtime.omission_notice,
         );
         let mut retries = 0;
+        let mut compact_on_retry = false;
         let mut retrying_empty = false;
         let mut stops = 0;
         let mut steps = 0;
@@ -157,13 +158,18 @@ impl<P: Provider> Agent<P> {
                     "Maximum model steps reached ({steps})"
                 )));
             }
-            let compacted = self.context.prepare(&self.messages, stops.min(2))?;
+            let target = self.provider.num_predict();
+            let mut compacted = self.context.prepare(&self.messages, stops.min(2))?;
+            if compact_on_retry {
+                compacted |= self.context.compact_after_length(target);
+                compact_on_retry = false;
+            }
             let label = if compacted {
                 "History compacted"
             } else {
                 "Context"
             };
-            let budget = self.context.allowance(self.provider.num_predict());
+            let budget = self.context.allowance(target);
             self.diagnostic(format!("{label}: {}", self.context.budget(budget)));
             (self.activity)("Waiting for model");
             if self.runtime.cancel.is_canceled() {
@@ -248,6 +254,8 @@ impl<P: Provider> Agent<P> {
                         )));
                     }
                     retries += 1;
+                    // Use the budget sent before observing usage or adding checkpoints.
+                    compact_on_retry = budget < target;
                     self.diagnostic(format!(
                         "{detail}. Requesting only unfinished work (retry {retries}/{MAX_RETRIES})"
                     ));

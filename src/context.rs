@@ -37,7 +37,7 @@ fn message_tokens(message: &Value) -> usize {
     message_size(message).0
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Context {
     pub messages: Vec<Value>,
     // Folding and continuation prompts can change the model view's length.
@@ -250,6 +250,20 @@ impl Context {
         // remaining eligible messages once. A second rejection cannot retry
         // without new history.
         self.compact_history(true)
+    }
+
+    pub fn compact_after_length(&mut self, target: usize) -> bool {
+        if self.allowance(target) == target || self.next == self.messages.len() {
+            return false;
+        }
+        // The prepared retry already fits. Folding small calls and adding a
+        // continuation can cost more than they save, so keep a fallback.
+        let mut shorter = self.clone();
+        if shorter.compact_history(true) && shorter.used < self.used {
+            *self = shorter;
+            return true;
+        }
+        false
     }
 
     fn compact_history(&mut self, exhaust_history: bool) -> bool {
