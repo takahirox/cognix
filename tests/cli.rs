@@ -1606,6 +1606,7 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
                 ),
                 1 if yielded => tool("run_command", json!({"argv":allow,"yield_time_ms":250})),
                 1 if command_running => tool("run_command", json!({"argv":allow})),
+                1 => Reply::json(json!({"done":true,"done_reason":"length"})),
                 _ => {
                     let mut r = final_answer();
                     r.delay = Duration::from_millis(400);
@@ -1622,7 +1623,7 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         child.stdin.as_mut().unwrap().write_all(b"y\ny\n").unwrap();
         let end = Instant::now() + Duration::from_secs(4);
         loop {
-            if *stage.lock().unwrap() >= if yielded { 3 } else { 2 } {
+            if *stage.lock().unwrap() >= if command_running && !yielded { 2 } else { 3 } {
                 break;
             }
             assert!(Instant::now() < end);
@@ -1644,6 +1645,9 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
             .unwrap();
         assert_eq!(fs::read_to_string(t.path().join("file")).unwrap(), "after");
         assert!(output.contains("Modified files: [\"file\"]"), "{output}");
+        if !command_running {
+            assert!(output.contains("History compacted"), "{output}");
+        }
         if yielded {
             assert!(
                 output.contains("\"running\"") && output.contains("stop_command"),
