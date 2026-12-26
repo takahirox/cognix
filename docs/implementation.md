@@ -623,12 +623,14 @@ remaining eligible messages. Ctrl-C and usage limits stop the task.
 
 The new working history starts with the system prompt, including any active
 length recovery guidance. Cognix counts the system prompt and tool schemas
-and leaves more than half the window free, respecting the minimum output
-reserve. User messages together can take up to a quarter of the window or
-20,000 tokens, whichever is smaller. Cognix reserves space for the newest
-user message if it fits that cap, then budgets the handoff. If necessary,
-it keeps the beginning and end of the summary and marks the omission.
-It fills any remaining budget with whole user messages from the original
+and aims to leave more than half the window free. User messages together
+can take up to a quarter of the window or 20,000 tokens, whichever is
+smaller. Cognix reserves space for the newest user message if it fits that
+cap, then budgets the handoff. If necessary, it keeps the beginning and
+end of the summary and marks the omission. If the newest message and
+handoff still exceed the target, Cognix allows them to use more space
+while preserving the minimum output reserve. Older user messages must fit
+within the original target. Cognix selects whole messages from the original
 transcript, newest first, and replays them verbatim in chronological order.
 A final user-role message introduces the handoff as untrusted output and lists
 pending background command IDs from the runtime for `wait_command` or

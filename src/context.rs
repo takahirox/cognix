@@ -345,11 +345,9 @@ impl Context {
         };
         next.push_message(history[0].clone(), message_tokens(&history[0]));
         next.set_recovery(history, self.recovery);
-        // Reserve the newest eligible instruction before sizing the handoff.
-        let available = self
-            .capacity
-            .saturating_sub(next.used)
-            .saturating_sub(self.reserve.max(self.capacity / 2 + 1));
+        let available = self.capacity.saturating_sub(next.used);
+        let limit = available.saturating_sub(self.reserve);
+        let target = limit.min(available.saturating_sub(self.capacity / 2 + 1));
         let user_cap = (self.capacity / 4).min(20_000);
         let mut turns = history
             .iter()
@@ -361,15 +359,15 @@ impl Context {
             Some(&(_, size)) if size <= user_cap => size,
             _ => 0,
         };
-        if latest >= available {
-            return false;
-        }
-        let Some((handoff, handoff_cost)) =
-            bounded_handoff(summary, process_ids, available - latest)
+        // Aim to free most of the window. Only the newest eligible instruction
+        // and the handoff may use space beyond that target.
+        let Some((handoff, handoff_cost)) = [target, limit]
+            .into_iter()
+            .find_map(|budget| bounded_handoff(summary, process_ids, budget.checked_sub(latest)?))
         else {
             return false;
         };
-        let mut remaining = user_cap.min(available - handoff_cost);
+        let mut remaining = user_cap.min(target.saturating_sub(handoff_cost).max(latest));
         // Select a suffix of real user turns, then replay it chronologically.
         // Continuation prompts and previous summaries are inference-only.
         let mut users = Vec::new();
