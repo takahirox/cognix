@@ -1646,7 +1646,8 @@ fn sigint_after_patch_and_during_command_preserves_evidence() {
         assert_eq!(fs::read_to_string(t.path().join("file")).unwrap(), "after");
         assert!(output.contains("Modified files: [\"file\"]"), "{output}");
         if !command_running {
-            assert!(output.contains("History compacted"), "{output}");
+            assert!(output.contains("Summarizing history"), "{output}");
+            assert!(!output.contains("History summarized"), "{output}");
         }
         if yielded {
             assert!(

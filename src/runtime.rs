@@ -1594,6 +1594,12 @@ impl Runtime {
         self.task_history = None;
     }
 
+    pub(crate) fn pending_process_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self.processes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     // The agent rejects duplicate call IDs before dispatch. For fresh commands
     // only refusals carry over, regardless of exit status or context compaction.
     fn replay_blocker(

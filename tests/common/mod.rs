@@ -30,6 +30,28 @@ pub struct Server {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Server {
+    // Exercise the deterministic fallback with scripts indexed by working replies.
+    pub fn with_failed_summaries(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
+        Self::new(move |path, body| {
+            if body.get("tools").is_none() {
+                return Reply::json(
+                    json!({"done":true,"message":{"role":"assistant","content":""}}),
+                );
+            }
+            handler(path, body)
+        })
+    }
+
+    pub fn working_requests(&self) -> Vec<Value> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["body"].get("tools").is_some())
+            .cloned()
+            .collect()
+    }
+
     pub fn new(handler: impl Fn(&str, &Value) -> Reply + Send + 'static) -> Self {
         Self::listen(TcpListener::bind("127.0.0.1:0").unwrap(), handler)
     }

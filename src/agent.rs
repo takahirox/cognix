@@ -129,6 +129,94 @@ impl<P: Provider> Agent<P> {
         self.diagnostics.push(message);
     }
 
+    async fn request(
+        &mut self,
+        summary: Option<&Context>,
+        tools: &Value,
+        budget: usize,
+        steps: &mut usize,
+    ) -> Result<Generation, Error> {
+        if self.max_steps == Some(*steps) {
+            return Err(Error::Limit(format!(
+                "Maximum model steps reached ({steps})"
+            )));
+        }
+        (self.activity)("Waiting for model");
+        if self.runtime.cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        self.total_steps += 1;
+        *steps += 1;
+        let response = self
+            .provider
+            .chat_step_with_retries(
+                &summary.unwrap_or(&self.context).messages,
+                tools,
+                budget,
+                &self.call_ids,
+                &self.runtime.cancel,
+                |reason| {
+                    if self.max_steps == Some(*steps) {
+                        return Err(Error::Limit(format!(
+                            "{reason}. Maximum model steps reached ({steps})"
+                        )));
+                    }
+                    let notice = format!("{reason}. Retrying model request");
+                    (self.activity)(&notice);
+                    self.diagnostics.push(notice);
+                    self.total_steps += 1;
+                    *steps += 1;
+                    Ok(())
+                },
+            )
+            .await;
+        if self.runtime.cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        response
+    }
+
+    async fn summarize(&mut self, steps: &mut usize) -> Result<bool, Error> {
+        let Some(mut request) = self.context.summary_request() else {
+            return Ok(false);
+        };
+        let before = self.context.used();
+        loop {
+            let budget = request.allowance(self.provider.num_predict());
+            self.diagnostic(format!("Summarizing history: {}", request.budget(budget)));
+            let response = self
+                .request(Some(&request), &json!([]), budget, steps)
+                .await;
+            let message = match response {
+                Err(error @ (Error::Canceled | Error::Limit(_))) => return Err(error),
+                Err(Error::Context(_)) if request.compact_after_rejection() => continue,
+                Ok(Generation::Complete(message)) => normalize(message).ok(),
+                _ => None,
+            };
+            let summary = message
+                .as_ref()
+                .filter(|m| m["tool_calls"].as_array().is_none_or(Vec::is_empty))
+                .and_then(|m| m["content"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if summary.is_some_and(|text| {
+                self.context.replace_with_summary(
+                    &self.messages,
+                    text,
+                    &self.runtime.pending_process_ids(),
+                )
+            }) {
+                self.diagnostic(format!(
+                    "History summarized: estimated prompt usage {before} -> {} tokens",
+                    self.context.used()
+                ));
+                return Ok(true);
+            }
+            self.diagnostic("Summary unavailable. Trying deterministic compaction.".into());
+            return Ok(false);
+        }
+    }
+
     async fn loop_task(&mut self) -> Result<String, Error> {
         const MAX_RETRIES: usize = 2;
         let task_start = self.runtime.events.len();
@@ -146,6 +234,7 @@ impl<P: Provider> Agent<P> {
         );
         let mut retries = 0;
         let mut compact_on_retry = false;
+        let mut rejected = false;
         let mut retrying_empty = false;
         let mut stops = 0;
         let mut steps = 0;
@@ -159,10 +248,16 @@ impl<P: Provider> Agent<P> {
                 )));
             }
             let target = self.provider.num_predict();
-            let mut compacted = self.context.prepare(&self.messages, stops.min(2))?;
-            if compact_on_retry {
-                compacted |= self.context.compact_after_length(target);
-                compact_on_retry = false;
+            self.context.sync(&self.messages, stops.min(2));
+            let try_length = compact_on_retry && self.context.allowance(target) < target;
+            compact_on_retry = false;
+            let mut compacted = (self.context.needs_compaction() || try_length)
+                && self.summarize(&mut steps).await?;
+            if !compacted {
+                compacted = self.context.ensure_fits()?;
+                if try_length {
+                    compacted |= self.context.compact_after_length(target);
+                }
             }
             let label = if compacted {
                 "History compacted"
@@ -171,38 +266,12 @@ impl<P: Provider> Agent<P> {
             };
             let budget = self.context.allowance(target);
             self.diagnostic(format!("{label}: {}", self.context.budget(budget)));
-            (self.activity)("Waiting for model");
-            if self.runtime.cancel.is_canceled() {
-                return Err(Error::Canceled);
-            }
-            self.total_steps += 1;
-            steps += 1;
-            let response = self
-                .provider
-                .chat_step_with_retries(
-                    &self.context.messages,
-                    &tools,
-                    budget,
-                    &self.call_ids,
-                    &self.runtime.cancel,
-                    |reason| {
-                        if self.max_steps == Some(steps) {
-                            return Err(Error::Limit(format!(
-                                "{reason}. Maximum model steps reached ({steps})"
-                            )));
-                        }
-                        let notice = format!("{reason}. Retrying model request");
-                        (self.activity)(&notice);
-                        self.diagnostics.push(notice);
-                        self.total_steps += 1;
-                        steps += 1;
-                        Ok(())
-                    },
-                )
-                .await;
-            if self.runtime.cancel.is_canceled() {
-                return Err(Error::Canceled);
-            }
+            let response = match self.request(None, &tools, budget, &mut steps).await {
+                // A summary can consume the last step. Never charge its
+                // usage to a working prompt we did not send.
+                Err(error @ (Error::Canceled | Error::Limit(_))) => return Err(error),
+                response => response,
+            };
             let usage = self.provider.last_usage();
             let counts = self.context.observe(usage);
             match response {
@@ -213,15 +282,20 @@ impl<P: Provider> Agent<P> {
                             "{detail}. Maximum model steps reached"
                         )));
                     }
-                    if !self.context.compact_after_rejection() {
+                    if rejected
+                        || !(self.summarize(&mut steps).await?
+                            || self.context.compact_after_rejection())
+                    {
                         return Err(Error::Context(format!(
                             "{detail}. Cannot shorten history further within the context budget. Try increasing --num-ctx within model capacity."
                         )));
                     }
+                    rejected = true;
                     self.diagnostic(format!("{detail}. History compacted for retry"));
                     continue;
                 }
                 Ok(Generation::Length { reason, checkpoint }) => {
+                    rejected = false;
                     stops += 1;
                     if let Some(message) = checkpoint {
                         // Only the retained calls enter history. The measured
@@ -264,6 +338,7 @@ impl<P: Provider> Agent<P> {
                     if usage.prompt.is_some() || usage.generated.is_some() {
                         self.diagnostic(format!("Model usage: {counts}"));
                     }
+                    rejected = false;
                     retries = 0;
                     if let Some(reply) = self
                         .process_message(message, usage.generated, &mut retrying_empty)

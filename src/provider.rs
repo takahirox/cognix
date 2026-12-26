@@ -699,7 +699,8 @@ impl Provider for Ollama {
         cancel: &Cancellation,
     ) -> Result<Value, Error> {
         let mut context = crate::context::Context::new(tools, self.num_ctx, self.minimum_output());
-        context.prepare(messages, 0)?;
+        context.sync(messages, 0);
+        context.ensure_fits()?;
         let budget = context.allowance(self.num_predict);
         match self
             .chat_step(&context.messages, tools, budget, &HashSet::new(), cancel)
@@ -737,11 +738,14 @@ impl Provider for Ollama {
                 "Reserve a positive --num-predict below --num-ctx".into(),
             ));
         }
-        let request = json!({
-            "model":self.model, "messages":messages, "tools":tools, "stream":true,
+        let mut request = json!({
+            "model":self.model, "messages":messages, "stream":true,
             "truncate":false, "shift":false,
             "options":{"num_ctx":self.num_ctx,"num_predict":budget,"temperature":0}
         });
+        if !tools.as_array().is_some_and(Vec::is_empty) {
+            request["tools"] = tools.clone();
+        }
         let (status, response) = self.stream_chat(&request, cancel, on_retry).await?;
         self.completed_message(status, response, session_ids)
     }
