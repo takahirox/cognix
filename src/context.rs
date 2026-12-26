@@ -39,6 +39,63 @@ fn message_tokens(message: &Value) -> usize {
     message_size(message).0
 }
 
+fn bounded_handoff(summary: &str, process_ids: &[u64], budget: usize) -> Option<(Value, usize)> {
+    let note = if process_ids.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nCognix at handoff: background commands awaiting collection (process_id): {process_ids:?}. Use wait_command or stop_command."
+        )
+    };
+    let build = |text: &str| {
+        let content = format!("{SUMMARY_PREFIX}\n\n{text}{note}");
+        let message = json!({"role":"user","content":content});
+        let cost = message_tokens(&message);
+        (message, cost)
+    };
+    let full = build(summary);
+    if full.1 <= budget {
+        return Some(full);
+    }
+
+    // Preserve both progress and next steps. Measure the serialized message
+    // at each split so escaping, Unicode and the runtime note all count.
+    let mut best = None;
+    let mut low = 1;
+    let mut high = summary.chars().count() / 2;
+    while low <= high {
+        let side = low.midpoint(high);
+        let head = summary.char_indices().nth(side)?.0;
+        let tail = summary.char_indices().nth_back(side - 1)?.0;
+        let excerpt = format!(
+            "{}\n[summary shortened]\n{}",
+            &summary[..head],
+            &summary[tail..]
+        );
+        let candidate = build(&excerpt);
+        if candidate.1 <= budget {
+            best = Some(candidate);
+            low = side + 1;
+        } else {
+            high = side - 1;
+        }
+    }
+    best
+}
+
+#[test]
+fn shortened_handoff_counts_escaping_and_keeps_the_runtime_note() {
+    let summary = "確認\n\"".repeat(600);
+    let (message, cost) = bounded_handoff(&summary, &[42], 256).unwrap();
+    assert_eq!(cost, message_tokens(&message));
+    assert!(cost <= 256);
+    let text = message["content"].as_str().unwrap();
+    assert!(text.starts_with(SUMMARY_PREFIX));
+    assert!(text.contains("確認") && text.contains("[summary shortened]"));
+    assert!(text.contains("(process_id): [42]"));
+    assert!(bounded_handoff(&summary, &[42], 1).is_none());
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Context {
     pub messages: Vec<Value>,
@@ -278,13 +335,6 @@ impl Context {
         summary: &str,
         process_ids: &[u64],
     ) -> bool {
-        let mut content = format!("{SUMMARY_PREFIX}\n\n{summary}");
-        if !process_ids.is_empty() {
-            content.push_str(&format!(
-                "\n\nCognix at handoff: background commands awaiting collection (process_id): {process_ids:?}. Use wait_command or stop_command."
-            ));
-        }
-        let handoff = json!({"role":"user","content":content});
         let mut next = Self {
             capacity: self.capacity,
             reserve: self.reserve,
@@ -295,28 +345,39 @@ impl Context {
         };
         next.push_message(history[0].clone(), message_tokens(&history[0]));
         next.set_recovery(history, self.recovery);
-        // Aim to leave a majority of the window free after restoring the tools
-        // and the complete handoff. Prefer the latest instruction over that
-        // target if necessary, still respecting the user cap and output reserve.
-        let handoff_cost = message_tokens(&handoff);
-        let fixed = next.used.saturating_add(handoff_cost);
-        let available = self.capacity.saturating_sub(fixed);
-        let target = available.saturating_sub(self.capacity / 2 + 1);
-        let mut remaining = (self.capacity / 4)
-            .min(20_000)
-            .min(available.saturating_sub(self.reserve));
+        // Reserve the newest eligible instruction before sizing the handoff.
+        let available = self
+            .capacity
+            .saturating_sub(next.used)
+            .saturating_sub(self.reserve.max(self.capacity / 2 + 1));
+        let user_cap = (self.capacity / 4).min(20_000);
+        let mut turns = history
+            .iter()
+            .rev()
+            .filter(|m| m["role"] == "user")
+            .map(|m| (m, message_tokens(m)))
+            .peekable();
+        let latest = match turns.peek() {
+            Some(&(_, size)) if size <= user_cap => size,
+            _ => 0,
+        };
+        if latest >= available {
+            return false;
+        }
+        let Some((handoff, handoff_cost)) =
+            bounded_handoff(summary, process_ids, available - latest)
+        else {
+            return false;
+        };
+        let mut remaining = user_cap.min(available - handoff_cost);
         // Select a suffix of real user turns, then replay it chronologically.
         // Continuation prompts and previous summaries are inference-only.
         let mut users = Vec::new();
-        for user in history.iter().rev().filter(|m| m["role"] == "user") {
-            let size = message_tokens(user);
+        for (user, size) in turns {
             if size > remaining {
                 break;
             }
-            if users.is_empty() {
-                remaining = remaining.min(target);
-            }
-            remaining = remaining.saturating_sub(size);
+            remaining -= size;
             users.push((user, size));
         }
         for (user, size) in users.into_iter().rev() {

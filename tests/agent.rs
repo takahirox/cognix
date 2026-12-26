@@ -573,13 +573,19 @@ async fn handoff_reclaims_context_and_keeps_recent_user_turns_and_live_commands(
 async fn handoff_budgets_user_turns_against_the_resumed_prompt() {
     // The large first turn fits the user cap alone. For a smaller first
     // turn, whether it fits depends on the actual handoff size.
-    for (first_len, summary_len, keep_first) in [
-        (5700, 60, false),
-        (5700, 3900, false),
-        (2400, 60, true),
-        (2400, 2100, false),
+    for (first_len, latest_len, summary_len, keep_first) in [
+        (2400, 54, 9600, false),
+        (2400, 540, 9600, false),
+        (5700, 8, 60, false),
+        (5700, 8, 3900, false),
+        (2400, 8, 60, true),
+        (2400, 8, 2100, false),
     ] {
-        let summary = "s".repeat(summary_len);
+        let summary = format!(
+            "{}{}",
+            "a".repeat(summary_len / 2),
+            "b".repeat(summary_len / 2)
+        );
         let replies = std::cell::RefCell::new(VecDeque::from([
             json!({"done":true,"prompt_eval_count":4600,"eval_count":1600,
                    "message":answer("First answer")}),
@@ -595,29 +601,29 @@ async fn handoff_budgets_user_turns_against_the_resumed_prompt() {
             agent.run(&"x".repeat(first_len)).await["status"],
             "final_answer"
         );
-        let report = agent.run("Continue").await;
+        let latest = "y".repeat(latest_len);
+        let report = agent.run(&latest).await;
         assert_eq!(report["model_reply"], "Finished");
         let requests = server.requests.lock().unwrap();
         assert!(requests[1]["body"].get("tools").is_none());
         let resumed = &requests[2]["body"];
         let available = resumed["options"]["num_predict"].as_u64().unwrap();
-        // The longest handoff and fixed instructions alone exceed half
-        // the window. Only the latest instruction should accompany them.
-        let minimum = if summary_len == 3900 {
-            4000
-        } else {
-            8192 / 2 + 1
-        };
-        assert!(available >= minimum, "{}", report["diagnostics"]);
         let messages = resumed["messages"].as_array().unwrap();
         let (handoff, history) = messages.split_last().unwrap();
+        assert_eq!(history.last().unwrap(), &agent.messages[3]);
+        assert!(available > 8192 / 2, "{}", report["diagnostics"]);
         assert_eq!(history.len(), if keep_first { 3 } else { 2 });
         assert_eq!(history[0], agent.messages[0]);
-        assert_eq!(history.last().unwrap(), &agent.messages[3]);
         if keep_first {
             assert_eq!(history[1], agent.messages[1]);
         }
-        assert!(handoff["content"].as_str().unwrap().contains(&summary));
+        let content = handoff["content"].as_str().unwrap();
+        if summary_len >= 3900 {
+            assert!(content.contains("aaaa") && content.ends_with("bbbb"));
+            assert!(content.contains("[summary shortened]"));
+        } else {
+            assert!(content.contains(&summary));
+        }
     }
 }
 
