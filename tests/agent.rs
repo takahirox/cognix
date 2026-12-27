@@ -542,7 +542,28 @@ async fn handoff_reclaims_context_and_keeps_recent_user_turns_and_live_commands(
             .unwrap()
             .contains("handoff summary")
     );
-    assert_eq!(history, &agent.messages[..8]);
+    let mut expected = agent.messages[..8].to_vec();
+    assert!(
+        expected[6]
+            .as_object_mut()
+            .unwrap()
+            .remove("thinking")
+            .is_some()
+    );
+    assert_eq!(history, expected);
+    let budget = summary["options"]["num_predict"].as_u64().unwrap();
+    assert!(budget >= 8192 / 2);
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| {
+                let line = line.as_str().unwrap();
+                line.starts_with("Summarizing history:")
+                    && line.contains(&format!("{budget} reserved for output"))
+            })
+    );
     let resumed = &requests[2]["body"];
     assert_eq!(resumed["tools"], requests[0]["body"]["tools"]);
     let messages = resumed["messages"].as_array().unwrap();
@@ -648,7 +669,14 @@ async fn handoff_keeps_the_latest_instruction_when_less_than_half_the_window_rem
     assert_eq!(report["model_reply"], "Finished");
 
     let requests = server.requests.lock().unwrap();
-    assert!(requests[1]["body"].get("tools").is_none());
+    let request = &requests[1]["body"];
+    assert!(request.get("tools").is_none());
+    // No eligible history can be shortened to reach the half-window target.
+    assert!((2048..8192 / 2).contains(&request["options"]["num_predict"].as_u64().unwrap()));
+    assert_eq!(
+        &request["messages"].as_array().unwrap()[..4],
+        &agent.messages[..4]
+    );
     let resumed = &requests[2]["body"];
     let messages = resumed["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
@@ -657,6 +685,48 @@ async fn handoff_keeps_the_latest_instruction_when_less_than_half_the_window_rem
     assert!(messages[2]["content"].as_str().unwrap().contains(summary));
     let available = resumed["options"]["num_predict"].as_u64().unwrap();
     assert!((2048..=8192 / 2).contains(&available));
+}
+
+#[tokio::test]
+async fn failed_summary_leaves_more_recent_history_for_deterministic_fallback() {
+    for cap in [None, Some(6144)] {
+        let server = common::Server::with_failed_summaries(|_, _| {
+            common::Reply::json(json!({"done":true,"message":answer("Done")}))
+        });
+        let (_root, a) = setup(vec![]);
+        let mut provider = ollama(&server);
+        provider.num_ctx = 16384;
+        provider.num_predict = cap.unwrap_or(provider.num_ctx);
+        let mut agent = Agent::new(provider, a.runtime);
+        // Removing the oldest reasoning fits the working reserve and the lower
+        // cap. Only the uncapped summary needs to shorten the middle reply.
+        for (content, size) in [("old", 10500), ("middle", 13500), ("recent", 12000)] {
+            agent
+                .messages
+                .push(json!({"role":"assistant","content":content,"thinking":"x".repeat(size)}));
+        }
+        let report = agent.run("Continue").await;
+        assert_eq!(report["model_reply"], "Done");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let summary = &requests[0]["body"];
+        assert!(summary.get("tools").is_none());
+        let budget = summary["options"]["num_predict"].as_u64().unwrap();
+        if let Some(cap) = cap {
+            assert_eq!(budget, cap as u64);
+        } else {
+            assert!(budget >= 16384 / 2);
+        }
+        let copy = &summary["messages"];
+        assert!(copy[1].get("thinking").is_none());
+        assert_eq!(copy[2].get("thinking").is_some(), cap.is_some());
+        assert_eq!(copy[3], agent.messages[3]);
+        let fallback = &requests[1]["body"]["messages"];
+        assert!(fallback[1].get("thinking").is_none());
+        assert_eq!(fallback[2], agent.messages[2]);
+        assert_eq!(fallback[3], agent.messages[3]);
+        assert!(agent.messages[1].get("thinking").is_some());
+    }
 }
 
 #[tokio::test]
@@ -692,18 +762,33 @@ async fn summary_at_step_limit_does_not_leak_usage_or_notes_into_the_next_turn()
 async fn oversized_summary_input_is_folded_and_failed_summaries_never_dispatch_calls() {
     use common::Reply;
     let unwanted = calls(vec![create("unsafe", "skip"), create("tail", "skip")]);
-    for failure in [
-        Reply {
-            status: 500,
-            ..Reply::json(json!({"error":"private error"}))
-        },
-        Reply::json(json!({"done":true,"message":answer("  ")})),
-        Reply::json(json!({"done":true,"message":unwanted})),
-        Reply::json(json!({"done":true,"done_reason":"length","message":unwanted})),
-        Reply {
-            status: 429,
-            ..Reply::json(json!({"error":"usage limit"}))
-        },
+    for (failure, reason) in [
+        (
+            Reply {
+                status: 500,
+                ..Reply::json(json!({"error":"private error"}))
+            },
+            "provider error",
+        ),
+        (
+            Reply::json(json!({"done":true,"message":answer("  ")})),
+            "empty reply",
+        ),
+        (
+            Reply::json(json!({"done":true,"message":unwanted})),
+            "tool calls",
+        ),
+        (
+            Reply::json(json!({"done":true,"done_reason":"length","message":unwanted})),
+            "length stop",
+        ),
+        (
+            Reply {
+                status: 429,
+                ..Reply::json(json!({"error":"usage limit"}))
+            },
+            "usage limit",
+        ),
     ] {
         let limited = failure.status == 429;
         let replies = std::cell::RefCell::new(VecDeque::from([
@@ -735,6 +820,11 @@ async fn oversized_summary_input_is_folded_and_failed_summaries_never_dispatch_c
             assert_eq!(report["status"], "limit_reached");
             assert_eq!(requests.len(), 2);
         } else {
+            assert!(
+                report["diagnostics"]
+                    .to_string()
+                    .contains(&format!("Summary unavailable: {reason}"))
+            );
             assert_eq!(report["status"], "final_answer");
             assert_eq!(report["model_reply"], "Done");
             assert_eq!(requests.len(), 3);
