@@ -615,11 +615,15 @@ and generation, including discarded output, without logging prompt text.
 
 When history needs compaction, Cognix asks the same model for a concise
 handoff covering progress, decisions, constraints, references and next steps.
-It sends the current working history and a fixed prompt without tool schemas.
-If this request would exceed the window with the minimum output reserve,
-Cognix first shortens a copy deterministically until it fits. An explicit
-overflow on the summary request allows one retry after shortening all
-remaining eligible messages. Ctrl-C and usage limits stop the task.
+It appends a fixed prompt to a copy of the working history without tool
+schemas. Cognix aims to leave half the window for summary output, subject
+to any lower `num_predict` cap. If needed, it folds edits in the copy and
+then shortens older messages first. If the target is out of reach, Cognix
+still sends the request with the available allowance as long as the minimum
+output reserve fits. Diagnostics show the actual allowance and the reason
+for any unavailable summary. An explicit overflow on the summary request
+allows one retry after shortening all remaining eligible messages. Ctrl-C
+and usage limits stop the task.
 
 The new working history starts with the system prompt, including any active
 length recovery guidance. Cognix counts the system prompt and tool schemas

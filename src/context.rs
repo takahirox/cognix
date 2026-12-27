@@ -308,7 +308,7 @@ impl Context {
 
     // Work on a copy so a failed summary cannot change the measured costs
     // or the starting point for deterministic fallback.
-    pub fn summary_request(&self) -> Option<Self> {
+    pub fn summary_request(&self, max_output: usize) -> Result<Self, &'static str> {
         // There is no new work to summarize on the initial request or
         // immediately after a handoff with no intervening model output.
         if !self
@@ -316,17 +316,33 @@ impl Context {
             .iter()
             .any(|m| m["role"] == "assistant" || m["role"] == "tool")
         {
-            return None;
+            return Err("no new work to summarize");
         }
-        let mut request = self.clone();
-        request.set_tools(&json!([]));
-        let prompt = json!({"role":"user","content":SUMMARY_PROMPT});
-        let cost = message_tokens(&prompt);
-        request.push_message(prompt, cost);
-        if !request.fits() && !request.compact_history(false) {
-            return None;
+        let build = || {
+            let mut request = self.clone();
+            request.set_tools(&json!([]));
+            let prompt = json!({"role":"user","content":SUMMARY_PROMPT});
+            let cost = message_tokens(&prompt);
+            request.push_message(prompt, cost);
+            request
+        };
+        let mut request = build();
+        // Aim for half the window, but only the usual minimum is required
+        // to send the request or retry after a provider context rejection.
+        request.reserve = self.reserve.max(max_output.min(self.capacity / 2));
+        if !request.fits() {
+            let before = request.used;
+            request.compact_history(false);
+            // A record for a small edit can cost more than the original.
+            if request.used > before {
+                request = build();
+            }
         }
-        Some(request)
+        request.reserve = self.reserve;
+        if !request.fits() {
+            return Err("summary prompt exceeds the context budget");
+        }
+        Ok(request)
     }
 
     pub fn replace_with_summary(
@@ -583,6 +599,27 @@ fn history_record(name: &Value, result: &Value) -> Value {
         record["error"] = json!(error);
     }
     record
+}
+
+#[test]
+fn summary_keeps_a_fitting_request_when_folding_would_exceed_the_window() {
+    let mut context = Context::new(&json!([]), 8192, 2048);
+    let history = [
+        json!({"role":"user","content":"x".repeat(9000)}),
+        json!({"role":"assistant","content":"","tool_calls":[{"id":"edit",
+            "function":{"name":"apply_patch","arguments":{}}}]}),
+        json!({"role":"tool","tool_call_id":"edit","content":"{}"}),
+    ];
+    context.begin_turn(&history, &json!([]), 8192, 2048, &"n".repeat(128));
+    context.sync(&history, 0);
+    let original = context.summary_request(2048).unwrap();
+    context.capacity = original.used() + 2048;
+    let request = context.summary_request(context.capacity).unwrap();
+    assert_eq!(request.messages, original.messages);
+    assert_eq!(request.allowance(context.capacity), 2048);
+
+    context.capacity -= 1;
+    assert!(context.summary_request(context.capacity).is_err());
 }
 
 #[test]
