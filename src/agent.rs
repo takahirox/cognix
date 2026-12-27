@@ -177,8 +177,12 @@ impl<P: Provider> Agent<P> {
     }
 
     async fn summarize(&mut self, steps: &mut usize) -> Result<bool, Error> {
-        let Some(mut request) = self.context.summary_request() else {
-            return Ok(false);
+        let mut request = match self.context.summary_request(self.provider.num_predict()) {
+            Ok(request) => request,
+            Err(reason) => {
+                self.diagnostic(format!("Summary unavailable: {reason}."));
+                return Ok(false);
+            }
         };
         let before = self.context.used();
         loop {
@@ -187,34 +191,48 @@ impl<P: Provider> Agent<P> {
             let response = self
                 .request(Some(&request), &json!([]), budget, steps)
                 .await;
-            let message = match response {
+            let result = match response {
                 Err(error @ (Error::Canceled | Error::Limit(_))) => return Err(error),
                 Err(Error::Context(_)) if request.compact_after_rejection() => continue,
-                Ok(Generation::Complete(message)) => normalize(message).ok(),
-                _ => None,
+                Err(Error::Context(_)) => Err("context error"),
+                Err(Error::Provider(_)) => Err("provider error"),
+                Err(Error::Length(_)) | Ok(Generation::Length { .. }) => Err("length stop"),
+                Ok(Generation::Complete(message)) => self.apply_summary(message),
             };
-            let summary = message
-                .as_ref()
-                .filter(|m| m["tool_calls"].as_array().is_none_or(Vec::is_empty))
-                .and_then(|m| m["content"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if summary.is_some_and(|text| {
-                self.context.replace_with_summary(
-                    &self.messages,
-                    text,
-                    &self.runtime.pending_process_ids(),
-                )
-            }) {
+            if let Err(reason) = result {
                 self.diagnostic(format!(
-                    "History summarized: estimated prompt usage {before} -> {} tokens",
-                    self.context.used()
+                    "Summary unavailable: {reason}. Trying deterministic compaction."
                 ));
-                return Ok(true);
+                return Ok(false);
             }
-            self.diagnostic("Summary unavailable. Trying deterministic compaction.".into());
-            return Ok(false);
+            self.diagnostic(format!(
+                "History summarized: estimated prompt usage {before} -> {} tokens",
+                self.context.used()
+            ));
+            return Ok(true);
         }
+    }
+
+    fn apply_summary(&mut self, message: Value) -> Result<(), &'static str> {
+        let message = normalize(message).map_err(|_| "invalid reply")?;
+        if message["tool_calls"]
+            .as_array()
+            .is_some_and(|calls| !calls.is_empty())
+        {
+            return Err("tool calls in reply");
+        }
+        let summary = message["content"].as_str().unwrap().trim();
+        if summary.is_empty() {
+            return Err("empty reply");
+        }
+        if !self.context.replace_with_summary(
+            &self.messages,
+            summary,
+            &self.runtime.pending_process_ids(),
+        ) {
+            return Err("handoff could not free enough context");
+        }
+        Ok(())
     }
 
     async fn loop_task(&mut self) -> Result<String, Error> {
