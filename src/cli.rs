@@ -233,7 +233,7 @@ pub struct Args {
     /// Seconds a working request can go without stream data or a successful Ollama /api/version check. Retry idle or disconnected streams up to twice. Automatic review uses one total deadline.
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
-    /// Seconds for foreground operations, launch checks and destination approvals. Ordinary commands keep running between waits.
+    /// Seconds for foreground operations and launch checks. Ordinary commands keep running during destination approvals.
     #[arg(long, default_value = "30", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub command_timeout: usize,
     /// Bytes per response for combined command output, documentation text or search results. Long ordinary output keeps both ends.

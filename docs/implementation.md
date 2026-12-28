@@ -341,8 +341,13 @@ When a request is refused between waits, the proxy retains the refusal
 for the next result. Replay checks use that evidence immediately.
 The refusal does not cancel other commands, transfers, approvals or patches.
 The runtime checks session decisions before prompting and applies the same
-review policy and original parent command. A destination approval can
-extend the requested wait and is subject to `--command-timeout`.
+review policy and original parent command. For ordinary commands the proxy
+worker runs automatic destination reviews under `--model-timeout`. The
+connection waits for the verdict while the command keeps running and
+each model wait stays bounded. The proxy applies the decision between
+waits and retains it for the next `wait_command`. If the reviewer asks for
+human confirmation, the runtime prompts during a command wait.
+Neither the end of a wait nor `--command-timeout` cancels the review.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
@@ -551,7 +556,7 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command wait | 10,000 ms by default. Clamp `yield_time_ms` to 250–30,000 ms at launch and 5,000–30,000 ms on subsequent waits. |
 | Managed commands | Up to 64 per runtime, including completed commands awaiting collection. |
-| Foreground time | `--command-timeout` defaults to 30 seconds (maximum 86,400). Applies to launch checks, individual proxy approvals, server verification, GETs, private GET broker workflows, downloads and searches. |
+| Foreground time | `--command-timeout` defaults to 30 seconds (maximum 86,400). Applies to launch checks, server verification, GETs, private GET broker workflows, downloads and searches. |
 | Combined stdout/stderr | `--output-limit` defaults to 16,384 bytes per response. Ordinary commands continue with head and tail output, `truncated` and `omitted_bytes`. Foreground operations retain their existing limits. |
 
 Each interactive task and each `--task` starts with a fresh budget. Each working

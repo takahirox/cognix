@@ -1451,10 +1451,7 @@ fn capture(
             state = Some("canceled");
             break;
         }
-        if transcript.map_or_else(
-            || Instant::now() >= deadline,
-            |log| log.approval_expired(timeout),
-        ) {
+        if transcript.is_none() && Instant::now() >= deadline {
             state = Some("limit_reached");
             break;
         }

@@ -145,6 +145,8 @@ impl<P: Provider> Agent<P> {
         if self.runtime.cancel.is_canceled() {
             return Err(Error::Canceled);
         }
+        // A command's destination review can finish between model turns.
+        self.runtime.check_review_limit()?;
         self.total_steps += 1;
         *steps += 1;
         let response = self
@@ -156,6 +158,7 @@ impl<P: Provider> Agent<P> {
                 &self.call_ids,
                 &self.runtime.cancel,
                 |reason| {
+                    self.runtime.check_review_limit()?;
                     if self.max_steps == Some(*steps) {
                         return Err(Error::Limit(format!(
                             "{reason}. Maximum model steps reached ({steps})"
@@ -173,6 +176,7 @@ impl<P: Provider> Agent<P> {
         if self.runtime.cancel.is_canceled() {
             return Err(Error::Canceled);
         }
+        self.runtime.check_review_limit()?;
         response
     }
 
@@ -451,9 +455,7 @@ impl<P: Provider> Agent<P> {
         if self.runtime.cancel.is_canceled() {
             return Err(Error::Canceled);
         }
-        if let Some(reason) = self.runtime.review_limit() {
-            return Err(Error::Limit(reason.to_owned()));
-        }
+        self.runtime.check_review_limit()?;
         Ok(None)
     }
     pub fn cancellation(&self) -> Cancellation {
