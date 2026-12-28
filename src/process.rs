@@ -1,7 +1,7 @@
 //! A worker owns the child, sandbox and relays until cleanup. Only the runtime
 //! can answer new destination requests or consume a process's output cursor.
 use super::*;
-use std::{os::unix::fs::FileExt, sync::Mutex};
+use std::os::unix::fs::FileExt;
 
 const MAX_PROCESSES: usize = 64;
 const POLL: Duration = Duration::from_millis(5);
@@ -25,17 +25,9 @@ fn wait_time(args: &Value) -> Duration {
 pub(crate) struct Transcript {
     pub(crate) file: File,
     pub(crate) started: OnceLock<Value>,
-    approval: Mutex<Option<Instant>>,
 }
 
 impl Transcript {
-    pub(crate) fn approval_expired(&self, timeout: Duration) -> bool {
-        self.approval
-            .lock()
-            .unwrap()
-            .is_some_and(|start| start.elapsed() >= timeout)
-    }
-
     fn read(&self, start: u64, len: usize) -> std::io::Result<Vec<u8>> {
         let mut bytes = vec![0; len];
         self.file.read_exact_at(&mut bytes, start)?;
@@ -251,13 +243,6 @@ impl Process {
                     .as_ref()
                     .is_some_and(|log| log.started.get().is_some()))
     }
-
-    #[cfg(target_os = "macos")]
-    fn reviewing(&self, active: bool) {
-        if let Some(log) = &self.transcript {
-            *log.approval.lock().unwrap() = active.then(Instant::now);
-        }
-    }
 }
 
 impl Runtime {
@@ -293,7 +278,6 @@ impl Runtime {
             command.transcript = Some(Arc::new(Transcript {
                 file: tempfile::tempfile().map_err(err)?,
                 started: OnceLock::new(),
-                approval: Mutex::new(None),
             }));
         }
         let transcript = command.transcript.clone();
@@ -356,9 +340,7 @@ impl Runtime {
         while !job.ready(until) {
             #[cfg(target_os = "macos")]
             if job.proxy.as_ref().is_some_and(outbound::Proxy::pending) {
-                job.reviewing(true);
                 self.poll_proxy_sync(job.proxy.as_mut().unwrap(), &job.parent, &job.args);
-                job.reviewing(false);
                 continue;
             }
             thread::sleep(POLL);
@@ -378,7 +360,7 @@ impl Runtime {
         while !job.ready(until) {
             #[cfg(target_os = "macos")]
             if job.proxy.as_ref().is_some_and(outbound::Proxy::pending) {
-                job.reviewing(true);
+                // Finish this decision before checking the yield time again.
                 self.poll_proxy(
                     job.proxy.as_mut().unwrap(),
                     &job.parent,
@@ -387,7 +369,6 @@ impl Runtime {
                     &job.cancel,
                 )
                 .await;
-                job.reviewing(false);
                 continue;
             }
             tokio::time::sleep(POLL).await;
@@ -479,6 +460,51 @@ fn wait_bounds_apply_to_start_and_poll() {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn task_end_and_session_drop_stop_commands_with_queued_destination_requests() {
+    for end_task in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let mut rt = Runtime::new(
+            root.path(),
+            Box::new(|kind, _| kind != "network"),
+            Cancellation::default(),
+        )
+        .unwrap();
+        rt.begin_task();
+        let script = "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://pending.test/";
+        let first = rt.execute(
+            "run_command",
+            json!({"argv":["sh","-c",script],"yield_time_ms":250}),
+        );
+        assert_eq!(first["status"], "running", "{first}");
+        let job = &rt.processes[&first["process_id"].as_u64().unwrap()];
+        std::fs::write(root.path().join("go"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.proxy.as_ref().unwrap().pending() {
+            assert!(Instant::now() < deadline, "no destination request");
+            thread::sleep(POLL);
+        }
+        let listener = rt.outbound.listener.clone().unwrap();
+        if end_task {
+            rt.end_task();
+            let result = &rt.events.last().unwrap()["result"];
+            assert_eq!(result["status"], "stopped", "{result}");
+            assert_eq!(
+                result["network_requests"][0]["status"], "stopped",
+                "{result}"
+            );
+        } else {
+            drop(rt);
+        }
+        assert!(listener.upgrade().is_none());
+        assert_ne!(
+            unsafe { libc::kill(first["pid"].as_i64().unwrap() as i32, 0) },
+            0
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn unrelated_review_limit_preserves_an_uncollected_command_result() {
     use super::tests::http_fixture::{FRAMEWORK_PYTHON, Reply, Server};
@@ -534,7 +560,6 @@ fn overlapping_credentials_are_masked_across_waits_and_truncated_tails() {
         let log = Transcript {
             file: tempfile::tempfile().unwrap(),
             started: OnceLock::new(),
-            approval: Mutex::new(None),
         };
         let mut cursor = 0;
         let mut result = json!({"status":"running"});
@@ -557,7 +582,6 @@ fn truncation_keeps_complete_multibyte_characters_and_counts_raw_bytes() {
     let log = Transcript {
         file: tempfile::tempfile().unwrap(),
         started: OnceLock::new(),
-        approval: Mutex::new(None),
     };
     let mut cursor = 0;
     for (input, head) in [
@@ -583,7 +607,6 @@ fn transcript_preserves_raw_bytes_across_response_boundaries() {
     let log = Transcript {
         file: tempfile::tempfile().unwrap(),
         started: OnceLock::new(),
-        approval: Mutex::new(None),
     };
     let keys = [Some("test-secret"), None, None, None];
     let mut cursor = 0;

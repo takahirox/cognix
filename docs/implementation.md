@@ -341,8 +341,11 @@ When a request is refused between waits, the proxy retains the refusal
 for the next result. Replay checks use that evidence immediately.
 The refusal does not cancel other commands, transfers, approvals or patches.
 The runtime checks session decisions before prompting and applies the same
-review policy and original parent command. A destination approval can
-extend the requested wait and is subject to `--command-timeout`.
+review policy and original parent command. For an ordinary command,
+`run_command` or `wait_command` finishes the destination review before
+checking the yield time again. The command keeps running and the connection
+waits for the decision. Automatic review uses its own `--model-timeout`
+deadline. A failed or timed-out review refuses the connection.
 Command exit or interruption stops pending approvals, open streams and
 listeners. Session reuse carries only the destination decision forward.
 
@@ -457,8 +460,9 @@ Fixed rules retain preflight on both address families. A fixed test rule
 conflicting with a refusal is rejected. A fixed serve rule grants no raw
 client access and checks its exact IPv4 GET before review. Ordinary
 workspace isolation, command approvals and process-group cleanup
-apply throughout. A public destination review shares the command deadline
-and can proceed while socket handoffs and HTTP verification continue.
+apply throughout. During a foreground server check, a public destination
+review shares the command deadline and can proceed while socket handoffs
+and HTTP verification continue.
 
 Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
 can start without reading its host configuration.
@@ -551,7 +555,7 @@ Cancellation, time and output limits also stop the probe and drain the group.
 | Tool arguments | 1 MiB serialized JSON; closed fields and exact types; patch paths at most 4,096 bytes. |
 | Command wait | 10,000 ms by default. Clamp `yield_time_ms` to 250–30,000 ms at launch and 5,000–30,000 ms on subsequent waits. |
 | Managed commands | Up to 64 per runtime, including completed commands awaiting collection. |
-| Foreground time | `--command-timeout` defaults to 30 seconds (maximum 86,400). Applies to launch checks, individual proxy approvals, server verification, GETs, private GET broker workflows, downloads and searches. |
+| Foreground time | `--command-timeout` defaults to 30 seconds (maximum 86,400). Applies to launch checks, server verification, GETs, private GET broker workflows, downloads and searches. After launch, ordinary commands can exceed this time even during destination approval. |
 | Combined stdout/stderr | `--output-limit` defaults to 16,384 bytes per response. Ordinary commands continue with head and tail output, `truncated` and `omitted_bytes`. Foreground operations retain their existing limits. |
 
 Each interactive task and each `--task` starts with a fresh budget. Each working
