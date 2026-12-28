@@ -512,6 +512,14 @@ fn auto_approving_runtime(root: &std::path::Path) -> (Runtime, Server) {
 }
 
 fn auto_runtime(root: &std::path::Path, reviewer: Server) -> (Runtime, Server) {
+    auto_runtime_with_timeout(root, reviewer, Duration::from_secs(5))
+}
+
+fn auto_runtime_with_timeout(
+    root: &std::path::Path,
+    reviewer: Server,
+    model_timeout: Duration,
+) -> (Runtime, Server) {
     use crate::provider::Ollama;
     let mut rt = Runtime::new(
         root,
@@ -521,13 +529,7 @@ fn auto_runtime(root: &std::path::Path, reviewer: Server) -> (Runtime, Server) {
     .unwrap();
     rt.approval_mode = ApprovalMode::Auto;
     rt.reviewer = Some(Reviewer::new(
-        Ollama::new(
-            "reviewer:local",
-            &reviewer.url,
-            Duration::from_secs(5),
-            16384,
-        )
-        .unwrap(),
+        Ollama::new("reviewer:local", &reviewer.url, model_timeout, 16384).unwrap(),
     ));
     (rt, reviewer)
 }
@@ -917,14 +919,19 @@ fn proxy_rejects_incompatible_and_protected_targets() {
 }
 
 #[test]
-fn proxy_expired_confirmation_cannot_create_a_session_grant() {
+fn foreground_timeout_during_confirmation_cannot_create_a_session_grant() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Server::new(|_, _| Reply::json(json!("ok")));
     let mut rt = Runtime::new(dir.path(), Box::new(|_, _| false), Cancellation::default())
         .unwrap()
         .with_cancellable_approval(Box::new(|kind, _, cancel| {
             if kind == "network" {
+                let deadline = Instant::now() + Duration::from_secs(5);
                 while !cancel.is_canceled() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "foreground timeout did not cancel approval"
+                    );
                     thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -936,7 +943,9 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
         fixture.url.trim_start_matches("http://"),
     );
     rt.timeout = Duration::from_secs(1);
-    let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session"});
+    rt.local_dev = Some("session".parse().unwrap());
+    let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session",
+        "local_http":{"path":"/","expect":"ok"}});
     let result = rt.execute("run_command", args.clone());
     assert_eq!(result["status"], "limit_reached", "{result}");
     let events = result["network_requests"].as_array().unwrap();
@@ -951,6 +960,129 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let next = rt.execute("run_command", args);
     assert_eq!(next["network_requests"][0]["status"], "denied", "{next}");
     assert!(fixture.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn slow_destination_approval_finishes_in_the_launch_call_and_releases_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let reviewer = Server::new(|_, _| Reply {
+        delay: Duration::from_millis(1100),
+        ..verdict("allow")
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.local_dev = Some("session".parse().unwrap());
+    rt.timeout = Duration::from_millis(500);
+    rt.begin_task();
+    route(
+        &mut rt,
+        "slow.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+
+    // Keep the child alive after the decision so the same call must report
+    // both the running process and its grant, even past the requested yield.
+    let script =
+        "curl -fsS http://slow.test/ > response; while [ ! -e release ]; do sleep 0.02; done";
+    let args = json!({"argv":["sh","-ec",script],"yield_time_ms":1000});
+    let first = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(first["status"], "running", "{first}");
+    let event = &first["network_requests"][0];
+    assert_eq!(event["status"], "approved", "{first}");
+    assert_eq!(event["automatic_review"]["decision"], "allow");
+    std::fs::write(dir.path().join("release"), "").unwrap();
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":first["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["pid"], first["pid"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("response")).unwrap(),
+        r#""ok""#
+    );
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn slow_denied_invalid_and_timed_out_reviews_refuse_only_the_connection() {
+    for (decision, status, code) in [
+        ("deny", "denied", "403"),
+        ("invalid", "failed", "503"),
+        ("allow", "failed", "503"), // The verdict arrives after the model deadline.
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Server::new(|_, _| Reply::json(json!("unexpected")));
+        let reviewer = Server::new(move |_, _| Reply {
+            delay: Duration::from_millis(750),
+            ..verdict(decision)
+        });
+        let model_timeout = if decision == "allow" {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_secs(5)
+        };
+        let (mut rt, reviewer) = auto_runtime_with_timeout(dir.path(), reviewer, model_timeout);
+        rt.local_dev = Some("session".parse().unwrap());
+        rt.timeout = Duration::from_millis(400);
+        rt.begin_task();
+        route(
+            &mut rt,
+            "slow.test:80",
+            fixture.url.trim_start_matches("http://"),
+        );
+        let args =
+            json!({"argv":["curl","-sS","-o","/dev/null","-w","%{http_code}","http://slow.test/"]});
+        let result = rt.execute_with_history("run_command", args, &[]).await;
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["output"], code);
+        let event = &result["network_requests"][0];
+        assert_eq!(event["status"], status, "{result}");
+        if decision == "allow" {
+            assert!(
+                event["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Reviewer timed out"),
+                "{event}"
+            );
+        }
+        assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+        assert!(fixture.requests.lock().unwrap().is_empty());
+    }
+}
+
+// Keep the HTTP client running while the fixture joins its server thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_cancels_an_in_flight_destination_review_and_its_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = Cancellation::default();
+    let signal = cancel.clone();
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            // Interrupt only once the reviewer has received the request. The
+            // client must disconnect without waiting for a verdict.
+            signal.cancel();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        },
+    );
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.cancel = cancel;
+    rt.local_dev = Some("session".parse().unwrap());
+    rt.begin_task();
+    route(&mut rt, "pending.test:80", "127.0.0.1:1");
+    let args = json!({"argv":["curl","-fsS","http://pending.test/"],"network_scope":"session"});
+    let result = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(result["status"], "canceled", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "stopped");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+    assert_proxy_closed(&rt);
 }
 
 #[tokio::test]

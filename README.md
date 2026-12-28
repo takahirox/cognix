@@ -260,16 +260,17 @@ process keeps its working directory, sandbox, environment and grants.
 If a network request is refused between waits, the next result includes
 the refusal in `network_requests`. Independent work continues.
 Cognix tracks up to 64 processes including completed ones awaiting collection.
-Task completion, Ctrl-C and session shutdown stop outstanding commands.
+Task completion, Ctrl-C and session shutdown stop outstanding commands
+and cancel their pending destination approvals.
 
 For ordinary commands, `--output-limit` defaults to 16,384 bytes of new
 stdout and stderr combined per response. Longer output keeps both ends and
 reports `omitted_bytes`. Cognix holds the full stream in an anonymous temporary
 file until collection or cleanup, so verbose jobs need temporary disk space.
-`--command-timeout` still bounds launch checks, destination approvals and
-foreground operations such as `local_http` server checks, fixed GETs,
-`http_get` workflows and downloads. These foreground operations retain
-their existing output limits.
+`--command-timeout` bounds launch checks and foreground operations such as
+`local_http` server checks, fixed GETs, `http_get` workflows, downloads
+and searches. These foreground operations retain their existing output
+limits.
 
 ### Try multi-file patches
 
@@ -465,10 +466,15 @@ arbitrary TCP traffic, including multiple requests and uploads through
 CONNECT.** Any code running in the command can send data it can read.
 Cognix cannot inspect encrypted paths, restrict methods or identify
 services behind a shared endpoint. Redirects to another host or port
-require a matching grant. Requests for new destinations between waits queue until the next
-`wait_command`. Each destination approval for an ordinary command has its
-own `--command-timeout` budget. Approval can extend a tool call beyond its
-requested wait.
+require a matching grant. Requests for new destinations between waits
+queue until the next `wait_command`.
+
+During destination approval, an ordinary command keeps running while
+its connection waits for the decision. The current `run_command` or
+`wait_command` call waits for that decision even past `yield_time_ms`.
+`--command-timeout` does not stop the command during approval. Automatic
+review uses `--model-timeout`. If review fails or times out, Cognix
+refuses the connection.
 
 A grant covers one command tree by default. Ask for session reuse only
 when appropriate. For example, this tool call requests each new grant
@@ -655,7 +661,8 @@ sends one GET and stops the job. The report includes the actual URL in
 Success requires HTTP 200, the expected text in the body, a clean exit or
 a shutdown signal sent by Cognix, and verified cleanup. Keep secrets out
 of the path and expected text, which appear in approval and reports.
-The command deadline covers startup, approvals and verification.
+For a foreground server check, the command deadline covers startup,
+approvals and verification.
 
 The [outbound proxy](#install-dependencies-and-fetch-public-resources-on-macos),
 `network_scope` and optional `tcp_relay` still apply to public destinations.
