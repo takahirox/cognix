@@ -199,6 +199,16 @@ impl Runtime {
         Ok((plan, action))
     }
 
+    pub(in crate::runtime) fn check_patch_cancel(&self) -> Result<()> {
+        if self.cancel.is_canceled() {
+            return Err(error(Reason::Canceled, "patch", "Canceled"));
+        }
+        if let Some(reason) = self.review_limit() {
+            return Err(error(Reason::Limit, "patch", reason));
+        }
+        Ok(())
+    }
+
     pub(in crate::runtime) fn commit_batch(&mut self, plan: &PatchPlan) -> Value {
         if let Err(error) = self.check_omission_notice(plan) {
             return error.report();
@@ -311,10 +321,7 @@ fn finalize_mode(
 
 impl Batch<'_> {
     fn check_cancel(&self) -> Result<()> {
-        if self.runtime.cancel.is_canceled() {
-            return Err(error(Reason::Canceled, "patch", "Canceled"));
-        }
-        Ok(())
+        self.runtime.check_patch_cancel()
     }
 
     // Inspect the entire remaining batch, including any parents that are still
@@ -772,8 +779,8 @@ impl Batch<'_> {
                     }
                 })?
         };
-        if matches!(publication, PatchPublication::Canceled) {
-            return Err(error(Reason::Canceled, "patch", "Canceled"));
+        if let PatchPublication::Interrupted(error) = publication {
+            return Err(error);
         }
         self.runtime.record_file_change(path);
         if matches!(publication, PatchPublication::RecoveryRequired) {

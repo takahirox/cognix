@@ -321,7 +321,7 @@ impl Drop for BrokerJob {
 
 enum PatchPublication {
     Applied,
-    Canceled,
+    Interrupted(patch::PatchError),
     RecoveryRequired,
 }
 
@@ -657,6 +657,7 @@ impl Runtime {
     fn second_search(&self, name: &str, args: &Value, first: &Value) -> Option<Value> {
         if name != "web_search"
             || self.cancel.is_canceled()
+            || self.review_limit().is_some()
             || first["executed"] != true
             || !self.search_providers().contains(&"both")
         {
@@ -811,8 +812,8 @@ impl Runtime {
         {
             return Err(STALE_PATCH.into());
         }
-        if self.cancel.is_canceled() {
-            return Ok(PatchPublication::Canceled);
+        if let Err(error) = self.check_patch_cancel() {
+            return Ok(PatchPublication::Interrupted(error));
         }
         #[cfg(test)]
         if let Some(h) = &mut self.hook {
@@ -1245,7 +1246,8 @@ impl Runtime {
     }
 
     fn commit(&mut self, action: PreparedAction) -> Result<Value, String> {
-        if self.cancel.is_canceled() {
+        let cancel = self.task_cancellation(&self.cancel);
+        if cancel.is_canceled() {
             return Ok(unexecuted("canceled"));
         }
         // A background TCP refusal can supersede approval while a fixed
@@ -1267,7 +1269,7 @@ impl Runtime {
             }
             PreparedAction::Command(command) => {
                 self.check_command_root()?;
-                commands::run_prepared(command, &self.cancel, self.timeout, self.output_limit)
+                commands::run_prepared(command, &cancel, self.timeout, self.output_limit)
             }
             PreparedAction::Search(engine, command) => {
                 self.check_command_root()?;
@@ -1276,14 +1278,14 @@ impl Runtime {
                     Some(self.search_key(engine)?),
                 )?;
                 let (mut outcome, reply) =
-                    commands::capture_response(command, &self.cancel, self.timeout, Some(header))?;
+                    commands::capture_response(command, &cancel, self.timeout, Some(header))?;
                 if let Some(reply) = reply {
-                    if self.cancel.is_canceled() {
+                    if cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
                     let result = engine.result(reply, &self.search_keys(), self.output_limit);
-                    if self.cancel.is_canceled() {
+                    if cancel.is_canceled() {
                         outcome["status"] = json!("canceled");
                         return Ok(outcome);
                     }
@@ -1894,7 +1896,9 @@ impl Runtime {
                 let job = self.start_process(command, plan, args)?;
                 self.wait_reviewed(job, args, history).await
             }
-            _ => self.commit(action),
+            _ => self
+                .commit(action)
+                .map(|result| self.reviewed_command_result(result)),
         }
     }
 

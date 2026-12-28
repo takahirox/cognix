@@ -1039,31 +1039,137 @@ async fn background_reviewer_limit_stops_another_command_before_it_can_write() {
     assert!(!rt.cancel.is_canceled());
 }
 
+fn exhaust_review(mut review: &TcpStream, cancel: &Cancellation) {
+    let body = json!({"error":"usage limit reached"}).to_string();
+    write!(
+        review,
+        "HTTP/1.1 429 Limited\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !cancel.is_canceled() {
+        assert!(Instant::now() < deadline, "task did not observe exhaustion");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[tokio::test]
+async fn background_reviewer_limit_stops_foreground_http() {
+    for operation in ["download", "get", "search"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (reviewer, pending) = held_reviews();
+        let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+        let (_, review) = start_held_review(&mut rt, &pending).await;
+        rt.timeout = Duration::from_secs(5);
+        rt.download = toml::from_str("min_free_disk_gb = 0").unwrap();
+        let cancel = rt.task_cancellation(&rt.cancel);
+        // Allow the foreground request, but withhold its response until the
+        // pending command's reviewer has exhausted the task.
+        let approval = thread::spawn(move || {
+            let stream = pending.recv_timeout(Duration::from_secs(3)).unwrap();
+            reply_to_review(&stream, "allow");
+        });
+        let server = Server::new(move |_, _| {
+            exhaust_review(&review, &cancel);
+            Reply::json(json!({"results":[]}))
+        });
+        let (name, args) = match operation {
+            "download" => (
+                "run_command",
+                json!({"argv":["curl","-o","asset",server.url]}),
+            ),
+            "get" => ("run_command", json!({"argv":["curl",server.url]})),
+            _ => {
+                rt.set_exa_api_keys(Some("exa-secret".into()), None);
+                rt.set_brave_api_key(Some("brave-secret".into()));
+                rt.exa_fixture_endpoint = Some(format!("{}/search", server.url));
+                rt.brave_fixture_endpoint = Some(format!("{}/fallback", server.url));
+                ("web_search", json!({"query":"fixture"}))
+            }
+        };
+        let result = rt.execute_with_history(name, args, &[]).await;
+        approval.join().unwrap();
+        assert_eq!(result["executed"], true, "{result}");
+        assert_eq!(result["status"], "limit_reached", "{operation} {result}");
+        assert_eq!(result["limit"], rt.review_limit().unwrap());
+        assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+        if operation == "download" {
+            assert_eq!(result["download_published"], false);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+            assert!(rt.modified.is_empty());
+        }
+        rt.end_task();
+        assert!(!rt.cancel.is_canceled());
+    }
+}
+
+#[tokio::test]
+async fn background_reviewer_limit_interrupts_patch_publication() {
+    for boundary in ["before_exchange", "before_publish"] {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::write(&original, "old").unwrap();
+        let (reviewer, pending) = held_reviews();
+        let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+        let (_, review) = start_held_review(&mut rt, &pending).await;
+        let cancel = rt.task_cancellation(&rt.cancel);
+        rt.hook = Some(Box::new(move |step| {
+            if step == boundary {
+                exhaust_review(&review, &cancel);
+            }
+        }));
+        let args = json!({"version":2,"changes":[
+            {"op":"add","path":"first","content":"one"},
+            {"op":"replace","path":"original","content":"new"},
+            {"op":"add","path":"later","content":"never"}
+        ]});
+        let result = rt.execute_with_history("apply_patch", args, &[]).await;
+        let partial = boundary == "before_exchange";
+        assert_eq!(
+            result["status"],
+            if partial { "partial" } else { "limit_reached" },
+            "{result}"
+        );
+        assert_eq!(result["reason"], "limit_reached");
+        assert_eq!(result["executed"], partial);
+        let changes = &result["changes"];
+        if partial {
+            assert_eq!(changes[0]["status"], "ok");
+            assert_eq!(
+                changes[0]["committed_substeps"],
+                json!(["destination_published"])
+            );
+            assert_eq!(std::fs::read(dir.path().join("first")).unwrap(), b"one");
+        }
+        let stopped = &changes[usize::from(partial)];
+        assert_eq!(stopped["status"], "limit_reached");
+        assert_eq!(stopped["executed"], false);
+        assert_eq!(stopped["committed_substeps"], json!([]));
+        assert_eq!(changes[2]["status"], "not_run");
+        assert_eq!(std::fs::read(&original).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1 + usize::from(partial)
+        );
+        assert_eq!(rt.modified.contains("first"), partial);
+        assert!(!rt.modified.contains("original"));
+        rt.end_task();
+        assert!(!rt.cancel.is_canceled());
+    }
+}
+
 #[tokio::test]
 async fn concurrent_reviewer_limit_interrupts_confirmation_without_input() {
     let dir = tempfile::tempdir().unwrap();
     let (reviewer, pending) = held_reviews();
     let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
-    let (_, mut first) = start_held_review(&mut rt, &pending).await;
+    let (_, first) = start_held_review(&mut rt, &pending).await;
     let (wait, second) = start_held_review(&mut rt, &pending).await;
     rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
         assert_eq!(kind, "network");
         // Exhaust the other review only once this prompt is waiting for input.
-        let body = json!({"error":"usage limit reached"}).to_string();
-        write!(
-            first,
-            "HTTP/1.1 429 Limited\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !cancel.is_canceled() {
-            assert!(
-                Instant::now() < deadline,
-                "confirmation still waiting for input"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        exhaust_review(&first, cancel);
         false
     }));
     reply_to_review(&second, "ask_user");
