@@ -280,6 +280,72 @@ fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destinatio
 }
 
 #[tokio::test]
+async fn tcp_denial_during_foreground_review_prevents_dispatch() {
+    use super::tests::http_fixture::{Reply, Server};
+    use crate::provider::Ollama;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = Server::new(|_, _| Reply::json(json!("unexpected request")));
+    let url = format!("{}/file", target.url);
+    let script = r#"curl -s -o /dev/null -w '%{http_code}' --unix-socket "$COGNIX_HTTP_SOCKET" --request-target "$1" http://localhost/"#;
+    for (name, args) in [
+        ("run_command", json!({"argv":["curl",url]})),
+        ("run_command", json!({"argv":["curl","-o","file",url]})),
+        ("web_search", json!({"query":"example"})),
+        (
+            "run_command",
+            json!({"argv":["sh","-c",script,"get",url],"http_get":true}),
+        ),
+    ] {
+        let mut rt =
+            Runtime::new(dir.path(), Box::new(|_, _| false), Cancellation::default()).unwrap();
+        rt.approval_mode = ApprovalMode::Auto;
+        rt.set_exa_api_keys(Some("fixture-key".into()), None);
+        rt.exa_fixture_endpoint = Some(format!("{}/search", target.url));
+        let decisions = rt.outbound.decisions.clone();
+        let reviewer = Server::new(move |_, body| {
+            let evidence: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            // Simulate the proxy's refusal after preparation, before returning
+            // approval for the request (not the parent broker command).
+            if let Some(url) =
+                evidence["prepared_action"]["prepared"]["requested_network"]["url"].as_str()
+            {
+                let dest = Destination::from_url(url).unwrap();
+                let mut decisions = decisions.lock().unwrap();
+                decisions.blocked.insert(dest.clone());
+                decisions.denied.insert(dest);
+            }
+            Reply::json(json!({"done":true,"message":{"role":"assistant",
+                "content":json!({"decision":"allow","reason":"fixture"}).to_string()}}))
+        });
+        rt.reviewer = Some(Reviewer::new(
+            Ollama::new(
+                "reviewer:local",
+                &reviewer.url,
+                Duration::from_secs(5),
+                16384,
+            )
+            .unwrap(),
+        ));
+        rt.begin_task();
+        let broker = args["http_get"] == true;
+        let result = rt.execute_with_history(name, args, &[]).await;
+        let event = if broker {
+            assert_eq!(result["output"], "403", "{result}");
+            &result["network_requests"][0]
+        } else {
+            &result
+        };
+        assert_eq!(event["automatic_review"]["decision"], "allow", "{result}");
+        assert_eq!(event["policy_refusal"], true, "{result}");
+        assert_eq!(event["executed"], false, "{result}");
+        assert!(target.requests.lock().unwrap().is_empty());
+        assert!(!dir.path().join("file").exists());
+    }
+}
+
+#[tokio::test]
 async fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
     use std::task::{Context, Poll, Waker};
 

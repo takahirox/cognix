@@ -94,9 +94,15 @@ pub struct Runtime {
 }
 
 #[derive(Default)]
+struct ReviewLimit {
+    reason: OnceLock<String>,
+    cancel: Cancellation,
+}
+
+#[derive(Default)]
 struct TaskHistory {
     start: usize,
-    review_limit: Arc<OnceLock<String>>,
+    review_limit: Arc<ReviewLimit>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     committed_directories: Vec<String>,
@@ -1136,6 +1142,7 @@ impl Runtime {
     }
 
     fn serve_broker_get(
+        &self,
         job: &mut BrokerJob,
         request: Request,
         fetch: PreparedCommand,
@@ -1171,6 +1178,16 @@ impl Runtime {
                 );
             }
             (true, Authorization::Approved) => {
+                let target = fetch.fetch.as_ref().expect("prepared broker GET");
+                if let Err(error) = self.check_network_request(target) {
+                    event["executed"] = json!(false);
+                    event["status"] = json!("not_run");
+                    event["policy_refusal"] = json!(true);
+                    event["error"] = json!(error);
+                    request.respond(403, error.as_bytes(), None);
+                    job.requests.push(event);
+                    return;
+                }
                 let outcome = commands::capture_response(
                     fetch,
                     &job.network_lifetime,
@@ -1230,6 +1247,18 @@ impl Runtime {
     fn commit(&mut self, action: PreparedAction) -> Result<Value, String> {
         if self.cancel.is_canceled() {
             return Ok(unexecuted("canceled"));
+        }
+        // A background TCP refusal can supersede approval while a fixed
+        // GET, download or search is under review.
+        if let Some(fetch) = action.fetch() {
+            if let Err(error) = self.check_network_request(fetch) {
+                let name = if matches!(action, PreparedAction::Search(..)) {
+                    "web_search"
+                } else {
+                    "run_command"
+                };
+                return Ok(PrepareError::Refused(error).result(name, &self.cancel));
+            }
         }
         match action {
             PreparedAction::Batch(batch) => Ok(self.commit_batch(&batch)),
@@ -1444,8 +1473,18 @@ impl Runtime {
         self.task_history
             .as_ref()?
             .review_limit
+            .reason
             .get()
             .map(String::as_str)
+    }
+
+    // Model requests share the task's allowance but retain their own
+    // session or command lifetime. Exhaustion must not cancel the session.
+    pub(crate) fn model_cancellation(&self, lifetime: &Cancellation) -> Cancellation {
+        match &self.task_history {
+            Some(task) => lifetime.with_parent(&task.review_limit.cancel),
+            None => lifetime.clone(),
+        }
     }
 
     pub(crate) fn check_review_limit(&self) -> Result<(), crate::Error> {
@@ -1470,19 +1509,20 @@ impl Runtime {
             .expect("automatic review was selected")
             .clone();
         let context = self.review_context(&reviewer, evidence, history);
-        let cancel = cancel.clone();
+        let cancel = self.model_cancellation(cancel);
         let limit = self
             .task_history
             .as_ref()
             .map(|task| task.review_limit.clone());
         async move {
-            if let Some(reason) = limit.as_ref().and_then(|limit| limit.get()) {
+            let result = reviewer.review(&context, &cancel).await;
+            if let Some(reason) = limit.as_ref().and_then(|limit| limit.reason.get()) {
                 return (
                     ReviewOutcome::Limit(reason.clone()),
                     json!({"failure":reason,"action_sha256":digest}),
                 );
             }
-            let (outcome, mut audit) = match reviewer.review(&context, &cancel).await {
+            let (outcome, mut audit) = match result {
                 _ if cancel.is_canceled() => (
                     ReviewOutcome::Decided(Authorization::Failed("Review canceled".into())),
                     json!({"decision":"canceled"}),
@@ -1502,8 +1542,9 @@ impl Runtime {
                 Err(error) => {
                     let message = format!("Automatic approval review failed: {error}");
                     let outcome = if let (crate::Error::Limit(_), Some(limit)) = (&error, limit) {
-                        let _ = limit.set(message.clone());
-                        ReviewOutcome::Limit(message)
+                        let reason = limit.reason.get_or_init(|| message);
+                        limit.cancel.cancel();
+                        ReviewOutcome::Limit(reason.clone())
                     } else {
                         ReviewOutcome::Decided(Authorization::Failed(message))
                     };
@@ -1583,7 +1624,7 @@ impl Runtime {
                 }
                 let event =
                     json!({"scope":plan.evidence["requested_network"],"automatic_review":audit});
-                Self::serve_broker_get(&mut job, request, fetch, event, authorization);
+                self.serve_broker_get(&mut job, request, fetch, event, authorization);
             } else {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1613,7 +1654,7 @@ impl Runtime {
                     &job.network_lifetime,
                 );
                 let event = json!({"scope":plan.evidence["requested_network"]});
-                Self::serve_broker_get(
+                self.serve_broker_get(
                     &mut job,
                     request,
                     fetch,

@@ -149,6 +149,7 @@ impl<P: Provider> Agent<P> {
         self.runtime.check_review_limit()?;
         self.total_steps += 1;
         *steps += 1;
+        let cancel = self.runtime.model_cancellation(&self.runtime.cancel);
         let response = self
             .provider
             .chat_step_with_retries(
@@ -156,7 +157,7 @@ impl<P: Provider> Agent<P> {
                 tools,
                 budget,
                 &self.call_ids,
-                &self.runtime.cancel,
+                &cancel,
                 |reason| {
                     self.runtime.check_review_limit()?;
                     if self.max_steps == Some(*steps) {

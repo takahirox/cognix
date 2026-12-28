@@ -1129,7 +1129,7 @@ async fn pending_destination_review_closes_with_task_interrupt_or_session() {
 }
 
 #[tokio::test]
-async fn reviewer_limit_between_waits_stops_the_task_even_if_the_model_finishes() {
+async fn reviewer_limit_between_waits_closes_the_pending_model_request() {
     let dir = tempfile::tempdir().unwrap();
     let (release, gate) = std::sync::mpsc::channel();
     let reviewer = Server::new(move |_, _| {
@@ -1138,31 +1138,90 @@ async fn reviewer_limit_between_waits_stops_the_task_even_if_the_model_finishes(
     });
     let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
     route(&mut rt, "slow.test:80", "127.0.0.1:1");
-    let first = std::cell::Cell::new(true);
-    let model = Server::new(move |_, _| {
-        if first.replace(false) {
-            return Reply::json(
-                json!({"done":true,"message":{"role":"assistant","content":"",
-                "tool_calls":[{"function":{"name":"run_command","arguments":pending_command()}}]}}),
-            );
-        }
-        release.send(()).unwrap();
-        Reply {
-            delay: Duration::from_millis(400),
-            ..Reply::json(json!({"done":true,"message":{"role":"assistant","content":"Done"}}))
-        }
-    });
+    let mut first = true;
+    let (closed, observed) = tokio::sync::oneshot::channel();
+    let mut closed = Some(closed);
+    let model = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            if first {
+                first = false;
+                let body = json!({"done":true,"message":{"role":"assistant","content":"",
+                    "tool_calls":[{"function":{"name":"run_command","arguments":pending_command()}}]}})
+                    .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                return;
+            }
+            release.send(()).unwrap();
+            closed.take().unwrap().send(stream.read(&mut [0])).unwrap();
+        },
+    );
     let provider =
         crate::provider::Ollama::new("worker", &model.url, Duration::from_secs(5), 16384).unwrap();
     let mut agent = crate::agent::Agent::new(provider, rt);
     let report = agent.run("Check the response").await;
     assert_eq!(report["status"], "limit_reached", "{report}");
+    let closed = tokio::time::timeout(Duration::from_secs(3), observed)
+        .await
+        .unwrap();
+    assert_eq!(closed.unwrap().unwrap(), 0);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("reviewer allowance")
+    );
+    assert!(!agent.cancellation().is_canceled());
     assert_eq!(report["checks"][0]["result"]["status"], "running");
     let result = &report["checks"][1]["result"];
     assert_eq!(result["status"], "limit_reached", "{result}");
     assert_eq!(result["network_requests"][0]["status"], "limit_reached");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     assert_eq!(model.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn reviewer_limit_stops_concurrent_review_before_it_can_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, pending) = tokio::sync::oneshot::channel();
+    let mut started = Some(started);
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            if let Some(started) = started.take() {
+                started.send(stream.try_clone().unwrap()).unwrap();
+                return;
+            }
+            let body = json!({"error":"usage limit reached"}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 429 Limited\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        },
+    );
+    let rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(5));
+    let concurrent = rt.review_action(json!({}), &[], &rt.cancel);
+    let exhaust = async {
+        let mut first = pending.await.unwrap();
+        let (outcome, _) = rt.review_action(json!({}), &[], &rt.cancel).await;
+        // Only release the retryable failure once the other review has exhausted the task.
+        let _ = write!(
+            first,
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert!(matches!(outcome, ReviewOutcome::Limit(_)));
+    };
+    let ((outcome, _), ()) = tokio::join!(concurrent, exhaust);
+    assert!(matches!(outcome, ReviewOutcome::Limit(_)));
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(!rt.cancel.is_canceled());
 }
 
 #[tokio::test]
