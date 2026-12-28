@@ -1451,10 +1451,8 @@ fn capture(
             state = Some("canceled");
             break;
         }
-        if transcript.map_or_else(
-            || Instant::now() >= deadline,
-            |log| log.approval_expired(timeout),
-        ) {
+        // After launch only foreground operations have a command deadline.
+        if transcript.is_none() && Instant::now() >= deadline {
             state = Some("limit_reached");
             break;
         }
@@ -1709,9 +1707,6 @@ fn capture(
         }
     }
     prepared.execution_scope(&mut result);
-    if transcript.is_some() && state == Some("limit_reached") {
-        result["limit"] = json!("destination approval time");
-    }
     if let Some(error) = io_error {
         result["error"] = json!(error);
     }
