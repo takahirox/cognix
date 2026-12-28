@@ -19,17 +19,23 @@ use std::sync::{
 };
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>, Option<Arc<Self>>);
+pub struct Cancellation(Arc<AtomicBool>, Arc<[Self]>);
 impl Cancellation {
     pub(crate) fn child(&self) -> Self {
-        Self(Arc::default(), Some(Arc::new(self.clone())))
+        Self(Arc::default(), Arc::new([self.clone()]))
+    }
+
+    // Also observe the parent while preserving the original target of cancel().
+    pub(crate) fn with_parent(&self, parent: &Self) -> Self {
+        let parents = self.1.iter().chain([parent]).cloned().collect();
+        Self(self.0.clone(), parents)
     }
 
     pub fn cancel(&self) {
         self.0.store(true, Ordering::SeqCst);
     }
     pub fn is_canceled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) || self.1.as_deref().is_some_and(Self::is_canceled)
+        self.0.load(Ordering::SeqCst) || self.1.iter().any(Self::is_canceled)
     }
     pub async fn wait(&self) {
         while !self.is_canceled() {
