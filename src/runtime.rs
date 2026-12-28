@@ -1409,8 +1409,11 @@ impl Runtime {
         digest: &str,
         fallback: Option<&str>,
         fetch: Option<&Fetch>,
-        cancel: &Cancellation,
+        lifetime: &Cancellation,
     ) -> bool {
+        // Another command's review can exhaust the task while the terminal
+        // waits for input. A canceled prompt is not a human decision.
+        let cancel = self.model_cancellation(lifetime);
         if cancel.is_canceled() {
             return false;
         }
@@ -1422,7 +1425,7 @@ impl Runtime {
             None => plan.preview.clone(),
         };
         let allowed = match &mut self.cancellable_approval {
-            Some(approve) => approve(plan.kind, &preview, cancel),
+            Some(approve) => approve(plan.kind, &preview, &cancel),
             None => (self.approve)(plan.kind, &preview),
         };
         if cancel.is_canceled() {

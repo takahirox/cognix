@@ -94,6 +94,8 @@ enum Grant {
 pub(crate) struct Connections {
     grants: HashMap<Destination, Grant>,
     decisions: Arc<Mutex<Decisions>>,
+    command_cancel: Cancellation,
+    task_limit: Option<Arc<ReviewLimit>>,
     confirmation: Option<(Review, Confirmation, Value)>,
     review_limit: Option<String>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
@@ -159,6 +161,23 @@ impl Connections {
         self.record(json!({"scope":scope(dest, transport, SESSION),"status":"reused"}));
         self.grants.insert(dest.clone(), Grant::SessionReused);
         Some(Ok(()))
+    }
+
+    // Session policy can change both before review and while a confirmation
+    // waits for the runtime to poll this command again.
+    fn resolve_known(&mut self, dest: &Destination, transport: Transport) -> bool {
+        let Some(decision) = self.known(dest, transport) else {
+            return false;
+        };
+        self.reviewing = None;
+        let _ = self.pending.remove(dest).unwrap().send(decision);
+        true
+    }
+
+    fn stop_for_limit(&mut self, reason: String, plan: &ActionPlan, audit: &Value) {
+        let event = Runtime::stop_on_review_limit(&reason, &self.command_cancel, plan, audit);
+        self.review_limit = Some(reason);
+        self.record(event);
     }
 
     pub(crate) fn stopped(
@@ -497,6 +516,11 @@ impl Runtime {
         let lifetime = cancel.child();
         let connections = Arc::new(Mutex::new(Connections {
             decisions: self.outbound.decisions.clone(),
+            command_cancel: cancel.clone(),
+            task_limit: self
+                .task_history
+                .as_ref()
+                .map(|task| task.review_limit.clone()),
             ..Connections::default()
         }));
         let policy = Policy {
@@ -539,10 +563,7 @@ impl Runtime {
                 connections.pending.remove(&dest);
                 return None;
             }
-            // A different command may have received a decision while this
-            // process was between waits. Check current session policy first.
-            if let Some(decision) = connections.known(&dest, transport) {
-                let _ = connections.pending.remove(&dest).unwrap().send(decision);
+            if connections.resolve_known(&dest, transport) {
                 return None;
             }
             connections.reviewing = Some((dest.clone(), transport));
@@ -578,16 +599,26 @@ impl Runtime {
             plan,
         } = review;
         let mut connections = connections.lock().unwrap();
+        let mut decisions = connections.decisions.lock().unwrap();
         if lifetime.is_canceled() {
             return;
         }
-        let reply = connections.pending.remove(&dest).unwrap();
-        connections.reviewing = None;
+        // Recheck under the session lock before applying either a verdict or
+        // a prompt result. Cancellation must never become a session denial.
+        if let Some(reason) = connections
+            .task_limit
+            .as_ref()
+            .and_then(|limit| limit.reason.get())
+            .cloned()
+        {
+            drop(decisions);
+            connections.stop_for_limit(reason, &plan, audit.as_ref().unwrap_or(&Value::Null));
+            return;
+        }
         let mut event = json!({"scope":plan.evidence["requested_network"]});
         if let Some(audit) = audit {
             event["automatic_review"] = audit;
         }
-        let mut decisions = connections.decisions.lock().unwrap();
         let decision = match authorization {
             Authorization::Approved if decisions.blocked.contains(&dest) => {
                 event["status"] = json!("not_run");
@@ -618,6 +649,8 @@ impl Runtime {
             }
         };
         drop(decisions);
+        let reply = connections.pending.remove(&dest).unwrap();
+        connections.reviewing = None;
         if decision.is_ok() {
             connections.grants.insert(
                 dest,
@@ -634,10 +667,17 @@ impl Runtime {
 
     // Only the runtime thread may prompt or record a human decision.
     fn confirm_proxy(&mut self, job: &Proxy) -> bool {
-        let confirmation = job.connections.lock().unwrap().confirmation.take();
-        let Some((review, Confirmation { digest, reason }, audit)) = confirmation else {
+        let mut connections = job.connections.lock().unwrap();
+        let Some((review, Confirmation { digest, reason }, audit)) =
+            connections.confirmation.take()
+        else {
             return false;
         };
+        let transport = connections.reviewing.as_ref().unwrap().1;
+        if connections.resolve_known(&review.dest, transport) {
+            return true;
+        }
+        drop(connections);
         let allowed = self.confirm(&review.plan, &digest, Some(&reason), None, &job.lifetime);
         Self::decide(
             &job.connections,
@@ -680,7 +720,6 @@ impl Runtime {
         parent: &ActionPlan,
         args: &Value,
         history: &[Value],
-        cancel: &Cancellation,
         resumable: bool,
     ) {
         if self.confirm_proxy(job) {
@@ -698,15 +737,14 @@ impl Runtime {
         let request = self.review_action(evidence, history, &job.lifetime);
         let connections = job.connections.clone();
         let lifetime = job.lifetime.clone();
-        let cancel = cancel.clone();
         let resolve = async move {
             let (outcome, audit) = request.await;
             match outcome {
                 ReviewOutcome::Limit(reason) => {
-                    let event = Self::stop_on_review_limit(&reason, &cancel, &review.plan, &audit);
-                    let mut connections = connections.lock().unwrap();
-                    connections.review_limit = Some(reason);
-                    connections.record(event);
+                    connections
+                        .lock()
+                        .unwrap()
+                        .stop_for_limit(reason, &review.plan, &audit);
                 }
                 ReviewOutcome::Decided(authorization) => {
                     Self::decide(&connections, &lifetime, review, authorization, Some(audit));
