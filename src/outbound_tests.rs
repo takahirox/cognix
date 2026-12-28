@@ -969,6 +969,79 @@ fn pending_command() -> Value {
         "yield_time_ms":750})
 }
 
+fn reply_to_review(mut stream: &TcpStream, decision: &str) {
+    let body = verdict(decision).body;
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stopping_one_command_preserves_another_pending_keep_alive_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (send, pending) = std::sync::mpsc::channel();
+    let mut first = true;
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            let mut stream = stream.try_clone().unwrap();
+            if first {
+                first = false;
+                reply_to_review(&stream, "deny");
+                // Accept the second request on either the idle socket or a new one.
+                let send = send.clone();
+                thread::spawn(move || {
+                    if http_fixture::read_request(&mut stream).is_some() {
+                        let _ = send.send(stream);
+                    }
+                });
+            } else {
+                let _ = send.send(stream);
+            }
+        },
+    );
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(5));
+    let first = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-c","curl -sS http://first.test/; sleep 30"],"yield_time_ms":750}),
+            &[],
+        )
+        .await;
+    assert_eq!(first["status"], "running", "{first}");
+    assert_eq!(first["network_requests"][0]["status"], "denied", "{first}");
+    let second = rt
+        .execute_with_history("run_command", pending_command(), &[])
+        .await;
+    assert_eq!(second["status"], "running", "{second}");
+    let stream = pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stopped = rt
+        .execute_with_history(
+            "stop_command",
+            json!({"process_id":first["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    reply_to_review(&stream, "deny");
+    let result = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":second["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(result["output"], "403", "{result}");
+    assert_eq!(
+        result["network_requests"][0]["status"], "denied",
+        "{result}"
+    );
+    assert!(pending.try_recv().is_err(), "review retried");
+}
+
 #[tokio::test]
 async fn slow_destination_review_outlives_bounded_waits_and_releases_the_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -1760,6 +1833,61 @@ async fn proxy_refusal_between_waits_allows_an_independent_destination_review() 
     let refusal = &collected["network_requests"][0];
     assert_eq!(refusal["policy_refusal"], true, "{collected}");
     assert_eq!(refusal["scope"]["port"], 11434);
+}
+
+#[tokio::test]
+async fn destination_denied_during_duplicate_launch_review_prevents_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = dir.path().join("status");
+    let mut destination = None;
+    let mut request = 0;
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            request += 1;
+            match request {
+                1 => reply_to_review(stream, "allow"),
+                2 => destination = Some(stream.try_clone().unwrap()),
+                3 => {
+                    // The duplicate has passed preparation. Wait for the original
+                    // command to observe the refusal before approving its duplicate.
+                    reply_to_review(&destination.take().unwrap(), "deny");
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while std::fs::read_to_string(&status).unwrap_or_default() != "403" {
+                        assert!(
+                            Instant::now() < deadline,
+                            "original command did not see denial"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    reply_to_review(stream, "allow");
+                }
+                _ => panic!("unexpected review"),
+            }
+        },
+    );
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(8));
+    let argv = json!([
+        "sh",
+        "-c",
+        "echo launched >> runs; curl -sS -o /dev/null -w '%{http_code}' http://slow.test/ > status"
+    ]);
+    let rule = json!({"argv":argv,"mode":"test","port":http_fixture::local_dev_port()});
+    rt.local_dev = Some(rule.to_string().parse().unwrap());
+    let args = json!({"argv":argv,"yield_time_ms":750});
+    let first = rt
+        .execute_with_history("run_command", args.clone(), &[])
+        .await;
+    assert_eq!(first["status"], "running", "{first}");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    let replay = rt.execute_with_history("run_command", args, &[]).await;
+    assert_eq!(replay["automatic_review"]["decision"], "allow", "{replay}");
+    assert_eq!(replay["executed"], false, "{replay}");
+    assert_eq!(replay["policy_refusal"], true, "{replay}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+        "launched\n"
+    );
 }
 
 #[tokio::test]
