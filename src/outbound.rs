@@ -94,10 +94,9 @@ enum Grant {
 pub(crate) struct Connections {
     grants: HashMap<Destination, Grant>,
     decisions: Arc<Mutex<Decisions>>,
-    command_cancel: Cancellation,
     task_limit: Option<Arc<ReviewLimit>>,
     confirmation: Option<(Review, Confirmation, Value)>,
-    review_limit: Option<String>,
+    limit_reported: bool,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     reviewing: Option<(Destination, Transport)>,
     report: Vec<Value>,
@@ -174,10 +173,9 @@ impl Connections {
         true
     }
 
-    fn stop_for_limit(&mut self, reason: String, plan: &ActionPlan, audit: &Value) {
-        let event = Runtime::stop_on_review_limit(&reason, &self.command_cancel, plan, audit);
-        self.review_limit = Some(reason);
-        self.record(event);
+    fn report_limit(&mut self, reason: &str, plan: &ActionPlan, audit: &Value) {
+        self.limit_reported = true;
+        self.record(Runtime::review_limit_event(reason, plan, audit));
     }
 
     pub(crate) fn stopped(
@@ -459,13 +457,8 @@ impl Proxy {
     pub(super) fn report(&self, result: &mut Value) {
         let mut connections = self.connections.lock().unwrap();
         // Shutdown drops the proxy's review future before it can report a verdict.
-        if result["status"] != "running" {
-            if let Some(reason) = &connections.review_limit {
-                if matches!(result["status"].as_str(), Some("canceled" | "stopped")) {
-                    result["status"] = json!("limit_reached");
-                    result["limit"] = json!(reason);
-                }
-            } else if let Some((dest, transport)) = connections.reviewing.take() {
+        if result["status"] != "running" && !connections.limit_reported {
+            if let Some((dest, transport)) = connections.reviewing.take() {
                 let duration = duration(self.session);
                 connections.record(
                     json!({"scope":scope(&dest, transport, duration),"status":"stopped",
@@ -516,7 +509,6 @@ impl Runtime {
         let lifetime = cancel.child();
         let connections = Arc::new(Mutex::new(Connections {
             decisions: self.outbound.decisions.clone(),
-            command_cancel: cancel.clone(),
             task_limit: self
                 .task_history
                 .as_ref()
@@ -600,11 +592,8 @@ impl Runtime {
         } = review;
         let mut connections = connections.lock().unwrap();
         let mut decisions = connections.decisions.lock().unwrap();
-        if lifetime.is_canceled() {
-            return;
-        }
         // Recheck under the session lock before applying either a verdict or
-        // a prompt result. Cancellation must never become a session denial.
+        // a prompt result. A task limit also cancels the command lifetime.
         if let Some(reason) = connections
             .task_limit
             .as_ref()
@@ -612,7 +601,10 @@ impl Runtime {
             .cloned()
         {
             drop(decisions);
-            connections.stop_for_limit(reason, &plan, audit.as_ref().unwrap_or(&Value::Null));
+            connections.report_limit(&reason, &plan, audit.as_ref().unwrap_or(&Value::Null));
+            return;
+        }
+        if lifetime.is_canceled() {
             return;
         }
         let mut event = json!({"scope":plan.evidence["requested_network"]});
@@ -744,7 +736,7 @@ impl Runtime {
                     connections
                         .lock()
                         .unwrap()
-                        .stop_for_limit(reason, &review.plan, &audit);
+                        .report_limit(&reason, &review.plan, &audit);
                 }
                 ReviewOutcome::Decided(authorization) => {
                     Self::decide(&connections, &lifetime, review, authorization, Some(audit));

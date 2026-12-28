@@ -1002,6 +1002,44 @@ async fn start_held_review(
 }
 
 #[tokio::test]
+async fn background_reviewer_limit_stops_another_command_before_it_can_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reviewer, pending) = held_reviews();
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+    let (_, mut review) = start_held_review(&mut rt, &pending).await;
+    let limit = rt.task_history.as_ref().unwrap().review_limit.clone();
+    let exhaust = async {
+        // Hold the review until the second command is running, then allow
+        // the delayed write only after the task has observed exhaustion.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "second command did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let body = json!({"error":"usage limit reached"}).to_string();
+        write!(
+            review,
+            "HTTP/1.1 429 Limited\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), limit.cancel.wait())
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("release"), "").unwrap();
+    };
+    let script = ": > ready; while [ ! -f release ]; do sleep 0.02; done; sleep 0.3; : > late";
+    let command = rt.execute_with_history("run_command", json!({"argv":["sh","-c",script]}), &[]);
+    let (result, ()) = tokio::join!(command, exhaust);
+    assert!(!dir.path().join("late").exists(), "{result}");
+    assert_eq!(result["executed"], true, "{result}");
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["limit"], rt.review_limit().unwrap());
+    rt.end_task();
+    assert!(!rt.cancel.is_canceled());
+}
+
+#[tokio::test]
 async fn concurrent_reviewer_limit_interrupts_confirmation_without_input() {
     let dir = tempfile::tempdir().unwrap();
     let (reviewer, pending) = held_reviews();

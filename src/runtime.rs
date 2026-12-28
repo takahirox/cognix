@@ -1089,7 +1089,7 @@ impl Runtime {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or("Command timeout is too large")?;
-        let cancel = self.cancel.child();
+        let cancel = self.task_cancellation(&self.cancel.child());
         let process_cancel = cancel.clone();
         let network_lifetime = cancel.child();
         let requests = network_lifetime.clone();
@@ -1413,7 +1413,7 @@ impl Runtime {
     ) -> bool {
         // Another command's review can exhaust the task while the terminal
         // waits for input. A canceled prompt is not a human decision.
-        let cancel = self.model_cancellation(lifetime);
+        let cancel = self.task_cancellation(lifetime);
         if cancel.is_canceled() {
             return false;
         }
@@ -1481,9 +1481,9 @@ impl Runtime {
             .map(String::as_str)
     }
 
-    // Model requests share the task's allowance but retain their own
-    // session or command lifetime. Exhaustion must not cancel the session.
-    pub(crate) fn model_cancellation(&self, lifetime: &Cancellation) -> Cancellation {
+    // Commands, prompts and model requests share the task's allowance.
+    // Exhaustion must not cancel the session.
+    pub(crate) fn task_cancellation(&self, lifetime: &Cancellation) -> Cancellation {
         match &self.task_history {
             Some(task) => lifetime.with_parent(&task.review_limit.cancel),
             None => lifetime.clone(),
@@ -1512,7 +1512,7 @@ impl Runtime {
             .expect("automatic review was selected")
             .clone();
         let context = self.review_context(&reviewer, evidence, history);
-        let cancel = self.model_cancellation(cancel);
+        let cancel = self.task_cancellation(cancel);
         let limit = self
             .task_history
             .as_ref()
@@ -1583,15 +1583,7 @@ impl Runtime {
         (authorization, audit)
     }
 
-    // A destination review can exhaust the allowance while the command
-    // is still running. Stop its children without canceling the session.
-    fn stop_on_review_limit(
-        reason: &str,
-        cancel: &Cancellation,
-        plan: &ActionPlan,
-        audit: &Value,
-    ) -> Value {
-        cancel.cancel();
+    fn review_limit_event(reason: &str, plan: &ActionPlan, audit: &Value) -> Value {
         json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
             "status":"limit_reached","executed":false,"error":reason})
     }
@@ -1617,12 +1609,8 @@ impl Runtime {
                     )
                     .await;
                 if let Some(reason) = self.review_limit() {
-                    job.requests.push(Self::stop_on_review_limit(
-                        reason,
-                        &job.cancel,
-                        &plan,
-                        &audit,
-                    ));
+                    job.requests
+                        .push(Self::review_limit_event(reason, &plan, &audit));
                     break;
                 }
                 let event =
@@ -1633,7 +1621,7 @@ impl Runtime {
             }
         }
         let result = job.finish()?;
-        Ok(self.reviewed_broker_result(result))
+        Ok(self.reviewed_command_result(result))
     }
 
     fn serve_broker_sync(
@@ -1910,15 +1898,14 @@ impl Runtime {
         }
     }
 
-    // Proxy workers record their own review limits. The foreground GET
-    // broker reports its limit here after cleanup.
-    fn reviewed_broker_result(&self, mut result: Value) -> Value {
-        if !matches!(result["status"].as_str(), Some("canceled" | "stopped")) {
-            return result;
-        }
-        if let Some(reason) = self.review_limit() {
-            result["status"] = json!("limit_reached");
-            result["limit"] = json!(reason);
+    // Only translate cancellation. A worker may have finished before another
+    // command exhausted the task, even if its result is collected later.
+    fn reviewed_command_result(&self, mut result: Value) -> Value {
+        if result["status"] == "canceled" && !self.cancel.is_canceled() {
+            if let Some(reason) = self.review_limit() {
+                result["status"] = json!("limit_reached");
+                result["limit"] = json!(reason);
+            }
         }
         result
     }

@@ -258,7 +258,7 @@ impl Runtime {
                 "Process limit reached (64). Wait for or stop an existing process first.".into(),
             );
         }
-        let cancel = self.cancel.child();
+        let cancel = self.task_cancellation(&self.cancel.child());
         #[cfg(target_os = "macos")]
         let proxy = if command.proxy_conflict().is_none() {
             Some(self.start_proxy(&mut command, args, &cancel)?)
@@ -383,12 +383,13 @@ impl Runtime {
                 .unwrap()
                 .clone()
         } else {
-            let mut result = job
+            let result = job
                 .worker
                 .take()
                 .unwrap()
                 .join()
                 .map_err(|_| "Command worker failed")??;
+            let mut result = self.reviewed_command_result(result);
             if job.id.is_some() && result["status"] == "canceled" && !self.cancel.is_canceled() {
                 result["status"] = json!("stopped");
             }
