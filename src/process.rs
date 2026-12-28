@@ -358,7 +358,6 @@ impl Runtime {
                     &job.parent,
                     &job.args,
                     _history,
-                    &job.cancel,
                     job.transcript.is_some(),
                 )
                 .await;

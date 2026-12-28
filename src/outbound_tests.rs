@@ -979,6 +979,95 @@ fn reply_to_review(mut stream: &TcpStream, decision: &str) {
     .unwrap();
 }
 
+// Hold each response until both commands have yielded with a review in flight.
+fn held_reviews() -> (Server, std::sync::mpsc::Receiver<TcpStream>) {
+    let (send, pending) = std::sync::mpsc::channel();
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| send.send(stream.try_clone().unwrap()).unwrap(),
+    );
+    (reviewer, pending)
+}
+
+async fn start_held_review(
+    rt: &mut Runtime,
+    pending: &std::sync::mpsc::Receiver<TcpStream>,
+) -> (Value, TcpStream) {
+    let result = rt
+        .execute_with_history("run_command", pending_command(), &[])
+        .await;
+    assert_eq!(result["status"], "running", "{result}");
+    let stream = pending.recv_timeout(Duration::from_secs(2)).unwrap();
+    (json!({"process_id":result["process_id"]}), stream)
+}
+
+#[tokio::test]
+async fn concurrent_reviewer_limit_interrupts_confirmation_without_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reviewer, pending) = held_reviews();
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+    let (_, mut first) = start_held_review(&mut rt, &pending).await;
+    let (wait, second) = start_held_review(&mut rt, &pending).await;
+    rt = rt.with_cancellable_approval(Box::new(move |kind, _, cancel| {
+        assert_eq!(kind, "network");
+        // Exhaust the other review only once this prompt is waiting for input.
+        let body = json!({"error":"usage limit reached"}).to_string();
+        write!(
+            first,
+            "HTTP/1.1 429 Limited\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !cancel.is_canceled() {
+            assert!(
+                Instant::now() < deadline,
+                "confirmation still waiting for input"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }));
+    reply_to_review(&second, "ask_user");
+    let result = rt.execute_with_history("wait_command", wait, &[]).await;
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "limit_reached");
+    assert!(rt.human_decisions.is_empty());
+    assert!(
+        !rt.outbound
+            .denied(&Fetch::parse("http://slow.test/").unwrap())
+    );
+    assert!(!rt.cancel.is_canceled());
+}
+
+#[tokio::test]
+async fn queued_confirmation_observes_concurrent_session_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reviewer, pending) = held_reviews();
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+    let (first_wait, first) = start_held_review(&mut rt, &pending).await;
+    let (second_wait, second) = start_held_review(&mut rt, &pending).await;
+    reply_to_review(&second, "ask_user");
+    reply_to_review(&first, "deny");
+    let denied = rt
+        .execute_with_history("wait_command", first_wait, &[])
+        .await;
+    assert_eq!(denied["output"], "403", "{denied}");
+    assert_eq!(denied["network_requests"][0]["status"], "denied");
+
+    // The default approval callback panics on any unexpected prompt.
+    let blocked = rt
+        .execute_with_history("wait_command", second_wait, &[])
+        .await;
+    assert_eq!(blocked["output"], "403", "{blocked}");
+    assert_eq!(
+        blocked["network_requests"][0]["policy_refusal"], true,
+        "{blocked}"
+    );
+    assert!(rt.human_decisions.is_empty());
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn stopping_one_command_preserves_another_pending_keep_alive_review() {
     let dir = tempfile::tempdir().unwrap();
