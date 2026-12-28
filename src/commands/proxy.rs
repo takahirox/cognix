@@ -170,7 +170,7 @@ impl KnownAddresses {
         validate_addresses(addresses)
     }
 
-    fn overlaps(
+    pub(crate) fn overlaps(
         &self,
         blocked: &HashSet<Destination>,
         port: u16,
@@ -346,8 +346,8 @@ impl Policy {
         let addresses = self.resolve(dest).await?;
         // Check the live deny list after DNS, including refusals made while
         // the lookup ran. Never issue a query for a refused name.
-        if self.addresses.overlaps(
-            &self.connections.lock().unwrap().blocked,
+        if self.connections.lock().unwrap().blocked_addresses(
+            &self.addresses,
             dest.port,
             &addresses,
         ) {
@@ -663,6 +663,7 @@ async fn serve(
 }
 
 pub(crate) struct Session {
+    pub(crate) runtime: tokio::runtime::Handle,
     proxy: Endpoint,
     relay: Option<Endpoint>,
     owner: tokio::sync::watch::Sender<Option<Owner>>,
@@ -714,7 +715,10 @@ impl Session {
             // if serving stops earlier.
             let primary = proxy.listener.clone();
             let secondary = endpoint.as_ref().map(|e| e.listener.clone());
-            if bound.send(Ok((proxy, endpoint))).is_err() {
+            if bound
+                .send(Ok((proxy, endpoint, runtime.handle().clone())))
+                .is_err()
+            {
                 return;
             }
             let policy = Arc::new(policy);
@@ -750,10 +754,11 @@ impl Session {
             // connection after this runtime drops the awaiting tasks.
             runtime.shutdown_background();
         })?;
-        let (proxy, endpoint) = endpoints
+        let (proxy, endpoint, runtime) = endpoints
             .recv()
             .map_err(|_| io::Error::other("Proxy worker stopped during setup"))??;
         Ok(Self {
+            runtime,
             proxy,
             relay: endpoint,
             owner,

@@ -512,6 +512,13 @@ fn auto_approving_runtime(root: &std::path::Path) -> (Runtime, Server) {
 }
 
 fn auto_runtime(root: &std::path::Path, reviewer: Server) -> (Runtime, Server) {
+    (
+        review_runtime(root, &reviewer, Duration::from_secs(5)),
+        reviewer,
+    )
+}
+
+fn review_runtime(root: &Path, reviewer: &Server, timeout: Duration) -> Runtime {
     use crate::provider::Ollama;
     let mut rt = Runtime::new(
         root,
@@ -521,15 +528,9 @@ fn auto_runtime(root: &std::path::Path, reviewer: Server) -> (Runtime, Server) {
     .unwrap();
     rt.approval_mode = ApprovalMode::Auto;
     rt.reviewer = Some(Reviewer::new(
-        Ollama::new(
-            "reviewer:local",
-            &reviewer.url,
-            Duration::from_secs(5),
-            16384,
-        )
-        .unwrap(),
+        Ollama::new("reviewer:local", &reviewer.url, timeout, 16384).unwrap(),
     ));
-    (rt, reviewer)
+    rt
 }
 
 #[tokio::test]
@@ -917,7 +918,7 @@ fn proxy_rejects_incompatible_and_protected_targets() {
 }
 
 #[test]
-fn proxy_expired_confirmation_cannot_create_a_session_grant() {
+fn foreground_proxy_expired_confirmation_cannot_create_a_session_grant() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Server::new(|_, _| Reply::json(json!("ok")));
     let mut rt = Runtime::new(dir.path(), Box::new(|_, _| false), Cancellation::default())
@@ -936,7 +937,9 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
         fixture.url.trim_start_matches("http://"),
     );
     rt.timeout = Duration::from_secs(1);
-    let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session"});
+    rt.local_dev = Some("session".parse().unwrap());
+    let args = json!({"argv":["curl","-fsS","http://late.test/"],"network_scope":"session",
+        "local_http":{"path":"/","expect":"ready"}});
     let result = rt.execute("run_command", args.clone());
     assert_eq!(result["status"], "limit_reached", "{result}");
     let events = result["network_requests"].as_array().unwrap();
@@ -951,6 +954,215 @@ fn proxy_expired_confirmation_cannot_create_a_session_grant() {
     let next = rt.execute("run_command", args);
     assert_eq!(next["network_requests"][0]["status"], "denied", "{next}");
     assert!(fixture.requests.lock().unwrap().is_empty());
+}
+
+fn slow_review_runtime(root: &Path, reviewer: &Server, timeout: Duration) -> Runtime {
+    let mut rt = review_runtime(root, reviewer, timeout);
+    rt.local_dev = Some("session".parse().unwrap());
+    rt.timeout = Duration::from_secs(1);
+    rt.begin_task();
+    rt
+}
+
+fn pending_command() -> Value {
+    json!({"argv":["curl","-sS","-o","/dev/null","-w","%{http_code}","http://slow.test/"],
+        "yield_time_ms":750})
+}
+
+#[tokio::test]
+async fn slow_destination_review_outlives_bounded_waits_and_releases_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let (release, gate) = std::sync::mpsc::channel();
+    let reviewer = Server::new(move |_, _| {
+        let _ = gate.recv_timeout(Duration::from_secs(12));
+        verdict("allow")
+    });
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(15));
+    route(
+        &mut rt,
+        "slow.test:80",
+        fixture.url.trim_start_matches("http://"),
+    );
+
+    let start = Instant::now();
+    let first = rt
+        .execute_with_history("run_command", pending_command(), &[])
+        .await;
+    assert_eq!(first["status"], "running", "{first}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    let args = json!({"process_id":first["process_id"],"yield_time_ms":5000});
+    let start = Instant::now();
+    let pending = rt
+        .execute_with_history("wait_command", args.clone(), &[])
+        .await;
+    assert_eq!(pending["status"], "running", "{pending}");
+    assert_eq!(pending["pid"], first["pid"]);
+    assert!((Duration::from_secs(5)..Duration::from_secs(8)).contains(&start.elapsed()));
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+
+    release.send(()).unwrap();
+    // The connection must proceed without another wait driving the review.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while fixture.requests.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "approval stalled between waits");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let last = rt.execute_with_history("wait_command", args, &[]).await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["output"], "200");
+    assert_eq!(last["network_requests"][0]["status"], "approved");
+    assert_eq!(
+        last["network_requests"][0]["automatic_review"]["decision"],
+        "allow"
+    );
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_proxy_closed(&rt);
+}
+
+#[tokio::test]
+async fn slow_destination_denial_failure_and_model_timeout_refuse_only_the_connection() {
+    for (case, status, code) in [
+        ("deny", "denied", "403"),
+        ("ask_user", "denied", "403"),
+        ("invalid", "failed", "503"),
+        ("timeout", "failed", "503"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let reviewer = Server::new(move |_, _| Reply {
+            delay: Duration::from_millis(if case == "timeout" { 2000 } else { 1200 }),
+            ..verdict(if case == "timeout" { "allow" } else { case })
+        });
+        let timeout = if case == "timeout" {
+            Duration::from_millis(1600)
+        } else {
+            Duration::from_secs(5)
+        };
+        let mut rt = slow_review_runtime(dir.path(), &reviewer, timeout);
+        if case == "ask_user" {
+            rt.approve = Box::new(|kind, preview| {
+                assert_eq!(kind, "network");
+                assert!(preview.contains("Automatic review needs confirmation: fixture"));
+                false
+            });
+        }
+        route(&mut rt, "slow.test:80", "127.0.0.1:1");
+        let first = rt
+            .execute_with_history("run_command", pending_command(), &[])
+            .await;
+        assert_eq!(first["status"], "running", "{first}");
+        let result = rt
+            .execute_with_history(
+                "wait_command",
+                json!({"process_id":first["process_id"]}),
+                &[],
+            )
+            .await;
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(result["output"], code, "{result}");
+        let event = &result["network_requests"][0];
+        assert_eq!(event["status"], status, "{result}");
+        if case != "timeout" && case != "invalid" {
+            assert_eq!(event["automatic_review"]["decision"], case);
+        }
+        if case == "timeout" {
+            assert!(
+                event["error"].as_str().unwrap().contains("--model-timeout"),
+                "{result}"
+            );
+        }
+        assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+        assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn pending_destination_review_closes_with_task_interrupt_or_session() {
+    use std::io::Read;
+
+    for stop in ["task", "interrupt", "shutdown"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (closed, observed) = std::sync::mpsc::channel();
+        let reviewer = Server::script(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            move |stream, _, _| {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let result = stream.read(&mut [0]);
+                let _ = closed.send(result);
+            },
+        );
+        let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(30));
+        route(&mut rt, "slow.test:80", "127.0.0.1:1");
+        let first = rt
+            .execute_with_history("run_command", pending_command(), &[])
+            .await;
+        assert_eq!(first["status"], "running", "{first}");
+        assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+        let listener = rt.outbound.listener.clone().unwrap();
+        match stop {
+            "task" => {
+                rt.end_task();
+                let result = &rt.events.last().unwrap()["result"];
+                assert_eq!(result["status"], "stopped", "{result}");
+                assert_eq!(result["network_requests"][0]["status"], "stopped");
+            }
+            "interrupt" => rt.cancel.cancel(),
+            _ => drop(rt),
+        }
+        assert_eq!(
+            observed
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while listener.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "proxy survived {stop}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[tokio::test]
+async fn reviewer_limit_between_waits_stops_the_task_even_if_the_model_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let reviewer = Server::new(move |_, _| {
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+        Reply::json(json!({"error":"usage limit reached"}))
+    });
+    let mut rt = slow_review_runtime(dir.path(), &reviewer, Duration::from_secs(10));
+    route(&mut rt, "slow.test:80", "127.0.0.1:1");
+    let first = std::cell::Cell::new(true);
+    let model = Server::new(move |_, _| {
+        if first.replace(false) {
+            return Reply::json(
+                json!({"done":true,"message":{"role":"assistant","content":"",
+                "tool_calls":[{"function":{"name":"run_command","arguments":pending_command()}}]}}),
+            );
+        }
+        release.send(()).unwrap();
+        Reply {
+            delay: Duration::from_millis(400),
+            ..Reply::json(json!({"done":true,"message":{"role":"assistant","content":"Done"}}))
+        }
+    });
+    let provider =
+        crate::provider::Ollama::new("worker", &model.url, Duration::from_secs(5), 16384).unwrap();
+    let mut agent = crate::agent::Agent::new(provider, rt);
+    let report = agent.run("Check the response").await;
+    assert_eq!(report["status"], "limit_reached", "{report}");
+    assert_eq!(report["checks"][0]["result"]["status"], "running");
+    let result = &report["checks"][1]["result"];
+    assert_eq!(result["status"], "limit_reached", "{result}");
+    assert_eq!(result["network_requests"][0]["status"], "limit_reached");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

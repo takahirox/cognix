@@ -96,7 +96,7 @@ pub struct Runtime {
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    review_limit: Option<String>,
+    review_limit: Arc<OnceLock<String>>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     committed_directories: Vec<String>,
@@ -244,6 +244,17 @@ impl PreparedAction {
             Self::Batch(_) => None,
         }
     }
+}
+
+struct Confirmation {
+    digest: String,
+    reason: String,
+}
+
+enum ReviewOutcome {
+    Decided(Authorization),
+    AskUser(Confirmation),
+    Limit(String),
 }
 
 enum Authorization {
@@ -1430,7 +1441,78 @@ impl Runtime {
     }
 
     pub(crate) fn review_limit(&self) -> Option<&str> {
-        self.task_history.as_ref()?.review_limit.as_deref()
+        self.task_history
+            .as_ref()?
+            .review_limit
+            .get()
+            .map(String::as_str)
+    }
+
+    pub(crate) fn check_review_limit(&self) -> Result<(), crate::Error> {
+        match self.review_limit() {
+            Some(reason) => Err(crate::Error::Limit(reason.to_owned())),
+            None => Ok(()),
+        }
+    }
+
+    // Capture the evidence at dispatch. A proxy can finish the review while
+    // the runtime is waiting for the working model or handling another tool.
+    fn review_action(
+        &self,
+        evidence: Value,
+        history: &[Value],
+        cancel: &Cancellation,
+    ) -> impl Future<Output = (ReviewOutcome, Value)> + use<> {
+        let digest = hash(evidence.to_string().as_bytes());
+        let reviewer = self
+            .reviewer
+            .as_ref()
+            .expect("automatic review was selected")
+            .clone();
+        let context = self.review_context(&reviewer, evidence, history);
+        let cancel = cancel.clone();
+        let limit = self
+            .task_history
+            .as_ref()
+            .map(|task| task.review_limit.clone());
+        async move {
+            if let Some(reason) = limit.as_ref().and_then(|limit| limit.get()) {
+                return (
+                    ReviewOutcome::Limit(reason.clone()),
+                    json!({"failure":reason,"action_sha256":digest}),
+                );
+            }
+            let (outcome, mut audit) = match reviewer.review(&context, &cancel).await {
+                _ if cancel.is_canceled() => (
+                    ReviewOutcome::Decided(Authorization::Failed("Review canceled".into())),
+                    json!({"decision":"canceled"}),
+                ),
+                Ok(verdict) => {
+                    let audit = json!(verdict);
+                    let outcome = match verdict.decision {
+                        Decision::Allow => ReviewOutcome::Decided(Authorization::Approved),
+                        Decision::Deny => ReviewOutcome::Decided(Authorization::Denied),
+                        Decision::AskUser => ReviewOutcome::AskUser(Confirmation {
+                            digest: digest.clone(),
+                            reason: verdict.reason,
+                        }),
+                    };
+                    (outcome, audit)
+                }
+                Err(error) => {
+                    let message = format!("Automatic approval review failed: {error}");
+                    let outcome = if let (crate::Error::Limit(_), Some(limit)) = (&error, limit) {
+                        let _ = limit.set(message.clone());
+                        ReviewOutcome::Limit(message)
+                    } else {
+                        ReviewOutcome::Decided(Authorization::Failed(message))
+                    };
+                    (outcome, json!({"failure":error.to_string()}))
+                }
+            };
+            audit["action_sha256"] = json!(digest);
+            (outcome, audit)
+        }
     }
 
     async fn authorize(
@@ -1441,75 +1523,33 @@ impl Runtime {
         fetch: Option<&Fetch>,
         cancel: &Cancellation,
     ) -> (Authorization, Value) {
-        let digest = hash(evidence.to_string().as_bytes());
-        // A running command can request more reviews before control returns
-        // to the agent. Never send them after the provider reports a limit.
-        if let Some(reason) = self.review_limit() {
-            return (
-                Authorization::Failed(reason.to_owned()),
-                json!({"failure":reason,"action_sha256":digest}),
-            );
-        }
-        let reviewer = self
-            .reviewer
-            .as_ref()
-            .expect("automatic review was selected");
-        let review = reviewer
-            .review(&self.review_context(reviewer, evidence, history), cancel)
-            .await;
-        let (authorization, mut audit) = match review {
-            _ if cancel.is_canceled() => (
-                Authorization::Failed("Review canceled".into()),
-                json!({"decision":"canceled"}),
-            ),
-            Ok(verdict) => {
-                let authorization = match verdict.decision {
-                    Decision::Allow => Authorization::Approved,
-                    Decision::Deny => {
-                        if plan.kind != "network" {
-                            self.record_refusal(fetch);
-                        }
-                        Authorization::Denied
-                    }
-                    Decision::AskUser => Authorization::confirmed(self.confirm(
-                        plan,
-                        &digest,
-                        Some(&verdict.reason),
-                        fetch,
-                        cancel,
-                    )),
-                };
-                (authorization, json!(verdict))
-            }
-            Err(error) => {
-                let message = format!("Automatic approval review failed: {error}");
-                if let (crate::Error::Limit(_), Some(task)) = (&error, &mut self.task_history) {
-                    task.review_limit = Some(message.clone());
+        let (outcome, audit) = self.review_action(evidence, history, cancel).await;
+        let authorization = match outcome {
+            ReviewOutcome::Decided(authorization) => {
+                if matches!(authorization, Authorization::Denied) && plan.kind != "network" {
+                    self.record_refusal(fetch);
                 }
-                (
-                    Authorization::Failed(message),
-                    json!({"failure":error.to_string()}),
-                )
+                authorization
+            }
+            ReviewOutcome::Limit(reason) => Authorization::Failed(reason),
+            ReviewOutcome::AskUser(Confirmation { digest, reason }) => {
+                Authorization::confirmed(self.confirm(plan, &digest, Some(&reason), fetch, cancel))
             }
         };
-        audit["action_sha256"] = json!(digest);
         (authorization, audit)
     }
 
     // A destination review can exhaust the allowance while the command
     // is still running. Stop its children without canceling the session.
     fn stop_on_review_limit(
-        &self,
+        reason: &str,
         cancel: &Cancellation,
         plan: &ActionPlan,
         audit: &Value,
-    ) -> Option<Value> {
-        let reason = self.review_limit()?;
+    ) -> Value {
         cancel.cancel();
-        Some(
-            json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
-            "status":"limit_reached","executed":false,"error":reason}),
-        )
+        json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
+            "status":"limit_reached","executed":false,"error":reason})
     }
 
     async fn serve_broker(
@@ -1532,8 +1572,13 @@ impl Runtime {
                         &job.network_lifetime,
                     )
                     .await;
-                if let Some(event) = self.stop_on_review_limit(&job.cancel, &plan, &audit) {
-                    job.requests.push(event);
+                if let Some(reason) = self.review_limit() {
+                    job.requests.push(Self::stop_on_review_limit(
+                        reason,
+                        &job.cancel,
+                        &plan,
+                        &audit,
+                    ));
                     break;
                 }
                 let event =
@@ -1544,7 +1589,7 @@ impl Runtime {
             }
         }
         let result = job.finish()?;
-        Ok(self.reviewed_command_result(result))
+        Ok(self.reviewed_broker_result(result))
     }
 
     fn serve_broker_sync(
@@ -1800,9 +1845,9 @@ impl Runtime {
         }
     }
 
-    // Only the command awaiting destination review can have been stopped
-    // by that review. Task cleanup collects other workers independently.
-    fn reviewed_command_result(&self, mut result: Value) -> Value {
+    // Proxy workers record their own review limits. The foreground GET
+    // broker reports its limit here after cleanup.
+    fn reviewed_broker_result(&self, mut result: Value) -> Value {
         if !matches!(result["status"].as_str(), Some("canceled" | "stopped")) {
             return result;
         }

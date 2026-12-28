@@ -266,10 +266,9 @@ For ordinary commands, `--output-limit` defaults to 16,384 bytes of new
 stdout and stderr combined per response. Longer output keeps both ends and
 reports `omitted_bytes`. Cognix holds the full stream in an anonymous temporary
 file until collection or cleanup, so verbose jobs need temporary disk space.
-`--command-timeout` still bounds launch checks, destination approvals and
-foreground operations such as `local_http` server checks, fixed GETs,
-`http_get` workflows and downloads. These foreground operations retain
-their existing output limits.
+`--command-timeout` bounds launch checks and foreground operations such
+as `local_http` server checks, fixed GETs, `http_get` workflows, downloads
+and searches. These operations retain their existing output limits.
 
 ### Try multi-file patches
 
@@ -465,10 +464,15 @@ arbitrary TCP traffic, including multiple requests and uploads through
 CONNECT.** Any code running in the command can send data it can read.
 Cognix cannot inspect encrypted paths, restrict methods or identify
 services behind a shared endpoint. Redirects to another host or port
-require a matching grant. Requests for new destinations between waits queue until the next
-`wait_command`. Each destination approval for an ordinary command has its
-own `--command-timeout` budget. Approval can extend a tool call beyond its
-requested wait.
+require a matching grant.
+
+For ordinary commands, a connection waits for approval while the command
+keeps running, even past `--command-timeout`. Automatic review continues
+across bounded waits. An approval lets the connection proceed immediately.
+A denial, review failure or expiry of `--model-timeout` blocks the connection.
+The next command result reports the decision in `network_requests`. Requests
+for new destinations that arrive between waits queue until the next wait.
+Stopping the command cancels any pending review.
 
 A grant covers one command tree by default. Ask for session reuse only
 when appropriate. For example, this tool call requests each new grant

@@ -51,13 +51,16 @@ fn http_failure(status: StatusCode) -> (bool, Error) {
     )
 }
 
+#[derive(Clone)]
 pub struct Reviewer {
-    provider: Ollama,
+    provider: std::sync::Arc<Ollama>,
 }
 
 impl Reviewer {
     pub fn new(provider: Ollama) -> Self {
-        Self { provider }
+        Self {
+            provider: provider.into(),
+        }
     }
 
     pub async fn review(&self, evidence: &Value, cancel: &Cancellation) -> Result<Verdict, Error> {
