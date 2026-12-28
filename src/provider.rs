@@ -450,7 +450,17 @@ impl Ollama {
         &self,
         request: &Value,
     ) -> Result<(StatusCode, Vec<u8>), RequestError> {
-        Self::read_response(self.send_request("/api/chat", Some(request)).await?).await
+        // Each command drives its own Tokio runtime. Never return a review
+        // socket to the pool where another command could outlive its driver.
+        let response = self
+            .client
+            .post(format!("{}/api/chat", self.url))
+            .json(request)
+            .header(reqwest::header::CONNECTION, "close")
+            .send()
+            .await
+            .map_err(RequestError::Network)?;
+        Self::read_response(response).await
     }
 
     async fn read_response(

@@ -1867,6 +1867,24 @@ impl Runtime {
         self.record_result(name, args, result)
     }
 
+    // A yielded command can receive a destination denial while a duplicate
+    // waits for launch approval. Reuse the identity captured before review.
+    fn replay_refusal_at_dispatch(&self, action: &PreparedAction, args: &Value) -> Option<Value> {
+        let PreparedAction::Command(command) = action else {
+            return None;
+        };
+        if self.processes.is_empty() {
+            return None;
+        }
+        let identity = self
+            .task_history
+            .as_ref()?
+            .commands
+            .get(&self.events.len())?;
+        let reason = self.replay_blocker("run_command", args, Some((command, identity)))?;
+        Some(PrepareError::Refused(reason.into()).result("run_command", &self.cancel))
+    }
+
     async fn commit_reviewed(
         &mut self,
         action: PreparedAction,
@@ -1874,6 +1892,9 @@ impl Runtime {
         args: &Value,
         history: &[Value],
     ) -> Result<Value, String> {
+        if let Some(refusal) = self.replay_refusal_at_dispatch(&action, args) {
+            return Ok(refusal);
+        }
         match action {
             PreparedAction::Command(command) if command.broker => {
                 self.serve_broker(command, plan, args, history).await
@@ -2070,6 +2091,9 @@ impl Runtime {
             if !allowed {
                 return Ok(plan.stopped("denied"));
             }
+        }
+        if let Some(refusal) = self.replay_refusal_at_dispatch(&action, args) {
+            return Ok(refusal);
         }
         match action {
             PreparedAction::Command(command) if command.broker => {
