@@ -260,8 +260,11 @@ Authentication errors, invalid requests and invalid verdicts end review immediat
 The [Ollama provider](../src/provider.rs) checks whether the top-level
 `error` string contains “usage limit” (case-insensitive). This is the only
 message check for reviewer retries and takes precedence over any HTTP status.
-A match stops the task with `limit_reached`. Cognix keeps completed edits, skips
-pending calls and sends no further review or recovery requests for that task.
+A match prevents further reviewer requests for that task. A foreground
+review stops the task with `limit_reached`. Cognix keeps completed edits, skips
+pending calls and sends no recovery requests. A destination review started
+between waits treats exhaustion as reviewer unavailability and returns a
+connection failure while the command continues.
 A working model HTTP 429 still stops the task even without an error body.
 
 A failed review blocks only the pending operation. Its event records
@@ -343,7 +346,12 @@ up to 32 distinct network events per response, retaining refusal evidence.
 When the report omits events, the command result and terminal flag the
 truncation and list all session TCP grants approved or reused by that command.
 The command keeps its proxy and command-scoped grants between waits.
-Known grants remain usable while new destinations queue for the next wait.
+Known grants remain usable during review. In auto mode, the proxy queues
+new destinations directly to a single background worker for the session.
+It starts each review in arrival order as soon as the previous decision
+finishes, including between waits. The next command result includes completed
+decisions in `network_requests`. Manual approvals and `ask_user` confirmations
+stay on the runtime thread until the command is being waited on.
 When a request is refused between waits, the proxy retains the refusal
 for the next result. Replay checks use that evidence immediately.
 The refusal does not cancel other commands, transfers, approvals or patches.

@@ -194,7 +194,11 @@ pub(crate) enum Transport {
     Proxy,
     TcpRelay,
 }
-pub(crate) struct Event(pub Destination, pub Transport);
+pub(crate) struct Event(
+    pub Destination,
+    pub Transport,
+    pub Option<Arc<crate::runtime::Automatic>>,
+);
 
 pub(crate) struct Policy {
     pub connections: Arc<Mutex<crate::runtime::Connections>>,
@@ -202,6 +206,7 @@ pub(crate) struct Policy {
     #[cfg(test)]
     pub lookups: Arc<Mutex<Vec<Destination>>>,
     pub events: mpsc::Sender<Event>,
+    pub automatic: Option<Arc<crate::runtime::Automatic>>,
     pub lifetime: Cancellation,
     pub ollama: u16,
     #[cfg(test)]
@@ -306,7 +311,7 @@ impl Policy {
                 if let Some(permit) = permit {
                     let (reply, answer) = broadcast::channel(1);
                     connections.pending.insert(dest.clone(), reply);
-                    permit.send(Event(dest.clone(), transport));
+                    permit.send(Event(dest.clone(), transport, self.automatic.clone()));
                     break answer;
                 }
             }
@@ -838,6 +843,7 @@ mod tests {
                 addresses: Default::default(),
                 lookups: Arc::default(),
                 events,
+                automatic: None,
                 lifetime: Cancellation::default(),
                 ollama: 11434,
                 fixtures: HashMap::from([(dest.clone(), origin.local_addr().unwrap())]),
@@ -863,7 +869,7 @@ mod tests {
             client.write_all(request.as_bytes()).await.unwrap();
             // Keep both peers open through shutdown unless testing an early EOF.
             let _peer = timeout(Duration::from_secs(5), async {
-                let Event(target, _) = reviews.recv().await.unwrap();
+                let Event(target, _, _) = reviews.recv().await.unwrap();
                 assert_eq!(target, dest);
                 if matches!(stage, "CONNECT" | "relay") {
                     return None;
