@@ -1,4 +1,4 @@
-//! Serialize new approvals on the runtime thread. The proxy handles known
+//! One worker serializes automatic destination reviews. The proxy handles known
 //! decisions and reports failures independently of any pending approval.
 use super::*;
 use commands::proxy::{self, Destination, Event, Policy, Session, Transport};
@@ -6,13 +6,13 @@ use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Default)]
 pub(super) struct Permissions {
-    session: HashSet<Destination>,
-    denied: HashSet<Destination>,
-    refused_get: HashSet<Destination>,
+    grants: Arc<Mutex<Grants>>,
+    worker: Option<mpsc::Sender<Event>>,
+    inputs: Arc<Mutex<ReviewInputs>>,
     addresses: proxy::KnownAddresses,
     #[cfg(test)]
     pub(super) lookups: Arc<Mutex<Vec<Destination>>>,
@@ -22,16 +22,45 @@ pub(super) struct Permissions {
     pub(super) listener: Option<std::sync::Weak<tokio::net::TcpListener>>,
 }
 
+#[derive(Default)]
+struct Grants {
+    session: HashSet<Destination>,
+    denied: HashSet<Destination>,
+    refused_get: HashSet<Destination>,
+    running: Vec<std::sync::Weak<Mutex<Connections>>>,
+}
+
+impl Grants {
+    fn block(&self, dest: &Destination) {
+        for connections in self.running.iter().filter_map(std::sync::Weak::upgrade) {
+            connections.lock().unwrap().blocked.insert(dest.clone());
+        }
+    }
+}
+
 impl Permissions {
+    #[cfg(test)]
+    pub(super) fn queued_reviews(&self) -> usize {
+        let worker = self.worker.as_ref().unwrap();
+        worker.max_capacity() - worker.capacity()
+    }
+
+    pub(super) fn record_decisions(&self, decisions: &[Value]) {
+        if self.worker.is_some() {
+            self.inputs.lock().unwrap().required["recorded_human_decisions"] = json!(decisions);
+        }
+    }
+
     pub(super) fn describe_session(&self, plan: &mut ActionPlan) {
         let access = "Public TCP requires destination approval. TLS clients can use the macOS certificate validation service.";
         plan.preview.push_str(&format!("\n{access}"));
         plan.evidence["proxy"] = json!(access);
-        if !self.session.is_empty() {
-            let grants: BTreeSet<_> = self
+        let policy = self.grants.lock().unwrap();
+        if !policy.session.is_empty() {
+            let grants: BTreeSet<_> = policy
                 .session
                 .iter()
-                .filter(|dest| !self.refused_get.contains(dest))
+                .filter(|dest| !policy.refused_get.contains(dest))
                 .map(|dest| format!("{}:{}", dest.host, dest.port))
                 .collect();
             if !grants.is_empty() {
@@ -45,7 +74,8 @@ impl Permissions {
     }
 
     pub(super) fn denied(&self, fetch: &Fetch) -> bool {
-        Destination::from_url(fetch.url()).is_some_and(|dest| self.denied.contains(&dest))
+        Destination::from_url(fetch.url())
+            .is_some_and(|dest| self.grants.lock().unwrap().denied.contains(&dest))
     }
 }
 
@@ -67,10 +97,25 @@ pub(super) fn changed_refused_relay(previous: &Value, args: &Value, events: &[Va
 }
 
 pub(super) struct Proxy {
+    events: Option<mpsc::Receiver<Event>>,
+    job: Arc<Job>,
+}
+
+struct Job {
     lifetime: Cancellation,
-    events: mpsc::Receiver<Event>,
+    grants: Arc<Mutex<Grants>>,
     connections: Arc<Mutex<Connections>>,
     session: bool,
+}
+
+pub(crate) struct Automatic {
+    job: Arc<Job>,
+    cancel: Cancellation,
+    parent: ActionPlan,
+    action: Value,
+    reviewer: Reviewer,
+    inputs: Arc<Mutex<ReviewInputs>>,
+    limit: Option<Arc<OnceLock<ReviewLimit>>>,
 }
 
 enum Grant {
@@ -88,11 +133,14 @@ pub(crate) struct Connections {
     pub(crate) blocked: HashSet<Destination>,
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     reviewing: Option<(Destination, Transport)>,
+    waiting: bool,
+    confirmation: Option<(ActionPlan, Value, oneshot::Sender<Authorization>)>,
     report: Vec<Value>,
     report_truncated: bool,
 }
 
 struct Review {
+    foreground: bool,
     dest: Destination,
     plan: ActionPlan,
 }
@@ -249,7 +297,6 @@ fn full_report_retains_a_proxy_block_after_a_relay_denial_at_the_same_destinatio
 fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
     use std::task::{Context, Poll, Waker};
 
-    let dir = tempfile::tempdir().unwrap();
     let parent = ActionPlan {
         kind: "command",
         path: None,
@@ -259,12 +306,10 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
     let a = Destination::parse("a.test:443", None).unwrap();
     let b = Destination::parse("b.test:443", None).unwrap();
     for allowed in [false, true] {
-        let mut runtime =
-            Runtime::new(dir.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
-        let (sender, events) = mpsc::channel(4);
-        let mut job = Proxy {
+        let (sender, mut events) = mpsc::channel(4);
+        let job = Job {
             lifetime: Cancellation::default(),
-            events,
+            grants: Arc::default(),
             connections: Arc::default(),
             session: false,
         };
@@ -273,6 +318,7 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
             addresses: Default::default(),
             lookups: Arc::default(),
             events: sender,
+            automatic: None,
             lifetime: job.lifetime.clone(),
             ollama: 11434,
             fixtures: HashMap::new(),
@@ -283,14 +329,14 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
         let mut other = Box::pin(policy.decision(&b, Transport::Proxy));
         let mut second = Box::pin(policy.decision(&a, Transport::Proxy));
         assert!(first.as_mut().poll(&mut cx).is_pending());
-        let event = job.events.try_recv().unwrap();
-        let review = runtime.proxy_event(&job, event, &parent).unwrap();
+        let event = events.try_recv().unwrap();
+        let review = job.proxy_event(event, &parent).unwrap();
         assert_eq!(review.dest, a);
         assert!(other.as_mut().poll(&mut cx).is_pending());
         assert!(second.as_mut().poll(&mut cx).is_pending());
-        runtime.decide(&job, review, Authorization::confirmed(allowed), None);
-        let event = job.events.try_recv().unwrap();
-        let pending = runtime.proxy_event(&job, event, &parent).unwrap();
+        job.decide(review, Authorization::confirmed(allowed), None);
+        let event = events.try_recv().unwrap();
+        let pending = job.proxy_event(event, &parent).unwrap();
         assert_eq!(pending.dest, b);
         let expected = if allowed {
             Ok(())
@@ -300,78 +346,138 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
         assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(expected));
         assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(expected));
         assert!(other.as_mut().poll(&mut cx).is_pending());
-        assert!(job.events.is_empty());
+        assert!(events.is_empty());
     }
 }
 
 impl Proxy {
     pub(super) fn pending(&self) -> bool {
-        !self.lifetime.is_canceled() && !self.events.is_empty()
+        !self.job.lifetime.is_canceled()
+            && self
+                .events
+                .as_ref()
+                .is_some_and(|events| !events.is_empty())
     }
 
     pub(super) fn report(&self, result: &mut Value) {
-        self.connections.lock().unwrap().attach_report(result);
+        let mut connections = self.job.connections.lock().unwrap();
+        connections.waiting = false;
+        // Cleanup can collect the command before the reviewer observes cancellation.
+        if self.job.lifetime.is_canceled()
+            && !connections
+                .report
+                .iter()
+                .any(|event| event["status"] == "limit_reached")
+        {
+            if let Some((dest, transport)) = connections.reviewing.take() {
+                let scope = scope(&dest, transport, self.job.duration());
+                connections.record(json!({"scope":scope,"status":"stopped",
+                    "error":"Command ended or timed out during destination approval"}));
+            }
+        }
+        connections.attach_report(result);
     }
 
     pub(super) fn blocks_replay(&self, previous: &Value, args: &Value) -> bool {
         // Only collection drains the report, even after the worker exits.
-        let connections = self.connections.lock().unwrap();
+        let connections = self.job.connections.lock().unwrap();
         let events = &connections.report;
         events.iter().any(was_refused) && !changed_refused_relay(previous, args, events)
-    }
-
-    pub(super) fn block(&self, dest: &Destination) {
-        self.connections
-            .lock()
-            .unwrap()
-            .blocked
-            .insert(dest.clone());
     }
 }
 
 impl Runtime {
     pub(super) fn block_tunnels(&mut self, fetch: &Fetch) {
         if let Some(dest) = Destination::from_url(fetch.url()) {
-            self.block_running_proxies(&dest);
-            self.outbound.refused_get.insert(dest);
+            let mut grants = self.outbound.grants.lock().unwrap();
+            grants.block(&dest);
+            grants.refused_get.insert(dest);
         }
+    }
+
+    pub(super) fn update_destination_inputs(&self, history: &[Value]) {
+        let inputs = self.review_inputs(history);
+        *self.outbound.inputs.lock().unwrap() = inputs;
     }
 
     pub(super) fn start_proxy(
         &mut self,
         command: &mut PreparedCommand,
+        parent: &ActionPlan,
         args: &Value,
         cancel: &Cancellation,
+        history: Option<&[Value]>,
     ) -> Result<Proxy, String> {
         let relay = args["tcp_relay"]
             .as_str()
             .map(|s| Destination::parse(s, None))
             .transpose()?;
-        let (sender, events) = mpsc::channel(128);
         let mut blocked: HashSet<_> = self
             .denied_network_origins
             .iter()
             .map(|origin| Destination::from_url(origin).ok_or("Invalid denied origin"))
             .collect::<Result<_, _>>()?;
-        blocked.extend(
-            self.outbound
-                .refused_get
-                .iter()
-                .chain(&self.outbound.denied)
-                .cloned(),
-        );
+        let mut grants = self.outbound.grants.lock().unwrap();
+        blocked.extend(grants.refused_get.iter().chain(&grants.denied).cloned());
         let lifetime = cancel.child();
         let connections = Arc::new(Mutex::new(Connections {
-            session: self.outbound.session.clone(),
+            session: grants.session.clone(),
             blocked,
+            waiting: true,
             ..Connections::default()
         }));
+        grants.running.retain(|job| job.strong_count() != 0);
+        grants.running.push(Arc::downgrade(&connections));
+        drop(grants);
+        let job = Arc::new(Job {
+            lifetime: lifetime.clone(),
+            connections: connections.clone(),
+            grants: self.outbound.grants.clone(),
+            session: args["network_scope"] == "session",
+        });
+        let (sender, events, automatic) = if let Some(history) = history {
+            self.update_destination_inputs(history);
+            let sender = self
+                .outbound
+                .worker
+                .get_or_insert_with(|| {
+                    let (sender, events) = mpsc::channel(128);
+                    tokio::spawn(Automatic::run(events));
+                    sender
+                })
+                .clone();
+            // The command and its effective policy are fixed at launch. The
+            // worker fills in the requested scope before budgeting and hashing.
+            let plan = ActionPlan {
+                kind: "network",
+                path: None,
+                preview: String::new(),
+                evidence: json!({"parent":parent.evidence}),
+            };
+            let automatic = Automatic {
+                job: job.clone(),
+                cancel: cancel.clone(),
+                parent: parent.clone(),
+                action: self.action_evidence("run_command", args, &plan),
+                reviewer: self.reviewer.clone().unwrap(),
+                inputs: self.outbound.inputs.clone(),
+                limit: self
+                    .task_history
+                    .as_ref()
+                    .map(|task| task.review_limit.clone()),
+            };
+            (sender, None, Some(Arc::new(automatic)))
+        } else {
+            let (sender, events) = mpsc::channel(128);
+            (sender, Some(events), None)
+        };
         let policy = Policy {
             connections: connections.clone(),
             addresses: self.outbound.addresses.clone(),
             #[cfg(test)]
             lookups: self.outbound.lookups.clone(),
             events: sender,
+            automatic,
             lifetime: lifetime.clone(),
             ollama: self.ollama_port,
             #[cfg(test)]
@@ -384,29 +490,30 @@ impl Runtime {
             self.outbound.listener = Some(session.listener());
         }
         command.proxy = Some(session);
-        Ok(Proxy {
-            lifetime,
-            events,
-            connections,
-            session: args["network_scope"] == "session",
-        })
+        Ok(Proxy { events, job })
+    }
+}
+
+impl Job {
+    fn duration(&self) -> &'static str {
+        if self.session {
+            SESSION
+        } else {
+            "this command and children only"
+        }
     }
 
-    fn proxy_event(
-        &self,
-        job: &Proxy,
-        Event(dest, transport): Event,
-        parent: &ActionPlan,
-    ) -> Option<Review> {
-        {
-            let mut connections = job.connections.lock().unwrap();
-            if job.lifetime.is_canceled() || connections.pending[&dest].receiver_count() == 0 {
+    fn proxy_event(&self, Event(dest, transport, _): Event, parent: &ActionPlan) -> Option<Review> {
+        let foreground = {
+            let grants = self.grants.lock().unwrap();
+            let mut connections = self.connections.lock().unwrap();
+            if self.lifetime.is_canceled() || connections.pending[&dest].receiver_count() == 0 {
                 connections.pending.remove(&dest);
                 return None;
             }
             // A different command may have received a decision while this
             // process was between waits. Check current session policy first.
-            if self.outbound.session.contains(&dest) {
+            if grants.session.contains(&dest) {
                 connections.session.insert(dest.clone());
             }
             if let Some(decision) = connections.known(&dest, transport) {
@@ -414,12 +521,9 @@ impl Runtime {
                 return None;
             }
             connections.reviewing = Some((dest.clone(), transport));
-        }
-        let duration = if job.session {
-            SESSION
-        } else {
-            "this command and children only"
+            connections.waiting
         };
+        let duration = self.duration();
         let scope = scope(&dest, transport, duration);
         let plan = ActionPlan {
             kind: "network",
@@ -430,25 +534,19 @@ impl Runtime {
             ),
             evidence: json!({"requested_network":scope,"parent":parent.evidence}),
         };
-        Some(Review { dest, plan })
+        Some(Review {
+            foreground,
+            dest,
+            plan,
+        })
     }
 
-    fn decide(
-        &mut self,
-        job: &Proxy,
-        review: Review,
-        authorization: Authorization,
-        audit: Option<Value>,
-    ) {
-        let Review { dest, plan } = review;
-        let mut connections = job.connections.lock().unwrap();
+    fn decide(&self, review: Review, authorization: Authorization, audit: Option<Value>) {
+        let Review { dest, plan, .. } = review;
+        let mut grants = self.grants.lock().unwrap();
+        let mut connections = self.connections.lock().unwrap();
         let reply = connections.pending.remove(&dest).unwrap();
-        if job.lifetime.is_canceled() {
-            // Keep ownership through shutdown, even if the transfer drops later.
-            connections.record(
-                json!({"scope":plan.evidence["requested_network"],"status":"stopped",
-                "error":"Command ended or timed out during destination approval"}),
-            );
+        if self.lifetime.is_canceled() {
             return;
         }
         connections.reviewing = None;
@@ -459,19 +557,18 @@ impl Runtime {
         let decision = match authorization {
             Authorization::Approved => {
                 event["status"] = json!("approved");
-                let grant = if job.session {
-                    self.outbound.session.insert(dest.clone());
+                let grant = if self.session {
+                    grants.session.insert(dest.clone());
                     Grant::SessionApproved
                 } else {
                     Grant::Command
                 };
-                connections.grants.insert(dest, grant);
+                connections.grants.insert(dest.clone(), grant);
                 Ok(())
             }
             Authorization::Denied => {
                 connections.blocked.insert(dest.clone());
-                self.block_running_proxies(&dest);
-                self.outbound.denied.insert(dest);
+                grants.denied.insert(dest.clone());
                 event["status"] = json!("denied");
                 event["error"] =
                     json!("Destination refused for this session. Continue independent work.");
@@ -485,12 +582,19 @@ impl Runtime {
             }
         };
         connections.record(event);
+        drop(connections);
+        if decision == Err(proxy::REFUSED) {
+            grants.block(&dest);
+        }
         let _ = reply.send(decision);
     }
+}
 
-    pub(super) fn poll_proxy_sync(&mut self, job: &mut Proxy, parent: &ActionPlan, args: &Value) {
-        if let Ok(event) = job.events.try_recv() {
-            if let Some(review) = self.proxy_event(job, event, parent) {
+impl Runtime {
+    pub(super) fn poll_proxy_sync(&mut self, proxy: &mut Proxy, parent: &ActionPlan, args: &Value) {
+        let job = &proxy.job;
+        if let Ok(event) = proxy.events.as_mut().unwrap().try_recv() {
+            if let Some(review) = job.proxy_event(event, parent) {
                 let digest = hash(
                     self.action_evidence("run_command", args, &review.plan)
                         .to_string()
@@ -499,31 +603,78 @@ impl Runtime {
                 let fallback =
                     (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
                 let allowed = self.confirm(&review.plan, &digest, fallback, None, &job.lifetime);
-                self.decide(job, review, Authorization::confirmed(allowed), None);
+                job.decide(review, Authorization::confirmed(allowed), None);
             }
         }
     }
 
-    pub(super) async fn poll_proxy(
-        &mut self,
-        job: &mut Proxy,
-        parent: &ActionPlan,
-        args: &Value,
-        history: &[Value],
-        cancel: &Cancellation,
-    ) {
-        if let Ok(event) = job.events.try_recv() {
-            if let Some(review) = self.proxy_event(job, event, parent) {
-                let evidence = self.action_evidence("run_command", args, &review.plan);
-                let (authorization, audit) = self
-                    .authorize(&review.plan, evidence, history, None, &job.lifetime)
-                    .await;
-                if let Some(event) = self.stop_on_review_limit(cancel, &review.plan, &audit) {
-                    job.connections.lock().unwrap().record(event);
-                    return;
-                }
-                self.decide(job, review, authorization, Some(audit));
+    pub(super) fn poll_confirmation(&mut self, proxy: &Proxy) -> bool {
+        let mut connections = proxy.job.connections.lock().unwrap();
+        connections.waiting = true;
+        if connections.reviewing.is_none() {
+            return false;
+        }
+        if let Some((plan, audit, reply)) = connections.confirmation.take() {
+            drop(connections);
+            let answer = self.confirm_review(&plan, &audit, None, &proxy.job.lifetime);
+            let _ = reply.send(answer);
+        }
+        true
+    }
+}
+
+impl Automatic {
+    async fn run(mut events: mpsc::Receiver<Event>) {
+        while let Some(mut event) = events.recv().await {
+            let auto = event.2.take().unwrap();
+            if let Some(review) = auto.job.proxy_event(event, &auto.parent) {
+                auto.review(review).await;
             }
         }
+    }
+
+    async fn review(&self, review: Review) {
+        let mut action = self.action.clone();
+        action["prepared"] = review.plan.evidence.clone();
+        action["effective_policy"]["additional_network_permission"] =
+            review.plan.evidence["requested_network"].clone();
+        let context =
+            Runtime::with_action(&self.reviewer, action, self.inputs.lock().unwrap().clone());
+        let (decision, audit) = Runtime::review_action(
+            &self.reviewer,
+            context,
+            self.limit.as_deref(),
+            review.foreground,
+            &self.job.lifetime,
+        )
+        .await;
+        if let Some(limit) = self
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.get())
+            .filter(|limit| review.foreground && limit.foreground)
+        {
+            let mut connections = self.job.connections.lock().unwrap();
+            connections.record(Runtime::stop_on_review_limit(
+                &limit.reason,
+                &self.cancel,
+                &review.plan,
+                &audit,
+            ));
+            return;
+        }
+        let authorization = if let Some(authorization) = decision {
+            authorization
+        } else {
+            // Human confirmation belongs to the next wait, never the model stream.
+            let (reply, answer) = oneshot::channel();
+            self.job.connections.lock().unwrap().confirmation =
+                Some((review.plan.clone(), audit.clone(), reply));
+            tokio::select! {
+                Ok(answer) = answer => answer,
+                _ = self.job.lifetime.wait() => return,
+            }
+        };
+        self.job.decide(review, authorization, Some(audit));
     }
 }
