@@ -270,8 +270,10 @@ session-wide choice.
 | Full access approval mode | Commands use ordinary OS access and the inherited environment without a Cognix sandbox or approval. |
 
 In the sandboxed profiles, the selected command starts from the project root,
-receives the caller's `PATH` in a rebuilt environment with private HOME/TMP,
-uses null stdin and inherits no application descriptors. Both profiles
+receives the caller's `PATH` in a rebuilt environment, uses null stdin and
+inherits no application descriptors. Ordinary commands share a private home
+and temporary directory for the session, including across background waits.
+Both profiles
 [permit reads outside the project](implementation.md#verification-policy-and-isolation)
 while protecting Cognix configuration and Git metadata. Seatbelt restricts writes, network
 access and service endpoints. An exact argv entry does not turn

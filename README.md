@@ -241,7 +241,11 @@ so use an absolute path in place of `~/...`.
 
 Both sandbox profiles pass your `PATH` to commands and their permitted
 children. A tool earlier on `PATH` can take precedence over a system tool.
-Cognix still sets a private `HOME` and temporary directory.
+Ordinary sandboxed commands, including background commands, share one
+private directory for `HOME`, `TMPDIR`, `TMP` and `TEMP`. Cognix creates it
+outside the project, separate from your home directory. Files written there
+are available to later commands across tasks in the same session. Cognix
+removes the directory when the session ends.
 
 ### Long-running commands
 
@@ -415,7 +419,7 @@ A hard link inside the workspace can expose a file under another name,
 including a file in `.git`. Writing through a hard link changes the file at
 every linked path. Other credentials and private files can appear in command
 output sent to the model.
-A private command `HOME` changes where tools look for settings but does not
+A private session `HOME` changes where tools look for settings but does not
 prevent access by path. Both profiles block direct network access by default.
 
 In the default `workspace-write` profile, commands and their children can
@@ -438,9 +442,9 @@ processes. Approved `apply_patch` calls can write in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
 for executable lookup and process limits.
 
-For dependency-backed offline Cargo builds, declare a project-local source
-such as a vendored directory in `.cargo/config.toml` and run
-`cargo build --offline`. The command uses a private home directory.
+Cargo can reuse crates downloaded into `$HOME/.cargo` earlier in the session.
+For offline builds in a new session, declare a project-local source such as
+a vendored directory in `.cargo/config.toml` and run `cargo build --offline`.
 
 ### Install dependencies and fetch public resources on macOS
 
@@ -455,9 +459,9 @@ access to public CA bundles and the macOS certificate validation service.
 
 Cognix sets `npm_config_update_notifier=false` for sandboxed commands and
 their children, including local development. This skips npm's background
-update check in each fresh home directory. It leaves user and project
-`.npmrc` files untouched. Installs and explicit requests such as `npm ping`
-still use the normal network approval process.
+update check and leaves user and project `.npmrc` files untouched. Installs
+and explicit requests such as `npm ping` still use the normal network
+approval process.
 
 Manual mode asks about new destinations as the command runs. Auto mode
 sends them to the configured reviewer.
@@ -604,7 +608,7 @@ still prompts for each command with local TCP access. Fixed JSON grants,
 
 Session local development also lets commands and their children create,
 listen on and connect to Unix domain sockets in the project and the
-command's private scratch directory (`$TMPDIR`). This lets `tsx` create its
+session's private scratch directory (`$TMPDIR`). This lets `tsx` create its
 IPC socket at startup and gives commands access to existing project sockets.
 The sandbox still protects `.git` and blocks sockets elsewhere except for
 Cognix's own communication channels. Fixed JSON rules do not grant this access.

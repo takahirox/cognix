@@ -24,7 +24,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -335,6 +335,7 @@ pub(crate) struct PreparedCommand {
     pub(crate) executable: Executable,
     root: PathBuf,
     policy: ExecutionPolicy,
+    pub(crate) home: Arc<CommandHome>,
     developer_dir: Option<&'static str>,
     pub fetch: Option<Fetch>,
     pub broker: bool,
@@ -378,6 +379,7 @@ impl PreparedCommand {
             executable,
             root: root.to_owned(),
             policy,
+            home: Arc::default(),
             developer_dir,
             fetch,
             broker: false,
@@ -1210,6 +1212,25 @@ pub(crate) fn capture_response(
     Ok((result, None))
 }
 
+/// The runtime and its workers hold this home until the session shuts down.
+/// Standalone commands and fixed HTTP clients keep their own short-lived home.
+#[derive(Default)]
+pub(crate) struct CommandHome {
+    scratch: Mutex<Option<(tempfile::TempDir, PathBuf)>>,
+}
+
+impl CommandHome {
+    fn path(&self, root: &Path) -> Result<PathBuf, String> {
+        let mut scratch = self.scratch.lock().map_err(|e| e.to_string())?;
+        if let Some((_, path)) = &*scratch {
+            return Ok(path.clone());
+        }
+        let (temp, path) = private_scratch(root)?;
+        *scratch = Some((temp, path.clone()));
+        Ok(path)
+    }
+}
+
 fn private_scratch(root: &Path) -> Result<(tempfile::TempDir, PathBuf), String> {
     let scratch_parent = std::env::temp_dir()
         .canonicalize()
@@ -1238,7 +1259,7 @@ fn sandbox_environment(command: &mut Command, scratch: &Path) -> Result<(), Stri
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", "/dev/null"),
         ("GIT_TERMINAL_PROMPT", "0"),
-        // Each fresh HOME would otherwise prompt npm to check for updates.
+        // Skip npm's background update check in the private home.
         ("npm_config_update_notifier", "false"),
     ]);
     if let Some(path) = std::env::var_os("PATH") {
@@ -1294,11 +1315,10 @@ fn capture(
         .as_ref()
         .map(|(rule, _)| local_dev::Session::prepare(rule, root, cancel))
         .transpose()?;
-    let mut temporary = None;
     let mut command = Command::new(&prepared.executable.invocation);
     command.current_dir(root).stdin(Stdio::null());
     if let ExecutionPolicy::Sandbox(mode) = prepared.policy {
-        let (temp, scratch) = private_scratch(root)?;
+        let scratch = prepared.home.path(root)?;
         if let Some(fetch) = &prepared.fetch {
             // Only the fixed system HTTP client gets network access. No proposed
             // flags, workspace cwd, proxy settings or user configuration cross
@@ -1367,7 +1387,6 @@ fn capture(
         if let Some(developer_dir) = prepared.developer_dir {
             command.env("DEVELOPER_DIR", developer_dir);
         }
-        temporary = Some(temp);
     } else {
         command
             .env_remove("BRAVE_SEARCH_API_KEY")
@@ -1710,7 +1729,6 @@ fn capture(
     if let Some(error) = io_error {
         result["error"] = json!(error);
     }
-    drop(temporary);
     Ok((result, output))
 }
 
