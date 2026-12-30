@@ -1253,17 +1253,34 @@ impl Drop for CommandHome {
 }
 
 fn make_scratch_writable(path: &Path) -> rustix::io::Result<()> {
-    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, fchmod, openat};
+    use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, chmodat, fchmod, openat, statat};
 
-    // Children control the entries. Open one component at a time and chmod
-    // only the opened directory, even if a name is swapped for a symlink.
+    // Children control the entries. Resolve each name relative to its open
+    // parent and refuse to follow symlinks even if an entry is replaced.
     fn writable_dir(
         parent: impl std::os::fd::AsFd,
-        name: impl rustix::path::Arg,
+        name: impl rustix::path::Arg + Copy,
     ) -> rustix::io::Result<Dir> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = openat(parent, name, flags, Mode::empty())?;
-        fchmod(&fd, Mode::RWXU)?;
+        let open = || openat(&parent, name, flags, Mode::empty());
+        let fd = match open() {
+            Ok(fd) => {
+                fchmod(&fd, Mode::RWXU)?;
+                fd
+            }
+            Err(rustix::io::Errno::ACCESS) => {
+                // A directory without owner read permission cannot be opened
+                // for enumeration until we restore access by name.
+                let nofollow = AtFlags::SYMLINK_NOFOLLOW;
+                let stat = statat(&parent, name, nofollow)?;
+                if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                    return Err(rustix::io::Errno::NOTDIR);
+                }
+                chmodat(&parent, name, Mode::RWXU, nofollow)?;
+                open()?
+            }
+            Err(error) => return Err(error),
+        };
         Dir::new(fd)
     }
 

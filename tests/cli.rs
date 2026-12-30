@@ -321,9 +321,16 @@ if sys.argv[1] == 'save':
     (cache / 'item').write_text('cached')
     (cache / 'link').symlink_to(sys.argv[2])
     cache.chmod(0o555)
+    for mode in (0o111, 0o000):
+        locked = cache.parent / oct(mode)
+        locked.mkdir()
+        (locked / 'item').write_text('cached')
+        locked.chmod(mode)
 else:
     assert cache.stat().st_mode & 0o777 == 0o555
     assert (cache / 'item').read_text() == 'cached'
+    for mode in (0o111, 0o000):
+        assert (cache.parent / oct(mode)).stat().st_mode & 0o777 == mode
 print(home, end='')
 "#;
     for (mode, fail) in [("workspace-write", false), ("read-only", true)] {
