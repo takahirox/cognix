@@ -128,7 +128,7 @@ fn configure_session(
         .is_some_and(commands::LocalDevPolicy::is_session)
     {
         show(
-            "Local development enabled for this session. Workspace commands can listen on loopback and exchange raw TCP data with existing local services on this Mac. They can also listen and connect to Unix sockets in the project and private scratch directory. In auto mode this permission adds no per-command review. Public destinations still require approval.",
+            "Local development enabled for this session. Any workspace program can listen on TCP and exchange data with existing local services on this Mac. A wildcard bind may make the server reachable from the LAN while the command runs. Programs can also listen and connect to Unix sockets in the project and private scratch directory. In auto mode this permission adds no per-command review. Public destinations still require approval.",
         );
     }
     if args.approval_mode == ApprovalMode::FullAccess {

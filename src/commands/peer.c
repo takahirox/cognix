@@ -7,6 +7,31 @@
 #include <sys/un.h>
 #include <sys/proc_info.h>
 
+// Report only listeners reachable through a numeric loopback address.
+// A wildcard listener is probed over loopback too, never over a LAN address.
+int cognix_tcp_listener(int pid, int fd, uint16_t *port) {
+    struct socket_fdinfo info;
+    if (proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info))
+        return 0;
+    const struct socket_info *s = &info.psi;
+    const struct tcp_sockinfo *tcp = &s->soi_proto.pri_tcp;
+    const struct in_sockinfo *ip = &tcp->tcpsi_ini;
+    if (s->soi_kind != SOCKINFO_TCP || tcp->tcpsi_state != TSI_S_LISTEN || !ip->insi_lport)
+        return 0;
+    *port = ntohs(ip->insi_lport);
+    if (ip->insi_vflag & INI_IPV6) {
+        const struct in6_addr *addr = &ip->insi_laddr.ina_6;
+        if (IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_UNSPECIFIED(addr))
+            return AF_INET6;
+    }
+    if (ip->insi_vflag & INI_IPV4) {
+        uint32_t addr = ntohl(ip->insi_laddr.ina_46.i46a_addr4.s_addr);
+        if (addr == INADDR_LOOPBACK || addr == INADDR_ANY)
+            return AF_INET;
+    }
+    return 0;
+}
+
 bool cognix_connected_tcp(int pid, int fd, uint16_t local, uint16_t remote, bool client, bool ipv6) {
     struct socket_fdinfo info;
     if (proc_pidfdinfo(pid, fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info)) != sizeof(info))

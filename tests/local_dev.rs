@@ -130,6 +130,87 @@ except ConnectionRefusedError:
     }
 
     #[test]
+    fn native_tcp_requires_session_access_and_supports_local_http() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpStream,
+        };
+
+        // Run this compiled Rust fixture under the real command profile.
+        if let Ok(mode) = std::env::var("COGNIX_TEST_NATIVE_TCP") {
+            assert!(std::env::var_os("NODE_OPTIONS").is_none());
+            assert!(std::env::var_os("PYTHONPATH").is_none());
+            let host = if mode == "wildcard" {
+                "0.0.0.0"
+            } else {
+                "127.0.0.1"
+            };
+            let bound = TcpListener::bind((host, 0));
+            if mode == "denied" {
+                assert_eq!(bound.unwrap_err().raw_os_error(), Some(libc::EPERM));
+                return;
+            }
+            let server = bound.unwrap();
+            if mode == "client" {
+                let mut client = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+                server.accept().unwrap().0.write_all(b"ok").unwrap();
+                let mut body = [0; 2];
+                client.read_exact(&mut body).unwrap();
+                assert_eq!(&body, b"ok");
+                return;
+            }
+            let (mut peer, address) = server.accept().unwrap();
+            assert!(address.ip().is_loopback());
+            let mut request = BufReader::new(&peer).lines();
+            assert_eq!(request.next().unwrap().unwrap(), "GET /ready HTTP/1.1");
+            while !request.next().unwrap().unwrap().is_empty() {}
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nnative")
+                .unwrap();
+            drop(peer);
+            // Only Cognix should stop this server.
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        let argv = |mode: &str| {
+            json!([
+                "/usr/bin/env",
+                format!("COGNIX_TEST_NATIVE_TCP={mode}"),
+                std::env::current_exe().unwrap(),
+                "--exact",
+                std::thread::current().name().unwrap()
+            ])
+        };
+        let mut rt = session(project.path());
+        let result = run(&mut rt, &argv("client"));
+        assert_eq!(result["status"], "passed", "{result}");
+        assert!(result["output"].as_str().unwrap().contains("1 passed"));
+        for (mode, expect, status) in [
+            ("server", "native", "passed"),
+            ("wildcard", "missing", "failed"),
+        ] {
+            let result = rt.execute(
+                "run_command",
+                json!({"argv":argv(mode), "local_http":{"path":"/ready","expect":expect}}),
+            );
+            assert_eq!(result["status"], status, "{result}");
+            assert_eq!(result["http_status"], 200, "{result}");
+            assert_eq!(result["body_matched"], expect == "native");
+            assert_eq!(result["server_stopped"], true);
+            let endpoint = reqwest::Url::parse(result["http_endpoint"].as_str().unwrap()).unwrap();
+            assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+            assert_port_reusable(endpoint.port().unwrap());
+        }
+
+        rt.local_dev = None;
+        rt.approve = Box::new(|_, _| true);
+        let result = run(&mut rt, &argv("denied"));
+        assert_eq!(result["status"], "passed", "{result}");
+        assert!(result["output"].as_str().unwrap().contains("1 passed"));
+    }
+
+    #[test]
     fn detached_node_child_serves_loopback() {
         let project = tempfile::tempdir().unwrap();
         let script = r#"
@@ -194,10 +275,13 @@ import subprocess, sys
 subprocess.run([sys.executable, '-c', """
 import socket
 with socket.create_server(('127.0.0.1', 0)) as server:
-    server.settimeout(4)
-    with server.accept()[0] as peer:
-        peer.settimeout(4)
-        assert peer.recv(1) == b''
+    server.settimeout(0.5)
+    try:
+        server.accept()
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError('unexpected probe outside the job')
 """], start_new_session=True, check=True)
 "#;
         let result = session(project.path()).execute(
@@ -205,13 +289,8 @@ with socket.create_server(('127.0.0.1', 0)) as server:
             json!({"argv":[PYTHON, "-c", script], "local_http":{"path":"/","expect":"ok"}}),
         );
         assert_eq!(result["status"], "failed", "{result}");
-        assert!(
-            result["error"]
-                .as_str()
-                .unwrap()
-                .contains("belongs to the launched job"),
-            "{result}"
-        );
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(result.get("http_endpoint").is_none(), "{result}");
     }
 
     #[test]
@@ -237,19 +316,20 @@ else:
     }
 
     #[test]
-    fn full_handoff_queue_reports_emfile_and_recovers() {
+    fn full_fixed_handoff_queue_reports_emfile_and_recovers() {
         let project = tempfile::tempdir().unwrap();
         let script = r#"
-import errno, socket, subprocess
+import errno, os, socket, subprocess, sys
 from unittest.mock import patch
-pending = [socket.socket() for _ in range(64)]
+port = int(sys.argv[1])
+pending = [socket.socket(socket.AF_UNIX) for _ in range(64)]
 for sock in pending:
-    sock.bind(('127.0.0.1', 0))
+    sock.connect(os.path.join(os.environ['PYTHONPATH'], 'claim'))
 # Force the ordering where the full broker closes before the request write.
 with patch.object(socket.socket, 'sendall', side_effect=BrokenPipeError(errno.EPIPE, 'closed')):
     with socket.socket() as extra:
         try:
-            extra.bind(('127.0.0.1', 0))
+            extra.bind(('127.0.0.1', port))
         except OSError as e:
             assert e.errno == errno.EMFILE, e
         else:
@@ -261,13 +341,18 @@ server.once('error', error => {
     process.exitCode = 0;
 });
 process.exitCode = 1;
-server.listen(0, '127.0.0.1', () => server.close());
-"""], check=True)
-pending.pop().close()
-with socket.create_server(('127.0.0.1', 0)):
+server.listen(Number(process.argv[1]), '127.0.0.1', () => server.close());
+""", str(port)], check=True)
+with pending.pop() as channel:
+    channel.shutdown(socket.SHUT_WR)
+    assert channel.recv(1) == b''
+with socket.create_server(('127.0.0.1', port)):
     pass
 "#;
-        let result = run(&mut session(project.path()), &json!([PYTHON, "-c", script]));
+        let port = port();
+        let argv = json!([PYTHON, "-c", script, port.to_string()]);
+        let rule = json!({"argv":argv, "port":port, "mode":"test"});
+        let result = run(&mut runtime(project.path(), &rule), &argv);
         assert_eq!(result["status"], "passed", "{result}");
     }
 
@@ -281,17 +366,18 @@ import http from 'node:http';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 const host = '127.0.0.1';
-async function check(server, body, hostname = host) {
+async function check(server, body, wildcard = false) {
     const {address, port} = server.address();
-    assert.equal(address, host);
+    if (wildcard) assert.ok(address === '::' || address === '0.0.0.0');
+    else assert.equal(address, host);
     assert.ok(port > 0);
-    const res = await fetch('http://' + hostname + ':' + port + '/', {headers:{connection:'close'}});
+    const res = await fetch('http://' + host + ':' + port + '/', {headers:{connection:'close'}});
     assert.equal(res.status, 200);
     assert.equal(await res.text(), body);
 }
-const first = http.createServer((_, res) => res.end('one')).listen(0, 'localhost');
+const first = http.createServer((_, res) => res.end('one')).listen(0, host);
 await once(first, 'listening');
-await check(first, 'one', 'localhost');
+await check(first, 'one');
 const second = http.createServer((_, res) => res.end('two'));
 const fixed = Number(process.argv[2]);
 let callbacks = 0;
@@ -314,11 +400,11 @@ for (const port of [0, fixed, fixed, fixed]) {
 for (const args of [[], [null], [{host, port: undefined}]]) {
     second.listen(...args);
     await once(second, 'listening');
-    await check(second, 'two');
+    await check(second, 'two', !args[0]?.host);
     await new Promise(resolve => second.close(resolve));
 }
 await new Promise(resolve => second.listen(resolve));
-await check(second, 'two');
+await check(second, 'two', true);
 await new Promise(resolve => second.close(resolve));
 
 const controller = new AbortController();
@@ -408,11 +494,11 @@ async function check(options, expected) {
 await check({autoSelectFamily: false}, '::1');
 await check({autoSelectFamily: false, lookup: (host, opts, cb) =>
     dns.lookup(host, {...opts, order: 'ipv4first'}, cb)}, '127.0.0.1');
-await check({localAddress: '::1'}, '::1');
-await check({localAddress: '127.0.0.1'}, '127.0.0.1');
+await check({family: 6, localAddress: '::1'}, '::1');
+await check({family: 4, localAddress: '127.0.0.1'}, '127.0.0.1');
 dns.setDefaultResultOrder('ipv4first');
 await check({autoSelectFamily: false}, '127.0.0.1');
-await check({localAddress: '::1'}, '::1');
+await check({family: 6, localAddress: '::1'}, '::1');
 for (const server of servers) server.close();
 "#,
             port().to_string()
@@ -454,7 +540,8 @@ for (const [family, expected] of [[4, '127.0.0.1'], [6, '::1']]) {
     client.end();
     await once(client, 'close');
 
-    for (const source of [{localAddress: host}, {localAddress: host, localPort: 0},
+    const wildcard = family === 6 ? '::' : '0.0.0.0';
+    for (const source of [{localAddress: wildcard}, {localAddress: host}, {localAddress: host, localPort: 0},
                           {host: 'localhost', family, localAddress: host, localPort: fixed},
                           {localPort: implicit}]) {
         const [res] = await once(http.get({...options, ...source}), 'response');
@@ -466,10 +553,8 @@ for (const [family, expected] of [[4, '127.0.0.1'], [6, '::1']]) {
         assert.ok(port > 0);
         if (source.localPort) assert.equal(port, source.localPort);
     }
-    const wildcard = family === 6 ? '::' : '0.0.0.0';
     for (const blocked of [{localAddress: host, localPort: excluded}, {localPort: excluded},
-                           {localAddress: host, port: excluded}, {localAddress: wildcard},
-                           {localAddress: wildcard, localPort: implicit}]) {
+                           {localAddress: host, port: excluded}]) {
         await assert.rejects(once(http.get({...options, ...blocked}), 'response'),
                              {code: 'EPERM', syscall: blocked.port ? 'connect' : 'bind'});
     }
@@ -633,6 +718,7 @@ async def main():
             original = socket.create_server((host, port), family=family)
         else:
             original = socket.socket(family)
+            original.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             original.bind((host, port))
         with original:
             address = original.getsockname()[:2]
@@ -659,9 +745,11 @@ async def main():
     # A detached fd can outlive the last Python wrapper without ever listening.
     for close in (os.close, socket.close):
         with socket.socket() as unused:
+            unused.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             unused.bind(('127.0.0.1', fixed))
             close(unused.detach())
     with socket.socket() as reused:
+        reused.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         reused.bind(('127.0.0.1', fixed))
 
 asyncio.run(main())
@@ -735,7 +823,7 @@ if sys.argv[2] == 'denied':
     }
 
     #[test]
-    fn session_keeps_denials_and_native_listener_isolation() {
+    fn session_keeps_excluded_ports_udp_and_public_connections_blocked() {
         let project = tempfile::tempdir().unwrap();
         let mut rt = session(project.path());
         let existing = listener();
@@ -753,26 +841,13 @@ if sys.argv[2] == 'denied':
             PYTHON,
             "-c",
             r#"
-import _socket, socket, sys, errno
+import socket, sys, errno
 def blocked(op):
     try: op()
     except PermissionError as e: assert e.errno == errno.EPERM
     else: raise AssertionError('permission missing')
-with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1) as client:
-    blocked(client.listen)
-# A copy of an old connection must not start a new server on the same endpoint.
-with socket.create_server(('127.0.0.1', 0)) as server:
-    address = server.getsockname()
-    client = socket.create_connection(address, timeout=1)
-    accepted, _ = server.accept()
-with client, accepted, socket.socket() as pending:
-    pending.bind(address)
-    with socket.fromfd(accepted.fileno(), accepted.family, accepted.type) as copy:
-        blocked(copy.listen)
-    pending.setblocking(False)
-    try: pending.accept()
-    except OSError as e: assert e.errno == errno.EINVAL, e
-    else: raise AssertionError('copy started the pending listener')
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=1):
+    pass
 with socket.socket() as s:
     blocked(lambda: s.connect(('localhost', int(sys.argv[2]))))
 for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
@@ -781,15 +856,13 @@ for host in ['127.0.0.1', '::1', '::ffff:127.0.0.1']:
         with socket.socket(family) as s:
             blocked(lambda: s.connect((host, port)))
             blocked(lambda: s.bind((host, port)))
-    with socket.socket(family) as s:
-        blocked(lambda: _socket.socket.listen(s))
-        blocked(lambda: _socket.socket.bind(s, (host, 0)))
     with socket.socket(family, socket.SOCK_DGRAM) as s:
         blocked(lambda: s.bind((host, 0)))
 for host in ['0.0.0.0', '::']:
     with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as s:
-        blocked(lambda: s.bind((host, 0)))
-        blocked(lambda: s.bind((host.encode(), 0)))
+        for port in map(int, sys.argv[2:]):
+            blocked(lambda: s.bind((host, port)))
+        s.bind((host, 0))
 with socket.socket() as s:
     s.settimeout(1)
     blocked(lambda: s.connect(('192.0.2.1', 80)))
