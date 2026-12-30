@@ -1532,6 +1532,326 @@ http.createServer(async (_, res) => {
     }
 }
 
+async fn wait_for(condition: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("command did not progress between waits");
+}
+
+#[tokio::test]
+async fn elapsed_yield_waits_only_for_the_active_destination_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let first = std::cell::Cell::new(true);
+    let reviewer = Server::new(move |_, _| {
+        if first.replace(false) {
+            // Both requests arrive during the wait. Keep the first active
+            // past the yield deadline and the second open until we return.
+            Reply {
+                delay: Duration::from_millis(1100),
+                ..verdict("deny")
+            }
+        } else {
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            Reply {
+                status: 429,
+                ..Reply::json(json!({"error":"usage limit reached"}))
+            }
+        }
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.begin_task();
+    let script = r#"
+        curl -sS -o /dev/null http://one.test/ &
+        curl -sS -o /dev/null http://two.test/
+        wait
+    "#;
+    let start = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-ec",script],"yield_time_ms":1000}),
+            &[],
+        )
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    let events = start["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{start}");
+    assert_eq!(events[0]["status"], "denied");
+    wait_for(|| reviewer.requests.lock().unwrap().len() == 2).await;
+    release.send(()).unwrap();
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":start["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["network_requests"][0]["status"], "failed");
+    assert!(
+        last["network_requests"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("usage limit")
+    );
+}
+
+#[tokio::test]
+async fn automatic_destinations_run_in_order_between_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Server::new(|_, _| Reply::json(json!("ok")));
+    let (release, gate) = std::sync::mpsc::channel();
+    let reviewer = Server::new(move |_, body| {
+        let context: Value =
+            serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+        if context["prepared_action"]["prepared"]["requested_network"]["host"] == "first.test" {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            verdict("deny")
+        } else {
+            verdict("allow")
+        }
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.begin_task();
+    for host in ["first.test:80", "second.test:80"] {
+        route(&mut rt, host, fixture.url.trim_start_matches("http://"));
+    }
+    let script = r#"
+        while [ ! -e first ]; do sleep 0.02; done
+        curl -sS -o /dev/null -w '%{http_code}' http://first.test/ > code &
+        while [ ! -e second ]; do sleep 0.02; done
+        curl -fsS http://second.test/
+        wait
+        cat code
+    "#;
+    let args = json!({"argv":["sh","-ec",script],"yield_time_ms":250,"network_scope":"session"});
+    let history = [json!({"role":"user","content":"Fetch both destinations"})];
+    let start = rt
+        .execute_with_history("run_command", args.clone(), &history)
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    std::fs::write(dir.path().join("first"), "").unwrap();
+    wait_for(|| reviewer.requests.lock().unwrap().len() == 1).await;
+    std::fs::write(dir.path().join("second"), "").unwrap();
+    // The second review stays queued until the first verdict is delivered.
+    wait_for(|| rt.outbound.queued_reviews() == 1).await;
+    release.send(()).unwrap();
+    wait_for(|| !fixture.requests.lock().unwrap().is_empty()).await;
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":start["process_id"]}),
+            &history,
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["output"], r#""ok"403"#);
+    let events = last["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 2, "{last}");
+    assert_eq!(events[0]["status"], "denied");
+    assert_eq!(events[0]["scope"]["host"], "first.test");
+    assert_eq!(events[1]["status"], "approved");
+    assert_eq!(events[1]["scope"]["host"], "second.test");
+    let request = reviewer.requests.lock().unwrap()[1]["body"].clone();
+    let context: Value =
+        serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        context["trusted_user_instructions"],
+        json!(["Fetch both destinations"])
+    );
+    let action = &context["prepared_action"];
+    assert_eq!(action["validated_arguments"], args);
+    assert_eq!(action["prepared"]["requested_network"], events[1]["scope"]);
+    assert_eq!(
+        events[1]["automatic_review"]["action_sha256"],
+        hash(action.to_string().as_bytes())
+    );
+    let reused = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["curl","-fsS","http://second.test/"]}),
+            &history,
+        )
+        .await;
+    assert_eq!(
+        reused["network_requests"][0]["status"], "reused",
+        "{reused}"
+    );
+}
+
+#[tokio::test]
+async fn background_failures_refuse_only_the_connection_and_respect_the_allowance() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = std::cell::Cell::new(0);
+    let reviewer = Server::new(move |_, _| {
+        calls.set(calls.get() + 1);
+        match calls.get() {
+            1 => verdict("invalid"),
+            2 => Reply {
+                delay: Duration::from_millis(800),
+                ..verdict("allow")
+            },
+            _ => Reply {
+                status: 429,
+                ..Reply::json(json!({"error":"usage limit reached"}))
+            },
+        }
+    });
+    let (mut rt, reviewer) =
+        auto_runtime_with_timeout(dir.path(), reviewer, Duration::from_millis(650));
+    rt.begin_task();
+    route(&mut rt, "retry.test:80", "127.0.0.1:1");
+    let script = r#"
+        while [ ! -e go ]; do sleep 0.02; done
+        for i in 1 2 3 4; do
+            curl -sS -o /dev/null -w '%{http_code}' http://retry.test/
+        done
+        touch done
+    "#;
+    let start = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-ec",script],"yield_time_ms":250}),
+            &[],
+        )
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    wait_for(|| dir.path().join("done").exists()).await;
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":start["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["output"], "503503503503");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 3);
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+    assert!(!was_refused(&last));
+    let events = last["network_requests"].as_array().unwrap();
+    assert!(events.iter().all(|event| event["status"] == "failed"));
+    assert!(events[1]["error"].as_str().unwrap().contains("timed out"));
+    assert!(events[2]["error"].as_str().unwrap().contains("usage limit"));
+}
+
+#[tokio::test]
+async fn background_limit_prevents_an_overlapping_foreground_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (send, pending) = tokio::sync::oneshot::channel();
+    let mut first = Some(send);
+    let reviewer = Server::script(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        move |stream, _, _| {
+            if let Some(send) = first.take() {
+                send.send(stream.try_clone().unwrap()).unwrap();
+                return;
+            }
+            let body = r#"{"error":"usage limit reached"}"#;
+            write!(stream, "HTTP/1.0 429 Too Many Requests\r\n\r\n{body}").unwrap();
+        },
+    );
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.begin_task();
+    let script = r#"
+        while [ ! -e go ]; do sleep 0.02; done
+        curl -sS -o /dev/null -w '%{http_code}' http://quota.test/
+        touch done
+    "#;
+    let start = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-ec",script],"yield_time_ms":250}),
+            &[],
+        )
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    let get = json!({"argv":["curl","https://foreground.test/path"]});
+    let (result, ()) = tokio::join!(rt.execute_with_history("run_command", get, &[]), async {
+        // Fail the in-flight GET review with a retryable error only
+        // after the command has handled the background refusal.
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        wait_for(|| dir.path().join("done").exists()).await;
+        write!(
+            stream,
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n"
+        )
+        .unwrap();
+    });
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
+    assert!(result["error"].as_str().unwrap().contains("usage limit"));
+    let last = rt
+        .execute_with_history(
+            "wait_command",
+            json!({"process_id":start["process_id"]}),
+            &[],
+        )
+        .await;
+    assert_eq!(last["status"], "passed", "{last}");
+    assert_eq!(last["output"], "503");
+    assert_eq!(last["network_requests"][0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn stopping_a_command_during_background_review_reports_the_original_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let reviewer = Server::new(move |_, _| {
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+        verdict("allow")
+    });
+    let (mut rt, reviewer) = auto_runtime(dir.path(), reviewer);
+    rt.begin_task();
+    route(&mut rt, "pending.test:80", "127.0.0.1:1");
+    let script = "while [ ! -e go ]; do sleep 0.02; done; exec curl -fsS http://pending.test/";
+    let start = rt
+        .execute_with_history(
+            "run_command",
+            json!({"argv":["sh","-ec",script],"yield_time_ms":250,"network_scope":"session"}),
+            &[],
+        )
+        .await;
+    assert_eq!(start["status"], "running", "{start}");
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    wait_for(|| !reviewer.requests.lock().unwrap().is_empty()).await;
+    let stopped = rt
+        .execute_with_history(
+            "stop_command",
+            json!({"process_id":start["process_id"]}),
+            &[],
+        )
+        .await;
+    release.send(()).unwrap();
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    let events = stopped["network_requests"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{stopped}");
+    assert_eq!(events[0]["status"], "stopped");
+    assert_eq!(
+        events[0]["error"],
+        "Command ended or timed out during destination approval"
+    );
+    assert_eq!(events[0]["scope"]["host"], "pending.test");
+    assert!(
+        events[0]["scope"]["duration"]
+            .as_str()
+            .unwrap()
+            .contains("session")
+    );
+    assert!(rt.outbound.lookups.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn command_grant_and_local_dev_survive_yield_until_exit() {
     let dir = tempfile::tempdir().unwrap();

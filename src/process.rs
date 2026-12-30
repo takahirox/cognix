@@ -1,5 +1,5 @@
 //! A worker owns the child, sandbox and relays until cleanup. Only the runtime
-//! can answer new destination requests or consume a process's output cursor.
+//! prompts the user and consumes a process's output cursor.
 use super::*;
 use std::os::unix::fs::FileExt;
 
@@ -246,18 +246,12 @@ impl Process {
 }
 
 impl Runtime {
-    #[cfg(target_os = "macos")]
-    pub(super) fn block_running_proxies(&self, dest: &commands::proxy::Destination) {
-        for proxy in self.processes.values().filter_map(|p| p.proxy.as_ref()) {
-            proxy.block(dest);
-        }
-    }
-
     pub(super) fn start_process(
         &mut self,
         mut command: PreparedCommand,
         plan: &ActionPlan,
         args: &Value,
+        history: Option<&[Value]>,
     ) -> Result<Process, String> {
         self.check_command_root()?;
         if self.processes.len() >= MAX_PROCESSES {
@@ -268,12 +262,12 @@ impl Runtime {
         let cancel = self.cancel.child();
         #[cfg(target_os = "macos")]
         let proxy = if command.proxy_conflict().is_none() {
-            Some(self.start_proxy(&mut command, args, &cancel)?)
+            Some(self.start_proxy(&mut command, plan, args, &cancel, history)?)
         } else {
             None
         };
         #[cfg(not(target_os = "macos"))]
-        let _ = (plan, args);
+        let _ = (plan, args, history);
         if command.resumable() {
             command.transcript = Some(Arc::new(Transcript {
                 file: tempfile::tempfile().map_err(err)?,
@@ -352,24 +346,24 @@ impl Runtime {
         &mut self,
         job: Process,
         args: &Value,
-        _history: &[Value],
     ) -> Result<Value, String> {
-        #[cfg(target_os = "macos")]
-        let mut job = job;
         let until = Instant::now() + wait_time(args);
-        while !job.ready(until) {
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = &job.proxy {
+            proxy.begin_wait(job.transcript.as_ref().map(|_| until));
+        }
+        loop {
+            let ready = job.ready(until);
             #[cfg(target_os = "macos")]
-            if job.proxy.as_ref().is_some_and(outbound::Proxy::pending) {
-                // Finish this decision before checking the yield time again.
-                self.poll_proxy(
-                    job.proxy.as_mut().unwrap(),
-                    &job.parent,
-                    &job.args,
-                    _history,
-                    &job.cancel,
-                )
-                .await;
-                continue;
+            let reviewing = job
+                .proxy
+                .as_ref()
+                .is_some_and(|proxy| self.poll_confirmation(proxy));
+            #[cfg(not(target_os = "macos"))]
+            let reviewing = false;
+            // An active review still finishes before this call can yield.
+            if job.finished() || (!reviewing && ready) {
+                break;
             }
             tokio::time::sleep(POLL).await;
         }

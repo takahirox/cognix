@@ -38,7 +38,7 @@ mod download;
 mod outbound;
 pub use download::DownloadLimits;
 #[cfg(target_os = "macos")]
-pub(crate) use outbound::Connections;
+pub(crate) use outbound::{Automatic, Connections};
 
 #[path = "patch.rs"]
 pub(crate) mod patch;
@@ -94,10 +94,22 @@ pub struct Runtime {
     fail_patch_step: Option<&'static str>,
 }
 
+struct ReviewLimit {
+    reason: String,
+    // Background exhaustion disables further reviews without stopping the command.
+    foreground: bool,
+}
+
+#[derive(Clone, Default)]
+struct ReviewInputs {
+    required: Value,
+    recent: Vec<Value>,
+}
+
 #[derive(Default)]
 struct TaskHistory {
     start: usize,
-    review_limit: Option<String>,
+    review_limit: Arc<OnceLock<ReviewLimit>>,
     // Keep the identity at preparation time even if an alias is later retargeted.
     commands: HashMap<usize, commands::ReplayIdentity>,
     committed_directories: Vec<String>,
@@ -1316,13 +1328,13 @@ impl Runtime {
                 else { "The command matches a destructive or sensitive operation requiring review" }})
     }
 
-    fn review_context(&self, reviewer: &Reviewer, action: Value, history: &[Value]) -> Value {
+    fn review_inputs(&self, history: &[Value]) -> ReviewInputs {
         let user: Vec<_> = history
             .iter()
             .filter(|message| message["role"] == "user")
             .map(|message| &message["content"])
             .collect();
-        let mut evidence = json!({"prepared_action":action,"trusted_user_instructions":user,
+        let mut evidence = json!({"trusted_user_instructions":user,
             "recorded_human_decisions":self.human_decisions,
             "untrusted_recent_conversation":[]});
         // Keep refusals even when the conversation excerpts age out.
@@ -1333,9 +1345,6 @@ impl Runtime {
         if !denied.is_empty() {
             evidence["denied_actions_untrusted_arguments"] = json!(denied);
         }
-        let mut remaining = reviewer
-            .evidence_budget_bytes()
-            .saturating_sub(evidence.to_string().len());
         let mut recent = Vec::new();
         for message in history
             .iter()
@@ -1343,9 +1352,6 @@ impl Runtime {
             .filter(|m| matches!(m["role"].as_str(), Some("assistant" | "tool")))
             .take(8)
         {
-            if remaining < 512 {
-                break;
-            }
             let content = message["content"].as_str().unwrap_or_default();
             let call_summary;
             let content = if content.is_empty() && message["tool_calls"].is_array() {
@@ -1357,6 +1363,29 @@ impl Runtime {
             let excerpt: String = content.chars().take(1200).collect();
             let entry = json!({"source":message["role"],"tool_name":message["tool_name"],
                 "content_excerpt":excerpt,"truncated":excerpt.len() < content.len()});
+            recent.push(entry);
+        }
+        ReviewInputs {
+            required: evidence,
+            recent,
+        }
+    }
+
+    fn review_context(&self, reviewer: &Reviewer, action: Value, history: &[Value]) -> Value {
+        Self::with_action(reviewer, action, self.review_inputs(history))
+    }
+
+    fn with_action(reviewer: &Reviewer, action: Value, inputs: ReviewInputs) -> Value {
+        let mut evidence = inputs.required;
+        evidence["prepared_action"] = action;
+        let mut remaining = reviewer
+            .evidence_budget_bytes()
+            .saturating_sub(evidence.to_string().len());
+        let mut recent = Vec::new();
+        for entry in inputs.recent {
+            if remaining < 512 {
+                break;
+            }
             let size = entry.to_string().len() + 1;
             if size <= remaining {
                 remaining -= size;
@@ -1396,6 +1425,8 @@ impl Runtime {
         self.human_decisions.push(json!({"decision":if allowed { "allow" } else { "not_approved" },
             "action_sha256":digest,"scope_excerpt":plan.preview.chars().take(512).collect::<String>(),
             "network_origin":fetch.map(Fetch::origin)}));
+        #[cfg(target_os = "macos")]
+        self.outbound.record_decisions(&self.human_decisions);
         if !allowed && plan.kind != "network" {
             self.record_refusal(fetch);
         }
@@ -1435,7 +1466,58 @@ impl Runtime {
     }
 
     pub(crate) fn review_limit(&self) -> Option<&str> {
-        self.task_history.as_ref()?.review_limit.as_deref()
+        let limit = self.task_history.as_ref()?.review_limit.get()?;
+        limit.foreground.then_some(limit.reason.as_str())
+    }
+
+    // Only an explicit ask_user verdict leaves authorization for the runtime.
+    async fn review_action(
+        reviewer: &Reviewer,
+        context: Value,
+        limit: Option<&OnceLock<ReviewLimit>>,
+        foreground: bool,
+        cancel: &Cancellation,
+    ) -> (Option<Authorization>, Value) {
+        let digest = hash(context["prepared_action"].to_string().as_bytes());
+        if let Some(limit) = limit.and_then(OnceLock::get) {
+            let reason = &limit.reason;
+            return (
+                Some(Authorization::Failed(reason.clone())),
+                json!({"failure":reason,"action_sha256":digest}),
+            );
+        }
+        let review = reviewer
+            .review_while(&context, cancel, || limit.and_then(OnceLock::get).is_none())
+            .await;
+        let (decision, mut audit) = match review {
+            _ if cancel.is_canceled() => (
+                Some(Authorization::Failed("Review canceled".into())),
+                json!({"decision":"canceled"}),
+            ),
+            Ok(verdict) => {
+                let authorization = match verdict.decision {
+                    Decision::Allow => Some(Authorization::Approved),
+                    Decision::Deny => Some(Authorization::Denied),
+                    Decision::AskUser => None,
+                };
+                (authorization, json!(verdict))
+            }
+            Err(error) => {
+                let message = format!("Automatic approval review failed: {error}");
+                if let (crate::Error::Limit(_), Some(limit)) = (&error, limit) {
+                    let _ = limit.set(ReviewLimit {
+                        reason: message.clone(),
+                        foreground,
+                    });
+                }
+                (
+                    Some(Authorization::Failed(message)),
+                    json!({"failure":error.to_string()}),
+                )
+            }
+        };
+        audit["action_sha256"] = json!(digest);
+        (decision, audit)
     }
 
     async fn authorize(
@@ -1446,75 +1528,55 @@ impl Runtime {
         fetch: Option<&Fetch>,
         cancel: &Cancellation,
     ) -> (Authorization, Value) {
-        let digest = hash(evidence.to_string().as_bytes());
-        // A running command can request more reviews before control returns
-        // to the agent. Never send them after the provider reports a limit.
-        if let Some(reason) = self.review_limit() {
-            return (
-                Authorization::Failed(reason.to_owned()),
-                json!({"failure":reason,"action_sha256":digest}),
-            );
-        }
         let reviewer = self
             .reviewer
             .as_ref()
             .expect("automatic review was selected");
-        let review = reviewer
-            .review(&self.review_context(reviewer, evidence, history), cancel)
-            .await;
-        let (authorization, mut audit) = match review {
-            _ if cancel.is_canceled() => (
-                Authorization::Failed("Review canceled".into()),
-                json!({"decision":"canceled"}),
-            ),
-            Ok(verdict) => {
-                let authorization = match verdict.decision {
-                    Decision::Allow => Authorization::Approved,
-                    Decision::Deny => {
-                        if plan.kind != "network" {
-                            self.record_refusal(fetch);
-                        }
-                        Authorization::Denied
-                    }
-                    Decision::AskUser => Authorization::confirmed(self.confirm(
-                        plan,
-                        &digest,
-                        Some(&verdict.reason),
-                        fetch,
-                        cancel,
-                    )),
-                };
-                (authorization, json!(verdict))
-            }
-            Err(error) => {
-                let message = format!("Automatic approval review failed: {error}");
-                if let (crate::Error::Limit(_), Some(task)) = (&error, &mut self.task_history) {
-                    task.review_limit = Some(message.clone());
-                }
-                (
-                    Authorization::Failed(message),
-                    json!({"failure":error.to_string()}),
-                )
-            }
-        };
-        audit["action_sha256"] = json!(digest);
+        let (decision, audit) = Self::review_action(
+            reviewer,
+            self.review_context(reviewer, evidence, history),
+            self.task_history
+                .as_ref()
+                .map(|task| task.review_limit.as_ref()),
+            true,
+            cancel,
+        )
+        .await;
+        if matches!(decision, Some(Authorization::Denied)) && plan.kind != "network" {
+            self.record_refusal(fetch);
+        }
+        let authorization =
+            decision.unwrap_or_else(|| self.confirm_review(plan, &audit, fetch, cancel));
         (authorization, audit)
+    }
+
+    fn confirm_review(
+        &mut self,
+        plan: &ActionPlan,
+        audit: &Value,
+        fetch: Option<&Fetch>,
+        cancel: &Cancellation,
+    ) -> Authorization {
+        Authorization::confirmed(self.confirm(
+            plan,
+            audit["action_sha256"].as_str().unwrap(),
+            audit["reason"].as_str(),
+            fetch,
+            cancel,
+        ))
     }
 
     // A destination review can exhaust the allowance while the command
     // is still running. Stop its children without canceling the session.
     fn stop_on_review_limit(
-        &self,
+        reason: &str,
         cancel: &Cancellation,
         plan: &ActionPlan,
         audit: &Value,
-    ) -> Option<Value> {
-        let reason = self.review_limit()?;
+    ) -> Value {
         cancel.cancel();
-        Some(
-            json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
-            "status":"limit_reached","executed":false,"error":reason}),
-        )
+        json!({"scope":plan.evidence["requested_network"],"automatic_review":audit,
+            "status":"limit_reached","executed":false,"error":reason})
     }
 
     async fn serve_broker(
@@ -1537,8 +1599,13 @@ impl Runtime {
                         &job.network_lifetime,
                     )
                     .await;
-                if let Some(event) = self.stop_on_review_limit(&job.cancel, &plan, &audit) {
-                    job.requests.push(event);
+                if let Some(reason) = self.review_limit() {
+                    job.requests.push(Self::stop_on_review_limit(
+                        reason,
+                        &job.cancel,
+                        &plan,
+                        &audit,
+                    ));
                     break;
                 }
                 let event =
@@ -1773,6 +1840,10 @@ impl Runtime {
                 json!({"status":"not_run","executed":false,"error":reason,"policy_refusal":true}),
             );
         }
+        #[cfg(target_os = "macos")]
+        if !self.processes.is_empty() {
+            self.update_destination_inputs(history);
+        }
         let mut result = self.execute_reviewed(name, &args, history).await;
         if let Some(next) = self.second_search(name, &args, &result) {
             let second = self.execute_reviewed(name, &next, history).await;
@@ -1783,7 +1854,12 @@ impl Runtime {
                 self.output_limit,
             );
         }
-        self.record_result(name, args, result)
+        let result = self.record_result(name, args, result);
+        #[cfg(target_os = "macos")]
+        if !self.processes.is_empty() && result["status"] == "denied" {
+            self.update_destination_inputs(history);
+        }
+        result
     }
 
     async fn commit_reviewed(
@@ -1798,8 +1874,8 @@ impl Runtime {
                 self.serve_broker(command, plan, args, history).await
             }
             PreparedAction::Command(command) if command.fetch.is_none() => {
-                let job = self.start_process(command, plan, args)?;
-                self.wait_reviewed(job, args, history).await
+                let job = self.start_process(command, plan, args, Some(history))?;
+                self.wait_reviewed(job, args).await
             }
             _ => self.commit(action),
         }
@@ -1821,7 +1897,7 @@ impl Runtime {
     async fn execute_reviewed(&mut self, name: &str, args: &Value, history: &[Value]) -> Value {
         if matches!(name, "wait_command" | "stop_command") {
             let result = match self.resume(name, args) {
-                Ok(job) => self.wait_reviewed(job, args, history).await,
+                Ok(job) => self.wait_reviewed(job, args).await,
                 Err(error) => Err(error),
             };
             return finish_result(name, result, &self.cancel);
@@ -1995,7 +2071,7 @@ impl Runtime {
                 self.serve_broker_sync(command, &plan, args)
             }
             PreparedAction::Command(command) if command.fetch.is_none() => {
-                let job = self.start_process(command, &plan, args)?;
+                let job = self.start_process(command, &plan, args, None)?;
                 self.wait_sync(job, args)
             }
             _ => self.commit(action),

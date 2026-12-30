@@ -370,9 +370,11 @@ before execution.
 
 If an automatic review encounters a temporary error such as HTTP 429,
 Cognix retries within the review timeout. If Ollama's top-level `error` string
-contains “usage limit” (case-insensitive), Cognix immediately stops the task
-with `limit_reached` and preserves completed edits. All other reviewer HTTP 429
-responses qualify for retry.
+contains “usage limit” (case-insensitive), Cognix stops sending reviews for
+the task. A foreground review stops the task with `limit_reached` and preserves
+completed edits. A destination review started between waits refuses the
+connection and lets the command continue. All other reviewer HTTP 429 responses
+qualify for retry.
 Authentication errors and invalid requests skip retries. If review fails,
 including for an invalid verdict or oversized evidence, Cognix blocks the
 pending operation and reports **Automatic approval review failed** with the
@@ -463,15 +465,17 @@ update check and leaves user and project `.npmrc` files untouched. Installs
 and explicit requests such as `npm ping` still use the normal network
 approval process.
 
-Manual mode asks about new destinations as the command runs. Auto mode
-sends them to the configured reviewer.
+In auto mode, the proxy queues new destinations for review as soon as
+requests arrive, even while the model is generating a response. The reviewer
+handles them one at a time in arrival order. The next `wait_command` reports
+decisions made between waits in `network_requests`. Manual prompts, including
+`ask_user` verdicts, wait for `run_command` or `wait_command`.
 Check the command and public host and port carefully. **A grant permits
 arbitrary TCP traffic, including multiple requests and uploads through
 CONNECT.** Any code running in the command can send data it can read.
 Cognix cannot inspect encrypted paths, restrict methods or identify
 services behind a shared endpoint. Redirects to another host or port
-require a matching grant. Requests for new destinations between waits
-queue until the next `wait_command`.
+require a matching grant.
 
 During destination approval, an ordinary command keeps running while
 its connection waits for the decision. The current `run_command` or
