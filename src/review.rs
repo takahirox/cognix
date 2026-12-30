@@ -64,6 +64,15 @@ impl Reviewer {
     }
 
     pub async fn review(&self, evidence: &Value, cancel: &Cancellation) -> Result<Verdict, Error> {
+        self.review_while(evidence, cancel, || true).await
+    }
+
+    pub(crate) async fn review_while(
+        &self,
+        evidence: &Value,
+        cancel: &Cancellation,
+        has_allowance: impl Fn() -> bool,
+    ) -> Result<Verdict, Error> {
         let content = evidence.to_string();
         // Never send a prefix of the action or its authorization.
         if content.len() > self.evidence_budget_bytes() {
@@ -81,7 +90,7 @@ impl Reviewer {
                       "properties":{"decision":{"type":"string","enum":["allow","deny","ask_user"]},"reason":{"type":"string"}}},
             "options":{"num_ctx":self.provider.num_ctx,"num_predict":VERDICT_TOKENS}
         });
-        let value = self.request(&request, cancel).await?;
+        let value = self.request(&request, cancel, has_allowance).await?;
         let invalid = || Error::Provider("Invalid structured reviewer verdict".into());
         let message = &value["message"];
         if value["done"] != true
@@ -109,10 +118,21 @@ impl Reviewer {
         Ok(verdict)
     }
 
-    async fn request(&self, request: &Value, cancel: &Cancellation) -> Result<Value, Error> {
+    async fn request(
+        &self,
+        request: &Value,
+        cancel: &Cancellation,
+        has_allowance: impl Fn() -> bool,
+    ) -> Result<Value, Error> {
         let deadline = Instant::now() + self.provider.timeout;
         let mut delays = [100, 200].into_iter().map(Duration::from_millis);
         loop {
+            // A concurrent review can exhaust the task allowance during backoff.
+            if !has_allowance() {
+                return Err(Error::Limit(
+                    "Reviewer usage limit reached for this task".into(),
+                ));
+            }
             let response = tokio::select! { biased;
                 _ = cancel.wait() => return Err(Error::Canceled),
                 _ = sleep_until(deadline) => return Err(Error::Provider(

@@ -348,7 +348,12 @@ impl Runtime {
         args: &Value,
     ) -> Result<Value, String> {
         let until = Instant::now() + wait_time(args);
+        #[cfg(target_os = "macos")]
+        if let Some(proxy) = &job.proxy {
+            proxy.begin_wait(job.transcript.as_ref().map(|_| until));
+        }
         loop {
+            let ready = job.ready(until);
             #[cfg(target_os = "macos")]
             let reviewing = job
                 .proxy
@@ -357,7 +362,7 @@ impl Runtime {
             #[cfg(not(target_os = "macos"))]
             let reviewing = false;
             // An active review still finishes before this call can yield.
-            if job.finished() || (!reviewing && job.ready(until)) {
+            if job.finished() || (!reviewing && ready) {
                 break;
             }
             tokio::time::sleep(POLL).await;

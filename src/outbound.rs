@@ -134,6 +134,7 @@ pub(crate) struct Connections {
     pub(crate) pending: HashMap<Destination, broadcast::Sender<proxy::Decision>>,
     reviewing: Option<(Destination, Transport)>,
     waiting: bool,
+    yield_at: Option<Instant>,
     confirmation: Option<(ActionPlan, Value, oneshot::Sender<Authorization>)>,
     report: Vec<Value>,
     report_truncated: bool,
@@ -351,6 +352,12 @@ fn pending_requests_share_a_decision_before_an_unrelated_review_finishes() {
 }
 
 impl Proxy {
+    pub(super) fn begin_wait(&self, yield_at: Option<Instant>) {
+        let mut connections = self.job.connections.lock().unwrap();
+        connections.waiting = true;
+        connections.yield_at = yield_at;
+    }
+
     pub(super) fn pending(&self) -> bool {
         !self.job.lifetime.is_canceled()
             && self
@@ -521,6 +528,11 @@ impl Job {
                 return None;
             }
             connections.reviewing = Some((dest.clone(), transport));
+            // The worker can start the next review before the wait loop
+            // observes the previous decision. Only the active one extends a wait.
+            if connections.yield_at.is_some_and(|at| Instant::now() >= at) {
+                connections.waiting = false;
+            }
             connections.waiting
         };
         let duration = self.duration();
@@ -610,8 +622,7 @@ impl Runtime {
 
     pub(super) fn poll_confirmation(&mut self, proxy: &Proxy) -> bool {
         let mut connections = proxy.job.connections.lock().unwrap();
-        connections.waiting = true;
-        if connections.reviewing.is_none() {
+        if !connections.waiting || connections.reviewing.is_none() {
             return false;
         }
         if let Some((plan, audit, reply)) = connections.confirmation.take() {
