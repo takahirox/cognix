@@ -74,6 +74,7 @@ pub struct Runtime {
     human_decisions: Vec<Value>,
     task_history: Option<TaskHistory>,
     processes: HashMap<u64, process::Process>,
+    command_home: Arc<commands::CommandHome>,
     next_process_id: u64,
     denied_requests: HashMap<String, u16>,
     #[cfg(target_os = "macos")]
@@ -536,6 +537,7 @@ impl Runtime {
             human_decisions: vec![],
             task_history: None,
             processes: HashMap::new(),
+            command_home: Arc::default(),
             next_process_id: 0,
             denied_requests: HashMap::new(),
             #[cfg(target_os = "macos")]
@@ -934,6 +936,9 @@ impl Runtime {
         let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
         let allowed = self.allowed_executables.get(&argv);
         let mut prepared = PreparedCommand::new(&self.root, argv, policy)?;
+        if matches!(policy, ExecutionPolicy::Sandbox(_)) && prepared.fetch.is_none() {
+            prepared.home = self.command_home.clone();
+        }
         if policy != ExecutionPolicy::FullAccess
             && allowed.is_some_and(|expected| expected != &prepared.executable)
         {

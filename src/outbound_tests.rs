@@ -1543,11 +1543,17 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
     for dest in ["one.test:80", "two.test:80"] {
         route(&mut rt, dest, fixture.url.trim_start_matches("http://"));
     }
+    let write_cache = r#"echo cached > "$HOME/marker"; printf '%s' "$HOME""#;
+    let foreground = rt
+        .execute_with_history("run_command", json!({"argv":["sh","-ec",write_cache]}), &[])
+        .await;
+    assert_eq!(foreground["status"], "passed", "{foreground}");
     let script = r#"
         curl -fsS http://one.test/first
         printf '%s' "$HOME" > scratch
         while [ ! -e release ]; do sleep 0.02; done
         test "$HOME" = "$(cat scratch)"
+        test "$(cat "$HOME/marker")" = cached
         curl -fsS http://one.test/second
         curl -fsS http://two.test/third
     "#;
@@ -1559,6 +1565,7 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
     assert_eq!(first["local_dev"]["transport"], "direct");
     assert_eq!(reviewer.requests.lock().unwrap().len(), 1);
     let scratch = std::fs::read_to_string(dir.path().join("scratch")).unwrap();
+    assert_eq!(foreground["output"], scratch);
     assert!(Path::new(&scratch).exists());
     std::fs::write(dir.path().join("release"), "").unwrap();
     let last = rt
@@ -1574,8 +1581,10 @@ async fn command_grant_and_local_dev_survive_yield_until_exit() {
     assert_eq!(last["local_dev"], first["local_dev"]);
     assert_eq!(reviewer.requests.lock().unwrap().len(), 2);
     assert_eq!(fixture.requests.lock().unwrap().len(), 3);
-    assert!(!Path::new(&scratch).exists());
     assert_proxy_closed(&rt);
+    assert!(Path::new(&scratch).is_dir());
+    drop(rt);
+    assert!(!Path::new(&scratch).try_exists().unwrap());
 }
 
 #[tokio::test]

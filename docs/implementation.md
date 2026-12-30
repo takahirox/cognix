@@ -140,13 +140,20 @@ outside this boundary.
 Both command profiles allow filesystem reads wherever macOS permits them,
 including outside the project. Tools can load system data, libraries,
 OpenSSL settings and CA bundles without per-file rules. Commands receive a
-rebuilt environment with the caller's `PATH`, private `HOME` and temporary
-storage. Children inherit that `PATH` for their own lookups. Commands inherit
-no Cognix application descriptors. They can still read other user files by path.
+rebuilt environment with the caller's `PATH`. Children inherit that `PATH`
+for their own lookups. Commands inherit no Cognix application descriptors.
+They can still read other user files by path.
 Seatbelt protects `.git` and denies network connections and Mach service
 lookups by default. Both profiles allow private scratch writes.
 `workspace-write` additionally permits live workspace writes and subprocesses
 under the same Seatbelt policy.
+
+The runtime creates one private scratch directory outside the project on
+the first ordinary sandboxed launch. Foreground and background commands
+use that directory for `HOME`, `TMPDIR`, `TMP` and `TEMP` across tasks.
+Caches and settings written there survive command exit. On normal or error
+exit, the runtime removes the directory after its workers stop. Fixed HTTP
+clients use separate, short-lived scratch directories.
 
 Before each sandbox launch, Cognix resolves the host's `~/.cognix/config.toml`.
 A single Seatbelt rule denies reads of the resolved file, including through
@@ -482,7 +489,7 @@ TCP listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
 can connect to services on this Mac on non-excluded TCP ports.
 
 Only a session grant allows Unix domain sockets under the canonical project
-root and the command's private scratch directory (`$TMPDIR`). Workspace write
+root and the session's private scratch directory (`$TMPDIR`). Workspace write
 rules already allow socket files there. Seatbelt limits bind and inbound
 access to local Unix socket paths under those directories and applies the
 same limits to remote paths for outbound connections. The `.git` write

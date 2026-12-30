@@ -302,6 +302,107 @@ fn search_config_errors_hide_keys_and_reject_project_readable_secrets() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn sandbox_home_survives_interactive_tasks_and_is_removed_on_exit_or_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = tempfile::tempdir().unwrap();
+    let host = tempfile::tempdir().unwrap();
+    let outside = host.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "untouched").unwrap();
+    let probe = r#"
+import os, sys
+from pathlib import Path
+home = os.environ['HOME']
+assert all(os.environ[name] == home for name in ('TMPDIR', 'TMP', 'TEMP'))
+cache = Path(home) / 'go/pkg/mod/example'
+if sys.argv[1] == 'save':
+    cache.mkdir(parents=True)
+    (cache / 'item').write_text('cached')
+    (cache / 'link').symlink_to(sys.argv[2])
+    cache.chmod(0o555)
+    for mode in (0o111, 0o000):
+        locked = cache.parent / oct(mode)
+        locked.mkdir()
+        (locked / 'item').write_text('cached')
+        locked.chmod(mode)
+else:
+    assert cache.stat().st_mode & 0o777 == 0o555
+    assert (cache / 'item').read_text() == 'cached'
+    for mode in (0o111, 0o000):
+        assert (cache.parent / oct(mode)).stat().st_mode & 0o777 == mode
+print(home, end='')
+"#;
+    for (mode, fail) in [("workspace-write", false), ("read-only", true)] {
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        let target = outside.clone();
+        let step = std::cell::Cell::new(0);
+        let server = Server::new(move |path, body| {
+            if path != "/api/chat" || body["messages"].as_array().unwrap().len() == 1 {
+                return ready(path, body);
+            }
+            let action = match step.replace(step.get() + 1) {
+                0 => "save",
+                1 => return final_answer(),
+                2 => "load",
+                _ if fail => {
+                    // Two empty replies terminate the session with a provider error.
+                    return Reply::json(
+                        json!({"done":true,"message":{"role":"assistant","content":""}}),
+                    );
+                }
+                _ => return final_answer(),
+            };
+            tool(
+                "run_command",
+                json!({"argv":[common::FRAMEWORK_PYTHON,"-c",probe,action,target]}),
+            )
+        });
+        let out = run(
+            command(project.path(), &server.url)
+                .env("HOME", host.path())
+                .args(["--sandbox-mode", mode]),
+            "save\ny\nload\ny\n/exit\n",
+        );
+        let permissions = outside.metadata().unwrap().permissions();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(i32::from(fail)), "{stdout}");
+        if fail {
+            assert!(stdout.contains("two consecutive empty replies"), "{stdout}");
+        }
+        let requests = server.requests.lock().unwrap();
+        let mut homes = Vec::new();
+        for request in requests.iter() {
+            let Some(last) = request["body"]["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+            else {
+                continue;
+            };
+            if last["role"] == "tool" {
+                let result: Value =
+                    serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["status"], "passed", "{result}");
+                homes.push(std::path::PathBuf::from(result["output"].as_str().unwrap()));
+            }
+        }
+        assert_eq!(homes.len(), 2, "{stdout}");
+        assert_eq!(homes[0], homes[1]);
+        assert!(homes[0].is_absolute());
+        assert!(!homes[0].starts_with(project.path().canonicalize().unwrap()));
+        assert_ne!(homes[0], host.path().canonicalize().unwrap());
+        assert_eq!(permissions.mode() & 0o777, 0o555);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "untouched"
+        );
+        assert!(!homes[0].try_exists().unwrap());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn search_keys_are_absent_from_child_environments_and_model_context() {
     let project = tempfile::tempdir().unwrap();
     let server = command_task_server(json!(["/usr/bin/env"]), false);

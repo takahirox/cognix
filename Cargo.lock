@@ -197,6 +197,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
+ "rustix",
  "scraper",
  "serde",
  "serde_json",
