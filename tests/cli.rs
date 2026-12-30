@@ -303,18 +303,41 @@ fn search_config_errors_hide_keys_and_reject_project_readable_secrets() {
 #[cfg(target_os = "macos")]
 #[test]
 fn sandbox_home_survives_interactive_tasks_and_is_removed_on_exit_or_error() {
+    use std::os::unix::fs::PermissionsExt;
+
     let project = tempfile::tempdir().unwrap();
     let host = tempfile::tempdir().unwrap();
+    let outside = host.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep"), "untouched").unwrap();
+    let probe = r#"
+import os, sys
+from pathlib import Path
+home = os.environ['HOME']
+assert all(os.environ[name] == home for name in ('TMPDIR', 'TMP', 'TEMP'))
+cache = Path(home) / 'go/pkg/mod/example'
+if sys.argv[1] == 'save':
+    cache.mkdir(parents=True)
+    (cache / 'item').write_text('cached')
+    (cache / 'link').symlink_to(sys.argv[2])
+    cache.chmod(0o555)
+else:
+    assert cache.stat().st_mode & 0o777 == 0o555
+    assert (cache / 'item').read_text() == 'cached'
+print(home, end='')
+"#;
     for (mode, fail) in [("workspace-write", false), ("read-only", true)] {
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        let target = outside.clone();
         let step = std::cell::Cell::new(0);
         let server = Server::new(move |path, body| {
             if path != "/api/chat" || body["messages"].as_array().unwrap().len() == 1 {
                 return ready(path, body);
             }
-            let script = match step.replace(step.get() + 1) {
-                0 => r#"echo cached > "$HOME/marker""#,
+            let action = match step.replace(step.get() + 1) {
+                0 => "save",
                 1 => return final_answer(),
-                2 => r#"read value < "$HOME/marker" && test "$value" = cached"#,
+                2 => "load",
                 _ if fail => {
                     // Two empty replies terminate the session with a provider error.
                     return Reply::json(
@@ -323,10 +346,10 @@ fn sandbox_home_survives_interactive_tasks_and_is_removed_on_exit_or_error() {
                 }
                 _ => return final_answer(),
             };
-            let script = format!(
-                r#"{script} && test "$TMPDIR" = "$HOME" && test "$TMP" = "$HOME" && test "$TEMP" = "$HOME" && printf %s "$HOME""#
-            );
-            tool("run_command", json!({"argv":["/bin/sh","-c",script]}))
+            tool(
+                "run_command",
+                json!({"argv":[common::FRAMEWORK_PYTHON,"-c",probe,action,target]}),
+            )
         });
         let out = run(
             command(project.path(), &server.url)
@@ -334,6 +357,8 @@ fn sandbox_home_survives_interactive_tasks_and_is_removed_on_exit_or_error() {
                 .args(["--sandbox-mode", mode]),
             "save\ny\nload\ny\n/exit\n",
         );
+        let permissions = outside.metadata().unwrap().permissions();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(i32::from(fail)), "{stdout}");
         if fail {
@@ -360,6 +385,11 @@ fn sandbox_home_survives_interactive_tasks_and_is_removed_on_exit_or_error() {
         assert!(homes[0].is_absolute());
         assert!(!homes[0].starts_with(project.path().canonicalize().unwrap()));
         assert_ne!(homes[0], host.path().canonicalize().unwrap());
+        assert_eq!(permissions.mode() & 0o777, 0o555);
+        assert_eq!(
+            fs::read_to_string(outside.join("keep")).unwrap(),
+            "untouched"
+        );
         assert!(!homes[0].try_exists().unwrap());
     }
 }

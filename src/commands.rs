@@ -1231,6 +1231,61 @@ impl CommandHome {
     }
 }
 
+impl Drop for CommandHome {
+    fn drop(&mut self) {
+        let scratch = self.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
+        let Some((temp, path)) = scratch.take() else {
+            return;
+        };
+        // Go's module cache can contain populated 0555 directories. Only
+        // walk the remaining tree if ordinary removal failed.
+        let result = temp.close().or_else(|error| {
+            if error.kind() != std::io::ErrorKind::PermissionDenied {
+                return Err(error);
+            }
+            let _ = make_scratch_writable(&path);
+            fs::remove_dir_all(path)
+        });
+        if let Err(error) = result {
+            let _ = writeln!(std::io::stderr(), "Could not remove command home: {error}");
+        }
+    }
+}
+
+fn make_scratch_writable(path: &Path) -> rustix::io::Result<()> {
+    use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, fchmod, openat};
+
+    // Children control the entries. Open one component at a time and chmod
+    // only the opened directory, even if a name is swapped for a symlink.
+    fn writable_dir(
+        parent: impl std::os::fd::AsFd,
+        name: impl rustix::path::Arg,
+    ) -> rustix::io::Result<Dir> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = openat(parent, name, flags, Mode::empty())?;
+        fchmod(&fd, Mode::RWXU)?;
+        Dir::new(fd)
+    }
+
+    let mut stack = vec![writable_dir(CWD, path)?];
+    while let Some(dir) = stack.last_mut() {
+        let Some(Ok(entry)) = dir.read() else {
+            stack.pop();
+            continue;
+        };
+        let name = entry.file_name();
+        if name != c"."
+            && name != c".."
+            && matches!(entry.file_type(), FileType::Directory | FileType::Unknown)
+        {
+            if let Ok(child) = writable_dir(dir.fd()?, name) {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn private_scratch(root: &Path) -> Result<(tempfile::TempDir, PathBuf), String> {
     let scratch_parent = std::env::temp_dir()
         .canonicalize()
