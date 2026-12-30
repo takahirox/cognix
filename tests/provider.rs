@@ -46,8 +46,10 @@ async fn readiness_and_native_roundtrip() {
     assert!(follow_up["options"]["num_predict"].as_u64().unwrap() < 12000);
     let body = &requests[requests.len() - 2]["body"];
     assert_eq!(body["model"], "deepseek-local:test");
-    assert_eq!(body["options"]["num_ctx"], 16384);
-    assert_eq!(body["options"]["num_predict"], 12000);
+    assert_eq!(
+        body["options"],
+        json!({"num_ctx": 16384, "num_predict": 12000})
+    );
     assert_eq!(body["truncate"], false);
     assert_eq!(body["shift"], false);
     assert_eq!(body["stream"], true);

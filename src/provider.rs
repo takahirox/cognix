@@ -741,7 +741,7 @@ impl Provider for Ollama {
         let mut request = json!({
             "model":self.model, "messages":messages, "stream":true,
             "truncate":false, "shift":false,
-            "options":{"num_ctx":self.num_ctx,"num_predict":budget,"temperature":0}
+            "options":{"num_ctx":self.num_ctx,"num_predict":budget}
         });
         if !tools.as_array().is_some_and(Vec::is_empty) {
             request["tools"] = tools.clone();
