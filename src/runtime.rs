@@ -1486,7 +1486,9 @@ impl Runtime {
                 json!({"failure":reason,"action_sha256":digest}),
             );
         }
-        let review = reviewer.review(&context, cancel).await;
+        let review = reviewer
+            .review_while(&context, cancel, || limit.and_then(OnceLock::get).is_none())
+            .await;
         let (decision, mut audit) = match review {
             _ if cancel.is_canceled() => (
                 Some(Authorization::Failed("Review canceled".into())),
