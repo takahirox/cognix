@@ -599,9 +599,14 @@ session, set `allow_local_dev = true` above `[download]` in
 `--allow-loopback`. An explicit `--allow-local-dev` flag takes precedence
 over the saved setting, including when you pass a narrower JSON rule.
 
-**Workspace commands and their children can exchange raw TCP data with
-existing local services on this Mac.** Other programs on the Mac can reach
-the listeners. In auto mode ordinary commands, including server checks,
+**Any program can open a TCP listener. A server that binds a wildcard
+address (`0.0.0.0` or `::`) may be reachable from the LAN while the command
+runs.** Some servers bind a wildcard address when you omit the host. Use
+`127.0.0.1` or `::1` to keep the server local to this Mac. Other local
+programs can connect, and workspace commands and their children can
+exchange raw TCP data with existing local services.
+
+In auto mode ordinary commands, including server checks,
 run without a separate review for this session permission. Manual mode
 still prompts for each command with local TCP access. Fixed JSON grants,
 `--allow-command` restrictions and public destination approvals are unchanged.
@@ -621,8 +626,8 @@ cognix --allow-local-dev \
   --task 'Run npm test, then npm start. Check / for Orbit, report the HTTP endpoint and stop the server.'
 ```
 
-Python and Node.js can start several servers at once, close them and reuse
-ports. While the command runs, this also works for Node children started
+Programs can start several servers at once, close them and reuse ports.
+While the command runs, this also works for Node children started
 with `detached: true` and Python children started with `start_new_session=True`.
 Stop these children in your script because they are outside the command's
 process group. Keep servers for `local_http` in that group so Cognix can
@@ -658,9 +663,11 @@ Cognix can make two `run_command` calls for the example task.
 {"argv":["npm","start"],"local_http":{"path":"/","expect":"Orbit"}}
 ```
 
-Tests run to completion. With `local_http`, Cognix checks the **first
-loopback listener** supplied to the job, verifies ownership of the connection,
-sends one GET and stops the job. The report includes the actual URL in
+Tests run to completion. With `local_http`, Cognix connects over loopback
+to the first TCP listener it finds on a loopback or wildcard address in
+the command's process group. It verifies ownership of the connection,
+sends one GET and stops the group. If your command starts several servers,
+run the one you want to check separately. The report includes the actual URL in
 `http_endpoint`, status, body match, exit code and cleanup result.
 Success requires HTTP 200, the expected text in the body, a clean exit or
 a shutdown signal sent by Cognix, and verified cleanup. Keep secrets out
@@ -690,10 +697,9 @@ clients and listeners only on port 3000. Alternatively use the
 [port-scoped relay](#test-a-loopback-server-on-macos) for projects that
 support Unix sockets. Choose one of the two flags.
 
-Cognix uses Python's `sitecustomize` and Node's `--require` to supply real
-loopback TCP sockets without project edits. The sandbox blocks native TCP binds
-and listener creation, including wildcard hosting. Isolated Python, other
-runtimes and libraries that bypass these hooks cannot start TCP listeners.
+Only fixed JSON rules use Python and Node startup hooks to enforce
+loopback-only listening on the selected port. Use the bare
+`--allow-local-dev` flag for native TCP listeners in any language.
 UDP and persistent servers are unsupported. Use Node with environment
 proxy support for public requests from the default agents and `fetch`
 (tested with Node 26). See the [implementation limits](docs/implementation.md#direct-local-tcp).

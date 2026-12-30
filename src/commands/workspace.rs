@@ -3,7 +3,7 @@ use super::Group;
 use std::{
     fs::File,
     io,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::process::ExitStatusExt,
     process::{Child, Command, ExitStatus},
     thread,
@@ -195,6 +195,7 @@ fn signal_process(signal: Signal, pid: i32, version: u32, value: i32) -> io::Res
 }
 
 unsafe extern "C" {
+    fn cognix_tcp_listener(pid: i32, fd: i32, port: *mut u16) -> i32;
     fn cognix_connected_tcp(
         pid: i32,
         fd: i32,
@@ -203,6 +204,20 @@ unsafe extern "C" {
         client: bool,
         ipv6: bool,
     ) -> bool;
+}
+
+// Discovery only selects a candidate. The accepted connection must still
+// pass owns_connection before we send a request.
+pub(super) fn loopback_listener(group: Group) -> io::Result<Option<SocketAddr>> {
+    find_socket(Some(group), group.0, |pid, fd| {
+        let mut port = 0;
+        // SAFETY: the SDK helper writes at most one port into a live u16.
+        match unsafe { cognix_tcp_listener(pid, fd, &mut port) } {
+            libc::AF_INET => Some((Ipv4Addr::LOCALHOST, port).into()),
+            libc::AF_INET6 => Some((Ipv6Addr::LOCALHOST, port).into()),
+            _ => None,
+        }
+    })
 }
 
 // Check the server end of this particular connection before writing any HTTP
@@ -242,6 +257,19 @@ fn owns_tcp(
     client: bool,
     ipv6: bool,
 ) -> io::Result<bool> {
+    Ok(find_socket(group, leader, |pid, fd| {
+        // SAFETY: the SDK helper accepts only integer identifiers and
+        // returns false for closed descriptors and incomplete results.
+        unsafe { cognix_connected_tcp(pid, fd, local, remote, client, ipv6) }.then_some(())
+    })?
+    .is_some())
+}
+
+fn find_socket<T>(
+    group: Option<Group>,
+    leader: i32,
+    inspect: impl Fn(i32, i32) -> Option<T>,
+) -> io::Result<Option<T>> {
     let processes = match group {
         Some(group) => group.members()?,
         None => vec![leader],
@@ -262,17 +290,17 @@ fn owns_tcp(
             continue;
         }
         for fd in &fds[..bytes as usize / size_of::<libc::proc_fdinfo>()] {
-            // SAFETY: the SDK helper accepts only integer identifiers, and
-            // returns false for closed descriptors and incomplete results.
-            if fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32
-                && unsafe { cognix_connected_tcp(pid, fd.proc_fd, local, remote, client, ipv6) }
-                && group.is_none_or(|group| group.contains(pid))
-            {
-                return Ok(true);
+            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                continue;
+            }
+            if let Some(found) = inspect(pid, fd.proc_fd) {
+                if group.is_none_or(|group| group.contains(pid)) {
+                    return Ok(Some(found));
+                }
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[test]

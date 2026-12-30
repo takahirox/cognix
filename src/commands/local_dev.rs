@@ -181,7 +181,11 @@ impl LocalDevPolicy {
         let mut scope = json!({
             "protocol":"tcp", "transport":"direct", "rule":self,
             "duration":"this command and descendants only", "timeout_ms":self.serving().then_some(timeout.as_millis()),
-            "listener":"Python and Node may listen on 127.0.0.1 and ::1. All other local programs can connect. The sandbox denies native TCP binds.",
+            "listener": if self.is_session() {
+                "Any program can listen on TCP. Other local programs can connect. A wildcard bind may make the server reachable from the LAN while the command runs."
+            } else {
+                "This fixed rule supplies Python and Node listeners on 127.0.0.1 and ::1 on the selected port. All other local programs can connect. Native TCP binds are denied."
+            },
             "client": if self.is_session() {
                 "Raw TCP to existing local services on this Mac on any non-excluded port. No HTTP filtering."
             } else if matches!(self.mode, Mode::Serve(_)) {
@@ -199,8 +203,9 @@ impl LocalDevPolicy {
             scope["excluded_ports"] = json!(self.excluded);
         }
         if matches!(self.mode, Mode::Serve(_)) {
-            scope["verification"] =
-                json!("Check HTTP 200 and body text on the first listener, then stop the job.");
+            scope["verification"] = json!(
+                "Check HTTP 200 and body text on the first listener found over loopback, then stop the job."
+            );
         }
         scope
     }
