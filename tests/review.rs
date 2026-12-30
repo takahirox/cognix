@@ -549,6 +549,10 @@ async fn read_only_review_drops_excerpts_to_fit_the_complete_large_patch() {
     assert_eq!(result["status"], "ok");
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]["body"]["options"],
+        json!({"num_ctx": NUM_CTX, "num_predict": 256})
+    );
     let messages = &requests[0]["body"]["messages"];
     let content = messages[1]["content"].as_str().unwrap();
     let instructions = messages[0]["content"].as_str().unwrap();

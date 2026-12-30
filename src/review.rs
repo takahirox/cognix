@@ -76,7 +76,7 @@ impl Reviewer {
             "think":false,
             "format":{"type":"object","additionalProperties":false,"required":["decision","reason"],
                       "properties":{"decision":{"type":"string","enum":["allow","deny","ask_user"]},"reason":{"type":"string"}}},
-            "options":{"num_ctx":self.provider.num_ctx,"temperature":0,"num_predict":VERDICT_TOKENS}
+            "options":{"num_ctx":self.provider.num_ctx,"num_predict":VERDICT_TOKENS}
         });
         let value = self.request(&request, cancel).await?;
         let invalid = || Error::Provider("Invalid structured reviewer verdict".into());
