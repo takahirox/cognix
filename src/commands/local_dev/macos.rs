@@ -38,10 +38,16 @@ struct Handoff {
     channel: UnixStream,
 }
 
-pub(in crate::commands) struct Session {
+// Only fixed JSON grants need a broker. Seatbelt cannot constrain a
+// native listener to loopback, as those grants require.
+struct FixedBroker {
     directory: tempfile::TempDir,
     listener: UnixListener,
     pending: Vec<Handoff>,
+}
+
+pub(in crate::commands) struct Session {
+    fixed: Option<FixedBroker>,
     endpoint: Option<SocketAddr>,
     rule: LocalDevPolicy,
     group: Option<Group>,
@@ -56,7 +62,7 @@ impl Session {
         root: &Path,
         cancel: &Cancellation,
     ) -> Result<Self, String> {
-        let endpoint = if let Some(port) = rule.port() {
+        let (fixed, endpoint) = if let Some(port) = rule.port() {
             // Preserve preflight and IPv4 probe semantics of fixed grants.
             let v4 = (Ipv4Addr::LOCALHOST, port).into();
             for addr in [v4, (Ipv6Addr::LOCALHOST, port).into()] {
@@ -64,40 +70,15 @@ impl Session {
                     format!("Cannot reserve local TCP port {port} (occupied or unavailable): {e}")
                 })?;
             }
-            Some(v4)
+            let broker = FixedBroker::prepare(root).map_err(|e| {
+                format!("Cannot prepare loopback socket handoff; command not run: {e}")
+            })?;
+            (Some(broker), Some(v4))
         } else {
-            None
+            (None, None)
         };
-        let prepare = || -> io::Result<_> {
-            let directory = tempfile::Builder::new()
-                .prefix("cognix-bind-")
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in("/private/tmp")?;
-            let dir = directory.path();
-            if dir.starts_with(root) {
-                return Err(io::Error::other(
-                    "Socket handoff must be outside the project",
-                ));
-            }
-            fs::write(
-                dir.join("sitecustomize.py"),
-                include_str!("sitecustomize.py"),
-            )?;
-            fs::write(dir.join("listen.cjs"), include_str!("listen.cjs"))?;
-            fs::write(
-                dir.join("claim.node"),
-                include_bytes!(concat!(env!("OUT_DIR"), "/claim.node")),
-            )?;
-            let listener = UnixListener::bind(dir.join("claim"))?;
-            listener.set_nonblocking(true)?;
-            Ok((directory, listener))
-        };
-        let (directory, listener) = prepare()
-            .map_err(|e| format!("Cannot prepare loopback socket handoff; command not run: {e}"))?;
         Ok(Self {
-            directory,
-            listener,
-            pending: Vec::new(),
+            fixed,
             endpoint,
             rule: rule.clone(),
             group: None,
@@ -112,16 +93,21 @@ impl Session {
         root: &Path,
         scratch: &Path,
     ) -> Result<String, String> {
-        let dir = self.directory.path();
-        // Even without bind(), listen() on a fresh socket can implicitly
-        // open a wildcard port. Only the host creates TCP listeners.
-        let mut rules = format!(
-            r#"
-            (allow network-outbound (remote unix-socket (path {})))
-            (deny network-inbound network-bind)"#,
-            serde_json::json!(dir.join("claim")),
-        );
-        if self.rule.is_session() {
+        let mut rules = String::new();
+        if let Some(fixed) = &self.fixed {
+            let claim = serde_json::json!(fixed.directory.path().join("claim"));
+            rules.push_str(&format!(
+                "(allow network-outbound (remote unix-socket (path {claim}))) \
+                 (deny network-inbound network-bind) \
+                 (deny syscall-unix (syscall-number SYS_bind SYS_listen) (with errno EPERM))"
+            ));
+            if matches!(self.rule.mode, Mode::Test {}) {
+                let port = self.rule.port().unwrap();
+                rules.push_str(&format!(
+                    r#" (allow network-outbound (remote tcp "localhost:{port}"))"#
+                ));
+            }
+        } else {
             // Python's start_new_session uses setsid after fork. posix_spawn
             // already supports creating a new session without this syscall.
             rules.push_str(" (allow syscall-unix (syscall-number SYS_setsid))");
@@ -141,20 +127,17 @@ impl Session {
                 " (deny network-outbound (remote unix-socket {}))",
                 crate::commands::GIT_FILTER
             ));
-            rules.push_str(r#" (allow network-outbound (remote tcp "localhost:*"))"#);
+            // Restrict the native IP grant to TCP. Seatbelt's localhost
+            // filter for inbound traffic can also match wildcard listeners.
+            rules.push_str(
+                r#" (allow network-bind (local tcp "*:*"))
+                    (allow network-inbound (local tcp "localhost:*"))
+                    (allow network-outbound (remote tcp "localhost:*"))"#,
+            );
             for port in &self.rule.excluded {
                 rules.push_str(&format!(
-                    r#" (deny network-outbound (remote tcp "localhost:{port}"))"#
-                ));
-            }
-        } else {
-            rules.push_str(
-                " (deny syscall-unix (syscall-number SYS_bind SYS_listen) (with errno EPERM))",
-            );
-            if matches!(self.rule.mode, Mode::Test {}) {
-                let port = self.rule.port().unwrap();
-                rules.push_str(&format!(
-                    r#" (allow network-outbound (remote tcp "localhost:{port}"))"#
+                    r#" (deny network-bind network-inbound (local tcp "*:{port}"))
+                        (deny network-outbound (remote tcp "localhost:{port}"))"#
                 ));
             }
         }
@@ -162,17 +145,19 @@ impl Session {
     }
 
     pub(in crate::commands) fn configure(&self, command: &mut Command) {
-        let dir = self.directory.path();
         // Node's default HTTP(S) agents and fetch opt in at process startup.
         // Seatbelt still enforces the mode and port for direct connections.
         command.env("NODE_USE_ENV_PROXY", "1");
         for key in ["NO_PROXY", "no_proxy"] {
             command.env(key, "localhost,127.0.0.1,::1,[::1]");
         }
-        command.env("PYTHONPATH", dir).env(
-            "NODE_OPTIONS",
-            format!("--require={}/listen.cjs", dir.display()),
-        );
+        if let Some(fixed) = &self.fixed {
+            let dir = fixed.directory.path();
+            command.env("PYTHONPATH", dir).env(
+                "NODE_OPTIONS",
+                format!("--require={}/listen.cjs", dir.display()),
+            );
+        }
     }
 
     pub(in crate::commands) fn attach(&mut self, job: &workspace::Job) {
@@ -194,62 +179,24 @@ impl Session {
         Some(format!("http://{}{}", self.endpoint?, check.path))
     }
 
-    fn poll_handoffs(&mut self) -> Result<(), String> {
-        // Seatbelt allows this private broker path across process groups.
-        match self.listener.accept() {
-            Ok((mut channel, _)) => {
-                if let Err(e) = channel.set_nonblocking(true) {
-                    reply_error(&mut channel, &e);
-                    return Err(e.to_string());
-                }
-                if self.pending.len() < 64 {
-                    self.pending.push(Handoff {
-                        request: [0; 3],
-                        received: 0,
-                        socket: None,
-                        channel,
-                    });
-                } else {
-                    // A bound socket can wait indefinitely for listen().
-                    // Refuse excess handoffs instead of blocking bind().
-                    reply_error(&mut channel, &io::Error::from_raw_os_error(libc::EMFILE));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
-        }
-        let mut index = 0;
-        while index < self.pending.len() {
-            let handoff = &mut self.pending[index];
-            match handoff.advance(&self.rule) {
-                Ok(Poll::Ready(Some(address))) => {
-                    self.endpoint.get_or_insert(address);
-                }
-                Ok(Poll::Ready(None)) => {}
-                Ok(Poll::Pending) => {
-                    index += 1;
-                    continue;
-                }
-                Err(e) => {
-                    // Reply even when a fixed grant must also fail the job.
-                    reply_error(&mut handoff.channel, &e);
-                    if !self.rule.is_session() && e.kind() == io::ErrorKind::AddrInUse {
-                        return Err(format!("Cannot reserve local TCP port: {e}"));
-                    }
-                }
-            }
-            self.pending.swap_remove(index);
-        }
-        Ok(())
-    }
-
     pub(in crate::commands) fn poll(
         &mut self,
         leader_exited: bool,
     ) -> Result<Option<Response>, String> {
         let group = self.group.ok_or("Direct TCP requires a workspace job")?;
         if !leader_exited {
-            self.poll_handoffs()?;
+            if let Some(fixed) = &mut self.fixed {
+                fixed.poll(&self.rule)?;
+            } else if self.serving() && self.endpoint.is_none() {
+                self.endpoint = workspace::loopback_listener(group)
+                    .map_err(|e| format!("Cannot inspect server listeners: {e}"))?;
+                if self
+                    .endpoint
+                    .is_some_and(|addr| self.rule.excluded.contains(&addr.port()))
+                {
+                    return Err("Cannot check HTTP on an excluded TCP port".into());
+                }
+            }
         }
         if let Some(probe) = &self.probe {
             if probe.is_finished() {
@@ -294,6 +241,83 @@ impl Session {
     }
 }
 
+impl FixedBroker {
+    fn prepare(root: &Path) -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("cognix-bind-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")?;
+        let dir = directory.path();
+        if dir.starts_with(root) {
+            return Err(io::Error::other(
+                "Socket handoff must be outside the project",
+            ));
+        }
+        fs::write(
+            dir.join("sitecustomize.py"),
+            include_str!("sitecustomize.py"),
+        )?;
+        fs::write(dir.join("listen.cjs"), include_str!("listen.cjs"))?;
+        fs::write(
+            dir.join("claim.node"),
+            include_bytes!(concat!(env!("OUT_DIR"), "/claim.node")),
+        )?;
+        let listener = UnixListener::bind(dir.join("claim"))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            directory,
+            listener,
+            pending: Vec::new(),
+        })
+    }
+
+    fn poll(&mut self, rule: &LocalDevPolicy) -> Result<(), String> {
+        // Seatbelt allows this private broker path across process groups.
+        match self.listener.accept() {
+            Ok((mut channel, _)) => {
+                if let Err(e) = channel.set_nonblocking(true) {
+                    reply_error(&mut channel, &e);
+                    return Err(e.to_string());
+                }
+                if self.pending.len() < 64 {
+                    self.pending.push(Handoff {
+                        request: [0; 3],
+                        received: 0,
+                        socket: None,
+                        channel,
+                    });
+                } else {
+                    // A bound socket can wait indefinitely for listen().
+                    // Refuse excess handoffs instead of blocking bind().
+                    reply_error(&mut channel, &io::Error::from_raw_os_error(libc::EMFILE));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(format!("Cannot accept socket handoff: {e}")),
+        }
+        let mut index = 0;
+        while index < self.pending.len() {
+            let handoff = &mut self.pending[index];
+            match handoff.advance(rule) {
+                Ok(Poll::Ready(())) => {}
+                Ok(Poll::Pending) => {
+                    index += 1;
+                    continue;
+                }
+                Err(e) => {
+                    // Reply even when a fixed grant must also fail the job.
+                    reply_error(&mut handoff.channel, &e);
+                    if e.kind() == io::ErrorKind::AddrInUse {
+                        return Err(format!("Cannot reserve local TCP port: {e}"));
+                    }
+                }
+            }
+            self.pending.swap_remove(index);
+        }
+        Ok(())
+    }
+}
+
 fn reply_error(channel: &mut UnixStream, error: &io::Error) {
     // The peer may have disconnected. Never wait for a stalled receiver.
     let errno = error.raw_os_error().unwrap_or(libc::EIO);
@@ -301,7 +325,7 @@ fn reply_error(channel: &mut UnixStream, error: &io::Error) {
 }
 
 impl Handoff {
-    fn advance(&mut self, rule: &LocalDevPolicy) -> io::Result<Poll<Option<SocketAddr>>> {
+    fn advance(&mut self, rule: &LocalDevPolicy) -> io::Result<Poll<()>> {
         let mut ack = [0];
         let buffer = if self.socket.is_some() {
             &mut ack[..]
@@ -309,7 +333,7 @@ impl Handoff {
             &mut self.request[self.received..]
         };
         let n = match self.channel.read(buffer) {
-            Ok(0) => return Ok(Poll::Ready(None)),
+            Ok(0) => return Ok(Poll::Ready(())),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Poll::Pending),
             Err(e) => return Err(e),
@@ -321,7 +345,7 @@ impl Handoff {
             // Only the receiver knows whether a bound socket will serve.
             // Listen on our original descriptor, never a client-supplied fd.
             socket.listen(511)?;
-            return Ok(Poll::Ready(socket.local_addr()?.as_socket()));
+            return Ok(Poll::Ready(()));
         }
         self.received += n;
         if self.received != self.request.len() {
@@ -334,35 +358,27 @@ impl Handoff {
             _ => return Err(io::Error::from_raw_os_error(libc::EINVAL)),
         };
         let port = u16::from_be_bytes([hi, lo]);
-        if rule.port().is_some_and(|fixed| port != fixed) || rule.excluded.contains(&port) {
+        if rule.port() != Some(port) || rule.excluded.contains(&port) {
             return Err(io::Error::from_raw_os_error(libc::EPERM));
         }
-        for _ in 0..16 {
-            let socket = bind_loopback((ip, port).into())?;
-            let actual = socket.local_addr()?.as_socket().unwrap();
-            if rule.excluded.contains(&actual.port()) {
-                continue;
-            }
-            // SAFETY: both descriptors remain live through the nonblocking send.
-            if !unsafe { cognix_send_socket(self.channel.as_raw_fd(), socket.as_raw_fd()) } {
-                return Err(io::Error::last_os_error());
-            }
-            self.socket = Some(socket);
-            return Ok(Poll::Pending);
+        let socket = bind_loopback((ip, port).into())?;
+        // SAFETY: both descriptors remain live through the nonblocking send.
+        if !unsafe { cognix_send_socket(self.channel.as_raw_fd(), socket.as_raw_fd()) } {
+            return Err(io::Error::last_os_error());
         }
-        Err(io::Error::from_raw_os_error(libc::EADDRNOTAVAIL))
+        self.socket = Some(socket);
+        Ok(Poll::Pending)
     }
 }
 
-fn bind_loopback(mut addr: SocketAddr) -> io::Result<Socket> {
+fn bind_loopback(addr: SocketAddr) -> io::Result<Socket> {
     // SO_REUSEADDR permits a specific bind alongside a wildcard listener.
-    // Hold the wildcard through bind, including for OS-assigned ports.
+    // Hold the wildcard through bind.
     let wildcard = match addr {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, addr.port()).into(),
         SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, addr.port()).into(),
     };
-    let guard = reserve(wildcard)?;
-    addr.set_port(guard.local_addr()?.as_socket().unwrap().port());
+    let _guard = reserve(wildcard)?;
     reserve(addr)
 }
 

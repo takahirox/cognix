@@ -364,16 +364,21 @@ No model argument, allowlist entry, failure or retry adds permission.
 
 Tests use ordinary `run_command` arguments. With the session grant,
 `local_http` supplies an optional path and expected text for a foreground
-server. Cognix verifies the first listener, records the actual endpoint
-and stops the command’s process group.
+server. Cognix discovers the first loopback or wildcard TCP listener it
+can see in the command's process group. It checks that the group owns the
+accepted loopback connection before sending the GET, records the actual
+endpoint and stops the group.
 Fixed GETs and the private GET broker stay isolated from direct access.
 The public destination proxy, `network_scope` and optional `tcp_relay`
 retain independent approval and reporting in `network_requests`.
 
-[Direct local TCP](implementation.md#direct-local-tcp) keeps bind and
-listen operations in the host. Python and Node startup hooks obtain real
-loopback listeners on demand. The host and Seatbelt enforce exclusions
-for model ports, origin denials and prior HTTP refusals. The separate
+[Direct local TCP](implementation.md#direct-local-tcp) lets any program
+bind and listen natively with the session grant. A wildcard bind may make
+the server reachable from the LAN while the command runs. Use an explicit
+loopback address to keep it local. Only fixed JSON rules still need
+host-created loopback sockets to enforce their narrower scope. The host
+and Seatbelt enforce exclusions for model ports, origin denials and prior
+HTTP refusals. The separate
 `--allow-loopback` relay remains available for projects using Unix sockets.
 
 ### Future Git inspection

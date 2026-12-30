@@ -1874,6 +1874,7 @@ fn cli_reviews_and_reports_only_the_eligible_loopback_endpoint() {
     for part in [preview, report] {
         assert!(
             part.contains("existing local services")
+                && part.contains("reachable from the LAN")
                 && part.contains("excluded_ports")
                 && part.contains("unix_sockets"),
             "{stdout}"

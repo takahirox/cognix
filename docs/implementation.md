@@ -468,25 +468,29 @@ conflicting with a refusal is rejected. A fixed serve rule grants no raw
 client access and checks its exact IPv4 GET before review. Ordinary
 workspace isolation, command approvals and process-group cleanup
 apply throughout. During a foreground server check, a public destination
-review shares the command deadline and can proceed while socket handoffs
-and HTTP verification continue.
+review shares the command deadline and can proceed while HTTP verification
+continues.
 
 Only this exception sets `OPENSSL_CONF=/dev/null` so Homebrew Node
 can start without reading its host configuration.
 
-For local development commands Cognix sets `NODE_USE_ENV_PROXY=1` alongside
-the listener preload. Upper- and lowercase `NO_PROXY` exclude `localhost`,
+For local development commands Cognix sets `NODE_USE_ENV_PROXY=1`.
+Upper- and lowercase `NO_PROXY` exclude `localhost`,
 `127.0.0.1` and IPv6 loopback. Seatbelt still enforces direct client access.
 Node verifies TLS with its own trust store. Like all sandboxed commands,
 these jobs inherit `npm_config_update_notifier=false` from the rebuilt
 environment to avoid a registry check on local-only launches.
 
-Seatbelt's `localhost` filter also matches wildcard and assigned LAN
-addresses on the tested Mac. An unbound socket can acquire a wildcard
-address through `listen`. The sandbox denies native TCP binds and inbound
-TCP access. The [host](../src/commands/local_dev/macos.rs) alone creates
-TCP listeners on `127.0.0.1` or IPv6-only `::1`. Session clients
-can connect to services on this Mac on non-excluded TCP ports.
+The [session profile](../src/commands/local_dev/macos.rs) lets any program
+bind and listen on TCP without startup hooks. Seatbelt allows TCP binds
+on `*:*`, inbound traffic on local `localhost:*` and outbound connections
+to remote `localhost:*`. Explicit denials cover binds, inbound traffic and
+connections on excluded ports. These rules grant no UDP access.
+
+On the tested Mac, Seatbelt's `localhost` filter also matches wildcard
+and assigned LAN addresses. A server binding a wildcard address may be
+reachable from the LAN while the command runs. Bind explicitly to
+`127.0.0.1` or `::1` to keep it local.
 
 Only a session grant allows Unix domain sockets under the canonical project
 root and the session's private scratch directory (`$TMPDIR`). Workspace write
@@ -496,37 +500,28 @@ same limits to remote paths for outbound connections. The `.git` write
 denial prevents socket creation there. A separate outbound denial blocks
 connections to existing sockets in `.git`. Fixed rules retain the blanket
 `bind` and `listen` syscall denial, which would also block Unix sockets.
-Unix listeners do not participate in the TCP handoff or HTTP check.
+Unix listeners do not participate in the HTTP check.
 
-Seatbelt grants each command access to its own private broker socket outside
-the project. While the command runs, the host accepts handoff requests from
-any peer that connects to that socket, including detached descendants.
-Each request carries an IP version and a two-byte port. The host reserves
-the wildcard address without listening,
-reads back the assigned port for port zero, binds loopback on that port
-and releases the reservation. It checks the actual port before sending
-the bound socket via `SCM_RIGHTS`. The host replies to a refused handoff
-with an errno, including `EMFILE` when 64 handoffs are already pending
-and `EADDRINUSE` for a busy port.
+Only fixed JSON rules use the host socket handoff. The host checks the
+requested port against the rule, reserves the wildcard address without
+listening to prevent shadowing another service, then binds loopback and
+releases the reservation. A private Unix socket outside the project
+carries the bound descriptor via `SCM_RIGHTS`. The host starts listening
+only on request. The [Python startup hook](../src/commands/local_dev/sitecustomize.py)
+adopts the descriptor at bind time. The [Node preload](../src/commands/local_dev/listen.cjs)
+uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain the
+descriptor and accept clients without calling `listen` in the sandbox.
 
-A [Python startup hook](../src/commands/local_dev/sitecustomize.py) adopts
-the descriptor at bind time. Only `listen()` asks the host to start
-listening. Connecting, closing or detaching releases the host's copy
-without starting a listener. A [Node preload](../src/commands/local_dev/listen.cjs)
-uses a [Node-API addon](../src/commands/local_dev/claim.c) to obtain a
-bound socket for a loopback client source or request listening for a
-server. If a Node client sets only a source port, the preload selects
-loopback for the connection's IP family. Both hooks resolve `localhost`
-for clients locally and wait for channel EOF so the host drops its copy
-before connecting or serving.
-The regular libuv TCP listener would call `listen` again inside the sandbox.
-The preload passes accepted sockets to
-Node's TCP handler using its internal `tcp_wrap` binding, tested on Node
-26. The host selects the backlog. Custom pre-bind socket options and
-runtimes that bypass the hooks are unsupported.
+For `local_http`, Cognix inspects socket descriptors in the command's
+[process group](../src/commands/workspace.rs) until it finds a TCP socket
+in the listening state on loopback or a wildcard address. It uses
+`127.0.0.1` or `::1` for the matching address family, checks the actual
+port against the exclusions and reports the URL as `http_endpoint`.
+When multiple listeners appear together, descriptor enumeration order
+determines which one Cognix finds first. Fixed serve rules already specify
+the IPv4 endpoint.
 
-With `local_http` the host takes the first successful listener's address
-from the descriptor and reports the URL as `http_endpoint`. Before sending
+Discovery alone cannot prove ownership after port reuse. Before sending
 bytes, Cognix waits up to two seconds within the command deadline for an
 established peer socket in the command’s process group. The [SDK helper](../src/commands/peer.c)
 uses `proc_pidfdinfo` to match both loopback addresses and both ports in
