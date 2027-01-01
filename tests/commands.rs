@@ -72,21 +72,26 @@ fn real_sandbox_isolation_and_environment() {
     std::os::unix::fs::symlink(&secret, t.path().join("link")).unwrap();
     fs::create_dir(t.path().join(".git")).unwrap();
     fs::write(t.path().join(".git/config"), "metadata").unwrap();
+    fs::create_dir_all(t.path().join("dep/.git")).unwrap();
+    fs::write(t.path().join("dep/.git/config"), "nested").unwrap();
     let cancel = Cancellation::default();
     let exec = |code: &str| execute(t.path(), code, &cancel, Duration::from_secs(5), 16384);
     assert_eq!(exec("print('yes')")["output"], "yes\n");
     assert_eq!(exec("raise SystemExit(3)")["exit_code"], 3);
     let read = exec(&format!(
-        "print(open({}).read(), open('link').read())",
+        "print(open({}).read(), open('link').read(), open('.git/config').read(), open('dep/.git/config').read())",
         json!(secret)
     ));
-    assert_eq!(read["output"], "private private\n", "{read}");
+    assert_eq!(
+        read["output"], "private private metadata nested\n",
+        "{read}"
+    );
     for code in [
         "open('created','w').write('bad')".into(),
         format!("open({},'w').write('bad')", json!(secret)),
         "import socket; socket.create_connection(('127.0.0.1',11434),timeout=1)".into(),
-        "open('.git/config').read()".into(),
-        "open('.GIT/config').read()".into(),
+        "open('.git/config','w')".into(),
+        "open('dep/.git/config','w')".into(),
         "import os;os.fork()".into(),
         "import subprocess;subprocess.run(['/usr/bin/true'],check=True)".into(),
     ] {
@@ -313,6 +318,39 @@ fn workspace_command(root: &Path, argv: Value, timeout_secs: u64) -> Value {
     let mut runtime = Runtime::new(root, Box::new(|_, _| true), Cancellation::default()).unwrap();
     runtime.timeout = Duration::from_secs(timeout_secs);
     runtime.execute("run_command", json!({"argv": argv}))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn workspace_protects_only_the_project_root_git_metadata() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("project [1]+");
+    for name in [".git", ".GIT"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+    let script = r#"
+import os, subprocess
+from pathlib import Path
+for directory in (Path('build/_deps/dep'), Path(os.environ['TMPDIR']) / 'dep'):
+    subprocess.run(['git', 'init', '-q', directory], check=True)
+    metadata = directory / '.git'
+    assert (metadata / 'HEAD').read_text().startswith('ref: ')
+    (metadata / 'note').write_text('ok')
+    assert (metadata / 'note').read_text() == 'ok'
+Path('.gitignore').write_text('build/')
+for metadata in (Path('.git'), Path('.GIT')):
+    head = metadata / 'HEAD'
+    assert head.read_text() == 'ref: refs/heads/main\n'
+    for operation in ((metadata / 'new').touch, lambda: head.write_text('bad'), head.unlink):
+        try:
+            operation()
+        except PermissionError:
+            continue
+        raise AssertionError((metadata, operation))
+"#;
+    let result = workspace_command(&root, json!([common::FRAMEWORK_PYTHON, "-c", script]), 10);
+    assert_eq!(result["status"], "passed", "{result}");
 }
 
 #[cfg(target_os = "macos")]
