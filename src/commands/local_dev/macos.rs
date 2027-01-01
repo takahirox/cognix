@@ -111,8 +111,8 @@ impl Session {
             // Python's start_new_session uses setsid after fork. posix_spawn
             // already supports creating a new session without this syscall.
             rules.push_str(" (allow syscall-unix (syscall-number SYS_setsid))");
-            // A syscall denial would also block AF_UNIX. Narrow the network
-            // exceptions to the same two directories as workspace writes.
+            // A syscall denial would also block AF_UNIX. Limit Unix sockets
+            // to the project and scratch even though /tmp is writable.
             for directory in [root, scratch] {
                 let path =
                     serde_json::to_string(directory).map_err(|_| "Sandbox paths must be UTF-8")?;
@@ -244,7 +244,7 @@ impl Session {
 impl FixedBroker {
     fn prepare(root: &Path) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
-            .prefix("cognix-bind-")
+            .prefix(crate::commands::SOCKET_DIR_PREFIX)
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")?;
         let dir = directory.path();
