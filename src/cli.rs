@@ -230,7 +230,7 @@ pub struct Args {
     /// Cap each working response, including retries. By default, use all context left after the estimated prompt.
     #[arg(long, value_parser = |s: &str| parse_number(s).and_then(positive))]
     pub num_predict: Option<usize>,
-    /// Seconds a working request can go without stream data or a successful Ollama /api/version check. Retry idle or disconnected streams up to twice. Automatic review uses one total deadline.
+    /// Seconds a working request can go without stream data or a successful Ollama /api/version check. Retry transient failures up to five times. Automatic review uses one total deadline.
     #[arg(long, default_value = "120", value_parser = |s: &str| parse_number(s).and_then(seconds))]
     pub model_timeout: usize,
     /// Seconds for launch checks and foreground operations. Ordinary commands keep running during destination approval and between waits.

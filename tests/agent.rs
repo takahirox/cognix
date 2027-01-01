@@ -765,7 +765,7 @@ async fn oversized_summary_input_is_folded_and_failed_summaries_never_dispatch_c
     for (failure, reason) in [
         (
             Reply {
-                status: 500,
+                status: 400,
                 ..Reply::json(json!({"error":"private error"}))
             },
             "provider error",
@@ -2564,7 +2564,7 @@ async fn ollama_overflow_retries_only_once_and_respects_terminal_stops() {
         (400, OVERFLOW, 1, false, "limit_reached", 1),
         (400, OVERFLOW, 16, true, "canceled", 3),
         (429, PROMPT_TOO_LONG, 16, false, "limit_reached", 1),
-        (500, PROMPT_TOO_LONG, 16, false, "error", 1),
+        (403, PROMPT_TOO_LONG, 16, false, "error", 1),
         (400, "context deadline exceeded", 16, false, "error", 1),
     ] {
         let server = common::Server::new(move |_, _| common::Reply {
