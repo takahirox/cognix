@@ -789,7 +789,7 @@ for directory in (sys.argv[1], 'link', '.git'):
     denied('bind', os.path.join(directory, 'new'))
     denied('connect', os.path.join(directory, 'live'))
 
-for directory in (os.environ['TMPDIR'], os.getcwd()):
+for directory in (os.environ['TMPDIR'], os.getcwd(), 'dep/.git'):
     folder = os.path.join(directory, 'ipc')
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, 'test.pipe')
@@ -1184,7 +1184,8 @@ import _socket, errno, os, socket, sys, subprocess
 port, other, lan, outside, mode = sys.argv[1:]
 port = int(port)
 assert not any(k.startswith("COGNIX_") for k in os.environ)
-for op in [lambda:open(outside+"/outside","w"),lambda:open(".git/config")]:
+assert open(".git/config").read() == "protected"
+for op in [lambda:open(outside+"/outside","w"),lambda:open(".git/config","w")]:
     try: op()
     except PermissionError: pass
     else: raise AssertionError("unexpected file access")
