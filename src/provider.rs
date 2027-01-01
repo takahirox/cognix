@@ -115,7 +115,7 @@ pub trait Provider {
         }
     }
 
-    /// Charge each transport retry to the task's request budget before sending it.
+    /// Charge each retry to the task's request budget before sending it.
     fn chat_step_with_retries(
         &mut self,
         messages: &[Value],
@@ -746,43 +746,17 @@ impl Provider for Ollama {
         if !tools.as_array().is_some_and(Vec::is_empty) {
             request["tools"] = tools.clone();
         }
-        let (status, response) = self.stream_chat(&request, cancel, on_retry).await?;
-        self.completed_message(status, response, session_ids)
+        let response = self.stream_chat(&request, cancel, on_retry).await?;
+        self.completed_message(response, session_ids)
     }
 }
 
 impl Ollama {
     fn completed_message(
         &mut self,
-        status: StatusCode,
         mut response: Value,
         session_ids: &HashSet<String>,
     ) -> Result<Generation, Error> {
-        // Chat errors can echo private prompt text. Never infer truncation from free text.
-        if !status.is_success() || response.get("error").is_some() {
-            let detail = response["error"]
-                .as_str()
-                .unwrap_or_default()
-                .to_lowercase();
-            // Only explicit input overflows warrant resubmitting a shorter prompt.
-            // Errors such as "context deadline exceeded" must remain terminal.
-            if (status == StatusCode::BAD_REQUEST || status.is_success())
-                && matches!(
-                    detail.trim(),
-                    PROMPT_TOO_LONG
-                        | "input length exceeds maximum context length"
-                        | "context length exceeded"
-                        | "context overflow"
-                )
-            {
-                return Err(Error::Context(format!(
-                    "Ollama rejected an oversized prompt (HTTP {status})"
-                )));
-            }
-            return Err(Error::Provider(format!(
-                "Ollama chat failed (HTTP {status})"
-            )));
-        }
         let count = |key: &str| response[key].as_u64().and_then(|n| usize::try_from(n).ok());
         self.usage = Usage {
             prompt: count("prompt_eval_count").filter(|n| *n > 0),
