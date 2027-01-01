@@ -527,13 +527,13 @@ impl PreparedCommand {
             }
             _ if self.fetch.is_some() => "Brokered HTTP(S) GET. Redirects are disabled.",
             ExecutionPolicy::Sandbox(SandboxMode::ReadOnly) => {
-                "Read-only project; no direct network; scratch writes only."
+                "Read-only project, including .git. Scratch writes only. No direct network."
             }
             _ if self.local_dev.is_some() => {
-                "Writes to the live project, private scratch and /tmp. No .git access. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. The project root’s .git is read-only. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) => {
-                "Writes to the live project, private scratch and /tmp. No direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. The project root’s .git is read-only. No direct network. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::FullAccess => {
                 "Full access to files, network and inherited environment."
@@ -808,7 +808,15 @@ fn config_read_denial(path: &Path) -> Result<String, String> {
     Ok(format!("(deny file-read* (literal {}))", quote(&target)))
 }
 
-const GIT_FILTER: &str = r#"(regex #"/[.][gG][iI][tT](/|$)")"#;
+// Keep the canonical root literal and match every ASCII spelling of .git,
+// including on case-sensitive volumes and before the path exists.
+fn project_git_filters(root: &Path) -> impl Iterator<Item = String> {
+    [
+        ".git", ".giT", ".gIt", ".gIT", ".Git", ".GiT", ".GIt", ".GIT",
+    ]
+    .into_iter()
+    .map(move |name| format!("(subpath {})", quote(&root.join(name))))
+}
 
 // Reserve the same prefix across commands so the /tmp grant cannot modify
 // another command's broker or relay directory, including its startup hooks.
@@ -843,17 +851,20 @@ fn sandbox_profile(
             quote(root)
         ),
     };
-    // Keep the explicit metadata grant so directory listings can stat .git
-    // even though the file-read* denial below protects its contents.
-    Ok(format!(
+    let mut profile = format!(
         r#"(version 1) (deny default) (allow process-exec) (allow sysctl-read) (allow file-read-metadata)
            (allow file-read*)
            (allow file-write* (subpath {}) (literal "/dev/null")) {workspace}
            {extensions}
-           {config}
-           (deny file-read* file-write* {GIT_FILTER})"#,
+           {config}"#,
         quote(scratch)
-    ))
+    );
+    if mode == SandboxMode::WorkspaceWrite {
+        for filter in project_git_filters(root) {
+            profile.push_str(&format!(" (deny file-write* {filter})"));
+        }
+    }
+    Ok(profile)
 }
 
 fn wrap_sandbox(

@@ -196,7 +196,7 @@ impl LocalDevPolicy {
         });
         if self.is_session() {
             scope["unix_sockets"] = json!(
-                "Listen and connect in the project and the session's private scratch directory, excluding .git."
+                "Listen and connect in the project and the session's private scratch directory, excluding the project root's .git."
             );
             scope["ports"] =
                 json!("OS-assigned or fixed, including concurrent listeners and restarts");

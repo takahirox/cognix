@@ -416,7 +416,9 @@ the `--task` exit code.
 
 **Both `workspace-write` and `read-only` commands can read files outside the
 project**, including files in your home directory that macOS lets them read.
-Seatbelt blocks reads of `~/.cognix/config.toml` and protects `.git` paths.
+Seatbelt blocks reads of `~/.cognix/config.toml`. Both profiles can read
+`.git` paths, including the project root's `.git`, so commands such as
+`git status` and `git diff` can inspect the repository.
 A hard link inside the workspace can expose a file under another name,
 including a file in `.git`. Writing through a hard link changes the file at
 every linked path. Other credentials and private files can appear in command
@@ -430,6 +432,10 @@ write directly to the live project, private scratch space and `/tmp`
 pip, Homebrew Node.js, npm and Cargo, Apple Make and system Ruby.
 `TMPDIR`, `TMP` and `TEMP` still point to private scratch space. Commands
 that write directly to shared `/tmp` should remove their own files.
+
+The project root's `.git` and its contents are read-only, including
+spellings such as `.GIT`. Builds can create nested Git checkouts under
+the project or in the session's private home.
 
 Cognix starts each workspace command directly so it inherits the terminal's
 macOS privacy grants. For a project in Documents, Desktop or Downloads,
@@ -622,8 +628,10 @@ Session local development also lets commands and their children create,
 listen on and connect to Unix domain sockets in the project and the
 session's private scratch directory (`$TMPDIR`). This lets `tsx` create its
 IPC socket at startup and gives commands access to existing project sockets.
-The sandbox still protects `.git` and blocks sockets elsewhere except for
-Cognix's own communication channels. Fixed JSON rules do not grant this access.
+Commands can use sockets in nested `.git` directories. The sandbox blocks
+binding and connecting inside the project root's `.git` and blocks sockets
+outside the project and scratch except for Cognix's own communication
+channels. Fixed JSON rules do not grant this access.
 
 Run a test suite and then check a foreground server in the
 same session. Neither command nor port needs to be declared in advance.

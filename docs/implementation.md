@@ -143,13 +143,20 @@ OpenSSL settings and CA bundles without per-file rules. Commands receive a
 rebuilt environment with the caller's `PATH`. Children inherit that `PATH`
 for their own lookups. Commands inherit no Cognix application descriptors.
 They can still read other user files by path.
-Seatbelt protects `.git` and denies network connections and Mach service
+Seatbelt denies network connections and Mach service
 lookups by default. Both profiles allow private scratch writes.
 `workspace-write` also permits writes to the live workspace and `/tmp`
 (`/private/tmp` on macOS). Subprocesses inherit the same policy. The `/tmp`
 rule excludes Unix sockets and reserves the `/tmp/cognix-private-ipc-`
 prefix for broker and relay directories. `read-only` grants no general
 `/tmp` write access.
+
+Both command profiles can read Git metadata. In `workspace-write`, Seatbelt
+denies writes to the canonical project root's `.git` file or directory and
+its descendants, matching all ASCII case variants of `.git`. Nested paths
+such as `build/_deps/dep/.git` and checkouts in scratch follow the ordinary
+write rules for their location. Cognix's own file tools still reject any
+`.git` path component.
 
 The runtime creates one private scratch directory outside the project on
 the first ordinary sandboxed launch. Foreground and background commands
@@ -508,9 +515,10 @@ Only a session grant allows Unix domain sockets under the canonical project
 root and the session's private scratch directory (`$TMPDIR`). Workspace write
 rules already allow socket files there. Seatbelt limits bind and inbound
 access to local Unix socket paths under those directories and applies the
-same limits to remote paths for outbound connections. The `.git` write
-denial prevents socket creation there. A separate outbound denial blocks
-connections to existing sockets in `.git`. Fixed rules retain the blanket
+same limits to remote paths for outbound connections. The write denial for
+the project root's `.git` prevents socket creation there. A separate outbound
+denial blocks connections to existing sockets under that same path. Neither
+restriction applies to nested checkouts. Fixed rules retain the blanket
 `bind` and `listen` syscall denial, which would also block Unix sockets.
 Unix listeners do not participate in the HTTP check.
 

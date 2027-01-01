@@ -121,12 +121,12 @@ impl Session {
                       (allow network-outbound (remote unix-socket (subpath {path})))"
                 ));
             }
-            // File-write denials cover bind, but connecting to an existing
-            // socket does not require file-read access.
-            rules.push_str(&format!(
-                " (deny network-outbound (remote unix-socket {}))",
-                crate::commands::GIT_FILTER
-            ));
+            // File-write denials cover bind but not connections to existing sockets.
+            for filter in crate::commands::project_git_filters(root) {
+                rules.push_str(&format!(
+                    " (deny network-outbound (remote unix-socket {filter}))"
+                ));
+            }
             // Restrict the native IP grant to TCP. Seatbelt's localhost
             // filter for inbound traffic can also match wildcard listeners.
             rules.push_str(
