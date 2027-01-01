@@ -530,10 +530,10 @@ impl PreparedCommand {
                 "Read-only project; no direct network; scratch writes only."
             }
             _ if self.local_dev.is_some() => {
-                "Writes to the live project and private scratch. No .git access. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. No .git access. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) => {
-                "Writes to the live project and private scratch; no direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. No direct network or .git access. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::FullAccess => {
                 "Full access to files, network and inherited environment."
@@ -810,6 +810,10 @@ fn config_read_denial(path: &Path) -> Result<String, String> {
 
 const GIT_FILTER: &str = r#"(regex #"/[.][gG][iI][tT](/|$)")"#;
 
+// Reserve the same prefix across commands so the /tmp grant cannot modify
+// another command's broker or relay directory, including its startup hooks.
+pub(crate) const SOCKET_DIR_PREFIX: &str = "cognix-private-ipc-";
+
 fn sandbox_profile(
     root: &Path,
     scratch: &Path,
@@ -826,10 +830,15 @@ fn sandbox_profile(
         .unwrap_or_default();
     let workspace = match mode {
         SandboxMode::ReadOnly => String::new(),
+        // /tmp resolves to /private/tmp. Keep Unix sockets and the private
+        // local-dev, HTTP broker and loopback directories under their own rules.
         SandboxMode::WorkspaceWrite => format!(
-            "(allow process-fork) (allow signal (target same-sandbox)) \
-             (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM)) \
-             (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)",
+            r#"(allow process-fork) (allow signal (target same-sandbox))
+             (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM))
+             (allow file-write* (require-all (subpath "/private/tmp")
+                 (require-not (vnode-type SOCKET))
+                 (require-not (regex #"^/private/tmp/{SOCKET_DIR_PREFIX}"))))
+             (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)"#,
             quote(root),
             quote(root)
         ),

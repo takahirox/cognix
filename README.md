@@ -425,9 +425,11 @@ A private session `HOME` changes where tools look for settings but does not
 prevent access by path. Both profiles block direct network access by default.
 
 In the default `workspace-write` profile, commands and their children can
-write directly to the live project and private scratch space. This supports
-Python virtual environments with pip, Homebrew Node.js, npm and Cargo,
-Apple Make and system Ruby.
+write directly to the live project, private scratch space and `/tmp`
+(`/private/tmp` on macOS). This supports Python virtual environments with
+pip, Homebrew Node.js, npm and Cargo, Apple Make and system Ruby.
+`TMPDIR`, `TMP` and `TEMP` still point to private scratch space. Commands
+that write directly to shared `/tmp` should remove their own files.
 
 Cognix starts each workspace command directly so it inherits the terminal's
 macOS privacy grants. For a project in Documents, Desktop or Downloads,
@@ -439,8 +441,9 @@ They retain the sandbox and cannot use the command's proxy or TCP relay.
 Apple developer tool shims use the standalone Command Line Tools when
 installed. Workspace commands require identity-based process signaling.
 
-`read-only` permits command writes only to scratch and prevents child
-processes. Approved `apply_patch` calls can write in either profile. Check
+`read-only` permits command writes only to scratch, blocks writes to
+`/tmp` and prevents child processes. Approved `apply_patch` calls can write
+in either profile. Check
 [the sandbox details](docs/implementation.md#verification-policy-and-isolation)
 for executable lookup and process limits.
 

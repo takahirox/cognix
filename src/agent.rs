@@ -39,7 +39,7 @@ impl<P: Provider> Agent<P> {
                 "The command sandbox keeps the project read-only and permits scratch writes. Project edits use apply_patch."
             }
             (_, SandboxMode::WorkspaceWrite) => {
-                "The command sandbox permits live project and scratch writes, plus sandboxed child processes for builds/tests. Use apply_patch for precise edits. To download a file before a build, propose [\"curl\",\"-o\",\"new/filename\",URL] with an existing project directory and no http_get."
+                "The command sandbox permits writes to the live project, private scratch and /tmp, plus sandboxed child processes for builds/tests. Use apply_patch for precise edits. To download a file before a build, propose [\"curl\",\"-o\",\"new/filename\",URL] with an existing project directory and no http_get."
             }
         };
         system.push_str(&format!("\n{permissions}"));
