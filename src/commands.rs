@@ -536,7 +536,7 @@ impl PreparedCommand {
                 "Writes to the live project, private scratch and /tmp. The project root’s .git is read-only. No direct network. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::FullAccess => {
-                "Full access to files, network and inherited environment."
+                "This command runs outside the sandbox with ordinary OS file and network access and the inherited environment."
             }
         };
         preview.push_str(restrictions);
@@ -718,6 +718,11 @@ impl PreparedCommand {
     }
 
     pub(crate) fn needs_approval(&self, auto: bool) -> bool {
+        // Session-wide full access bypasses this check in Runtime. A single
+        // unsandboxed launch always needs approval, even for ls or pwd.
+        if self.policy == ExecutionPolicy::FullAccess {
+            return true;
+        }
         if !auto {
             return !self.low_risk();
         }

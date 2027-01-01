@@ -60,7 +60,7 @@ Every session advertises the following tools, subject to search availability.
 
 | Tool | Required arguments | Behavior |
 | --- | --- | --- |
-| `run_command` | `argv` | Run literal arguments under the session policy. Optional `yield_time_ms` controls the initial wait. A running result includes a `process_id`. |
+| `run_command` | `argv` | Run literal arguments under the session policy or request [one escalation](#per-command-escalation) with `sandbox_permissions` and `justification`. Optional `yield_time_ms` controls the initial wait. A running result includes a `process_id`. |
 | `wait_command` | `process_id` | Return new output and, on completion, the normal command result and exit code. Accepts optional `yield_time_ms`. |
 | `stop_command` | `process_id` | Stop the command through process-group cleanup and return remaining output and exit evidence. |
 | `apply_patch` | `version` (integer 2), `changes` | Submit one or more ordered adds, updates, replacements, deletes or unchanged-content moves in one patch. |
@@ -287,8 +287,8 @@ requests can be reviewed again. Actual denials still enforce the existing
 task and session restrictions.
 
 `sandbox-exec` is a deprecated macOS facility. An unavailable or failed sandbox
-never triggers an unsandboxed retry. Explicit full access disables command
-isolation and ordinary approval and retains usual OS restrictions.
+never triggers an unsandboxed retry. Session-wide full access disables command
+isolation and ordinary command approval and retains usual OS restrictions.
 
 For `workspace-write`, Cognix spawns `/usr/bin/sandbox-exec` directly so
 the child inherits the terminal's macOS privacy grants (TCC), including
@@ -387,6 +387,31 @@ A `stopped` event leaves the command result and other failures in effect.
 Use the [normal command and relay examples](../README.md#install-dependencies-and-fetch-public-resources-on-macos).
 The fixed GET client, private GET socket, `--allow-loopback` relay and
 full-access mode run separately. Proxy setup errors stop launch without a retry.
+
+### Per-command escalation
+
+Omitting `sandbox_permissions` or setting it to `"use_default"` keeps the
+session policy. Setting it to `"require_escalated"` requires a nonblank
+`justification`. In a sandboxed session the runtime retains exact argv,
+executable identity and refusal checks. It prepares that invocation with
+the full-access execution policy before approval. In a full-access session
+the same request needs no additional approval.
+
+Manual mode always prompts for an escalation, including for `ls` and `pwd`.
+Auto mode reviews the argv, justification and effective permissions even for
+routine commands. Only an explicit `ask_user` verdict prompts the user.
+An unavailable reviewer, failed review or denial prevents execution and
+returns a reason. The launch event retains the submitted arguments,
+`escalation_decision`, automatic review evidence when applicable and
+`executed` separately. An approval can still be followed by a launch error.
+
+Approval covers one launch and its children. The normal full-access process
+runner uses the project root, inherited `HOME` and environment (with the same
+search key exclusions), and ordinary OS file and network access. There is no
+Seatbelt profile, Cognix proxy, local TCP configuration or brokered `curl`.
+Omit `http_get`, `network_scope`, `tcp_relay` and `local_http`. Waiting,
+stopping and task cleanup use the same process manager as full access.
+No grant carries over to another command.
 
 ### Routine commands in auto mode
 

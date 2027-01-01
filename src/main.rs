@@ -8,7 +8,7 @@ use cognix::{
     commands,
     provider::Ollama,
     review::Reviewer,
-    runtime::{ApprovalMode, Runtime},
+    runtime::{ApprovalMode, ESCALATED_COMMAND, Runtime},
     terminal::{input, render, show, submitted_input},
 };
 use serde_json::Value;
@@ -93,7 +93,13 @@ fn configure_session(
             submitted_input("Approve this action? [y/N] ", action_cancel)
                 .ok()
                 .flatten()
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case("y"))
+                .is_some_and(|s| {
+                    if kind == ESCALATED_COMMAND {
+                        s == "y"
+                    } else {
+                        s.trim().eq_ignore_ascii_case("y")
+                    }
+                })
         }));
     runtime.full_patch_plan = args.full_patch_plan;
     if args.approval_mode != ApprovalMode::FullAccess {
@@ -199,7 +205,7 @@ async fn session(mut args: Args, cancel: &Cancellation) -> Result<i32, String> {
             }
             Err(error) if cancel.is_canceled() => return Err(error),
             Err(error) => show(&format!(
-                "Automatic reviewer {model:?} unavailable. Actions requiring approval will ask for confirmation. {error}"
+                "Automatic reviewer {model:?} unavailable. Actions requiring approval will ask for confirmation except escalation requests, which will be blocked. {error}"
             )),
         }
     }

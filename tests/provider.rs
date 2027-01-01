@@ -74,6 +74,13 @@ async fn readiness_and_native_roundtrip() {
         json!({"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":256},"provider":{"type":"string","enum":["exa","brave","both"]}},
                "required":["query"],"additionalProperties":false})
     );
+    let command = &body["tools"][2]["function"]["parameters"];
+    assert_eq!(command["required"], json!(["argv"]));
+    assert_eq!(
+        command["properties"]["sandbox_permissions"]["enum"],
+        json!(["use_default", "require_escalated"])
+    );
+    assert_eq!(command["properties"]["justification"]["type"], "string");
 }
 
 #[tokio::test]

@@ -61,6 +61,13 @@ fn unsupported_fails_closed() {
         )
         .is_err()
     );
+    let root = tempfile::tempdir().unwrap();
+    let mut runtime =
+        cognix::runtime::Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default())
+            .unwrap();
+    let result = runtime.execute("run_command", json!({"argv":["touch","marker"]}));
+    assert_eq!(result["executed"], false);
+    assert!(!root.path().join("marker").exists());
 }
 #[cfg(target_os = "macos")]
 #[test]
@@ -538,10 +545,98 @@ fn full_access_requires_opt_in_and_uses_the_project_executable() {
         "not_run"
     );
     assert!(!destination.exists());
+    let escalated = json!({"argv":args["argv"],"sandbox_permissions":"require_escalated",
+                           "justification":"Write the fixture outside the project"});
+    assert_eq!(
+        runtime.execute("run_command", escalated.clone())["policy_refusal"],
+        true
+    );
     runtime.approval_mode = ApprovalMode::FullAccess;
+    assert_eq!(
+        runtime.execute("run_command", escalated)["status"],
+        "passed"
+    );
     let result = runtime.execute("run_command", args);
     assert_eq!(result["status"], "passed", "{result}");
     assert_eq!(fs::read_to_string(destination).unwrap(), "confirmed");
+}
+
+#[test]
+fn escalation_validates_scope_before_approval_even_for_pwd() {
+    let project = tempfile::tempdir().unwrap();
+    let mut runtime = cognix::runtime::Runtime::new(
+        project.path(),
+        Box::new(|_, _| panic!("invalid request reached approval")),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let mut args = json!({"argv":["/bin/pwd"],"sandbox_permissions":"require_escalated"});
+    for invalid in [None, Some(json!("  ")), Some(json!(false))] {
+        if let Some(value) = invalid {
+            args["justification"] = value;
+        }
+        let result = runtime.execute("run_command", args.clone());
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains("justification"));
+    }
+    args["justification"] = json!("Verify the working directory");
+    for (key, value) in [
+        ("sandbox_permissions", json!("always")),
+        ("http_get", json!(true)),
+        ("network_scope", json!("session")),
+        ("tcp_relay", json!("example.org:443")),
+        ("local_http", json!({"path":"/","expect":"ok"})),
+    ] {
+        let mut invalid = args.clone();
+        invalid[key] = value;
+        let result = runtime.execute("run_command", invalid);
+        assert_eq!(result["executed"], false);
+        assert!(result["error"].as_str().unwrap().contains(key), "{result}");
+    }
+    runtime.sandbox_mode = cognix::runtime::SandboxMode::ReadOnly;
+    runtime.approve = Box::new(|_, _| false);
+    let denied = runtime.execute("run_command", args);
+    assert_eq!(denied["escalation_decision"], "deny");
+    assert_eq!(denied["executed"], false);
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("Manual confirmation")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn escalation_leaves_workspace_sandbox_in_force_for_the_next_launch() {
+    let project = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let mut runtime = cognix::runtime::Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    runtime.local_dev = Some("session".parse().unwrap());
+    let argv = json!(["/bin/sh", "-c", "printf x >> .git/marker"]);
+    let ordinary = runtime.execute("run_command", json!({"argv":argv}));
+    assert_eq!(ordinary["status"], "failed", "{ordinary}");
+    let marker = project.path().join(".git/marker");
+    assert!(!marker.exists());
+    let escalated = runtime.execute(
+        "run_command",
+        json!({"argv":argv,
+        "sandbox_permissions":"require_escalated","justification":"Test the protected write"}),
+    );
+    assert_eq!(escalated["status"], "passed", "{escalated}");
+    assert_eq!(escalated["escalation_decision"], "allow");
+    assert!(escalated["local_dev"].is_null());
+    let next = runtime.execute(
+        "run_command",
+        json!({"argv":argv,"sandbox_permissions":"use_default"}),
+    );
+    assert_eq!(next["status"], "failed", "{next}");
+    assert_eq!(fs::read(marker).unwrap(), b"x");
 }
 
 #[cfg(target_os = "macos")]
