@@ -19,8 +19,16 @@ pub fn tools() -> Value {
         ),
         (
             "run_command",
-            "Inspect, search, build, or verify the project with literal argv under the session policy. Use a command on PATH, a project-relative path containing /, or an absolute path. Runs from the project root with no shell expansion. Ordinary commands wait yield_time_ms (default 10000, clamped to 250-30000). On running, use wait_command or stop_command with process_id. Do not restart or background the command. Each response keeps the beginning and end and reports omitted_bytes. Task end stops remaining processes. GETs, downloads, http_get and server checks stay foreground. Ordinary sandboxed commands and children use HTTP(S) proxy settings automatically, including npm, pip and Git. Public TCP host:port approval covers multiple requests and uploads for this command. Only request network_scope=session for authorized reuse by other commands. For non-proxy TCP clients set tcp_relay to host:port and connect to 127.0.0.1 at COGNIX_TCP_PORT. In sandboxed sessions exactly [\"curl\",\"https://host/path\"] requests a reviewed HTTP(S) GET and extracts readable text from HTML. In workspace-write, use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. If redirected, a GET of redirect_location requires separate approval. For sandboxed scripts and build/test workflows that use Cognix's private GET broker, set http_get to true. Such workflows can request a URL at runtime using curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET requires separate approval. The broker blocks direct sockets, tunnels, and automatic redirects. With session --allow-local-dev use argv alone for tests. For a foreground server add local_http with path and expected body text to check the first loopback listener and stop the job. The proxy, network_scope and tcp_relay remain available in serve and test modes. Omit http_get. Fixed GETs, http_get, --allow-loopback and full access cannot use network_scope or tcp_relay.",
-            json!({"yield_time_ms":{"type":"integer","minimum":0},"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"},"network_scope":{"type":"string","enum":["command","session"]},"tcp_relay":{"type":"string"},"local_http":closed(json!({"path":{"type":"string","maxLength":2048},"expect":{"type":"string","minLength":1,"maxLength":1024}}))}),
+            concat!(
+                "Inspect, search, build or verify the project with literal argv from the project root without shell expansion. Use PATH, a relative path with /, or an absolute path. ",
+                "Use sandbox_permissions=require_escalated sparingly to request one run outside the sandbox for GUI apps, browsers, or important commands that fail because of the sandbox. Give a short justification and omit http_get, network_scope, tcp_relay and local_http. Never retry a refused action. ",
+                "Ordinary commands wait yield_time_ms (default 10000, clamped to 250-30000). If running, use wait_command or stop_command with process_id. Never restart or background it. Output keeps both ends with omitted_bytes. Task end stops remaining jobs. GETs, downloads, http_get and server checks stay foreground. ",
+                "Ordinary sandboxed commands and children use HTTP(S) proxies automatically, including npm, pip and Git. Public TCP host:port approval covers multiple requests and uploads per command. Use network_scope=session only for authorized reuse. For raw TCP set tcp_relay to host:port and connect to 127.0.0.1 at COGNIX_TCP_PORT. ",
+                "When sandboxed, exactly [\"curl\",URL] requests a reviewed HTTP(S) GET with HTML text extraction. In workspace-write use exactly [\"curl\",\"-o\",\"relative/file\",URL] without http_get to stream a new file in an existing directory before an offline build. GET redirect_location separately. ",
+                "For private broker GETs set http_get=true and use curl --unix-socket \"$COGNIX_HTTP_SOCKET\" --request-target \"$url\" http://localhost/. Each GET needs approval. No direct sockets, tunnels or automatic redirects. ",
+                "With session --allow-local-dev omit http_get. Use argv alone for tests or add local_http with path and expected text to check the first loopback listener and stop the server. Both support the proxy, network_scope and tcp_relay. Fixed GETs, http_get, --allow-loopback and full access exclude network_scope and tcp_relay."
+            ),
+            json!({"sandbox_permissions":{"type":"string","enum":["use_default","require_escalated"]},"justification":{"type":"string"},"yield_time_ms":{"type":"integer","minimum":0},"argv":{"type":"array","items":string,"minItems":1,"maxItems":64},"http_get":{"type":"boolean"},"network_scope":{"type":"string","enum":["command","session"]},"tcp_relay":{"type":"string"},"local_http":closed(json!({"path":{"type":"string","maxLength":2048},"expect":{"type":"string","minLength":1,"maxLength":1024}}))}),
         ),
         (
             "wait_command",
@@ -35,7 +43,7 @@ pub fn tools() -> Value {
     ];
     Value::Array(defs.into_iter().map(|(name,description,properties)| {
         let required: Vec<_> = properties.as_object().unwrap().keys()
-            .filter(|key| !matches!(key.as_str(), "yield_time_ms" | "http_get" | "provider" | "network_scope" | "tcp_relay" | "local_http")).cloned().collect();
+            .filter(|key| !matches!(key.as_str(), "yield_time_ms" | "http_get" | "provider" | "network_scope" | "tcp_relay" | "local_http" | "sandbox_permissions" | "justification")).cloned().collect();
         json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})
     }).collect())
 }
@@ -136,6 +144,20 @@ pub fn validate(name: &str, args: &Value) -> Result<(), String> {
             }
         } else if !value.is_string() {
             return Err(format!("{key} must be a string"));
+        }
+    }
+    if let Some(permissions) = args.get("sandbox_permissions") {
+        match permissions.as_str() {
+            Some("use_default") => {}
+            Some("require_escalated") => {
+                if args["justification"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err("Provide a non-empty justification for require_escalated".into());
+                }
+            }
+            _ => return Err("sandbox_permissions must be use_default or require_escalated".into()),
         }
     }
     if let Some(scope) = args.get("network_scope") {

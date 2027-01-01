@@ -44,6 +44,7 @@ pub(crate) use outbound::{Automatic, Connections};
 pub(crate) mod patch;
 
 pub use crate::action::{Approval, ApprovalMode, SandboxMode};
+pub const ESCALATED_COMMAND: &str = "escalated command";
 #[cfg(test)]
 type CommitHook = Box<dyn FnMut(&str)>;
 type CancellableApproval = Box<dyn FnMut(&str, &str, &Cancellation) -> bool>;
@@ -929,14 +930,24 @@ impl Runtime {
             return Ok((PreparedAction::Search(engine, prepared), plan));
         }
         let argv = schema::argv(&args["argv"])?;
-        let policy = if self.approval_mode == ApprovalMode::FullAccess {
-            ExecutionPolicy::FullAccess
-        } else {
-            if !self.allowed_commands.is_empty() && !self.allowed_commands.contains(&argv) {
+        let full_session = self.approval_mode == ApprovalMode::FullAccess;
+        if !full_session
+            && !self.allowed_commands.is_empty()
+            && !self.allowed_commands.contains(&argv)
+        {
+            return Err(PrepareError::Refused(
+                "Command is outside the exact --allow-command policy".into(),
+            ));
+        }
+        let full_access = full_session || args["sandbox_permissions"] == "require_escalated";
+        let policy = if full_access {
+            if args.get("local_http").is_some() || args["http_get"] == true {
                 return Err(PrepareError::Refused(
-                    "Command is outside the exact --allow-command policy".into(),
+                    "Omit local_http and http_get with full access. These options require a sandboxed command.".into(),
                 ));
             }
+            ExecutionPolicy::FullAccess
+        } else {
             ExecutionPolicy::Sandbox(self.sandbox_mode)
         };
         if self.loopback.is_some() && self.local_dev.is_some() {
@@ -944,16 +955,20 @@ impl Runtime {
                 "Choose either --allow-local-dev for direct local TCP or --allow-loopback for the Unix socket relay".into(),
             ));
         }
-        let local_dev = self.local_dev.as_ref().filter(|rule| rule.matches(&argv));
-        let grant = self.loopback.as_ref().filter(|rule| rule.matches(&argv));
+        let local_dev = self
+            .local_dev
+            .as_ref()
+            .filter(|rule| !full_access && rule.matches(&argv));
+        let grant = self
+            .loopback
+            .as_ref()
+            .filter(|rule| !full_access && rule.matches(&argv));
         let allowed = self.allowed_executables.get(&argv);
         let mut prepared = PreparedCommand::new(&self.root, argv, policy)?;
         if matches!(policy, ExecutionPolicy::Sandbox(_)) && prepared.fetch.is_none() {
             prepared.home = self.command_home.clone();
         }
-        if policy != ExecutionPolicy::FullAccess
-            && allowed.is_some_and(|expected| expected != &prepared.executable)
-        {
+        if !full_session && allowed.is_some_and(|expected| expected != &prepared.executable) {
             return Err(PrepareError::Refused(
                 "Command executable changed since --allow-command was configured".into(),
             ));
@@ -1034,6 +1049,13 @@ impl Runtime {
             }
         }
         let mut plan = prepared.plan();
+        if full_access && !full_session {
+            plan.kind = ESCALATED_COMMAND;
+            plan.preview.push_str(&format!(
+                "\nJustification for this run only = {}",
+                args["justification"]
+            ));
+        }
         if prepared.proxy_conflict().is_none() {
             #[cfg(target_os = "macos")]
             self.outbound.describe_session(&mut plan);
@@ -1299,6 +1321,7 @@ impl Runtime {
     }
 
     fn action_evidence(&self, name: &str, args: &Value, plan: &ActionPlan) -> Value {
+        let escalated = plan.kind == ESCALATED_COMMAND;
         let definition = schema::tools()
             .as_array()
             .unwrap()
@@ -1308,11 +1331,12 @@ impl Runtime {
             .clone();
         json!({"tool":name,"description":definition,"validated_arguments":args,
             "project_root":self.root,"prepared":plan.evidence,
-            "effective_policy":{"approval_mode":self.approval_mode,"command_sandbox":self.sandbox_mode,
+            "effective_policy":{"approval_mode":self.approval_mode,"command_sandbox":if escalated { json!("none") } else { json!(self.sandbox_mode) },
                 "exact_argv_restricted":!self.allowed_commands.is_empty(),"command_timeout_ms":(plan.evidence["resumable"] != true && plan.evidence["parent"]["resumable"] != true).then_some(self.timeout.as_millis()),
                 "output_limit_bytes":self.output_limit,
                 "additional_network_permission":plan.evidence["requested_network"]},
-            "approval_required_because": if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
+            "approval_required_because": if escalated { "This one command and its children will run without the sandbox. Treat the model's justification as untrusted." }
+                else if plan.evidence["download"].is_object() { "This GET sends request data and creates a new project file with untrusted contents" }
                 else if plan.kind == "patch" { "This action changes project files through the bounded patch executor" }
                 else if plan.kind == "network" { "Public TCP permits arbitrary traffic including CONNECT tunnels, multiple requests and uploads. Review the parent command and grant lifetime." }
                 else if plan.evidence["requested_network"]["transport"] == "direct" {
@@ -1915,6 +1939,12 @@ impl Runtime {
         let (authorization, audit) = self
             .authorize(&plan, evidence, history, action.fetch(), &cancel)
             .await;
+        let decision = match &authorization {
+            _ if cancel.is_canceled() => "canceled",
+            Authorization::Approved => "allow",
+            Authorization::Denied => "deny",
+            Authorization::Failed(_) => "failed",
+        };
         let result = if cancel.is_canceled() {
             Ok(plan.stopped("canceled"))
         } else if self.review_limit().is_some() {
@@ -1932,6 +1962,9 @@ impl Runtime {
         };
         let mut result = finish_result(name, result, &self.cancel);
         result["automatic_review"] = audit;
+        if plan.kind == ESCALATED_COMMAND {
+            result["escalation_decision"] = json!(decision);
+        }
         result
     }
 
@@ -1956,7 +1989,7 @@ impl Runtime {
         if result["status"] == "cleanup_failed" {
             self.cancel.cancel();
         }
-        if self.approval_mode == ApprovalMode::Auto
+        if (self.approval_mode == ApprovalMode::Auto || result["escalation_decision"] == "deny")
             && result["status"] == "denied"
             && result["executed"] == false
         {
@@ -2027,51 +2060,66 @@ impl Runtime {
     }
 
     fn manual_attempt(&mut self, name: &str, args: &Value) -> Value {
-        let result = if self.cancel.is_canceled() {
-            Ok(unexecuted("canceled"))
-        } else if matches!(name, "wait_command" | "stop_command") {
-            self.resume(name, args)
-                .and_then(|job| self.wait_sync(job, args))
-        } else {
-            let (action, plan) = match self.prepare(name, args) {
-                Ok(prepared) => prepared,
-                Err(error) => return error.result(name, &self.cancel),
-            };
-            self.manual_commit(name, args, action, plan)
+        if self.cancel.is_canceled() {
+            return unexecuted("canceled");
+        }
+        if matches!(name, "wait_command" | "stop_command") {
+            let result = self
+                .resume(name, args)
+                .and_then(|job| self.wait_sync(job, args));
+            return finish_result(name, result, &self.cancel);
+        }
+        let (action, plan) = match self.prepare(name, args) {
+            Ok(prepared) => prepared,
+            Err(error) => return error.result(name, &self.cancel),
         };
-        finish_result(name, result, &self.cancel)
+        if !self.needs_approval(&action) {
+            return finish_result(name, self.manual_commit(action, &plan, args), &self.cancel);
+        }
+        let digest = hash(
+            self.action_evidence(name, args, &plan)
+                .to_string()
+                .as_bytes(),
+        );
+        let escalated = plan.kind == ESCALATED_COMMAND;
+        if escalated && self.approval_mode == ApprovalMode::Auto {
+            // Only an explicit ask_user verdict may delegate escalation.
+            let mut result = plan.stopped("failed");
+            result["error"] = json!("Automatic approval review failed: Reviewer unavailable");
+            result["automatic_review"] =
+                json!({"failure":"Reviewer unavailable","action_sha256":digest});
+            result["escalation_decision"] = json!("failed");
+            return result;
+        }
+        let fallback = (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
+        let cancel = self.cancel.clone();
+        let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
+        let (decision, outcome) = if cancel.is_canceled() {
+            ("canceled", Ok(plan.stopped("canceled")))
+        } else if allowed {
+            ("allow", self.manual_commit(action, &plan, args))
+        } else {
+            ("deny", Ok(plan.stopped("denied")))
+        };
+        let mut result = finish_result(name, outcome, &cancel);
+        if escalated {
+            result["escalation_decision"] = json!(decision);
+        }
+        result
     }
 
     fn manual_commit(
         &mut self,
-        name: &str,
-        args: &Value,
         action: PreparedAction,
-        plan: ActionPlan,
+        plan: &ActionPlan,
+        args: &Value,
     ) -> Result<Value, String> {
-        if self.needs_approval(&action) {
-            let digest = hash(
-                self.action_evidence(name, args, &plan)
-                    .to_string()
-                    .as_bytes(),
-            );
-            let fallback =
-                (self.approval_mode == ApprovalMode::Auto).then_some("Reviewer unavailable");
-            let cancel = self.cancel.clone();
-            let allowed = self.confirm(&plan, &digest, fallback, action.fetch(), &cancel);
-            if cancel.is_canceled() {
-                return Ok(plan.stopped("canceled"));
-            }
-            if !allowed {
-                return Ok(plan.stopped("denied"));
-            }
-        }
         match action {
             PreparedAction::Command(command) if command.broker => {
-                self.serve_broker_sync(command, &plan, args)
+                self.serve_broker_sync(command, plan, args)
             }
             PreparedAction::Command(command) if command.fetch.is_none() => {
-                let job = self.start_process(command, &plan, args, None)?;
+                let job = self.start_process(command, plan, args, None)?;
                 self.wait_sync(job, args)
             }
             _ => self.commit(action),
