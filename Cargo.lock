@@ -190,6 +190,7 @@ dependencies = [
  "cc",
  "clap",
  "ctrlc",
+ "fastrand",
  "http-body-util",
  "hyper",
  "hyper-util",

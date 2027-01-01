@@ -1,5 +1,6 @@
 use super::{
-    Ollama, RESPONSE_LIMIT, RequestError, chat_limit, check_chat_record, oversized_response,
+    Ollama, PROMPT_TOO_LONG, RESPONSE_LIMIT, RequestError, chat_limit, check_chat_record,
+    oversized_response,
 };
 use crate::{Cancellation, Error};
 use reqwest::StatusCode;
@@ -24,33 +25,90 @@ fn incomplete() -> Failure {
     ))
 }
 
+// Error details can echo private prompts. Only explicit input overflows
+// warrant resubmitting a shorter prompt.
+fn rejection(status: StatusCode, body: Result<Value, Error>) -> Failure {
+    let error = match body {
+        Ok(value) => {
+            let detail = value["error"].as_str().unwrap_or_default().to_lowercase();
+            if (status == StatusCode::BAD_REQUEST || status.is_success())
+                && matches!(
+                    detail.trim(),
+                    PROMPT_TOO_LONG
+                        | "input length exceeds maximum context length"
+                        | "context length exceeded"
+                        | "context overflow"
+                )
+            {
+                return Failure::Stop(Error::Context(format!(
+                    "Ollama rejected an oversized prompt (HTTP {status})"
+                )));
+            }
+            Error::Provider(format!("Ollama chat failed (HTTP {status})"))
+        }
+        Err(error) => error,
+    };
+    // A 5xx is transient even if its body is missing or malformed.
+    // Usage limits take precedence over the HTTP status.
+    if (status.is_success() || status.is_server_error()) && matches!(error, Error::Provider(_)) {
+        Failure::Retry(error)
+    } else {
+        Failure::Stop(error)
+    }
+}
+
+async fn retry_chat(
+    cancel: &Cancellation,
+    mut on_retry: impl FnMut(&str) -> Result<(), Error>,
+    mut attempt: impl AsyncFnMut() -> Result<Value, Failure>,
+) -> Result<Value, Error> {
+    let mut delays = (0..5).map(|retry| {
+        let base = 200_u64 << retry;
+        Duration::from_millis(fastrand::u64(base - base / 10..=base + base / 10))
+    });
+    loop {
+        let result = tokio::select! { biased;
+            _ = cancel.wait() => return Err(Error::Canceled),
+            result = attempt() => result,
+        };
+        let error = match result {
+            Ok(response) => return Ok(response),
+            Err(Failure::Stop(error)) => return Err(error),
+            Err(Failure::Retry(error)) => error,
+        };
+        let Some(delay) = delays.next() else {
+            return Err(error);
+        };
+        tokio::select! { biased;
+            _ = cancel.wait() => return Err(Error::Canceled),
+            _ = sleep(delay) => {}
+        }
+        on_retry(&error.to_string())?;
+    }
+}
+
 impl Ollama {
     pub(super) async fn stream_chat(
         &self,
         request: &Value,
         cancel: &Cancellation,
-        mut on_retry: impl FnMut(&str) -> Result<(), Error>,
-    ) -> Result<(StatusCode, Value), Error> {
-        let mut delays = [100, 200].into_iter().map(Duration::from_millis);
-        loop {
-            let attempt = tokio::select! { biased;
-                _ = cancel.wait() => return Err(Error::Canceled),
-                result = self.chat_attempt(request, cancel) => result,
-            };
-            let error = match attempt {
-                Ok(response) => return Ok(response),
-                Err(Failure::Stop(error)) => return Err(error),
-                Err(Failure::Retry(error)) => error,
-            };
-            let Some(delay) = delays.next() else {
-                return Err(error);
-            };
-            tokio::select! { biased;
-                _ = cancel.wait() => return Err(Error::Canceled),
-                _ = sleep(delay) => {}
-            }
-            on_retry(&error.to_string())?;
-        }
+        on_retry: impl FnMut(&str) -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        retry_chat(cancel, on_retry, || self.chat_attempt(request, cancel)).await
+    }
+
+    async fn rejection_body(
+        response: reqwest::Response,
+        deadline: Instant,
+    ) -> Result<Value, Error> {
+        let status = response.status();
+        let (_, raw) = timeout_at(deadline, Self::read_response(response))
+            .await
+            .map_err(|_| Error::Provider(format!("Ollama chat failed (HTTP {status})")))??;
+        let value = serde_json::from_slice(&raw)
+            .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
+        check_chat_record(&raw, &value)?;
+        Ok(value)
     }
 
     // Ollama can buffer an entire native tool call, even before sending headers.
@@ -92,11 +150,7 @@ impl Ollama {
         }
     }
 
-    async fn chat_attempt(
-        &self,
-        request: &Value,
-        cancel: &Cancellation,
-    ) -> Result<(StatusCode, Value), Failure> {
+    async fn chat_attempt(&self, request: &Value, cancel: &Cancellation) -> Result<Value, Failure> {
         // Headers alone do not restart the wait for the first body bytes.
         let mut deadline = Instant::now() + self.timeout;
         let mut response = self
@@ -115,16 +169,10 @@ impl Ollama {
             return Err(chat_limit().into());
         }
         if !status.is_success() {
-            // An HTTP rejection has a single JSON body. Never retry the request
-            // just because the server failed to finish its error details.
-            let (_, raw) = timeout_at(deadline, Self::read_response(response))
-                .await
-                .map_err(|_| Error::Provider(format!("Ollama chat failed (HTTP {status})")))?
-                .map_err(Error::from)?;
-            let value = serde_json::from_slice(&raw)
-                .map_err(|_| Error::Provider("Ollama returned invalid JSON".into()))?;
-            check_chat_record(&raw, &value)?;
-            return Ok((status, value));
+            return Err(rejection(
+                status,
+                Self::rejection_body(response, deadline).await,
+            ));
         }
 
         let mut stream = ChatStream::default();
@@ -136,7 +184,7 @@ impl Ollama {
                 .map_err(|e| Failure::Retry(RequestError::Read(status, e).into()))?;
             let Some(chunk) = chunk else {
                 // Also accept a final JSON object without a trailing newline.
-                return Ok((status, stream.record(&line, true)?.ok_or_else(incomplete)?));
+                return stream.record(status, &line, true)?.ok_or_else(incomplete);
             };
             if chunk.is_empty() {
                 continue;
@@ -148,8 +196,8 @@ impl Ollama {
                 }
                 line.extend_from_slice(part);
                 if part.ends_with(b"\n") {
-                    if let Some(value) = stream.record(&line, false)? {
-                        return Ok((status, value));
+                    if let Some(value) = stream.record(status, &line, false)? {
+                        return Ok(value);
                     }
                     line.clear();
                 }
@@ -168,7 +216,12 @@ struct ChatStream {
 }
 
 impl ChatStream {
-    fn record(&mut self, raw: &[u8], eof: bool) -> Result<Option<Value>, Failure> {
+    fn record(
+        &mut self,
+        status: StatusCode,
+        raw: &[u8],
+        eof: bool,
+    ) -> Result<Option<Value>, Failure> {
         if raw.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
@@ -181,7 +234,7 @@ impl ChatStream {
         })?;
         check_chat_record(raw, &value)?;
         if value.get("error").is_some() {
-            return Ok(Some(value));
+            return Err(rejection(status, Ok(value)));
         }
         if let Some(message) = value
             .get_mut("message")
@@ -253,5 +306,71 @@ impl ChatStream {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn five_jittered_retries_report_the_last_failure() {
+        let mut attempts = Vec::new();
+        let mut notices = Vec::new();
+        let error = retry_chat(
+            &Cancellation::default(),
+            |reason| {
+                notices.push(reason.to_owned());
+                Ok(())
+            },
+            async || {
+                attempts.push(Instant::now());
+                Err(Failure::Retry(Error::Provider(format!(
+                    "failure {}",
+                    attempts.len()
+                ))))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.len(), 6);
+        assert_eq!(error.to_string(), "failure 6");
+        assert_eq!(
+            notices,
+            [
+                "failure 1",
+                "failure 2",
+                "failure 3",
+                "failure 4",
+                "failure 5"
+            ]
+        );
+        for (pair, base) in attempts.windows(2).zip([200, 400, 800, 1600, 3200]) {
+            let ms = (pair[1] - pair[0]).as_millis();
+            // Tokio may round the wake-up to the next millisecond.
+            assert!(
+                (base * 9 / 10..=base * 11 / 10 + 1).contains(&ms),
+                "{ms} ms"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_interrupts_backoff_before_the_retry_notice() {
+        let cancel = Cancellation::default();
+        let start = Instant::now();
+        let (result, ()) = tokio::join!(
+            retry_chat(
+                &cancel,
+                |_| panic!("unexpected retry"),
+                async || Err(incomplete())
+            ),
+            async {
+                sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            },
+        );
+        assert!(matches!(result, Err(Error::Canceled)));
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }

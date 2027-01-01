@@ -138,11 +138,16 @@ same server and keeps waiting as long as it answers. These checks use no
 model steps. Press Ctrl-C to stop waiting.
 
 `model_timeout` or `--model-timeout` sets how many seconds a working request
-can go without stream data or a successful check (default 120). If that time
-elapses or the connection drops, Cognix discards the partial response and
-retries the same request up to twice within the step cap. No tool calls run
-from a failed attempt. Automatic review uses one total timeout across its
-attempts.
+can go without stream data or a successful check (default 120). Cognix retries
+the same request after an idle timeout, a connection failure, an incomplete
+stream, an HTTP 5xx response or an Ollama error record in the stream. It
+discards partial output and runs no tool calls from a failed attempt.
+
+Within the step cap, Cognix retries up to five times. The delay starts at
+200 ms and doubles each time, with up to 10% jitter. Ctrl-C interrupts the
+wait. These retries exclude HTTP 4xx responses, usage limits and explicit
+context overflows. HTTP 429 and usage limits stop the task. Automatic review
+uses its own retry policy and one total timeout across attempts.
 
 By default, each working response can use all the context left after the
 estimated prompt. With `--num-ctx 32768` and a 3,500-token prompt, that

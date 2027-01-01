@@ -215,17 +215,15 @@ async fn unsupported_cloud_missing_and_behavior_failures() {
     }
 }
 #[tokio::test]
-async fn malformed_oversized_incomplete_and_generation_errors() {
+async fn malformed_oversized_and_generation_errors_are_terminal() {
     for body in [
         "invalid".into(),
         "[]".into(),
         "x".repeat(1024 * 1024 + 1),
-        json!({"done":false}).to_string(),
         json!({"done":true,"done_reason":"length"}).to_string(),
         json!({"done":true,"message":{"role":"tool"}}).to_string(),
         json!({"error":"context overflow"}).to_string(),
     ] {
-        let attempts = if body == r#"{"done":false}"# { 3 } else { 1 };
         let server = Server::new(move |_, _| Reply {
             status: 200,
             body: body.clone(),
@@ -237,7 +235,7 @@ async fn malformed_oversized_incomplete_and_generation_errors() {
                 .await
                 .is_err()
         );
-        assert_eq!(server.requests.lock().unwrap().len(), attempts);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 }
 #[tokio::test]
@@ -311,7 +309,7 @@ fn only_local_origins_and_tags() {
 }
 
 #[tokio::test]
-async fn tool_calls_propagate_cancellation_limits_and_server_errors() {
+async fn tool_calls_propagate_cancellation_limits_and_client_errors() {
     let server = Server::new(|_, _| {
         Reply::json(json!({"error":"usage limit","done":true,
             "message":{"role":"assistant","tool_calls":[{"function":{}}]}}))
@@ -332,8 +330,8 @@ async fn tool_calls_propagate_cancellation_limits_and_server_errors() {
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 
     let failed = Server::new(|_, _| Reply {
-        status: 503,
-        body: json!({"error":"unavailable"}).to_string(),
+        status: 408,
+        body: json!({"error":"request timeout"}).to_string(),
         delay: Duration::ZERO,
     });
     assert!(matches!(
@@ -561,7 +559,7 @@ async fn working_stream_renews_idle_timeout_on_bytes_and_assembles_native_calls(
 
 // Let the HTTP driver close the socket while Server::drop joins its reader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn idle_before_and_after_stream_data_exhausts_retries() {
+async fn idle_before_and_after_stream_data_retries_until_the_step_cap() {
     let timeout = Duration::from_millis(150);
     let mut first_check = None;
     let server = with_version_checks(
@@ -600,15 +598,14 @@ async fn idle_before_and_after_stream_data_exhausts_retries() {
     let runtime =
         Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
     let start = Instant::now();
-    let report = tokio::time::timeout(
-        Duration::from_secs(2),
-        Agent::new(client, runtime).run("try"),
-    )
-    .await
-    .unwrap();
-    // At least three idle windows and 100 + 200 ms of retry backoff.
-    assert!(start.elapsed() >= 3 * timeout + Duration::from_millis(300));
-    assert_eq!(report["status"], "error");
+    let mut agent = Agent::new(client, runtime);
+    agent.max_steps = Some(3);
+    let report = tokio::time::timeout(Duration::from_secs(4), agent.run("try"))
+        .await
+        .unwrap();
+    // Three idle windows and at least the two delays before the retries.
+    assert!(start.elapsed() >= 3 * timeout + Duration::from_millis(540));
+    assert_eq!(report["status"], "limit_reached");
     assert!(report["error"].as_str().unwrap().contains("timed out"));
     assert_eq!(report["steps"], 3);
     assert_eq!(report["events"], json!([]));
@@ -687,12 +684,74 @@ async fn cancellation_closes_an_open_stream_without_retrying() {
 }
 
 #[tokio::test]
-async fn in_stream_errors_stop_without_retrying_or_exposing_partial_calls() {
-    for detail in [
-        "context overflow",
-        "usage limit",
-        "context deadline exceeded",
+async fn stream_errors_and_server_failures_retry_the_same_request_without_partial_calls() {
+    for (failure, reason) in [
+        (
+            format!(
+                "{HEADERS}{PARTIAL}\n{}\n",
+                json!({"error":"XML syntax error on line 9: unexpected EOF"})
+            ),
+            "Ollama chat failed (HTTP 200 OK)",
+        ),
+        (
+            format!("{HEADERS}{}", json!({"error":"context deadline exceeded"})),
+            "Ollama chat failed (HTTP 200 OK)",
+        ),
+        (
+            format!("{HEADERS}{}", json!({"done":false})),
+            "Ollama stream ended before completion",
+        ),
+        (
+            format!(
+                "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n{}",
+                json!({"error":"context overflow"})
+            ),
+            "Ollama chat failed (HTTP 500 Internal Server Error)",
+        ),
+        (
+            "HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\nbusy".into(),
+            "Ollama returned invalid JSON",
+        ),
     ] {
+        let server = scripted(move |stream, attempt| {
+            if attempt == 1 {
+                write!(stream, "{failure}").unwrap();
+            } else {
+                writeln!(
+                    stream,
+                    "{HEADERS}{}",
+                    json!({"done":true,"message":{"role":"assistant","content":"finished"}})
+                )
+                .unwrap();
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        let runtime =
+            Runtime::new(root.path(), Box::new(|_, _| true), Cancellation::default()).unwrap();
+        let mut agent = Agent::new(provider(&server.url), runtime);
+        agent.max_steps = Some(2);
+        let report = agent.run("try").await;
+        assert_eq!(report["model_reply"], "finished");
+        assert_eq!(report["steps"], 2);
+        assert_eq!(report["events"], json!([]));
+        assert!(!root.path().join("never").exists());
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("{reason}. Retrying model request")))
+        );
+        assert!(!report.to_string().contains("XML syntax error"));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["path"], "/api/chat");
+        assert_eq!(requests[0], requests[1]);
+    }
+}
+
+#[tokio::test]
+async fn explicit_overflow_and_usage_limits_stop_without_retrying() {
+    for detail in ["context overflow", "usage limit"] {
         let server = scripted(move |stream, _| {
             writeln!(stream, "{HEADERS}{PARTIAL}\n{}", json!({"error":detail})).unwrap();
         });
@@ -700,11 +759,25 @@ async fn in_stream_errors_stop_without_retrying_or_exposing_partial_calls() {
             .chat(&[], &cognix::schema::tools(), &Cancellation::default())
             .await
             .unwrap_err();
-        match detail {
-            "context overflow" => assert!(matches!(error, Error::Context(_))),
-            "usage limit" => assert!(matches!(error, Error::Limit(_))),
-            _ => assert!(matches!(error, Error::Provider(_))),
+        if detail == "context overflow" {
+            assert!(matches!(error, Error::Context(_)));
+        } else {
+            assert!(matches!(error, Error::Limit(_)));
         }
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+    for (status, body) in [(429, ""), (503, r#"{"error":"usage limit"}"#)] {
+        let server = Server::new(move |_, _| Reply {
+            status,
+            body: body.into(),
+            delay: Duration::ZERO,
+        });
+        assert!(matches!(
+            provider(&server.url)
+                .chat(&[], &json!([]), &Cancellation::default())
+                .await,
+            Err(Error::Limit(_))
+        ));
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 }

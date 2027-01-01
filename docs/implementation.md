@@ -606,13 +606,20 @@ keeps answering, Cognix waits until the user cancels.
 Cognix joins assistant text, thinking and native tool calls across records
 and processes the stop reason and usage counts when it receives `done: true`.
 
-On an idle timeout, connection failure or end of stream before completion,
-Cognix discards all output from that attempt. It retries the same request
-after 100 ms and then 200 ms, up to three attempts within the step cap.
-Each attempt gets a fresh idle timeout. Ctrl-C also interrupts the retry
-delay. Chat HTTP errors, Ollama errors and malformed records do not
-trigger transport retries. Explicit context rejections and length stops use
-the separate recovery rules below.
+For all working requests, including handoff summaries, Cognix retries idle
+timeouts, transport failures, streams that end before completion, HTTP 5xx
+responses and Ollama `error` records in a successful HTTP stream. A 5xx
+response qualifies even if the body is missing or malformed. Cognix discards
+the failed attempt's output and resends the same request with a fresh idle
+timeout. Retry notices and errors omit the Ollama error detail.
+
+Each request allows five retries within the step cap. The delays are 200,
+400, 800, 1,600 and 3,200 ms, each randomized by up to 10% in either
+direction. Ctrl-C interrupts the wait. HTTP 4xx responses and malformed
+stream records do not trigger these retries. HTTP 429 and explicit usage
+limits stop the task, including a usage limit reported in a 5xx response.
+Explicit context rejections and length stops use the separate recovery
+rules below.
 
 For each working request, including retries, Cognix subtracts the estimated
 prompt size from `num_ctx` and sends the remainder to Ollama as `num_predict`.
