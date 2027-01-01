@@ -132,7 +132,7 @@ pub(super) struct Paths {
 impl Paths {
     pub(super) fn new(grant: &LoopbackPolicy, root: &Path) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
-            .prefix("cognix-tcp-")
+            .prefix(super::SOCKET_DIR_PREFIX)
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")?;
         let private = directory.path();

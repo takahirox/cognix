@@ -145,15 +145,19 @@ for their own lookups. Commands inherit no Cognix application descriptors.
 They can still read other user files by path.
 Seatbelt protects `.git` and denies network connections and Mach service
 lookups by default. Both profiles allow private scratch writes.
-`workspace-write` additionally permits live workspace writes and subprocesses
-under the same Seatbelt policy.
+`workspace-write` also permits writes to the live workspace and `/tmp`
+(`/private/tmp` on macOS). Subprocesses inherit the same policy. The `/tmp`
+rule excludes Unix sockets and reserves the `/tmp/cognix-private-ipc-`
+prefix for broker and relay directories. `read-only` grants no general
+`/tmp` write access.
 
 The runtime creates one private scratch directory outside the project on
 the first ordinary sandboxed launch. Foreground and background commands
 use that directory for `HOME`, `TMPDIR`, `TMP` and `TEMP` across tasks.
 Caches and settings written there survive command exit. On normal or error
-exit, the runtime removes the directory after its workers stop. Fixed HTTP
-clients use separate, short-lived scratch directories.
+exit, the runtime removes the directory after its workers stop. Commands
+must clean up files they create directly in shared `/tmp`. Fixed HTTP clients
+use separate, short-lived scratch directories.
 
 Before each sandbox launch, Cognix resolves the host's `~/.cognix/config.toml`.
 A single Seatbelt rule denies reads of the resolved file, including through
