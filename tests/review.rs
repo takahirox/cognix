@@ -64,6 +64,111 @@ fn response(content: &str) -> Reply {
 const ALLOW: &str = r#"{"decision":"allow","reason":"In scope"}"#;
 
 #[tokio::test]
+async fn escalation_reviews_every_launch_and_blocks_replay_after_denial() {
+    let root = tempfile::tempdir().unwrap();
+    let args = json!({"argv":["/bin/sh","-c","printf x >> marker"],
+        "sandbox_permissions":"require_escalated","justification":"Check the external environment"});
+    let request = propose(vec![call("run_command", args.clone())]);
+    let mut agent = task(root.path(), vec![request; 3]);
+    let first = std::cell::Cell::new(true);
+    let server = Server::new(move |_, _| {
+        if first.replace(false) {
+            response(ALLOW)
+        } else {
+            response(r#"{"decision":"deny","reason":"Only one write authorized"}"#)
+        }
+    });
+    setup_review(&mut agent, &server, Duration::from_secs(2));
+    let report = agent.run("Check the environment once").await;
+    let events = &report["events"];
+    assert_eq!(events[0]["arguments"], args);
+    assert_eq!(events[0]["result"]["escalation_decision"], "allow");
+    assert_eq!(events[0]["result"]["executed"], true);
+    let denied = &events[1]["result"];
+    assert_eq!(denied["escalation_decision"], "deny");
+    assert_eq!(denied["executed"], false);
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("Only one write authorized")
+    );
+    assert!(agent.messages.iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .unwrap()
+                .contains("Only one write authorized")
+    }));
+    assert_eq!(events[2]["result"]["policy_refusal"], true);
+    assert_eq!(fs::read(root.path().join("marker")).unwrap(), b"x");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let evidence: Value = serde_json::from_str(
+        requests[0]["body"]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let action = &evidence["prepared_action"];
+    assert_eq!(action["validated_arguments"], args);
+    assert_eq!(action["effective_policy"]["command_sandbox"], "none");
+    assert!(
+        action["prepared"]["restrictions"]
+            .as_str()
+            .unwrap()
+            .contains("outside the sandbox")
+    );
+}
+
+#[tokio::test]
+async fn escalation_only_delegates_to_the_user_on_ask_user() {
+    for verdict in [
+        Some(r#"{"decision":"ask_user","reason":"Check scope"}"#),
+        Some("invalid"),
+        None,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let args = json!({"argv":["/bin/pwd"],"sandbox_permissions":"require_escalated",
+            "justification":"Verify working directory"});
+        let mut agent = task(root.path(), vec![propose(vec![call("run_command", args)])]);
+        agent.runtime.approval_mode = ApprovalMode::Auto;
+        let server = verdict.map(|text| Server::new(move |_, _| response(text)));
+        if let Some(server) = &server {
+            setup_review(&mut agent, server, Duration::from_secs(2));
+        }
+        let ask = verdict.is_some_and(|text| text.contains("ask_user"));
+        agent.runtime.approve = Box::new(move |_, preview| {
+            assert!(ask);
+            for expected in [
+                "Verify working directory",
+                "outside the sandbox",
+                "Check scope",
+            ] {
+                assert!(preview.contains(expected), "{preview}");
+            }
+            true
+        });
+        let report = agent.run("Verify working directory").await;
+        let result = &report["events"][0]["result"];
+        assert_eq!(result["executed"], ask, "{result}");
+        if ask {
+            assert_eq!(result["automatic_review"]["decision"], "ask_user");
+            assert_eq!(result["escalation_decision"], "allow");
+        } else {
+            assert_review_failed(
+                result,
+                if verdict.is_some() {
+                    "Invalid structured reviewer verdict"
+                } else {
+                    "Reviewer unavailable"
+                },
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn compacted_patch_recovers_with_a_fresh_read_and_one_reviewed_replacement() {
     use cognix::runtime::hash;
     let root = tempfile::tempdir().unwrap();

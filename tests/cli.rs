@@ -1034,6 +1034,61 @@ fn two_empty_replies_fail_the_task_and_preserve_the_patch_and_evidence() {
 }
 
 #[test]
+fn escalation_requires_a_submitted_y_for_one_unsandboxed_command() {
+    let server = Server::new(|path, body| {
+        let Some(messages) = body["messages"].as_array().filter(|m| m.len() > 1) else {
+            return ready(path, body);
+        };
+        if messages.len() == 2 {
+            tool(
+                "run_command",
+                json!({
+                    "argv":["/bin/sh","-ec",r#"test "$HOME" -ef . && test -z "$https_proxy" && printf x >> marker"#],
+                    "sandbox_permissions":"require_escalated",
+                    "justification":"Check inherited HOME"
+                }),
+            )
+        } else {
+            final_answer()
+        }
+    });
+    for input in ["y\n", "Y\n", "yes\n", "", "y"] {
+        let root = tempfile::tempdir().unwrap();
+        let out = run(
+            command(root.path(), &server.url)
+                .env_remove("https_proxy")
+                .args([
+                    "--sandbox-mode",
+                    "read-only",
+                    "--task",
+                    "Check the environment",
+                ]),
+            input,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (preview, _) = stdout.split_once("Approve this action? [y/N]").unwrap();
+        for expected in [
+            r#"argv = ["/bin/sh","-ec","#,
+            "printf x >> marker",
+            "Check inherited HOME",
+            "outside the sandbox",
+            "ordinary OS file and network access",
+        ] {
+            assert!(preview.contains(expected), "{stdout}");
+        }
+        let approved = input == "y\n";
+        assert_eq!(out.status.success(), approved, "{stdout}");
+        let marker = root.path().join("marker");
+        if approved {
+            assert_eq!(fs::read(marker).unwrap(), b"x");
+        } else {
+            assert!(stdout.contains("denied"));
+            assert!(!marker.exists());
+        }
+    }
+}
+
+#[test]
 fn add_preview_approval_defaults_and_eof() {
     for input in ["y\n", "n\n", "\n", "", "y"] {
         let server = Server::new(|p, b| {

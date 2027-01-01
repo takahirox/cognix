@@ -183,8 +183,9 @@ To enable automatic review, add these settings. `review_model` is optional.
 When omitted it inherits the effective working model, including a `--model`
 override. Auto mode checks a distinct reviewer separately for local completion
 support and asks separately if its tag is missing. If setup leaves the reviewer
-unavailable at startup, actions requiring approval ask for manual confirmation. Manual
-and full-access modes skip reviewer setup.
+unavailable at startup, Cognix blocks per-command escalation and asks for
+manual confirmation for other actions requiring approval. Manual and
+full-access modes skip reviewer setup.
 
 ```toml
 model = "qwen3.8:27b"
@@ -364,8 +365,34 @@ fresh patch for the remaining work. There is no automatic rollback.
 - **Full access.** `--approval-mode full-access` or the corresponding saved
   setting explicitly selects this mode and prints a startup warning. Commands
   run with your environment and ordinary OS access to files and network.
-  The patch tool retains its project-relative contract. Full access is never
-  selected by a reviewer or a fallback.
+  The patch tool retains its project-relative contract. Only you can select
+  full access for the session.
+
+In either sandbox profile the model can request **one command outside the
+sandbox**. For example, a headless browser may need macOS services that the
+sandbox blocks. The model should request escalation sparingly, for GUI apps
+or browsers or when an important command fails because of the sandbox.
+
+```json
+{
+  "argv": ["node", "browser-check.js"],
+  "sandbox_permissions": "require_escalated",
+  "justification": "Launch Chrome to measure rendering on the real GPU."
+}
+```
+
+Manual mode shows the exact command, the justification and the access it
+will have. Submit `y` to approve once. Auto mode sends the same scope to
+the reviewer. Only `ask_user` opens a manual prompt. A denial or review
+failure leaves the command unexecuted and returns the reason to the model.
+
+**Approval gives this command and its children ordinary OS file and network
+access**, including files outside the project and the inherited environment.
+Cognix's sandbox and network controls do not apply. Omit `http_get`,
+`network_scope`, `tcp_relay` and `local_http`. Each launch requires fresh
+approval. Omitting `sandbox_permissions` or using `"use_default"` keeps the
+session policy. A failed or unavailable sandbox never causes an automatic
+retry outside it. In a full-access session the request changes nothing.
 
 Automatic review uses `num_ctx` up to the review model's reported capacity.
 Cognix estimates one token per four bytes and reserves space for the reviewer
@@ -409,8 +436,8 @@ it or grants extra access.
 
 Repeat `--allow-command JSON_ARGV` to restrict command proposals to exact
 submitted arrays. Each rule also checks that the top-level executable still
-matches the one resolved at startup. Its children inherit the sandbox,
-including filesystem and network restrictions.
+matches the one resolved at startup. These checks also apply to escalation
+requests. Children of sandboxed commands inherit the sandbox restrictions.
 
 After a refusal, Cognix instructs the model to avoid workarounds, continue
 independent work and ask for guidance if unsure. The runtime enforces
@@ -843,7 +870,7 @@ Cognix sends each key only to its own endpoint and follows no search redirects.
   the `X-Subscription-Token` header.
 
 In manual and auto modes, Cognix reviews each provider and query separately,
-then reviews the exact URL of any selected page requested with
+then reviews the exact URL of any selected page requested with sandboxed
 `run_command` using `["curl", URL]`. Redirects require a separate GET.
 An explicit `deny_network` origin blocks either request. In full-access mode,
 origin denials still apply to `web_search`, and ordinary commands use

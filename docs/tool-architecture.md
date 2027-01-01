@@ -23,7 +23,8 @@ provide at comparable complexity.
 Capability describes what a backend can do; authorization describes what this
 session and this exact approved action may do. Neither a tool name nor user
 approval grants filesystem, network or process permissions beyond the backend's
-enforced boundary. Full access requires a deliberate session setting.
+enforced boundary. Running outside the sandbox requires a full-access session
+or explicit approval of a single escalation request.
 
 The general editing/command pattern is motivated by the coding-agent reference
 in the Issue. This is an independent Cognix contract, not a claim that Codex has
@@ -255,13 +256,22 @@ have zero committed substeps; failure after effects must never say nothing ran.
 
 ### Shipped command and approval contract
 
-`run_command` continues to accept literal argv with no per-call sandbox
-switch. The host selects `read-only` or `workspace-write` independently of
+`run_command` accepts literal argv. The host selects `read-only` or
+`workspace-write` independently of
 whether per-action approval is manual or automatic. Workspace-write uses the
 live project tree for build output, formatters and generators. Changes are
 immediately visible in the project. Command limitations and optional exact-argv
-restrictions apply before human or LLM review. Full access is an explicit
-session-wide choice.
+restrictions apply before human or LLM review.
+
+By default (`sandbox_permissions` omitted or `"use_default"`), each command
+uses the session policy. In either sandbox profile, `"require_escalated"`
+with a nonblank `justification` requests the full-access backend for one
+launch. Even routine commands need approval. Manual confirmation and the
+automatic reviewer receive the literal argv, justification and unsandboxed
+scope. Only an explicit `ask_user` verdict delegates the decision to the user.
+Denial and review failure prevent launch. No approval is cached, and the
+session policy stays unchanged. In a full-access session a valid request
+has no additional effect.
 
 | Profile | Command permissions |
 | --- | --- |
@@ -286,8 +296,8 @@ and builds. Selected sensitive commands and additional network capabilities
 require approval. [Refusal handling](implementation.md#continuing-after-a-refusal)
 combines enforceable permission limits, bounded replay checks and guidance
 to avoid workarounds. Changes
-outside sandbox policy fail at execution even when a reviewer approves the
-command. Command results
+outside sandbox policy fail at execution even when a reviewer approves a
+sandboxed command. Command results
 preserve exit/signal and bounded output. A project command can write directly
 without generating a patch-ledger entry.
 
@@ -308,7 +318,7 @@ A host and port grant covers multiple requests and uploads for one command
 tree or, when explicitly approved, for the session. No GET approval grants
 this wider scope.
 
-A literal
+For a sandboxed command, a literal
 `curl` or `/usr/bin/curl` plus one HTTP(S) URL asks the host for a fixed GET
 transport. The hosted action uses the exact validated URL, the system HTTP
 client and private scratch. The scope shows the protocol, host, port, URL and
