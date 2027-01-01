@@ -125,8 +125,9 @@ if len(sys.argv) == 5:
             try: getattr(s, op)((host, port))
             except PermissionError: pass
             else: raise AssertionError((host,port,op))
+    assert open(".git/config").read() == "protected"
     for attempt in [lambda: os.symlink("elsewhere",address), lambda: open(address,"w"),
-                    lambda: open(sys.argv[3]+"/outside","w"), lambda: open(".git/config")]:
+                    lambda: open(sys.argv[3]+"/outside","w"), lambda: open(".git/config","w")]:
         try: attempt()
         except PermissionError: pass
         else: raise AssertionError("unexpected file access")

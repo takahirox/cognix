@@ -274,8 +274,9 @@ receives the caller's `PATH` in a rebuilt environment, uses null stdin and
 inherits no application descriptors. Ordinary commands share a private home
 and temporary directory for the session, including across background waits.
 Both profiles
-[permit reads outside the project](implementation.md#verification-policy-and-isolation)
-while protecting Cognix configuration and Git metadata. Seatbelt restricts writes, network
+[permit reads outside the project](implementation.md#verification-policy-and-isolation),
+including Git metadata. Seatbelt blocks reads of Cognix configuration and
+writes to the project root's `.git`. It also restricts other writes, network
 access and service endpoints. An exact argv entry does not turn
 project code or an interpreter into a safe inspection. Manual mode exempts
 fixed no-argument system inspections. In auto mode,
