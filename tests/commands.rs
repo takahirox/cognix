@@ -193,6 +193,45 @@ fn cancellation_reaps_and_preserves_launch_evidence() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn only_workspace_write_can_write_under_tmp() {
+    use cognix::runtime::{Runtime, SandboxMode};
+
+    let project = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = tmp.path().join("probe");
+    let mut runtime = Runtime::new(
+        project.path(),
+        Box::new(|_, _| true),
+        Cancellation::default(),
+    )
+    .unwrap();
+    let result = runtime.execute(
+        "run_command",
+        json!({"argv":["/bin/sh", "-c", r#"printf x > "$1" && cat "$1" && rm "$1""#, "sh", path]}),
+    );
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(result["output"], "x");
+    assert!(!path.try_exists().unwrap());
+
+    runtime.sandbox_mode = SandboxMode::ReadOnly;
+    let result = runtime.execute(
+        "run_command",
+        json!({"argv":["/bin/sh", "-c", r#"printf x > "$1""#, "sh", path]}),
+    );
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["executed"], true);
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("Operation not permitted"),
+        "{result}"
+    );
+    assert!(!path.try_exists().unwrap());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn workspace_write_runs_build_children_and_enforces_file_and_network_boundaries() {
     use cognix::runtime::{Runtime, SandboxMode};
     let project = tempfile::tempdir().unwrap();

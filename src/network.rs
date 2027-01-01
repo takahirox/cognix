@@ -421,10 +421,9 @@ impl Request {
 
 impl Broker {
     pub(crate) fn new() -> io::Result<Self> {
-        // Keep the endpoint outside the writable project and command scratch.
-        // /private/tmp also leaves space within Darwin's sockaddr_un limit.
+        // Use the protected prefix and a short path for Darwin's sockaddr_un.
         let directory = tempfile::Builder::new()
-            .prefix("cognix-http-")
+            .prefix(crate::commands::SOCKET_DIR_PREFIX)
             .tempdir_in("/private/tmp")?;
         let socket = directory.path().join("get");
         let listener = UnixListener::bind(&socket)?;

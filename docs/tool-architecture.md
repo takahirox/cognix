@@ -266,7 +266,7 @@ session-wide choice.
 | Profile | Command permissions |
 | --- | --- |
 | `read-only` | Filesystem reads, scratch writes and no child processes. |
-| `workspace-write` | Filesystem reads, live project and scratch writes, and subprocess cleanup scoped to the command’s process group. |
+| `workspace-write` | Filesystem reads, writes to the live project, private scratch and `/tmp`, and subprocess cleanup scoped to the command’s process group. |
 | Full access approval mode | Commands use ordinary OS access and the inherited environment without a Cognix sandbox or approval. |
 
 In the sandboxed profiles, the selected command starts from the project root,

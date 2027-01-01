@@ -530,10 +530,10 @@ impl PreparedCommand {
                 "Read-only project, including .git. Scratch writes only. No direct network."
             }
             _ if self.local_dev.is_some() => {
-                "Writes to the live project and private scratch. The project root’s .git is read-only. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. The project root’s .git is read-only. Children inherit the sandbox and direct local TCP permission. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::Sandbox(SandboxMode::WorkspaceWrite) => {
-                "Writes to the live project and private scratch. The project root’s .git is read-only. No direct network. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
+                "Writes to the live project, private scratch and /tmp. The project root’s .git is read-only. No direct network. Child processes inherit the sandbox. Cleanup stops the command’s process group. Detached children may continue running."
             }
             ExecutionPolicy::FullAccess => {
                 "Full access to files, network and inherited environment."
@@ -818,6 +818,10 @@ fn project_git_filters(root: &Path) -> impl Iterator<Item = String> {
     .map(move |name| format!("(subpath {})", quote(&root.join(name))))
 }
 
+// Reserve the same prefix across commands so the /tmp grant cannot modify
+// another command's broker or relay directory, including its startup hooks.
+pub(crate) const SOCKET_DIR_PREFIX: &str = "cognix-private-ipc-";
+
 fn sandbox_profile(
     root: &Path,
     scratch: &Path,
@@ -834,10 +838,15 @@ fn sandbox_profile(
         .unwrap_or_default();
     let workspace = match mode {
         SandboxMode::ReadOnly => String::new(),
+        // /tmp resolves to /private/tmp. Keep Unix sockets and the private
+        // local-dev, HTTP broker and loopback directories under their own rules.
         SandboxMode::WorkspaceWrite => format!(
-            "(allow process-fork) (allow signal (target same-sandbox)) \
-             (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM)) \
-             (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)",
+            r#"(allow process-fork) (allow signal (target same-sandbox))
+             (deny syscall-unix (syscall-number SYS_setsid SYS_setpgid) (with errno EPERM))
+             (allow file-write* (require-all (subpath "/private/tmp")
+                 (require-not (vnode-type SOCKET))
+                 (require-not (regex #"^/private/tmp/{SOCKET_DIR_PREFIX}"))))
+             (allow file-write* (subpath {})) (deny file-write* (literal {})) (deny file-link)"#,
             quote(root),
             quote(root)
         ),

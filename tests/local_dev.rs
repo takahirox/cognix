@@ -789,6 +789,13 @@ for directory in (sys.argv[1], 'link', '.git'):
     denied('bind', os.path.join(directory, 'new'))
     denied('connect', os.path.join(directory, 'live'))
 
+try:
+    os.unlink(os.path.join(sys.argv[1], 'live'))
+except PermissionError:
+    pass
+else:
+    raise AssertionError('removed a socket outside the project under /tmp')
+
 for directory in (os.environ['TMPDIR'], os.getcwd(), 'dep/.git'):
     folder = os.path.join(directory, 'ipc')
     os.makedirs(folder, exist_ok=True)
